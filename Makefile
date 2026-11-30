@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help chart-install up up-full up-demo up-aws prod-init prod-restore prod-smoke demo demo-needs demo-build demo-run up-search down logs run-backend build-backend test bench bench-cloudgoat mcp reachability-lab-aws redteam-aws boundary-lab-aws entrypoints-lab-aws public-access-lab-aws terraform-lab-aws tidy run-frontend install-frontend lockfile sync-pins docs-site seed seed-discovery seed-load clean
+.PHONY: help chart-install up up-full up-demo up-aws prod-init prod-restore prod-smoke demo demo-needs demo-build demo-run up-search down logs run-backend build-backend test bench bench-cloudgoat kubehound-lab mcp reachability-lab-aws redteam-aws boundary-lab-aws entrypoints-lab-aws public-access-lab-aws terraform-lab-aws tidy run-frontend install-frontend lockfile sync-pins docs-site seed seed-discovery seed-load clean
 
 # CGO is disabled so the Go binaries link statically (Go's pure-Go DNS resolver
 # instead of the system one). This also sidesteps a macOS system-linker bug on
@@ -148,6 +148,10 @@ terraform-lab-aws:
 ## bench-cloudgoat: grade the attack-path engine against CloudGoat-shaped ground-truth scenarios (precision/recall). Runs in CI under `make test`; this target prints the per-scenario table. Add scenarios under backend/testdata/cloudgoat (see its README).
 bench-cloudgoat:
 	cd backend && $(GO) test ./internal/benchmark -run TestCloudGoatBenchmark -v
+
+## kubehound-lab: put the Kubernetes collector to KubeHound's test cluster, with KubeHound's own expectations as the referee - its 24 attack manifests (container escapes, host mounts, RBAC escalation, role binding with the cases built to fail) on a kind cluster whose node is cordoned first, so no attack pod ever runs. Refreshes backend/testdata/kubehound/cluster.json, which `make test` grades in CI, and writes the record the dashboard's Accuracy page shows. Free and local, about two minutes. KEEP=1 leaves the cluster up. Needs docker, kind and kubectl.
+kubehound-lab:
+	@bash scripts/kubehound-lab.sh
 
 ## fuzz: fuzz the collector parse boundary (attacker-influenceable input) for panics/OOM. Runs every FuzzXxx briefly (FUZZTIME per target, default 20s). Deep run: cd backend && go test ./internal/ingestion/fuzz -run x -fuzz FuzzCloudnet -fuzztime 5m
 fuzz:

@@ -11,10 +11,13 @@
 #
 #   * reader  : a ServiceAccount with cluster-wide `secrets/read`. It reads a secret
 #               it shouldn't -> HTTP 200 -> CONFIRMED (a genuine over-privilege).
-#   * webapp  : a ServiceAccount with `bind` on clusterrolebindings. It tries to bind
-#               itself to cluster-admin -> Kubernetes' anti-privesc blocks it (403) ->
-#               REFUTED. A real FALSE POSITIVE: the collector's escalation heuristic
-#               over-reports the bind primitive. Exactly what calibration should catch.
+#   * webapp  : a ServiceAccount with `create` and `bind` on clusterrolebindings, and no
+#               `bind` on any ClusterRole. It tries to bind itself to cluster-admin ->
+#               Kubernetes' anti-privesc blocks it (403). This was a real FALSE POSITIVE:
+#               the collector counted the `bind` verb on its own. It now asks for a binding
+#               the holder can create AND `bind` on a role that binding can name, so the
+#               engine no longer reports it; the harness checks that it stays closed (no
+#               path), and records REFUTED if it ever comes back.
 #
 #   make validate-harness-k8s
 #   SUFFIX=$(date +%s) make validate-harness-k8s   # distinct paths -> accumulate volume
@@ -152,22 +155,28 @@ find_path() { # entry-name -> "id score" (highest priority match to cluster-admi
 
 # ── 4. Exploit each path; the verdict is the API server's real RBAC decision ─
 record=""
-verdict() { # name entry pod-label exploit-cmd expect-note
-  local name="$1" entry="$2" label="$3" expect="$4"; shift 4
+verdict() { # name entry pod-label exploit-cmd expect-note [none-means]
+  local name="$1" entry="$2" label="$3" expect="$4" none="${6:-}"
+  local cmd="$5"
   say "4.$name: exploit the live path (oracle: the API server's RBAC decision)"
-  local ps; ps=$(find_path "$entry"); [ -n "$ps" ] || { warn "no path for entry '$entry' - skipping"; return; }
+  local ps; ps=$(find_path "$entry")
+  if [ -z "$ps" ]; then
+    if [ -n "$none" ]; then ok "no path for entry '$entry': $none"; else warn "no path for entry '$entry' - skipping"; fi
+    return
+  fi
   local id score; id=${ps%% *}; score=${ps##* }
   ok "engine surfaced the path: $entry -> ... -> cluster-admin  score=$score  ($expect)"
   local pod; pod=$($KC -n "$NS" get pod -l app="$label" -o jsonpath='{.items[0].metadata.name}')
-  local code; code=$($KC -n "$NS" exec "$pod" -- sh -c "$*" 2>/dev/null)
+  local code; code=$($KC -n "$NS" exec "$pod" -- sh -c "$cmd" 2>/dev/null)
   local outcome; if [ "$code" = 200 ] || [ "$code" = 201 ]; then outcome=confirmed; ok "HTTP $code -> CONFIRMED (genuinely exploitable)"; else outcome=refuted; warn "HTTP $code -> REFUTED (RBAC blocked / not exploitable)"; fi
   record="${record}{\"target\":\"cluster-admin\",\"from\":\"$entry\",\"scope\":\"path\",\"outcome\":\"$outcome\",\"evidence\":\"live k8s exploit: HTTP $code (score $score)\"},"
 }
 
 verdict reader "$READER" "$READER" "expect CONFIRMED" \
   'T=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token); curl -sk -o /dev/null -w "%{http_code}" https://kubernetes.default.svc/api/v1/namespaces/default/secrets/'"$SECRET"' -H "Authorization: Bearer $T"'
-verdict webapp "$WEBAPP" "$WEBAPP" "expect REFUTED (over-reported)" \
-  'T=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token); curl -sk -o /dev/null -w "%{http_code}" -X POST https://kubernetes.default.svc/apis/rbac.authorization.k8s.io/v1/clusterrolebindings -H "Authorization: Bearer $T" -H "Content-Type: application/json" -d "{\"metadata\":{\"name\":\"pwned'"$S"'\"},\"roleRef\":{\"apiGroup\":\"rbac.authorization.k8s.io\",\"kind\":\"ClusterRole\",\"name\":\"cluster-admin\"},\"subjects\":[{\"kind\":\"ServiceAccount\",\"name\":\"'"$WEBAPP"'\",\"namespace\":\"'"$NS"'\"}]}"'
+verdict webapp "$WEBAPP" "$WEBAPP" "expect REFUTED: this over-report was closed, so a path here is a regression" \
+  'T=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token); curl -sk -o /dev/null -w "%{http_code}" -X POST https://kubernetes.default.svc/apis/rbac.authorization.k8s.io/v1/clusterrolebindings -H "Authorization: Bearer $T" -H "Content-Type: application/json" -d "{\"metadata\":{\"name\":\"pwned'"$S"'\"},\"roleRef\":{\"apiGroup\":\"rbac.authorization.k8s.io\",\"kind\":\"ClusterRole\",\"name\":\"cluster-admin\"},\"subjects\":[{\"kind\":\"ServiceAccount\",\"name\":\"'"$WEBAPP"'\",\"namespace\":\"'"$NS"'\"}]}"' \
+  "the engine does not report bind without a ClusterRole to bind - the over-report stays closed"
 
 [ -n "$record" ] || die "no verdicts produced (did the paths form? give it longer via ANALYZER_WAIT)"
 

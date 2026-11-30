@@ -57,6 +57,38 @@ describe("LabChecks", () => {
     expect(screen.getByText("make public-access-lab-aws")).toBeInTheDocument();
   });
 
+  // A benchmark's answers are its own: counted and headed under its name, never as AWS's.
+  it("gives each referee its own section, AWS first", async () => {
+    vi.mocked(fetchLabRuns).mockResolvedValue([
+      run({
+        lab: "kubehound-lab",
+        title: "Kubernetes attacks: KubeHound's test cluster",
+        authority: "KubeHound",
+        command: "make kubehound-lab",
+        region: "a local kind cluster",
+        agreed: 1,
+        disagreed: 1,
+        checks: [
+          { case: "modload-pod", question: "Can a process in this pod break out to its node?", referee: "KubeHound test cluster: CE_MODULE_LOAD", answer: "BREAKS OUT", engine: "BREAKS OUT", verdict: "agree" },
+          { case: "sharedps-pod1", question: "Can one container in this pod reach the processes of the others?", referee: "KubeHound test cluster: SHARE_PS_NAMESPACE", answer: "SHARED", engine: "NOT SHARED", verdict: "disagree" },
+        ],
+      }),
+      run({}),
+    ]);
+    render(<LabChecks />);
+    const headings = await screen.findAllByRole("heading", { name: /Checked against/ });
+    expect(headings.map((h) => h.textContent)).toEqual(["Checked against AWS", "Checked against KubeHound"]);
+    expect(screen.getByText("2 of 2 answers match AWS's own")).toBeInTheDocument();
+    expect(screen.getByText("1 of 2 answers match KubeHound's own")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText("Kubernetes attacks: KubeHound's test cluster"));
+    const table = screen.getByRole("table", { name: /KubeHound's test cluster/ });
+    expect(within(table).getByRole("columnheader", { name: "KubeHound" })).toBeInTheDocument();
+    expect(within(table).queryByRole("columnheader", { name: "AWS" })).not.toBeInTheDocument();
+    expect(within(table).getByText("SHARED")).toBeInTheDocument();
+    expect(screen.getByText(/in a local kind cluster/)).toBeInTheDocument();
+  });
+
   // A disagreement is the result a lab exists to find: it is counted, not hidden.
   it("says how many answers disagree, in words", async () => {
     vi.mocked(fetchLabRuns).mockResolvedValue([

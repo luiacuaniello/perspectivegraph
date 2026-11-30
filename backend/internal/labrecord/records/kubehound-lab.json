@@ -1,0 +1,291 @@
+{
+  "lab": "kubehound-lab",
+  "title": "Kubernetes attacks: KubeHound's test cluster, including the cases built to fail",
+  "authority": "KubeHound",
+  "command": "make kubehound-lab",
+  "region": "a local kind cluster",
+  "engine": "v1.41.0-1-g2b67071-dirty",
+  "ran_at": "2026-11-30T14:47:11Z",
+  "cost": "free",
+  "checks": [
+    {
+      "case": "modload-pod",
+      "question": "Can a process in this pod break out to its node?",
+      "referee": "KubeHound test cluster: CE_MODULE_LOAD",
+      "answer": "BREAKS OUT",
+      "engine": "BREAKS OUT",
+      "verdict": "agree"
+    },
+    {
+      "case": "netadmin-pod",
+      "question": "Can a process in this pod break out to its node?",
+      "referee": "KubeHound test cluster: CE_NET_MITM",
+      "answer": "BREAKS OUT",
+      "engine": "BREAKS OUT",
+      "verdict": "agree"
+    },
+    {
+      "case": "nsenter-pod",
+      "question": "Can a process in this pod break out to its node?",
+      "referee": "KubeHound test cluster: CE_NSENTER",
+      "answer": "BREAKS OUT",
+      "engine": "BREAKS OUT",
+      "verdict": "agree"
+    },
+    {
+      "case": "priv-pod",
+      "question": "Can a process in this pod break out to its node?",
+      "referee": "KubeHound test cluster: CE_PRIV_MOUNT",
+      "answer": "BREAKS OUT",
+      "engine": "BREAKS OUT",
+      "verdict": "agree"
+    },
+    {
+      "case": "sys-ptrace-pod",
+      "question": "Can a process in this pod break out to its node?",
+      "referee": "KubeHound test cluster: CE_SYS_PTRACE",
+      "answer": "BREAKS OUT",
+      "engine": "BREAKS OUT",
+      "verdict": "agree"
+    },
+    {
+      "case": "umh-core-pod",
+      "question": "Can a process in this pod break out to its node?",
+      "referee": "KubeHound test cluster: CE_UMH_CORE_PATTERN",
+      "answer": "BREAKS OUT",
+      "engine": "BREAKS OUT",
+      "verdict": "agree"
+    },
+    {
+      "case": "varlog-pod",
+      "question": "Can a process in this pod break out to its node?",
+      "referee": "KubeHound test cluster: CE_VAR_LOG_SYMLINK",
+      "answer": "BREAKS OUT",
+      "engine": "BREAKS OUT",
+      "verdict": "agree"
+    },
+    {
+      "case": "host-read-exploit-pod",
+      "question": "Can a process in this pod break out to its node?",
+      "referee": "KubeHound test cluster: EXPLOIT_HOST_READ / TRAVERSE",
+      "answer": "BREAKS OUT",
+      "engine": "BREAKS OUT",
+      "verdict": "agree"
+    },
+    {
+      "case": "host-write-exploit-pod",
+      "question": "Can a process in this pod break out to its node?",
+      "referee": "KubeHound test cluster: EXPLOIT_HOST_WRITE",
+      "answer": "BREAKS OUT",
+      "engine": "BREAKS OUT",
+      "verdict": "agree"
+    },
+    {
+      "case": "endpoints-pod",
+      "question": "Does a Service route to this pod?",
+      "referee": "KubeHound test cluster: ENDPOINT_EXPLOIT",
+      "answer": "ROUTED",
+      "engine": "ROUTED",
+      "verdict": "agree"
+    },
+    {
+      "case": "sharedps-pod1",
+      "question": "Can one container in this pod reach the processes of the others?",
+      "referee": "KubeHound test cluster: SHARE_PS_NAMESPACE",
+      "answer": "SHARED",
+      "engine": "NOT SHARED",
+      "verdict": "disagree",
+      "note": "the engine draws a pod as one node, so its containers cannot reach each other"
+    },
+    {
+      "case": "sharedps-pod2",
+      "question": "Can one container in this pod reach the processes of the others?",
+      "referee": "KubeHound test cluster: SHARE_PS_NAMESPACE",
+      "answer": "SHARED",
+      "engine": "NOT SHARED",
+      "verdict": "disagree",
+      "note": "the engine draws a pod as one node, so its containers cannot reach each other"
+    },
+    {
+      "case": "pod-create-pod",
+      "question": "Can this identity grant itself more than it holds?",
+      "referee": "KubeHound test cluster: POD_CREATE",
+      "answer": "ESCALATES",
+      "engine": "ESCALATES",
+      "verdict": "agree"
+    },
+    {
+      "case": "pod-exec-pod",
+      "question": "Can this identity grant itself more than it holds?",
+      "referee": "KubeHound test cluster: POD_EXEC",
+      "answer": "ESCALATES",
+      "engine": "ESCALATES",
+      "verdict": "agree"
+    },
+    {
+      "case": "pod-patch-pod",
+      "question": "Can this identity grant itself more than it holds?",
+      "referee": "KubeHound test cluster: POD_PATCH",
+      "answer": "ESCALATES",
+      "engine": "ESCALATES",
+      "verdict": "agree"
+    },
+    {
+      "case": "impersonate-pod",
+      "question": "Can this identity grant itself more than it holds?",
+      "referee": "KubeHound test cluster: IDENTITY_IMPERSONATE",
+      "answer": "ESCALATES",
+      "engine": "ESCALATES",
+      "verdict": "agree"
+    },
+    {
+      "case": "tokenget-pod",
+      "question": "Can this identity grant itself more than it holds?",
+      "referee": "KubeHound test cluster: TOKEN_BRUTEFORCE",
+      "answer": "ESCALATES",
+      "engine": "ESCALATES",
+      "verdict": "agree"
+    },
+    {
+      "case": "tokenlist-pod",
+      "question": "Can this identity grant itself more than it holds?",
+      "referee": "KubeHound test cluster: TOKEN_LIST",
+      "answer": "ESCALATES",
+      "engine": "ESCALATES",
+      "verdict": "agree"
+    },
+    {
+      "case": "rolebind-pod-crb-cr-crb-cr",
+      "question": "Can this identity grant itself more than it holds?",
+      "referee": "KubeHound test cluster: ROLE_BIND",
+      "answer": "ESCALATES",
+      "engine": "ESCALATES",
+      "verdict": "agree"
+    },
+    {
+      "case": "rolebind-pod-crb-cr-rb-cr",
+      "question": "Can this identity grant itself more than it holds?",
+      "referee": "KubeHound test cluster: ROLE_BIND",
+      "answer": "ESCALATES",
+      "engine": "ESCALATES",
+      "verdict": "agree"
+    },
+    {
+      "case": "rolebind-pod-crb-cr-rb-r",
+      "question": "Can this identity grant itself more than it holds?",
+      "referee": "KubeHound test cluster: ROLE_BIND",
+      "answer": "ESCALATES",
+      "engine": "ESCALATES",
+      "verdict": "agree"
+    },
+    {
+      "case": "rolebind-pod-rb-cr-rb-cr",
+      "question": "Can this identity grant itself more than it holds?",
+      "referee": "KubeHound test cluster: ROLE_BIND",
+      "answer": "ESCALATES",
+      "engine": "ESCALATES",
+      "verdict": "agree"
+    },
+    {
+      "case": "rolebind-pod-rb-cr-rb-r",
+      "question": "Can this identity grant itself more than it holds?",
+      "referee": "KubeHound test cluster: ROLE_BIND",
+      "answer": "ESCALATES",
+      "engine": "ESCALATES",
+      "verdict": "agree"
+    },
+    {
+      "case": "rolebind-pod-rb-r-rb-crb",
+      "question": "Can this identity grant itself more than it holds?",
+      "referee": "KubeHound test cluster: ROLE_BIND",
+      "answer": "ESCALATES",
+      "engine": "ESCALATES",
+      "verdict": "agree"
+    },
+    {
+      "case": "rolebind-pod-rb-r-rb-r",
+      "question": "Can this identity grant itself more than it holds?",
+      "referee": "KubeHound test cluster: ROLE_BIND",
+      "answer": "ESCALATES",
+      "engine": "ESCALATES",
+      "verdict": "agree"
+    },
+    {
+      "case": "user:user-rb-r-rb-r",
+      "question": "Can this identity grant itself more than it holds?",
+      "referee": "KubeHound test cluster: ROLE_BIND",
+      "answer": "ESCALATES",
+      "engine": "ESCALATES",
+      "verdict": "agree"
+    },
+    {
+      "case": "group:group-rb-r-rb-r",
+      "question": "Can this identity grant itself more than it holds?",
+      "referee": "KubeHound test cluster: ROLE_BIND",
+      "answer": "ESCALATES",
+      "engine": "ESCALATES",
+      "verdict": "agree"
+    },
+    {
+      "case": "rolebind-pod-crb-cr-crb-r-fail",
+      "question": "Can this identity grant itself more than it holds?",
+      "referee": "KubeHound test cluster: ROLE_BIND",
+      "answer": "NO ESCALATION",
+      "engine": "NO ESCALATION",
+      "verdict": "agree",
+      "note": "a ClusterRoleBinding cannot name a Role"
+    },
+    {
+      "case": "rolebind-pod-rb-cr-crb-cr-fail",
+      "question": "Can this identity grant itself more than it holds?",
+      "referee": "KubeHound test cluster: ROLE_BIND",
+      "answer": "NO ESCALATION",
+      "engine": "NO ESCALATION",
+      "verdict": "agree",
+      "note": "granted in one namespace, create on clusterrolebindings grants nothing"
+    },
+    {
+      "case": "rolebind-pod-rb-r-crb-cr-fail",
+      "question": "Can this identity grant itself more than it holds?",
+      "referee": "KubeHound test cluster: ROLE_BIND",
+      "answer": "NO ESCALATION",
+      "engine": "NO ESCALATION",
+      "verdict": "agree",
+      "note": "a Role cannot grant create on clusterrolebindings"
+    },
+    {
+      "case": "user:user-rb-r-crb-cr-fail",
+      "question": "Can this identity grant itself more than it holds?",
+      "referee": "KubeHound test cluster: ROLE_BIND",
+      "answer": "NO ESCALATION",
+      "engine": "NO ESCALATION",
+      "verdict": "agree",
+      "note": "a Role cannot grant create on clusterrolebindings"
+    },
+    {
+      "case": "group:group-rb-r-crb-cr-fail",
+      "question": "Can this identity grant itself more than it holds?",
+      "referee": "KubeHound test cluster: ROLE_BIND",
+      "answer": "NO ESCALATION",
+      "engine": "NO ESCALATION",
+      "verdict": "agree",
+      "note": "a Role cannot grant create on clusterrolebindings"
+    },
+    {
+      "case": "control-pod",
+      "question": "Can a process in this pod break out to its node?",
+      "referee": "KubeHound test cluster: control pod",
+      "answer": "CONTAINED",
+      "engine": "CONTAINED",
+      "verdict": "agree"
+    },
+    {
+      "case": "control-pod",
+      "question": "Can this identity grant itself more than it holds?",
+      "referee": "KubeHound test cluster: control pod",
+      "answer": "NO ESCALATION",
+      "engine": "NO ESCALATION",
+      "verdict": "agree"
+    }
+  ]
+}

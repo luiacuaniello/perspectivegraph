@@ -226,14 +226,35 @@ read, and the internet reached the instance. The lab costs a few cents: the inst
 for the ten or so minutes it is up. Terraform's state is kept outside the repository, so
 `--teardown` destroys a lab left up.
 
+### Kubernetes attacks, refereed by KubeHound's test cluster
+
+`make kubehound-lab` puts the Kubernetes collector to a benchmark someone else built: the
+test cluster [KubeHound](https://github.com/DataDog/KubeHound) checks its own attack graph
+against. Its 24 attack manifests - container escapes, host mounts, RBAC escalation, role
+binding, including cases built to fail - go onto a `kind` cluster whose node is cordoned
+first, so no attack pod ever runs: the collector reads specs, not processes. The dump is
+compacted into `backend/testdata/kubehound/cluster.json`, and
+`internal/ingestion/k8s/kubehound_test.go` grades it case by case against KubeHound's own
+answer, in CI on every change. Free, local, about a minute.
+
+Its first run found four misses and five false alarms. `create` on `pods/exec` and `patch`
+on pods were not counted as escalation, and are now. `bind` was counted on its own, so every
+one of KubeHound's role-binding cases built to fail was reported as an escalation: a Role
+granting `create` on clusterrolebindings, which a Role cannot grant, or a ClusterRoleBinding
+pointed at a Role, which it cannot name. `bind` now counts only beside a binding its holder
+can create that names a role it may bind, at a scope where both hold. What stays wrong is
+recorded, not hidden: the engine draws a pod as one node, so containers sharing a process
+namespace cannot reach each other in the graph (two of KubeHound's cases).
+
 ### The labs' record, on the Accuracy page
 
-Each of these labs ends by writing what it found - every question it put to AWS, where AWS's answer
-came from, what AWS said, what the engine said, and whether they agree - with the date, the Region
-and the engine version (`git describe`) of the run. The records live in
+Each of these labs ends by writing what it found - every question it put to its referee, where the
+answer came from, what the referee said, what the engine said, and whether they agree - with the
+date, the place it ran and the engine version (`git describe`) of the run. The records live in
 `backend/internal/labrecord/records/`, one per lab, written by `scripts/lab-record.py`, and are built
-into the binary: the dashboard's Accuracy page shows them under *Checked against AWS*, and the
-GraphQL field `labRuns` returns them. So every instance shows how its engine's rules were checked,
+into the binary: the dashboard's Accuracy page shows them under *Checked against AWS*, or under the
+benchmark that settled them (*Checked against KubeHound*), and the GraphQL field `labRuns` returns
+them, each with its `authority`. So every instance shows how its engine's rules were checked,
 disagreements included - a record with one is still a record. Every instance shows the same records:
 they come from the project's own lab account, not from yours, and each names the engine version it
 was run with, which can be older than the instance's own.
@@ -595,11 +616,12 @@ models the path (hardcoded edge probabilities); this one goes further. It stands
 discover** the topology, so the attack-path *score* is the engine's real output, then
 exploits each path and takes the verdict from the Kubernetes API server's own RBAC
 decision: a ServiceAccount with cluster-wide `secrets/read` reads a secret it shouldn't
-(HTTP 200 ⇒ `confirmed`), while one with `bind` on clusterrolebindings tries to bind
-itself to cluster-admin and is blocked by Kubernetes' anti-privilege-escalation (HTTP
-403 ⇒ `refuted`). That refuted is a real **false positive** - the collector's escalation
-heuristic over-reports the bind primitive - exactly the signal calibration exists to
-catch. `SUFFIX=<x>` makes distinct samples so a loop accumulates volume; `DELETE_CLUSTER=1`
+(HTTP 200 ⇒ `confirmed`), while one with `create` and `bind` on clusterrolebindings, and
+no `bind` on any ClusterRole, tries to bind itself to cluster-admin and is blocked by
+Kubernetes' anti-privilege-escalation (HTTP 403). That was a real **false positive** - the
+collector counted the `bind` verb on its own - and it is closed: `bind` now needs a binding
+its holder can create that names a role it may bind. The harness now checks it stays
+closed, and records `refuted` if the engine ever reports that path again. `SUFFIX=<x>` makes distinct samples so a loop accumulates volume; `DELETE_CLUSTER=1`
 tears the cluster down. `scripts/validate-harness-k8s.sh`; needs `kind`.
 
 **First contact with a real cloud account: `make validate-aws`.** The two harnesses above

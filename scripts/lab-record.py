@@ -13,6 +13,9 @@ is not one of agree, disagree, unsettled.
 
     lab-record.py --lab public-access-lab-aws --title "..." --command "make ..." \
         --region eu-north-1 --cost free --rows rows.jsonl
+
+A lab another referee settles - an outside benchmark rather than AWS - names it with
+--authority, and its rows carry the referee's answer in "answer" instead of "aws".
 """
 import argparse
 import datetime
@@ -25,7 +28,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ACCOUNT_ID = re.compile(r"(?<![0-9])[0-9]{12}(?![0-9])")
 VERDICTS = {"agree", "disagree", "unsettled"}
-FIELDS = ("case", "question", "referee", "aws", "engine", "verdict", "note")
+FIELDS = ("case", "question", "referee", "aws", "answer", "engine", "verdict", "note")
 
 
 def engine_version():
@@ -47,7 +50,9 @@ def main():
     for name in ("lab", "title", "command", "region", "cost", "rows"):
         ap.add_argument("--" + name, required=True)
     ap.add_argument("--out", default="")
+    ap.add_argument("--authority", default="", help="who settles the checks, when it is not AWS")
     a = ap.parse_args()
+    answer_field, other_field = ("answer", "aws") if a.authority else ("aws", "answer")
 
     checks = []
     with open(a.rows) as f:
@@ -61,6 +66,8 @@ def main():
                 sys.exit(f"lab-record: row {n} has unknown fields {sorted(unknown)}")
             if row.get("verdict") not in VERDICTS:
                 sys.exit(f"lab-record: row {n} has verdict {row.get('verdict')!r}")
+            if not row.get(answer_field) or row.get(other_field):
+                sys.exit(f"lab-record: row {n} must carry the referee's answer in {answer_field!r}, and only there")
             checks.append({k: scrub(row[k]) for k in FIELDS if row.get(k) not in (None, "")})
     if not checks:
         sys.exit("lab-record: no checks - a run that checked nothing is not a record")
@@ -68,6 +75,7 @@ def main():
     record = {
         "lab": a.lab,
         "title": a.title,
+        **({"authority": a.authority} if a.authority else {}),
         "command": a.command,
         "region": a.region,
         "engine": scrub(engine_version()),

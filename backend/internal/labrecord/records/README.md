@@ -1,11 +1,14 @@
 # Lab records
 
-One JSON file per lab, written by the lab itself at the end of a run on a real AWS account
+One JSON file per lab, written by the lab itself at the end of a run through
+`scripts/lab-record.py`. Most run on a real AWS account with AWS as the referee
 (`make public-access-lab-aws`, `make entrypoints-lab-aws`, `make boundary-lab-aws`,
-`make terraform-lab-aws`) through
-`scripts/lab-record.py`. Each holds, for every check, the
-question, the referee AWS supplied, what AWS answered, what the engine said, and whether
-they agreed - with the date, the Region and the engine version the run was made with.
+`make terraform-lab-aws`), and keep AWS's answer in `aws`. A lab another referee settles -
+a benchmark someone else built, such as `make kubehound-lab` - names it in `authority` and
+keeps its answers in `answer`, so nothing reads them as AWS's. Each holds, for every check,
+the question, where the referee's answer came from, what the referee answered, what the
+engine said, and whether they agreed - with the date, where it ran and the engine version
+the run was made with.
 
 They are built into the binary (`internal/labrecord`) and shown on the dashboard's Accuracy
 page, so an instance shows how the rules of its own version were checked. Commit a record

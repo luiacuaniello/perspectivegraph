@@ -217,6 +217,7 @@ type IngestSource {
 }
 
 type LabCheck {
+  answer: String
   aws: String
   case: String
   engine: String
@@ -228,6 +229,7 @@ type LabCheck {
 
 type LabRun {
   agreed: Int
+  authority: String
   checks: [LabCheck]
   command: String
   cost: String

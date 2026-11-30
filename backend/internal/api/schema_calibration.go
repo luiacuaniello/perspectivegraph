@@ -233,12 +233,13 @@ func (a *API) calibrationTypes(t *schemaTypes) {
 
 	labCheckType := graphql.NewObject(graphql.ObjectConfig{
 		Name:        "LabCheck",
-		Description: "One question a lab put both to AWS and to the engine, on a real account: a fact a route's step rests on, such as whether a bucket is open or a role can escalate.",
+		Description: "One question a lab put both to its referee and to the engine: a fact a route's step rests on, such as whether a bucket is open, a role can escalate or a pod can break out to its node.",
 		Fields: graphql.Fields{
 			"case":     &graphql.Field{Type: graphql.String, Description: "The resource or principal, as the lab names it.", Resolve: field[labrecord.Check](func(c labrecord.Check) any { return c.Case })},
 			"question": &graphql.Field{Type: graphql.String, Resolve: field[labrecord.Check](func(c labrecord.Check) any { return c.Question })},
-			"referee":  &graphql.Field{Type: graphql.String, Description: "Where AWS's answer came from.", Resolve: field[labrecord.Check](func(c labrecord.Check) any { return c.Referee })},
-			"aws":      &graphql.Field{Type: graphql.String, Resolve: field[labrecord.Check](func(c labrecord.Check) any { return c.AWS })},
+			"referee":  &graphql.Field{Type: graphql.String, Description: "Where the referee's answer came from.", Resolve: field[labrecord.Check](func(c labrecord.Check) any { return c.Referee })},
+			"aws":      &graphql.Field{Type: graphql.String, Description: "AWS's answer, in a lab AWS settles; empty in a lab another referee settles. Read answer, which holds either.", Resolve: field[labrecord.Check](func(c labrecord.Check) any { return c.AWS })},
+			"answer":   &graphql.Field{Type: graphql.String, Description: "The referee's answer: AWS's, or the benchmark's that LabRun.authority names.", Resolve: field[labrecord.Check](func(c labrecord.Check) any { return c.RefereeAnswer() })},
 			"engine":   &graphql.Field{Type: graphql.String, Resolve: field[labrecord.Check](func(c labrecord.Check) any { return c.Engine })},
 			"verdict":  &graphql.Field{Type: graphql.String, Description: "agree | disagree | unsettled.", Resolve: field[labrecord.Check](func(c labrecord.Check) any { return c.Verdict })},
 			"note":     &graphql.Field{Type: graphql.String, Resolve: field[labrecord.Check](func(c labrecord.Check) any { return c.Note })},
@@ -246,10 +247,11 @@ func (a *API) calibrationTypes(t *schemaTypes) {
 	})
 	labRunType := graphql.NewObject(graphql.ObjectConfig{
 		Name:        "LabRun",
-		Description: "A lab's latest run on a real AWS account, built into this version: how its rules were checked, not a fact about the estate being read.",
+		Description: "A lab's latest run, built into this version: how its rules were checked against a referee - AWS on a real account, or an outside benchmark - not a fact about the estate being read.",
 		Fields: graphql.Fields{
 			"lab":       &graphql.Field{Type: graphql.String, Resolve: field[labrecord.Run](func(r labrecord.Run) any { return r.Lab })},
 			"title":     &graphql.Field{Type: graphql.String, Resolve: field[labrecord.Run](func(r labrecord.Run) any { return r.Title })},
+			"authority": &graphql.Field{Type: graphql.String, Description: "Who settles the run's checks: AWS, or the outside benchmark named here.", Resolve: field[labrecord.Run](func(r labrecord.Run) any { return r.AuthorityName() })},
 			"command":   &graphql.Field{Type: graphql.String, Description: "How to run it again.", Resolve: field[labrecord.Run](func(r labrecord.Run) any { return r.Command })},
 			"region":    &graphql.Field{Type: graphql.String, Resolve: field[labrecord.Run](func(r labrecord.Run) any { return r.Region })},
 			"engine":    &graphql.Field{Type: graphql.String, Description: "The engine version the run was made with.", Resolve: field[labrecord.Run](func(r labrecord.Run) any { return r.Engine })},
@@ -295,7 +297,7 @@ func (a *API) calibrationQueries(t *schemaTypes) graphql.Fields {
 		},
 		"labRuns": &graphql.Field{
 			Type:        graphql.NewList(labRunType),
-			Description: "The latest run of each lab that checks this version's rules on a real AWS account, with AWS as the referee - newest first. Built into the binary: evidence about the engine, not about the estate it reads.",
+			Description: "The latest run of each lab that checks this version's rules against a referee - AWS on a real account, or an outside benchmark (LabRun.authority) - newest first. Built into the binary: evidence about the engine, not about the estate it reads.",
 			Resolve: func(graphql.ResolveParams) (any, error) {
 				return labrecord.All()
 			},

@@ -15,6 +15,15 @@ precedence = "closest"
 SPDX-FileCopyrightText = "2026 PerspectiveGraph authors"
 SPDX-License-Identifier = "Apache-2.0"
 
+# KubeHound's test cluster (DataDog/KubeHound) applied to a kind cluster and dumped: the
+# attack manifests are Datadog's, the rest is what Kubernetes and kind create by default.
+# Provenance and KubeHound's notice: backend/testdata/kubehound/README.md.
+[[annotations]]
+path = "backend/testdata/kubehound/cluster.json"
+precedence = "override"
+SPDX-FileCopyrightText = ["2023-present Datadog, Inc.", "The Kubernetes Authors"]
+SPDX-License-Identifier = "Apache-2.0"
+
 # The Developer Certificate of Origin, reproduced verbatim as its own licence asks.
 [[annotations]]
 path = "DCO"

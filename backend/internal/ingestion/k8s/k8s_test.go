@@ -65,14 +65,98 @@ func TestEscalateReasonClassification(t *testing.T) {
 		want       string
 	}{
 		{"create pods", []string{"create"}, []string{"pods"}, "workloads/create"},
-		{"bind roles", []string{"bind"}, []string{"clusterroles"}, "rolebindings/bind"},
+		{"patch pods", []string{"patch"}, []string{"pods"}, "workloads/patch"},
+		{"update a deployment's template", []string{"update"}, []string{"deployments"}, "workloads/patch"},
+		{"exec into pods", []string{"create"}, []string{"pods/exec"}, "pods/exec"},
+		// bind with nothing to create a binding with grants nothing; see TestBindNeedsABindingItCanCreate.
+		{"bind alone", []string{"bind"}, []string{"clusterroles"}, ""},
 		{"impersonate", []string{"impersonate"}, []string{"users"}, "impersonate"},
 		{"benign get pods", []string{"get"}, []string{"pods"}, ""},
+		{"benign get pods/exec", []string{"get"}, []string{"pods/log"}, ""},
 	}
 	for _, c := range cases {
-		if got := escalateReason(rule(c.verbs, c.res)); got != c.want {
+		if got := escalateReason(rule(c.verbs, c.res), true); got != c.want {
 			t.Errorf("%s: escalateReason = %q, want %q", c.name, got, c.want)
 		}
+	}
+}
+
+// A role escalates through `bind` only when its holder can also create a binding that names
+// the role it may bind, at a scope where both hold. These are KubeHound's ROLE_BIND cases,
+// named <how the holder is bound>-<what it holds>-<the binding it creates>-<the role it binds>:
+// a ClusterRoleBinding (crb) is cluster-scoped and names only ClusterRoles (cr), a RoleBinding
+// (rb) holds in one namespace and can name a Role (r) or a ClusterRole.
+func TestBindNeedsABindingItCanCreate(t *testing.T) {
+	rules := func(createOn, bindOn string) item {
+		it := item{}
+		for _, r := range [][2]string{{"create", createOn}, {"bind", bindOn}} {
+			it.Rules = append(it.Rules, struct {
+				Verbs     []string `json:"verbs"`
+				Resources []string `json:"resources"`
+				APIGroups []string `json:"apiGroups"`
+			}{Verbs: []string{r[0]}, Resources: []string{r[1]}, APIGroups: []string{"rbac.authorization.k8s.io"}})
+		}
+		return it
+	}
+	cases := []struct {
+		name             string
+		clusterWide      bool
+		createOn, bindOn string
+		escalates        bool
+	}{
+		{"crb-cr-crb-cr", true, "clusterrolebindings", "clusterroles", true},
+		{"crb-cr-rb-cr", true, "rolebindings", "clusterroles", true},
+		{"crb-cr-rb-r", true, "rolebindings", "roles", true},
+		{"rb-cr-rb-cr", false, "rolebindings", "clusterroles", true},
+		{"rb-r-rb-r", false, "rolebindings", "roles", true},
+		// A ClusterRoleBinding cannot name a Role.
+		{"crb-cr-crb-r-fail", true, "clusterrolebindings", "roles", false},
+		// Granted in a namespace, a rule on a cluster-scoped resource grants nothing.
+		{"rb-cr-crb-cr-fail", false, "clusterrolebindings", "clusterroles", false},
+	}
+	for _, c := range cases {
+		got := escalateReason(rules(c.createOn, c.bindOn), c.clusterWide) == "rolebindings/bind"
+		if got != c.escalates {
+			t.Errorf("%s: escalates = %v, want %v", c.name, got, c.escalates)
+		}
+	}
+}
+
+// The scope comes from the binding, not the role: the same ClusterRole escalates when a
+// ClusterRoleBinding grants it and does not when a RoleBinding does.
+func TestBindingScopeDecidesTheEscalation(t *testing.T) {
+	parse := func(bindingKind string) bool {
+		t.Helper()
+		ns := ""
+		if bindingKind == "RoleBinding" {
+			ns = `,"namespace":"team"`
+		}
+		in := `[
+		  {"kind":"ServiceAccount","metadata":{"name":"ci","namespace":"team"}},
+		  {"kind":"ClusterRole","metadata":{"name":"binder"},
+		   "rules":[{"verbs":["create"],"resources":["clusterrolebindings"],"apiGroups":["rbac.authorization.k8s.io"]},
+		            {"verbs":["bind"],"resources":["clusterroles"],"apiGroups":["rbac.authorization.k8s.io"]}]},
+		  {"kind":"` + bindingKind + `","metadata":{"name":"b"` + ns + `},
+		   "roleRef":{"kind":"ClusterRole","name":"binder"},
+		   "subjects":[{"kind":"ServiceAccount","name":"ci","namespace":"team"}]}
+		]`
+		events, err := New().Parse(strings.NewReader(in), ingestion.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		roleID := ontology.NewID(ontology.LabelIAMRole, "binder")
+		for _, e := range events[0].Edges {
+			if e.Type == ontology.EdgeCanEscalateTo && e.From == roleID {
+				return true
+			}
+		}
+		return false
+	}
+	if !parse("ClusterRoleBinding") {
+		t.Error("granted cluster-wide, create on clusterrolebindings and bind on clusterroles is an escalation")
+	}
+	if parse("RoleBinding") {
+		t.Error("granted in one namespace, a rule on clusterrolebindings grants nothing: no escalation")
 	}
 }
 
