@@ -1518,7 +1518,7 @@
 						"body": {
 							"mode": "graphql",
 							"graphql": {
-								"query": "{ labRuns { lab title command region engine ranAt cost agreed disagreed unsettled checks { case question referee aws engine verdict note } } }",
+								"query": "{ labRuns { lab title authority command region engine ranAt cost agreed disagreed unsettled checks { case question referee aws answer engine verdict note } } }",
 								"variables": ""
 							}
 						},

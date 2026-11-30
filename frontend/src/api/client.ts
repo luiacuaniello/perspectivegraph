@@ -237,13 +237,16 @@ export interface Calibration {
   priorityDiscrimination?: Discrimination | null;
 }
 
-// A lab's latest run on a real AWS account, built into the backend: how this version's rules
-// were checked against AWS - a fact about the engine, not about the estate it reads.
+// A lab's latest run, built into the backend: how this version's rules were checked against
+// a referee - AWS on a real account, or a benchmark someone else built - a fact about the
+// engine, not about the estate it reads.
 export interface LabCheck {
   case: string;
   question: string;
   referee: string;
-  aws: string;
+  // AWS's answer, in a lab AWS settles; answer holds the referee's answer in every lab.
+  aws?: string | null;
+  answer?: string | null;
   engine: string;
   verdict: "agree" | "disagree" | "unsettled";
   note?: string | null;
@@ -252,6 +255,8 @@ export interface LabCheck {
 export interface LabRun {
   lab: string;
   title: string;
+  // Who settles the checks: "AWS", or the benchmark a lab puts the engine to.
+  authority?: string | null;
   command: string;
   region: string;
   engine: string;
@@ -783,8 +788,8 @@ export const fetchDashboard = (app?: string) => gql<Dashboard>(dashboardQuery(ap
 
 export const fetchLabRuns = () =>
   gql<{ labRuns: LabRun[] | null }>(
-    `{ labRuns { lab title command region engine ranAt cost agreed disagreed unsettled
-         checks { case question referee aws engine verdict note } } }`,
+    `{ labRuns { lab title authority command region engine ranAt cost agreed disagreed unsettled
+         checks { case question referee aws answer engine verdict note } } }`,
   ).then((d) => d.labRuns ?? []);
 
 export interface Status {

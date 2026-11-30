@@ -232,9 +232,11 @@ the exposure/reachability topology no scanner produces:
   e.g. *internet → ingress → pod → cluster-admin* - a privilege-escalation path
   found from cluster config alone. RBAC is modeled in depth: beyond
   wildcard/`admin`-named roles, a role that grants an **escalation primitive**
-  (`create pods`, `read secrets`, `bind`/`escalate` roles, `impersonate`,
-  mint SA tokens) draws a `CAN_ESCALATE_TO` edge to a synthetic **cluster-admin**
-  - BloodHound-for-Kubernetes, not just a name check.
+  (create or change pods and workload controllers, `exec` into pods, read secrets,
+  `escalate` roles, `impersonate`, mint SA tokens, or `bind` beside a binding its holder
+  can create, at a scope where both hold) draws a `CAN_ESCALATE_TO` edge to a synthetic
+  **cluster-admin** - BloodHound-for-Kubernetes, not just a name check. Checked against
+  KubeHound's test cluster on every change (`make kubehound-lab`).
 - **SSO / identity federation** (Okta, Entra, …) → the modern front door:
   `IdentityProvider(internet) → AUTHENTICATES → User → ASSUMES → IAM_Role`. The
   federated role is ARN-keyed, so it converges with the IAM graph - a **no-MFA**

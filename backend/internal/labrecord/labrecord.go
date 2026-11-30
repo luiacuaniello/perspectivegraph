@@ -1,7 +1,9 @@
 // Package labrecord carries the latest result of each lab that puts the engine's rules to a
-// real AWS account with AWS as the referee: what S3 says of a bucket policy, what a
-// stranger's request gets, what IAM's policy simulator or Kubernetes' authorizer allows an
-// identity to do. The lab scripts write one record per run into records/, and the records
+// referee that is not the engine. Most put them to a real AWS account with AWS as the
+// referee: what S3 says of a bucket policy, what a stranger's request gets, what IAM's policy
+// simulator or Kubernetes' authorizer allows an identity to do. Others put them to a
+// benchmark someone else built, with that benchmark's answers as the referee - KubeHound's
+// test cluster, say. The lab scripts write one record per run into records/, and the records
 // are built into the binary, so every instance shows how the rules of its own version were
 // checked. They are evidence about the engine, not about the estate it reads.
 //
@@ -29,32 +31,54 @@ var files embed.FS
 
 // Verdicts a check can carry.
 const (
-	Agree     = "agree"     // the engine says what AWS says
+	Agree     = "agree"     // the engine says what the referee says
 	Disagree  = "disagree"  // a false positive or a miss
-	Unsettled = "unsettled" // AWS gave no answer that settles it
+	Unsettled = "unsettled" // the referee gave no answer that settles it
 )
 
-// Check is one question put to AWS and to the engine.
+// Check is one question put to the referee and to the engine.
 type Check struct {
 	Case     string `json:"case"`     // the resource or principal, as the lab names it
 	Question string `json:"question"` // what was asked, in a sentence
-	Referee  string `json:"referee"`  // where AWS's answer came from
-	AWS      string `json:"aws"`      // AWS's answer
-	Engine   string `json:"engine"`   // the engine's answer
-	Verdict  string `json:"verdict"`  // agree | disagree | unsettled
-	Note     string `json:"note,omitempty"`
+	Referee  string `json:"referee"`  // where the referee's answer came from
+	// The referee's answer. AWS labs keep it where it has always been; a lab another
+	// referee settles writes it to answer, so nothing reads it as AWS's.
+	AWS     string `json:"aws,omitempty"`
+	Answer  string `json:"answer,omitempty"`
+	Engine  string `json:"engine"`  // the engine's answer
+	Verdict string `json:"verdict"` // agree | disagree | unsettled
+	Note    string `json:"note,omitempty"`
 }
 
 // Run is one lab's latest run.
 type Run struct {
-	Lab     string    `json:"lab"`     // the script's name
-	Title   string    `json:"title"`   // what the lab checks
-	Command string    `json:"command"` // how to run it again
-	Region  string    `json:"region"`
-	Engine  string    `json:"engine"` // the engine version the run was made with
-	RanAt   time.Time `json:"ran_at"`
-	Cost    string    `json:"cost"`
-	Checks  []Check   `json:"checks"`
+	Lab   string `json:"lab"`   // the script's name
+	Title string `json:"title"` // what the lab checks
+	// Authority is who settles the checks, when it is not AWS: the benchmark a lab puts
+	// the engine to. Empty is AWS, the referee of every lab before the first such one.
+	Authority string    `json:"authority,omitempty"`
+	Command   string    `json:"command"` // how to run it again
+	Region    string    `json:"region"`
+	Engine    string    `json:"engine"` // the engine version the run was made with
+	RanAt     time.Time `json:"ran_at"`
+	Cost      string    `json:"cost"`
+	Checks    []Check   `json:"checks"`
+}
+
+// AuthorityName is who settles the run's checks.
+func (r Run) AuthorityName() string {
+	if r.Authority == "" {
+		return "AWS"
+	}
+	return r.Authority
+}
+
+// RefereeAnswer is the referee's answer, wherever the record keeps it.
+func (c Check) RefereeAnswer() string {
+	if c.Answer != "" {
+		return c.Answer
+	}
+	return c.AWS
 }
 
 // Count is how many of the run's checks carry the verdict.
@@ -129,6 +153,12 @@ func (r Run) validate() error {
 	for i, c := range r.Checks {
 		if c.Case == "" || c.Question == "" || c.Referee == "" {
 			return fmt.Errorf("check %d: case, question and referee are required", i)
+		}
+		if c.RefereeAnswer() == "" || (c.AWS != "" && c.Answer != "") {
+			return fmt.Errorf("check %d (%s): the referee's answer is required, in aws or in answer and not both", i, c.Case)
+		}
+		if r.Authority != "" && c.AWS != "" {
+			return fmt.Errorf("check %d (%s): %s settles this lab, so its answer goes in answer, not aws", i, c.Case, r.Authority)
 		}
 		switch c.Verdict {
 		case Agree, Disagree, Unsettled:

@@ -92,9 +92,13 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 	g := &builder{nodes: map[string]ontology.Node{}, stamp: opts.PRProps(), cluster: opts.Cluster}
 	var pods, services, ingresses, sas, bindings []item
 	var awsAuth *item
-	nodeInstance := map[string]string{}    // Kubernetes node name -> the EC2 instance it runs on
-	adminRoles := map[string]bool{}        // role name -> wildcard-admin
-	escalationRoles := map[string]string{} // role name -> escalation primitive it grants
+	nodeInstance := map[string]string{} // Kubernetes node name -> the EC2 instance it runs on
+	adminRoles := map[string]bool{}     // role name -> wildcard-admin
+	// The escalation primitive a role grants, read for each scope it can be granted at: a
+	// ClusterRoleBinding grants a ClusterRole across the cluster, a RoleBinding grants a
+	// role in one namespace, where a rule on a cluster-scoped resource grants nothing.
+	clusterEscalation := map[string]string{}
+	namespaceEscalation := map[string]string{}
 	// Roles the dump DEFINES, as opposed to the ones its bindings merely name. Only the
 	// first kind belongs to the pull request that rendered it: `cluster-admin` is shipped
 	// by Kubernetes, every escalation ends there, and stamping it would put the commit on
@@ -132,12 +136,14 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 			definedRoles[key] = true
 			if isAdminRole(it) {
 				adminRoles[key] = true
-			} else if reason := escalateReason(it); reason != "" {
-				// Not wildcard-admin, but grants an RBAC primitive that *becomes*
-				// admin (BloodHound-for-K8s): create pods, read secrets, bind/escalate
-				// roles, impersonate. The shallow "is it named admin / is it *:*" check
-				// misses these.
-				escalationRoles[key] = reason
+			} else {
+				// Not wildcard-admin, but it may grant an RBAC primitive that *becomes*
+				// admin (BloodHound-for-K8s): create or change pods, exec into them, read
+				// secrets, bind/escalate roles, impersonate. The shallow "is it named admin /
+				// is it *:*" check misses these. A Role only ever holds in its namespace; a
+				// ClusterRole is read for both scopes, and each binding takes its own.
+				clusterEscalation[key] = escalateReason(it, strings.EqualFold(it.Kind, "ClusterRole"))
+				namespaceEscalation[key] = escalateReason(it, false)
 			}
 		}
 	}
@@ -276,7 +282,13 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 		roleName := b.RoleRef.Name
 		key := roleKey(b.RoleRef.Kind, b.Metadata.Namespace, roleName)
 		isAdmin := adminRoles[key] || isAdminName(roleName)
-		escalation := escalationRoles[key]
+		// The reading for this binding's scope. The role is one node whichever binding
+		// grants it, so a ClusterRole bound both ways carries the cluster-wide reading for
+		// every subject - an over-report, and one no RBAC object in the dump can avoid.
+		escalation := namespaceEscalation[key]
+		if strings.EqualFold(b.Kind, "ClusterRoleBinding") {
+			escalation = clusterEscalation[key]
+		}
 		props := map[string]any{"k8s_kind": b.RoleRef.Kind}
 		if isAdmin {
 			props[ontology.PropCrownJewel] = true
@@ -625,20 +637,31 @@ func isAdminName(name string) bool {
 	return n == "cluster-admin" || strings.Contains(n, "admin")
 }
 
+// workloads are the resources whose pod template runs as the ServiceAccount it names:
+// whoever creates or changes one runs an image of their choosing with that identity.
+var workloads = []string{"pods", "deployments", "daemonsets", "statefulsets", "jobs", "cronjobs", "replicasets"}
+
 // escalateReason reports the first RBAC privilege-escalation primitive a (non
 // wildcard-admin) role grants - the verb/resource combos that let a workload
 // bootstrap itself to cluster-admin. Returns "" when the role is benign.
-func escalateReason(it item) string {
+//
+// clusterWide is the scope the role is granted at: true for a ClusterRole bound by a
+// ClusterRoleBinding, false for a Role or for a ClusterRole bound by a RoleBinding.
+func escalateReason(it item, clusterWide bool) string {
 	for _, r := range it.Rules {
 		switch {
 		case anyOf(r.Verbs, "escalate", "*") && anyOf(r.Resources, "roles", "clusterroles", "*"):
 			return "roles/escalate"
-		case anyOf(r.Verbs, "bind", "*") && anyOf(r.Resources, "rolebindings", "clusterrolebindings", "roles", "clusterroles", "*"):
+		case anyOf(r.Verbs, "bind", "*") && anyOf(r.Resources, "roles", "clusterroles", "*") && bindEscalates(it, clusterWide):
 			return "rolebindings/bind"
 		case anyOf(r.Verbs, "impersonate", "*") && anyOf(r.Resources, "users", "groups", "serviceaccounts", "*"):
 			return "impersonate"
-		case anyOf(r.Verbs, "create", "*") && anyOf(r.Resources, "pods", "deployments", "daemonsets", "statefulsets", "jobs", "cronjobs", "replicasets"):
+		case anyOf(r.Verbs, "create", "*") && anyOf(r.Resources, workloads...):
 			return "workloads/create" // run an arbitrary image as any mounted SA
+		case anyOf(r.Verbs, "patch", "update") && anyOf(r.Resources, workloads...):
+			return "workloads/patch" // swap a running pod's image, or a controller's template
+		case anyOf(r.Verbs, "create", "*") && anyOf(r.Resources, "pods/exec"):
+			return "pods/exec" // a shell in a pod that is already there, as its SA
 		case anyOf(r.Verbs, "get", "list", "watch", "*") && anyOf(r.Resources, "secrets"):
 			return "secrets/read" // read every secret in scope (token/credential theft)
 		case anyOf(r.Verbs, "create", "*") && anyOf(r.Resources, "serviceaccounts/token", "tokenrequests"):
@@ -648,16 +671,40 @@ func escalateReason(it item) string {
 	return ""
 }
 
+// bindEscalates reports whether a role lets its holder grant themselves a role they do not
+// hold. `bind` alone does not: it takes creating a binding AND `bind` on a role that binding
+// can name, both at a scope where they hold. A ClusterRoleBinding is cluster-scoped and
+// names only ClusterRoles, so both must be granted cluster-wide. A RoleBinding can name a
+// Role or a ClusterRole, and a grant in its namespace is enough.
+//
+// The verb alone used to count, so a Role granting `create` on clusterrolebindings - a
+// cluster-scoped resource, which a Role cannot grant - read as an escalation: three of
+// KubeHound's test cases are built to fail exactly that way, and all three were reported.
+func bindEscalates(it item, clusterWide bool) bool {
+	can := func(verbs, resources []string) bool {
+		for _, r := range it.Rules {
+			if anyOf(r.Verbs, verbs...) && anyOf(r.Resources, resources...) {
+				return true
+			}
+		}
+		return false
+	}
+	create, bind := []string{"create", "*"}, []string{"bind", "*"}
+	viaClusterRoleBinding := clusterWide && can(create, []string{"clusterrolebindings", "*"}) && can(bind, []string{"clusterroles", "*"})
+	viaRoleBinding := can(create, []string{"rolebindings", "*"}) && can(bind, []string{"roles", "clusterroles", "*"})
+	return viaClusterRoleBinding || viaRoleBinding
+}
+
 // escalationProb weights the CAN_ESCALATE_TO edge by how RELIABLY the primitive
 // actually reaches cluster-admin - not all are equal, and treating them uniformly is
 // what left the score with no resolution (a real-topology calibration finding: it
 // scored a genuinely-exploitable secrets/read path the same as a bind path that
-// Kubernetes' own anti-privilege-escalation blocks). `bind` on rolebindings is the
-// notorious false positive: creating a binding to a role you don't hold is refused
-// unless you also have `bind` on the *target* role, which this shallow check can't
-// see - so it is weighted well below the primitives that just work (escalate,
-// impersonate, secret/token theft). This gives the path score the resolution to
-// separate a real escalation from an over-reported one.
+// Kubernetes' own anti-privilege-escalation blocks). `bind` is the notorious false
+// positive. bindEscalates now asks for a binding the holder can create and for scope,
+// but not which roles exist to bind or what a `resourceNames` list leaves out - so it
+// is still weighted well below the primitives that just work (escalate, impersonate,
+// secret/token theft). This gives the path score the resolution to separate a real
+// escalation from an over-reported one.
 // EscalationProb is how reliably an RBAC escalation primitive reaches cluster-admin, for
 // the sources that grant one outside RBAC objects - an EKS access policy, say - so they
 // weigh it as this collector does.
@@ -675,6 +722,10 @@ func escalationProb(reason string) float64 {
 		return 0.85 // mint a token for any SA
 	case "workloads/create":
 		return 0.6 // run a pod as a mounted SA / a node-mounting pod - usually works, but PodSecurity/OPA can block
+	case "workloads/patch":
+		return 0.6 // the same as creating one: a new image under the workload's SA, which admission can block
+	case "pods/exec":
+		return 0.6 // a shell in a running pod, as its SA: as far as the pods in scope reach
 	case "rolebindings/bind":
 		return 0.4 // often blocked by k8s anti-privesc (needs `bind` on the target role) - the common false positive
 	default:

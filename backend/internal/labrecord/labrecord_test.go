@@ -52,9 +52,41 @@ func TestABadRecordIsRefused(t *testing.T) {
 		"no checks":           good[:strings.Index(good, `"checks"`)] + `"checks":[]}`,
 		"no date":             strings.Replace(good, `"ran_at":"2026-10-05T10:00:00Z",`, "", 1),
 		"no referee":          strings.Replace(good, `"referee":"an anonymous request"`, `"referee":""`, 1),
+		"no answer":           strings.Replace(good, `"aws":"403 AccessDenied",`, "", 1),
+		"two answers":         strings.Replace(good, `"aws":"403 AccessDenied",`, `"aws":"403 AccessDenied","answer":"403",`, 1),
+		// A lab another referee settles must not leave its answer where it reads as AWS's.
+		"another referee in aws": strings.Replace(good, `"title":"S3 Block Public Access",`, `"title":"S3 Block Public Access","authority":"KubeHound",`, 1),
 	} {
 		if _, err := load(fstest.MapFS{"records/r.json": {Data: []byte(body)}}, "records"); err == nil {
 			t.Errorf("%s: the record loaded", name)
 		}
+	}
+}
+
+// A lab another referee settles names it, and keeps that referee's answers in answer. Every
+// lab before the first such one is AWS's, and reads as it always did.
+func TestARecordNamesItsReferee(t *testing.T) {
+	other := strings.NewReplacer(
+		`"title":"S3 Block Public Access",`, `"title":"KubeHound's test cluster","authority":"KubeHound",`,
+		`"aws":"403 AccessDenied"`, `"answer":"BREAKS OUT"`,
+	).Replace(good)
+	runs, err := load(fstest.MapFS{
+		"records/aws.json":   {Data: []byte(good)},
+		"records/other.json": {Data: []byte(strings.Replace(other, "2026-10-05", "2026-10-06", 1))},
+	}, "records")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := runs[0].AuthorityName(); got != "KubeHound" {
+		t.Errorf("the newer run is settled by %q, want KubeHound", got)
+	}
+	if got := runs[0].Checks[0].RefereeAnswer(); got != "BREAKS OUT" {
+		t.Errorf("its answer reads %q", got)
+	}
+	if got := runs[1].AuthorityName(); got != "AWS" {
+		t.Errorf("a record that names no referee is settled by %q, want AWS", got)
+	}
+	if got := runs[1].Checks[0].RefereeAnswer(); got != "403 AccessDenied" {
+		t.Errorf("an AWS record's answer reads %q", got)
 	}
 }
