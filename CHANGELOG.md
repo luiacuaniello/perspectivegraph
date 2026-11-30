@@ -9,6 +9,13 @@ When a release needs you to **do** something - set a new variable, change a requ
 send - that is in [docs/UPGRADING.md](docs/UPGRADING.md). Read it before upgrading; a
 version absent from it needs no action.
 
+## [1.42.0](https://github.com/luiacuaniello/perspectivegraph/compare/v1.41.0...v1.42.0) (2026-11-30)
+
+
+### Features
+
+* KubeHound lab for the k8s collector, and the RBAC fixes it found ([#455](https://github.com/luiacuaniello/perspectivegraph/issues/455)) ([5e08938](https://github.com/luiacuaniello/perspectivegraph/commit/5e0893899bd21f8492fef1d6262b30f292096343))
+
 ## [1.41.0](https://github.com/luiacuaniello/perspectivegraph/compare/v1.40.0...v1.41.0) (2026-11-28)
 
 
