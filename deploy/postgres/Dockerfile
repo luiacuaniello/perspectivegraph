@@ -21,7 +21,7 @@
 # This matters beyond the badge: Artifact Hub's rating is set by the HIGHEST severity
 # present and ignores the count entirely (critical=F, high=D, medium=C, low=B), so the
 # only thing that moves it is eliminating a severity class, not reducing findings.
-FROM postgres:17-alpine@sha256:3540c0362c809df084ffac0ae69fe794515f9de92692f02178bcdce0ef0302ac AS build
+FROM postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73 AS build
 
 # Build dependencies live only in this stage; the final image inherits none of them.
 RUN apk add --no-cache build-base flex bison perl curl
@@ -73,7 +73,7 @@ RUN set -eux; \
     cp "$(pg_config --pkglibdir)/age.so" "/out$(pg_config --pkglibdir)/"; \
     cp "$(pg_config --sharedir)/extension/age"* "/out$(pg_config --sharedir)/extension/"
 
-FROM postgres:17-alpine@sha256:3540c0362c809df084ffac0ae69fe794515f9de92692f02178bcdce0ef0302ac
+FROM postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
 
 COPY --from=build /out/ /
 
