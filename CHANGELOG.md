@@ -9,6 +9,13 @@ When a release needs you to **do** something - set a new variable, change a requ
 send - that is in [docs/UPGRADING.md](docs/UPGRADING.md). Read it before upgrading; a
 version absent from it needs no action.
 
+## [1.42.1](https://github.com/luiacuaniello/perspectivegraph/compare/v1.42.0...v1.42.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **deps:** ship nginx 1.31.10 and take cross-spawn 7.1.2 ([#464](https://github.com/luiacuaniello/perspectivegraph/issues/464)) ([7f08876](https://github.com/luiacuaniello/perspectivegraph/commit/7f08876beea55be8b6ec4216f5cff47cc295adad))
+
 ## [1.42.0](https://github.com/luiacuaniello/perspectivegraph/compare/v1.41.0...v1.42.0) (2026-11-30)
 
 
