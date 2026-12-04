@@ -8,12 +8,14 @@ claim.
 ## What scales
 
 The hot loop is the **analyzer pass**: fetch the graph, run per-seed pathfinding from every
-internet-exposed node to every sensitive asset, score the paths, publish. Two knobs bound
-its cost:
+internet-exposed node to every sensitive asset, score the paths and publish them, then
+simulate the risk over the whole graph and publish that. The simulation is most of a pass
+([How the cost grows](#how-the-cost-grows)). Two knobs bound its cost:
 
-- **`ANALYZER_WORKERS`** - per-seed pathfinding parallelism. `0` (default) = one worker per
-  CPU. The output is **byte-identical** regardless of the value; it only trades CPU for
-  pass latency. Raise it on a multi-core host with a large seed set.
+- **`ANALYZER_WORKERS`** - how many cores a pass spreads over: the per-seed pathfinding and
+  the simulation's trials. `0` (default) = one worker per CPU. The output is **identical**
+  regardless of the value; it only trades CPU for pass latency. Lower it to leave cores to
+  the API while a pass runs.
 - **`ANALYZER_INCREMENTAL`** - keep the graph resident and patch it with each pass's delta
   instead of re-reading the whole thing. On a large Apache AGE graph the re-read dominates,
   so this is the fetch-cost win; it trades memory for fetch time. Off by default. A delta
@@ -79,7 +81,7 @@ one event carrying a chain of containers (N nodes, N-1 edges), written to an emp
 and then again unchanged - the second is what a connector pass does every fifteen
 minutes:
 
-| event | 1.18.1: first write / again | now: first write / again |
+| event | 1.18.1: first write / again | 1.19: first write / again |
 |---|---|---|
 | 500 nodes, 499 edges | 2.0 s / 2.0 s | 0.95 s / 0.65 s |
 | 2,000 nodes, 1,999 edges | 10.1 s / 11.0 s | 3.6 s / 2.6 s |
@@ -108,12 +110,37 @@ replicas and a 1.5 MB report through the merge gate: two messages, 6,000 edges p
 and landed, 6,002 vertices, no duplicates, and the gate's verdict taken after the last
 chunk.
 
+### As the graph grows
+
+The table above writes into an empty graph. Into one that already holds edges, each edge
+costs more than the one before. Every edge write ends in `SET` and `REMOVE`, and AGE finds
+the row each of them changes with a sequential scan of the edge label's table
+(`cypher_set.c` in AGE's source), not through an index: adding an index on the edge id
+changed nothing, nor did a primary key. `make bench-age` measures it. It writes the
+layered graph of [How the cost grows](#how-the-cost-grows) into a graph of its own - nodes
+in batches of 1,500, edges in batches of 3,000 - then reads it back whole and as an empty
+delta. On one laptop, against the bundled database in Docker for Mac, with other work
+running on it:
+
+| graph | nodes/s | edges/s | per edge, first fifth → last fifth | full read | empty delta |
+|---|---|---|---|---|---|
+| 10k nodes / 45k edges | 1,230 | 667 | 0.77 → 2.4 ms | 0.56 s | 79 ms |
+| 25k nodes / 112k edges | 836 | 328 | 1.1 → 5.3 ms | 1.4 s | 111 ms |
+
+The rates move with whatever else the machine is doing; the growth is the point. On the
+25k-node graph the last fifth of the edges cost almost five times the first, and the edge
+rate is half the 10k graph's. Extrapolated, the 450k edges of a 100k-node graph take well
+over an hour to write, the last ones around 20 ms each, and a connector that rewrites an
+estate that size pays the same order of cost, under the tenant's write lock - longer than
+the default fifteen-minute `CONNECTOR_INTERVAL`. The way out is a write path that does not
+go through Cypher's `SET`.
+
 ## Simulating risk
 
 Every analyzer pass runs a Monte Carlo simulation over the whole graph, and every fix's
 verification runs two. On the genload graph above (4,000 nodes, 14,000 edges):
 
-| simulation | 1.19 | now |
+| simulation | 1.19 | 1.20 |
 |---|---|---|
 | 800 iterations, complete | 9.6 s | 2.8 s |
 | 800 iterations, point estimate only (a fix's verification) | 9.6 s | 0.08 s |
@@ -129,38 +156,73 @@ share every surviving edge's fate. That costs nothing: on a 4,000-node graph a c
 than the sequential stream it replaced (1.4 s and 42 ms). A test holds the simulation to
 the exact probabilities, enumerated world by world, on graphs small enough to enumerate.
 
+A pass spreads the trials over `ANALYZER_WORKERS`: each worker counts a contiguous run of
+trial indices, the band's posterior samples and the attacker profiles are split the same
+way, and the counts are added in order. Every trial is a function of its index and every
+total a whole count, so the figures are the same for any number of workers - a test holds
+them equal at 1, 2, 3, 7 and 16 workers. A simulation asked for through the API - a
+what-if, a fix's verification, a `riskSimulation` with its own iterations - stays on one
+core: the API bounds those by counting them, half the cores at a time, and one request
+spread over every core would break that bound for the rest.
+
+The pass hands its paths to the merge gate before it simulates. The gate, the commit
+statuses and the drift alerts read only the paths, so they do not wait for the simulation.
+The rest of the API, the dashboard included, moves to the pass when it is complete, so what
+it shows - paths, violations and risk - comes from one pass; it lags the gate by the
+simulation's time, `perspectivegraph_analyzer_risk_seconds` on `/metrics`.
+
 ## How the cost grows
 
 The sample above is one point. This is the shape, measured on the synthetic layered graph
-(`BenchmarkFindCriticalPaths`, 64 seeds, 32 jewels, one laptop core count) so the growth is
-comparable across sizes:
+(`BenchmarkPassGrowth`: 64 seeds, 32 jewels, ten layers, five edges out of every node) on an
+8-core M1 laptop, so the growth is comparable across sizes:
 
-| graph | pathfinding pass | allocated per pass |
-|---|---|---|
-| 10k nodes / 45k edges | 241 ms | 48 MB |
-| 25k nodes / 120k edges | 339 ms | 95 MB |
-| 50k nodes / 245k edges | 560 ms | 180 MB |
-| 100k nodes / 495k edges | 1.27 s | 349 MB |
+| graph | pathfinding | simulation, one core | simulation, 8 cores | allocated per pass |
+|---|---|---|---|---|
+| 10k nodes / 45k edges | 0.20 s | 9.1 s | 1.9 s | 92 MB |
+| 25k nodes / 112k edges | 0.27 s | 21 s | 4.2 s | 188 MB |
+| 50k nodes / 225k edges | 0.44 s | 40 s | 8.7 s | 356 MB |
+| 100k nodes / 450k edges | 0.84 s | 82 s | 22 s | 690 MB |
 
-Ten times the graph costs about 5.3x the time: **sub-linear in nodes**, because the work is
-per-seed Dijkstra over a sparse graph rather than anything quadratic. Memory grows roughly
-linearly with edges. These are pathfinding numbers only - on Apache AGE the graph *fetch*
-usually dominates a pass at these sizes, which is what `ANALYZER_INCREMENTAL` addresses.
+Pathfinding is **sub-linear in nodes** - ten times the graph costs about four times the
+time - because the work is per-seed Dijkstra over a sparse graph. The simulation is not: it
+is trials times edges, so it grows with the graph, and it is nine tenths of a pass or more.
+Up to 1.42 it ran on one core: in the same benchmark, 1.42's simulation took 9.4 s at 10k
+nodes and 125 s at 100k, four times the default 30 s interval. Eight workers do not
+make it eight times faster - about five times at 10k nodes, four at 100k - and on this
+machine they could not: an M1's eight cores are four performance and four efficiency cores.
+Memory grows roughly linearly with edges. On Apache AGE the graph *fetch* comes on top
+(`perspectivegraph_analyzer_snapshot_seconds`), which is what `ANALYZER_INCREMENTAL`
+addresses.
 
-Reproduce with `go test ./internal/analyzer -bench FindCriticalPaths -benchmem`.
+Reproduce with `make bench`, on a quiet machine: the parallel column is the first to move
+when anything else runs - with a browser busy on the same laptop, the 10k-node simulation
+took 6.4 s instead of 1.9. The one-core column is
+`go test ./internal/analyzer -run '^$' -bench PassGrowth -benchtime 1x -cpu 1`, from
+`backend/`.
 
 ## Sizing the backend
 
-Requests and limits derived from the table above, not guessed. The allocation figure is
-per pass and transient, so the memory request is roughly "resident graph plus one pass"
-and the limit leaves room for a pass that arrives while the previous one is still being
-collected:
+Requests and limits derived from the table above, not guessed.
 
-| graph | requests | limits |
+The **CPU** request comes from a pass's CPU time - the one-core column plus pathfinding,
+about 10 s at 10k nodes, 42 s at 50k and 85 s at 100k - divided by `ANALYZER_INTERVAL`, with
+half as much again for the API and ingest. That much keeps a pass inside its interval when
+the node is busy and the pod gets its request and no more; on a quiet node it takes more,
+and a pass ends sooner. The times are a laptop core's, and a cloud vCPU is often slower, so
+treat them as a floor. A longer interval lowers the request in proportion: at
+`ANALYZER_INTERVAL=2m`, a quarter. Up to 1.42 this table sized the CPU from pathfinding
+alone, a tenth of a pass or less - if you sized from it, raise the request.
+
+The **memory** figure is per pass and transient, so the request is roughly "resident graph
+plus one pass" and the limit leaves room for a pass that arrives while the previous one is
+still being collected:
+
+| graph | requests (30 s interval) | limits |
 |---|---|---|
-| up to 10k nodes | `cpu: 250m`, `memory: 512Mi` | `memory: 1Gi` |
-| up to 50k nodes | `cpu: 500m`, `memory: 1Gi` | `memory: 2Gi` |
-| up to 100k nodes | `cpu: 1`, `memory: 2Gi` | `memory: 4Gi` |
+| up to 10k nodes | `cpu: 500m`, `memory: 512Mi` | `memory: 1Gi` |
+| up to 50k nodes | `cpu: 2`, `memory: 1Gi` | `memory: 2Gi` |
+| up to 100k nodes | `cpu: 4`, `memory: 2Gi` | `memory: 4Gi` |
 
 Three notes that matter more than the numbers:
 
@@ -179,16 +241,25 @@ against your own size and shape before treating them as more than that.
 
 ## Scaling out (replicas)
 
-The compute path is already replica-safe, and the governance path is not. Both halves of
-that sentence matter:
+Replicas buy availability and read capacity, not analysis throughput. What that means in
+practice:
 
-- **Reads and analysis scale horizontally.** Every replica computes attack paths locally and
-  serves its own API reads. Work is not duplicated where it would be harmful, because
-  at-most-once side effects - drift webhooks, PR/MR comments, connector collection - are
-  gated behind a **leader election** (`internal/leader`): a PostgreSQL *session-scoped*
-  advisory lock, so if the leader dies its connection drops, the lock releases, and another
-  replica takes over on its next check. No external coordinator. This is active whenever the
-  store backend is `apache-age`.
+- **Reads scale out; the analysis does not.** Every replica serves its own API reads, and
+  every replica runs the whole analysis pass for itself: N replicas do the work N times,
+  and each needs the CPU and memory of a single-replica deployment. What is not repeated is
+  what would be harmful to repeat. Connector collection, the pruner, audit retention and
+  the analyzer's side effects - commit statuses and PR/MR comments, drift alerts, the
+  posture history it records - are gated behind a **leader election** (`internal/leader`):
+  a PostgreSQL *session-scoped* advisory lock, so if the leader dies its connection drops,
+  the lock releases, and another replica takes over on its next check. No external
+  coordinator. This is active whenever the store backend is `apache-age`.
+- **A replica sees another's writes late.** A pass is skipped while this process's write
+  counter has not moved, and a write through another replica does not move it: that
+  replica reads the change at its forced re-read of the graph, every tenth interval - up to
+  five minutes at the default 30 s. Until then two replicas can answer from two different
+  passes. Only the leader records the posture history for the same reason: two replicas a
+  write apart would close and reopen each other's paths on every pass, and count reopens
+  that never happened.
 - **Graph writes converge.** Replicas share one consumer, so two events that name the
   same asset are written at the same time. AGE has no unique constraint: before this was
   locked, eight concurrent writers of the same fifty nodes left between ten and
@@ -229,10 +300,16 @@ nothing is given up, because the chain moved into the database rather than being
 
 ## Interpreting it
 
-- **`avg pass time` approaching `ANALYZER_INTERVAL`**: passes are starting to overlap. Raise
-  `ANALYZER_WORKERS`, or lengthen the interval if near-real-time is not required.
-- **Fetch-dominated on AGE (large graph, pathfind time small vs pass time)**: turn on
-  `ANALYZER_INCREMENTAL` so a pass patches the resident graph instead of re-reading it.
+- **`avg pass time` approaching `ANALYZER_INTERVAL`**: passes are starting to run back to
+  back. Give the backend more cores - the CPU request, and `ANALYZER_WORKERS` if you set it
+  lower - or lengthen the interval if near-real-time is not required.
+- **Simulation-dominated (`perspectivegraph_analyzer_risk_seconds` close to the pass
+  time)**: the usual case on a large graph. More cores, as above. The gate gets the paths
+  before the simulation runs, so a long one delays the dashboard's refresh, not the merge
+  gate or the alerts.
+- **Fetch-dominated on AGE (`perspectivegraph_analyzer_snapshot_seconds` close to the pass
+  time)**: turn on `ANALYZER_INCREMENTAL` so a pass patches the resident graph instead of
+  re-reading it.
 - **Pathfind-dominated (deep/wide graph)**: raise `ANALYZER_WORKERS` up to the core count;
   consider a lower `ANALYZER_MAX_HOPS` if paths beyond N hops are not actionable.
 - **Database**: for a production-size graph use an external, resourced Postgres+AGE - which

@@ -98,6 +98,44 @@ func (v view) latest() []analyzer.AttackPath {
 	return out
 }
 
+// commitPass is the tenant's latest pass, its paths limited to the caller's, and whether
+// it analysed commit (slug, sha) as far as the caller may see: the pass read an asset
+// carrying the commit and, for a caller limited to some applications, one of those
+// assets is in them. One read of the pass, so its paths and its date agree with the
+// answer - and an unrestricted caller, the gate polling every few seconds, no longer
+// loads the whole graph to ask.
+func (v view) commitPass(slug, sha string) (analyzer.Pass, bool, error) {
+	pass := v.a.analyzer.Pass(v.tenant)
+	seen := pass.CommitNodes(slug, sha)
+	if !v.restricted() {
+		return pass, len(seen) > 0, nil
+	}
+	mine := make([]analyzer.AttackPath, 0, len(pass.Paths))
+	for _, p := range pass.Paths {
+		if pathMatchesAnyApp(p, v.apps) {
+			mine = append(mine, p)
+		}
+	}
+	pass.Paths = mine
+	if len(seen) == 0 {
+		return pass, false, nil
+	}
+	snap, err := v.snapshot()
+	if err != nil {
+		return analyzer.Pass{}, false, err
+	}
+	visible := make(map[string]bool, len(snap.Nodes))
+	for _, n := range snap.Nodes {
+		visible[n.ID] = true
+	}
+	for _, id := range seen {
+		if visible[id] {
+			return pass, true, nil
+		}
+	}
+	return pass, false, nil
+}
+
 // shownPaths is latest re-banded by the red-team and BAS verdicts recorded on the paths
 // (analyzer.ApplyVerdicts): the order and bands the dashboard shows. What GRADES the
 // ranking - the Priority captured with a verdict - reads latest instead, which carries

@@ -4,6 +4,7 @@ import {
   clearAuthToken,
   CredentialRejected,
   exportUrl,
+  fetchGraph,
   fetchMe,
   hasRuntimeToken,
   humanDuration,
@@ -106,5 +107,26 @@ describe("fetchMe", () => {
 
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
     expect(await fetchMe()).toBeNull();
+  });
+});
+
+// The dashboard's graph is a route in context, and the server cuts it to that: the route
+// travels as a variable (ids come from the graph, which anyone who can ingest can name),
+// and nothing asks for the whole environment.
+describe("fetchGraph", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("asks for the route's neighbourhood, with the route as a variable", async () => {
+    const graph = { nodes: [{ id: "svc" }], edges: [], total: 4344 };
+    const fetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ data: { graph } }), { status: 200, headers: { "Content-Type": "application/json" } }),
+    );
+    vi.stubGlobal("fetch", fetch);
+
+    expect(await fetchGraph("payments-api", ["lb", 'svc") { x }'])).toEqual(graph);
+    const body = JSON.parse(fetch.mock.calls[0][1].body);
+    expect(body.query).toContain("graph(app: $app, around: $around)");
+    expect(body.query).toContain("total");
+    expect(body.variables).toEqual({ app: "payments-api", around: ["lb", 'svc") { x }'] });
   });
 });

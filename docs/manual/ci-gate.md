@@ -88,6 +88,13 @@ an earlier run, or another step posting the same scan to the webhook), the compa
 tell its routes from older ones, so routes through it count per commit: conservative on purpose,
 it can block a change the comparison would pass, never the reverse.
 
+Under the per-commit rule the gate posts the report and then waits for a pass that read the
+graph after the last of it was written. `prVerdict` dates each verdict by when its pass read
+the graph (`analysedAt`), and answers `analysed` from that same pass, so a pass that was
+already running when the report landed does not count: it saw the estate as it was before,
+or only part of the report, and would have read as zero routes. The gate gets each pass as
+soon as its paths are known, without waiting for the risk simulation that follows them.
+
 When none of the change's assets can be reached from an attack seed at all, a clean verdict says
 so. That is fine for a service that is not deployed; for one that is, the usual cause is a scan
 naming the image differently from the workload that runs it.

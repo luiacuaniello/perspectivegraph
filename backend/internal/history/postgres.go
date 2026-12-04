@@ -46,6 +46,12 @@ func NewPG(db *sql.DB, sampleEvery time.Duration, maxPoints int) (*PGStore, erro
 
 func (p *PGStore) Persistent() bool { return p != nil && p.db != nil }
 
+// Shared reports that every replica reads and writes this one store. The analyzer then
+// records passes from the leader only: a replica whose view of the graph lags the
+// leader's by one write would otherwise resolve and reopen the leader's paths on every
+// pass (analyzer.Service.recordsHistory).
+func (p *PGStore) Shared() bool { return p != nil && p.db != nil }
+
 // ObservePass records one analyzer pass: every open path is upserted, and anything that
 // was open and is not in this pass is resolved.
 //

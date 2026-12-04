@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/analyzer"
+	"github.com/luiacuaniello/perspectivegraph/internal/auth"
 	"github.com/luiacuaniello/perspectivegraph/internal/graph"
 	"github.com/luiacuaniello/perspectivegraph/internal/graph/memory"
 	"github.com/luiacuaniello/perspectivegraph/internal/impact"
@@ -244,4 +245,100 @@ func TestPRVerdictTellsOpenedFromAlreadyThere(t *testing.T) {
 	if n != len(routes) {
 		t.Errorf("criticalPaths = %d, want %d: it stays the per-commit count", n, len(routes))
 	}
+}
+
+// An asset that reaches the graph after the latest pass read it is in the graph and in
+// none of that pass's paths. The commit is not analysed until a pass has read it. It used
+// to be, from the live graph, while the paths still described the estate without it: a
+// gate saw zero paths and passed a commit that opens a route to a crown jewel.
+func TestPRVerdictWaitsForAPassThatReadTheCommit(t *testing.T) {
+	ctx := context.Background()
+	mgr, err := graph.NewManager(ctx, func(context.Context, string) (graph.Store, error) { return memory.New(), nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := mgr.For(ctx, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(store.UpsertNode(ctx, ontology.Node{ID: "lb", Label: ontology.LabelLoadBalancer, Name: "edge-alb",
+		Properties: map[string]any{ontology.PropInternetExposed: true}}))
+	must(store.UpsertNode(ctx, ontology.Node{ID: "svc", Label: ontology.LabelContainer, Name: "payments"}))
+	must(store.UpsertNode(ctx, ontology.Node{ID: "role", Label: ontology.LabelIAMRole, Name: "payments-admin",
+		Properties: map[string]any{ontology.PropCrownJewel: true}}))
+	must(store.UpsertEdge(ctx, ontology.Edge{Type: ontology.EdgeExposes, From: "lb", To: "svc", ExploitProbability: 0.9}))
+	must(store.UpsertEdge(ctx, ontology.Edge{Type: ontology.EdgeExposes, From: "svc", To: "role", ExploitProbability: 0.8}))
+
+	// One pass at a time: Run analyses at once, and the hour-long interval keeps it from
+	// running again before it is stopped.
+	svc := analyzer.NewService(mgr, time.Hour, nil)
+	pass := func() {
+		t.Helper()
+		before := svc.Status(graph.DefaultTenant).Passes
+		runCtx, stop := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() { _ = svc.Run(runCtx); close(done) }()
+		defer func() { stop(); <-done }()
+		deadline := time.Now().Add(10 * time.Second)
+		for svc.Status(graph.DefaultTenant).Passes == before {
+			if time.Now().After(deadline) {
+				t.Fatal("analyzer did not complete a pass within 10s")
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+	pass()
+	a := New(mgr, svc, nil)
+	const q = `{ prVerdict(slug: "acme/payments", sha: "abc123def456") { analysed criticalPaths analysedAt } }`
+
+	// The commit's asset lands on the route; no pass has read it yet.
+	must(store.UpsertNode(ctx, ontology.Node{ID: "svc", Label: ontology.LabelContainer, Name: "payments",
+		Properties: map[string]any{ontology.PropRepoSlug: testSlug, ontology.PropCommitSHA: testSHA}}))
+	v := query(t, a, q)["prVerdict"].(map[string]any)
+	if v["analysed"] != false {
+		t.Fatalf("the commit reads as analysed before any pass read it, with %v critical paths: %+v", v["criticalPaths"], v)
+	}
+
+	pass()
+	v = query(t, a, q)["prVerdict"].(map[string]any)
+	if v["analysed"] != true {
+		t.Fatalf("a pass read the commit, and it still reads as not analysed: %+v", v)
+	}
+	if n, _ := v["criticalPaths"].(int); n == 0 {
+		t.Fatalf("the pass that read the commit found no path through it: %+v", v)
+	}
+}
+
+// A caller limited to some applications learns about a commit only through assets it may
+// see: it is analysed for that caller when the pass read one of them, and counts only the
+// caller's paths. Another application's caller is told nothing - not even that it exists.
+func TestPRVerdictIsScopedToTheCallersApplications(t *testing.T) {
+	a := verdictAPI(t, true, true)
+
+	mine := query(t, a, verdictQuery, scopedViewer(testSlug))["prVerdict"].(map[string]any)
+	if mine["analysed"] != true {
+		t.Fatalf("the commit's own application cannot see it analysed: %+v", mine)
+	}
+	if n, _ := mine["criticalPaths"].(int); n == 0 {
+		t.Fatalf("the commit's own application sees no path through it: %+v", mine)
+	}
+
+	other := query(t, a, verdictQuery, scopedViewer("globex/shop"))["prVerdict"].(map[string]any)
+	if other["analysed"] != false {
+		t.Errorf("another application's caller learns the commit was analysed: %+v", other)
+	}
+	if n, _ := other["criticalPaths"].(int); n != 0 {
+		t.Errorf("another application's caller sees %d path(s) through the commit", n)
+	}
+}
+
+func scopedViewer(app string) context.Context {
+	return auth.WithPrincipal(context.Background(), auth.Principal{
+		Subject: app + "-ci", Role: auth.RoleViewer, Tenant: auth.DefaultTenant, Apps: []string{app}})
 }

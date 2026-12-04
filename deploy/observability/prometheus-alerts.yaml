@@ -22,7 +22,7 @@ groups:
           severity: warning
         annotations:
           summary: Analyzer p95 pass time is above 60s
-          description: Consider ANALYZER_WORKERS (parallel pathfinding) or ANALYZER_INCREMENTAL, or scale the graph store. See docs/SCALE.md.
+          description: Compare perspectivegraph_analyzer_risk_seconds (the simulation, most of a pass on a large graph) and perspectivegraph_analyzer_pathfind_seconds with the pass time - more cores for the backend (ANALYZER_WORKERS spreads both), ANALYZER_INCREMENTAL if the graph fetch dominates, or a longer ANALYZER_INTERVAL. See docs/SCALE.md.
 
       - alert: PerspectiveGraphConnectorFailing
         # An agentless pull source erroring means its slice of the graph is not refreshed.

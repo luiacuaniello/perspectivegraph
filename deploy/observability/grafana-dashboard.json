@@ -60,14 +60,15 @@
     },
     {
       "id": 5,
-      "title": "Analyzer pass time (p50 / p95)",
+      "title": "Analyzer pass time (p50 / p95, and its simulation)",
       "type": "timeseries",
       "gridPos": { "x": 0, "y": 4, "w": 12, "h": 8 },
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
       "targets": [
         { "refId": "A", "legendFormat": "p50", "expr": "histogram_quantile(0.50, sum(rate(perspectivegraph_analyzer_pass_seconds_bucket[10m])) by (le))" },
-        { "refId": "B", "legendFormat": "p95", "expr": "histogram_quantile(0.95, sum(rate(perspectivegraph_analyzer_pass_seconds_bucket[10m])) by (le))" }
+        { "refId": "B", "legendFormat": "p95", "expr": "histogram_quantile(0.95, sum(rate(perspectivegraph_analyzer_pass_seconds_bucket[10m])) by (le))" },
+        { "refId": "C", "legendFormat": "p95 risk simulation", "expr": "histogram_quantile(0.95, sum(rate(perspectivegraph_analyzer_risk_seconds_bucket[10m])) by (le))" }
       ]
     },
     {

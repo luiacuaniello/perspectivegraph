@@ -60,13 +60,22 @@ func (alwaysLeader) IsLeader(context.Context) bool { return true }
 
 // tenantState caches one tenant's latest analysis.
 type tenantState struct {
-	latest      []AttackPath
-	risk        RiskSimulation
-	violations  []policy.Violation
-	lastVersion int64
-	skips       int // consecutive version-unchanged ticks skipped
-	analyzedAt  time.Time
-	passes      int64
+	// What the API serves: the latest complete pass. Its paths, violations and risk are
+	// published together when its risk simulation is done, so a reader never gets one
+	// pass's paths with another's risk.
+	latest     []AttackPath
+	risk       RiskSimulation
+	violations []policy.Violation
+	analyzedAt time.Time
+	version    int64 // the store version the published pass read
+	passes     int64
+
+	// What the merge gate reads (see Pass): the latest pass's paths, published before its
+	// simulation runs. Its commit index is replaced each pass, never mutated.
+	gate Pass
+
+	lastVersion int64 // the version the latest analysed pass read, for change detection
+	skips       int   // consecutive version-unchanged ticks skipped
 	hasRun      bool
 
 	// Staleness pruning bookkeeping.
@@ -252,7 +261,8 @@ func (s *Service) WithNotifier(n notify.Notifier) *Service {
 	return s
 }
 
-// Latest returns the most recently computed attack paths for a tenant.
+// Latest returns the attack paths of a tenant's latest complete pass, the one LatestRisk,
+// Violations and Status describe too.
 func (s *Service) Latest(tenant string) []AttackPath {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -265,8 +275,8 @@ func (s *Service) Latest(tenant string) []AttackPath {
 	return out
 }
 
-// LatestRisk returns the cached Monte Carlo risk simulation from a tenant's most
-// recent pass - so the dashboard never triggers a fresh simulation per poll.
+// LatestRisk returns the cached Monte Carlo risk simulation of a tenant's latest complete
+// pass - so the dashboard never triggers a fresh simulation per poll.
 func (s *Service) LatestRisk(tenant string) RiskSimulation {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -276,13 +286,76 @@ func (s *Service) LatestRisk(tenant string) RiskSimulation {
 	return RiskSimulation{}
 }
 
+// Pass is a tenant's latest pass as the merge gate reads it, in one go so its parts
+// agree: the paths, when the pass read the graph, and the commits it saw there.
+type Pass struct {
+	Paths []AttackPath
+	// AnalyzedAt is when the pass read the graph: every write that had committed by then
+	// is in it, and a later one may not be.
+	AnalyzedAt time.Time
+	commits    map[commitRef][]string
+}
+
+// CommitNodes returns the IDs of the nodes stamped with commit (slug, sha) in the graph
+// the pass read - none when the pass did not see the commit. Asked of the pass and not
+// of the live graph, it says whether the pass's paths account for the commit: an asset
+// that reached the graph after the pass read it is in the graph, and in none of them.
+func (p Pass) CommitNodes(slug, sha string) []string {
+	return p.commits[commitRef{slug, sha}]
+}
+
+// Pass returns the tenant's latest pass as the merge gate reads it: published as soon as
+// its paths are known, before the risk simulation the gate has no use for. The rest of
+// the API - Latest, LatestRisk, Violations, Status - moves to the same pass when its
+// simulation lands, seconds later on a large graph. Its paths are a copy; read it once and
+// use its parts together.
+func (s *Service) Pass(tenant string) Pass {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	st := s.states[graph.NormalizeTenant(tenant)]
+	if st == nil {
+		return Pass{}
+	}
+	p := st.gate
+	p.Paths = make([]AttackPath, len(st.gate.Paths))
+	copy(p.Paths, st.gate.Paths)
+	return p
+}
+
+// commitRef names one commit of one repository, as an asset carries it (see
+// ontology.StampedWith).
+type commitRef struct{ slug, sha string }
+
+// commitIndex lists, per commit, the nodes of the snapshot stamped with it: what the pass
+// saw of each commit. A node carries at most one stamp, so it is no larger than the graph.
+func commitIndex(snap graph.Snapshot) map[commitRef][]string {
+	idx := map[commitRef][]string{}
+	for _, n := range snap.Nodes {
+		slug, _ := n.Properties[ontology.PropRepoSlug].(string)
+		sha, _ := n.Properties[ontology.PropCommitSHA].(string)
+		if slug == "" || sha == "" {
+			continue
+		}
+		k := commitRef{slug, sha}
+		idx[k] = append(idx[k], n.ID)
+	}
+	return idx
+}
+
 // Status is a cheap snapshot of a tenant's analysis state, for clients that poll
 // to decide whether a full refetch is needed (avoids re-sending the whole graph
 // every few seconds).
+//
+// It describes the pass the API serves, the latest complete one, and all of it moves at
+// once when that pass's risk simulation lands: a client that refetches when Version or
+// Passes moves gets paths, violations and risk from one pass. The merge gate reads the
+// same pass earlier, through Pass.
 type Status struct {
-	Version    int64
-	Passes     int64
-	Paths      int
+	// Version is the store version the pass read.
+	Version int64
+	Passes  int64
+	Paths   int
+	// AnalyzedAt is when the pass read the graph (see Pass).
 	AnalyzedAt time.Time
 	// Staleness pruning visibility (zero values when TTL pruning is off).
 	PrunedNodes  int
@@ -296,14 +369,14 @@ func (s *Service) Status(tenant string) Status {
 	defer s.mu.RUnlock()
 	if st := s.states[graph.NormalizeTenant(tenant)]; st != nil {
 		return Status{
-			Version: st.lastVersion, Passes: st.passes, Paths: len(st.latest), AnalyzedAt: st.analyzedAt,
+			Version: st.version, Passes: st.passes, Paths: len(st.latest), AnalyzedAt: st.analyzedAt,
 			PrunedNodes: st.prunedNodes, PrunedEdges: st.prunedEdges, LastPrunedAt: st.lastPrunedAt,
 		}
 	}
 	return Status{}
 }
 
-// Violations returns the invariant violations from a tenant's latest pass.
+// Violations returns the invariant violations from a tenant's latest complete pass.
 func (s *Service) Violations(tenant string) []policy.Violation {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -358,9 +431,13 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 	// forces the recompute below (it bumps the store version via VersionedStore).
 	pruned := s.maybePrune(ctx, tenant, store, st)
 
+	// Trend and calibration samples go to the history only from a replica that records it
+	// (recordsHistory): on a store every replica shares, that is the leader alone.
+	records := s.recordsHistory(ctx)
+
 	// Calibration trend: sample each pass (verdicts change independently of the graph,
 	// so record it before change-detection can skip the rest of the work).
-	if s.calibrator != nil && s.history != nil {
+	if s.calibrator != nil && records {
 		if b, e, n := s.calibrator(tenant); n > 0 {
 			s.history.SampleCalibration(tenant, b, e, n)
 		}
@@ -369,13 +446,17 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 	// Change detection: skip when nothing was written since the last pass - but
 	// force a periodic rescan so a replica that didn't ingest the change (its
 	// per-process write counter wouldn't move) can't serve a stale cache forever.
+	// The version is taken before the graph is read, so a write during the read moves
+	// it past this one and the next tick recomputes; it is recorded only when the pass
+	// publishes, so a pass that fails is retried at the next tick rather than skipped.
+	version, versioned := int64(0), false
 	if v, ok := any(store).(versioner); ok {
 		cur := v.Version()
 		if st.hasRun && cur == st.lastVersion && st.skips < forceRescanEvery && pruned == 0 {
 			st.skips++
 			// The graph is steady, so don't recompute - but keep the exposure trend
 			// continuous by sampling the cached posture (coalesced, flushes ~1/min).
-			if s.history != nil {
+			if records {
 				s.mu.RLock()
 				n, rp := len(st.latest), st.risk.AnyCompromiseProbability*100
 				s.mu.RUnlock()
@@ -383,10 +464,15 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 			}
 			return
 		}
-		st.lastVersion = cur
-		st.skips = 0
+		version, versioned = cur, true
 	}
 
+	// The pass is dated here, before the graph is read: every write that committed by
+	// this instant is in the snapshot below, and a later one may not be. It used to be
+	// dated when it ended, which claimed for it every write that landed while it ran - and
+	// a gate that waits for a pass newer than its own ingest took one that had read the
+	// graph before the ingest arrived: zero paths, a green build for a commit that opened
+	// a route.
 	start := time.Now()
 	snap, err := s.acquireSnapshot(ctx, tenant, store, st, pruned > 0)
 	if err != nil {
@@ -415,51 +501,30 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 	if s.policy != nil {
 		violations = s.policy.Evaluate(snap)
 	}
-	// Quantified risk is computed once per pass and cached, so the dashboard
-	// reads it without triggering a fresh Monte Carlo on every poll.
-	//
-	// The pass's context carries the cancellation, so a shutdown no longer waits for a
-	// full simulation to finish. Abandoning the pass is right: the risk figure is
-	// recomputed from scratch on the next one, and publishing a half-run simulation
-	// would put a wrong probability in the cache every replica then reads.
-	risk, err := SimulateRisk(ctx, snap, DefaultRiskIterations, riskSeed)
-	if err != nil {
-		slog.Warn("analyzer: risk simulation abandoned", "tenant", tenant, "err", err)
-		return
-	}
 
-	metrics.AnalyzerPasses.Inc()
-	metrics.AnalyzerPassSeconds.Observe(time.Since(start).Seconds())
+	// Publish in two steps. First the gate's: the paths, the commits the pass saw and when
+	// it read the graph. The simulation is most of a pass, seconds to minutes on a large
+	// graph, and nothing the gate, the commit statuses or the drift alerts read needs it:
+	// a gate polling prVerdict gets the new paths as soon as they exist. The rest of the
+	// API keeps serving the previous pass, whole, until the simulation lands below - a
+	// dashboard loaded in between would otherwise show this pass's routes beside the last
+	// pass's risk, or on the first pass beside no risk at all.
+	s.mu.Lock()
+	prev := st.gate.Paths
+	firstPass := !st.hasRun
+	st.gate = Pass{Paths: paths, AnalyzedAt: start, commits: commitIndex(snap)}
+	st.hasRun = true
+	if versioned {
+		st.lastVersion = version
+		st.skips = 0
+	}
+	s.mu.Unlock()
 	metrics.AnalyzerCriticalPaths.WithLabelValues(tenant).Set(float64(len(paths)))
 
-	// Drift: diff against the previous pass (skip the first, where everything is
-	// "new"), then alert.
-	s.mu.Lock()
-	prev := st.latest
-	firstPass := !st.hasRun
-	st.latest = paths
-	st.risk = risk
-	st.violations = violations
-	st.analyzedAt = time.Now()
-	st.passes++
-	st.hasRun = true
-	s.mu.Unlock()
-
-	// Temporal history: fold this pass into the per-path lifecycle (age, MTTR,
-	// reopens) and the posture trend. Recorded on every replica (it's derived,
-	// in-process state the API reads) - only persistence may race in a multi-
-	// replica deploy, and that's last-write-wins, not corruption.
-	if s.history != nil {
-		obs := make([]history.Observation, len(paths))
-		for i, p := range paths {
-			obs[i] = history.Observation{ID: p.ID, Route: routeOf(p), Score: p.Score}
-		}
-		s.history.ObservePass(tenant, obs, risk.AnyCompromiseProbability*100)
-	}
-
-	// Like the history above, the observer's state is derived and in-process, so every
-	// replica keeps it - the one that becomes leader must already know what each commit
-	// found when it arrived.
+	// The observer's state is derived and in-process, so every replica keeps it - the one
+	// that becomes leader must already know what each commit found when it arrived. It
+	// hears the pass together with the paths: until it has, a commit it has not met
+	// counts every route through it (impact.Ledger.Judge), so the gap fails closed.
 	if s.observer != nil {
 		s.observer.ObservePass(tenant, snap, paths)
 	}
@@ -480,6 +545,51 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 		}
 	}
 
+	// The sink posts PR/MR comments and commit statuses - also leader-only, at most once
+	// per fleet. It hears a pass with no paths too: a status that went red on a route
+	// must be told when the last route is gone, or it stays red.
+	if isLeader && s.sink != nil {
+		s.sink.OnCriticalPaths(ctx, tenant, paths)
+	}
+
+	// Then the risk, computed once per pass and cached, so the dashboard reads it without
+	// triggering a fresh Monte Carlo on every poll. It runs on the analyzer's workers
+	// (ANALYZER_WORKERS), and its result does not depend on how many there are.
+	//
+	// The pass's context carries the cancellation, so a shutdown no longer waits for a
+	// full simulation to finish. Abandoning the simulation is right: it is recomputed from
+	// scratch on the next pass, and publishing a half-run one would put a wrong
+	// probability in the cache every replica then reads.
+	riskStart := time.Now()
+	risk, err := SimulateRiskWith(ctx, snap, DefaultRiskIterations, riskSeed, RiskOptions{Parallel: true})
+	if err != nil {
+		slog.Warn("analyzer: risk simulation abandoned", "tenant", tenant, "err", err)
+		return
+	}
+	metrics.AnalyzerRiskSeconds.Observe(time.Since(riskStart).Seconds())
+	// Then the API's, all at once: the paths, the violations and the risk of this pass.
+	s.mu.Lock()
+	st.latest = paths
+	st.violations = violations
+	st.risk = risk
+	st.analyzedAt = start
+	st.version = version
+	st.passes++
+	s.mu.Unlock()
+
+	metrics.AnalyzerPasses.Inc()
+	metrics.AnalyzerPassSeconds.Observe(time.Since(start).Seconds())
+
+	// Temporal history: fold this pass into the per-path lifecycle (age, MTTR, reopens)
+	// and the posture trend, which carries the risk - so it waits for it.
+	if records {
+		obs := make([]history.Observation, len(paths))
+		for i, p := range paths {
+			obs[i] = history.Observation{ID: p.ID, Route: routeOf(p), Score: p.Score}
+		}
+		s.history.ObservePass(tenant, obs, risk.AnyCompromiseProbability*100)
+	}
+
 	slog.Info("analyzer pass complete", "tenant", tenant,
 		"nodes", len(snap.Nodes), "edges", len(snap.Edges),
 		"critical_paths", len(paths), "policy_violations", len(violations))
@@ -487,13 +597,26 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 	for _, v := range violations {
 		slog.Warn("policy invariant violated", "tenant", tenant, "id", v.InvariantID, "severity", v.Severity)
 	}
+}
 
-	// The sink posts PR/MR comments and commit statuses - also leader-only, at most once
-	// per fleet. It hears a pass with no paths too: a status that went red on a route
-	// must be told when the last route is gone, or it stays red.
-	if isLeader && s.sink != nil {
-		s.sink.OnCriticalPaths(ctx, tenant, paths)
+// sharedHistory is implemented by a temporal store every replica writes to and reads
+// from (history.PGStore).
+type sharedHistory interface{ Shared() bool }
+
+// recordsHistory reports whether this replica writes passes and samples into the
+// temporal history. Into a store of its own it always does: the API it serves reads
+// that store. Into one every replica shares, only the leader does. Two replicas whose
+// views of the graph differ for a moment - one has read a write the other has not yet -
+// would otherwise close and reopen each other's paths on every pass: reopens counted
+// that never happened, resolution times reset, an MTTR that is wrong.
+func (s *Service) recordsHistory(ctx context.Context) bool {
+	if s.history == nil {
+		return false
 	}
+	if sh, ok := s.history.(sharedHistory); ok && sh.Shared() {
+		return s.leader.IsLeader(ctx)
+	}
+	return true
 }
 
 // fullSnapshotEvery bounds how many consecutive incremental passes run before a

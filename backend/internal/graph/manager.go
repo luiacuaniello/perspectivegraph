@@ -2,6 +2,7 @@ package graph
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"sync"
 
@@ -59,6 +60,19 @@ func (m *Manager) For(ctx context.Context, tenant string) (*VersionedStore, erro
 	vs := NewVersionedStore(inner)
 	m.stores[tenant] = vs
 	return vs, nil
+}
+
+// Open opens the store of every tenant named, as For does, and stops at the first that
+// fails. Startup opens the tenants the configuration names with it: a tenant opened only
+// at its first write was not analysed until then, and the API served it as an empty
+// graph - so after every restart its board read "no attack paths" over a full graph.
+func (m *Manager) Open(ctx context.Context, tenants ...string) error {
+	for _, t := range tenants {
+		if _, err := m.For(ctx, t); err != nil {
+			return fmt.Errorf("tenant %q: %w", NormalizeTenant(t), err)
+		}
+	}
+	return nil
 }
 
 // Lookup returns a tenant's store if it already exists, and never creates one.

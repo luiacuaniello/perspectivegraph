@@ -17,6 +17,34 @@ digest, take the backup, stage it.
 
 ---
 
+## 1.43.0
+
+### GraphQL: the graph view returns 10,000 nodes at most unless asked for a page
+
+**Affects you if** a script or an integration reads `graph` without `limit` on an estate of
+more than 10,000 nodes. The dashboard is not affected: it asks for the route it shows and
+the nodes around it (`graph(around:)`).
+
+`graph` with no `limit`, or a `limit` above 10,000, now returns the first 10,000 nodes by
+id and the edges between them. It used to return the whole graph, and on a large estate
+that one answer was the largest thing the API built - a request any viewer could send.
+The new `total` field says how many nodes the scope holds, so a client can tell a whole
+graph from a first page. Nodes now come back ordered by id at any size.
+
+What to do: read `total`, and when it is larger than what came back, page with
+`limit`/`offset` (`offset: 10000`, then `20000`, …).
+
+### Helm: the production profile requests half a core
+
+**Affects you if** you install with `values-production.yaml` on nodes with less than half
+a core to spare. The backend's CPU request rose from `250m` to `500m`: the sizing it comes
+from (the 10k-node row of [SCALE.md](SCALE.md#sizing-the-backend)) counted pathfinding
+alone, and the risk simulation an analyzer pass also runs is nine tenths of the pass. A
+10k-node pass is about ten seconds of CPU, which 250m stretched past the 30 s interval on
+a busy node. To keep the old request, set `backend.resources.requests.cpu=250m`.
+
+---
+
 ## 1.39.4
 
 ### Helm: a default install runs the production profile, and names its credentials

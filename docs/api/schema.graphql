@@ -186,6 +186,7 @@ type Fix {
 type GraphView {
   edges: [Edge]
   nodes: [Node]
+  total: Int
 }
 
 type History {
@@ -321,7 +322,7 @@ type Query {
   calibration: Calibration
   calibrationTrend(points: Int): [CalibrationTrendPoint]
   engine: Engine!
-  graph(app: String, limit: Int, offset: Int): GraphView
+  graph(app: String, around: [String!], limit: Int, offset: Int): GraphView
   history(points: Int): History
   ingestBatch(id: String!): IngestBatch
   ingestCoverage: [IngestSource]

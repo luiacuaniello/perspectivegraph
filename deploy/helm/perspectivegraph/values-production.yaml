@@ -37,7 +37,7 @@ backend:
   # pass that overruns ANALYZER_INTERVAL is the failure this sizing exists to avoid. The
   # request is what reserves the CPU; the limit would only throttle it.
   resources:
-    requests: { cpu: "250m", memory: "512Mi" }
+    requests: { cpu: "500m", memory: "512Mi" }
     limits: { memory: "2Gi" }
   # In-pod HTTPS. Leave off if you terminate TLS at the ingress (below); enable for
   # a zero-proxy / service-mesh-passthrough setup, pointing at a kubernetes.io/tls Secret.

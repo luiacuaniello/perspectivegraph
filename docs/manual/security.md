@@ -41,6 +41,13 @@ Past authentication a tenant has one spelling. A token, an OIDC claim and an ing
 signature that name `Acme-Corp` all act as `acme_corp`, which is what `/auth/me` reports
 and what the graph, the analyzer and every governance store key the tenant by.
 
+Every tenant the configuration names - in `INGEST_HMAC_SECRETS`, `API_TOKENS` or
+`CONNECTOR_TENANT` - is opened at startup, so the analyzer covers its graph from the first
+pass. A tenant used to be opened by its first write: after a restart, the board of a tenant
+whose graph was full read *no attack paths* until something wrote to it. A graph that is in
+the database but whose tenant is no longer configured stays closed: the configuration, not
+the database, says which tenants an instance serves.
+
 Login is **runtime, not baked in**. The dashboard reads a public `GET /auth/config`
 (auth mode + the IdP's public coordinates - no secrets) and renders the right gate,
 so a *single* build serves an open, token-secured, or SSO-secured backend with no

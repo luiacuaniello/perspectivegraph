@@ -1,9 +1,11 @@
 package analyzer
 
 import (
+	"context"
 	"fmt"
 	"math/rand"
 	"testing"
+	"time"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/graph"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
@@ -93,6 +95,83 @@ func BenchmarkPathfindWorkers(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				_ = FindCriticalPaths(snap)
 			}
+		})
+	}
+}
+
+// BenchmarkRiskSimulation measures the Monte Carlo as a pass runs it - headline, credible
+// band and attacker profiles, spread over every core - on the graphs the pathfinding
+// benchmark uses. It is most of a pass: pathfinding is the smaller cost. Run:
+// go test ./internal/analyzer -run '^$' -bench BenchmarkRiskSimulation -benchtime 1x
+func BenchmarkRiskSimulation(b *testing.B) {
+	cases := []struct {
+		name                              string
+		seeds, jewels, layers, width, fan int
+	}{
+		{"small_8seeds", 8, 8, 6, 200, 4},
+		{"medium_32seeds", 32, 16, 8, 500, 4},
+		{"large_64seeds", 64, 32, 10, 1000, 5},
+	}
+	ctx := context.Background()
+	for _, c := range cases {
+		snap := genLayeredGraph(c.seeds, c.jewels, c.layers, c.width, c.fan, 42)
+		b.Run(c.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, err := SimulateRiskWith(ctx, snap, DefaultRiskIterations, 1, RiskOptions{Parallel: true}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkRiskSimulationWorkers isolates the Monte Carlo's parallel speedup: the same
+// graph and the same result (TestRiskSimulationSameForAnyWorkerCount) with a growing
+// worker count. Run:
+// go test ./internal/analyzer -run '^$' -bench BenchmarkRiskSimulationWorkers -benchtime 1x
+func BenchmarkRiskSimulationWorkers(b *testing.B) {
+	snap := genLayeredGraph(32, 16, 8, 500, 4, 42)
+	defer SetPathWorkers(0) // restore auto for any later test
+	ctx := context.Background()
+	for _, w := range []int{1, 2, 4, 8} {
+		b.Run(fmt.Sprintf("workers_%d", w), func(b *testing.B) {
+			SetPathWorkers(w)
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := SimulateRiskWith(ctx, snap, DefaultRiskIterations, 1, RiskOptions{Parallel: true}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkPassGrowth is the compute of one analyzer pass as the graph grows, on the
+// layered graphs the growth table in docs/SCALE.md is measured on, 10k to 100k nodes:
+// pathfinding, then the Monte Carlo as a pass runs it. It reports the two halves apart
+// (pathfind-s, risk-s) because they grow differently - pathfinding is per-seed Dijkstra
+// over a sparse graph, the simulation is trials times edges - and the simulation is most
+// of the pass. About forty seconds on an 8-core laptop. Run: make bench
+func BenchmarkPassGrowth(b *testing.B) {
+	ctx := context.Background()
+	for _, width := range []int{1000, 2500, 5000, 10000} {
+		snap := genLayeredGraph(64, 32, 10, width, 5, 42)
+		b.Run(fmt.Sprintf("%dk_nodes", len(snap.Nodes)/1000), func(b *testing.B) {
+			b.ReportAllocs()
+			var pathfind, risk time.Duration
+			for i := 0; i < b.N; i++ {
+				t := time.Now()
+				_ = FindCriticalPaths(snap)
+				pathfind += time.Since(t)
+				t = time.Now()
+				if _, err := SimulateRiskWith(ctx, snap, DefaultRiskIterations, 1, RiskOptions{Parallel: true}); err != nil {
+					b.Fatal(err)
+				}
+				risk += time.Since(t)
+			}
+			b.ReportMetric(pathfind.Seconds()/float64(b.N), "pathfind-s")
+			b.ReportMetric(risk.Seconds()/float64(b.N), "risk-s")
 		})
 	}
 }

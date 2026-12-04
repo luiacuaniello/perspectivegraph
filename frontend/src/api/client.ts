@@ -461,6 +461,9 @@ export interface Dashboard {
 export interface GraphData {
   nodes: Node[];
   edges: Edge[];
+  // How many assets the scope holds; the nodes are part of them (a route's neighbourhood,
+  // or a page). Absent from an engine older than the field.
+  total?: number;
 }
 
 export interface EdgeCut {
@@ -602,17 +605,20 @@ export const verifyFix = (title: string, app?: string) => {
 `).then((d) => d.remediationPlan[0]?.verification ?? null);
 };
 
-export const fetchGraph = (app?: string) => {
-  const scope = app ? `(app: ${JSON.stringify(app)})` : "";
-  return gql<{ graph: GraphData }>(`
-  {
-    graph${scope} {
-      nodes { ${NODE_FIELDS} }
-      edges { type from to probability attack { id tactic } }
-    }
-  }
-`).then((d) => d.graph);
-};
+// The graph around some nodes - a route's, for the dashboard: those nodes and the nodes one
+// hop from them, in the application scope if one is given. The server sends only that, so
+// the answer stays small however large the estate is.
+export const fetchGraph = (app: string | undefined, around: string[]) =>
+  gql<{ graph: GraphData }>(
+    `query Graph($app: String, $around: [String!]) {
+       graph(app: $app, around: $around) {
+         nodes { ${NODE_FIELDS} }
+         edges { type from to probability attack { id tactic } }
+         total
+       }
+     }`,
+    { app: app ?? null, around },
+  ).then((d) => d.graph);
 
 // Auth credential. A runtime token set via the login gate (stored in
 // sessionStorage, so it dies with the tab) takes precedence over the build-time
@@ -849,7 +855,8 @@ export interface CommitRoute {
 export interface CommitVerdict {
   slug: string;
   sha: string;
-  // False: nothing from this commit has reached the graph, and the gate answers unknown.
+  // False: no analysis pass has read anything from this commit yet, and the gate answers
+  // unknown.
   analysed: boolean;
   analysedAt: string | null;
   // "diff" counts the routes the commit opened or made likelier; "commit", every route

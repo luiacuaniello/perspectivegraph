@@ -386,8 +386,9 @@ func run(parent context.Context, cfg config.Config) error {
 	}
 
 	// ── Graph core ──────────────────────────────────────────────────
-	// One isolated store (Apache AGE graph, or in-memory) per tenant, created
-	// lazily by the manager. The default tenant is created eagerly.
+	// One isolated store (Apache AGE graph, or in-memory) per tenant. The default tenant
+	// and every tenant the configuration names are opened now; any other only when it is
+	// first written to.
 	factory, backend, err := storeFactory(ctx, cfg)
 	if err != nil {
 		return err
@@ -397,6 +398,9 @@ func run(parent context.Context, cfg config.Config) error {
 		return err
 	}
 	cl.add(func() { _ = manager.Close() })
+	if err := manager.Open(ctx, configuredTenants(cfg, tokens)...); err != nil {
+		return fmt.Errorf("opening the configured tenants: %w", err)
+	}
 
 	// ── Event bus ───────────────────────────────────────────────────
 	bus, err := broker.Connect(ctx, cfg.NATSURL, cfg.NATSStream, cfg.NATSSubject, broker.Options{

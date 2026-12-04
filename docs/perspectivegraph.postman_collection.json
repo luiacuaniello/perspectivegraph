@@ -869,11 +869,11 @@
 						"body": {
 							"mode": "graphql",
 							"graphql": {
-								"query": "query Dashboard {\n  posture { criticalPaths runtimeConfirmed policyViolations nodes edges }\n  attackPaths {\n    id\n    score\n    runtimeConfirmed\n    directAccess\n    nodes { id label name internetExposed crownJewel crownJewelBasis classification secretsScrubbed runtimeAlert severity cvss }\n    priority\n    priorityLabel\n    priorityReason\n    steps { edgeType from to probability attack { id name tactic } }\n    remediations { title kind filename rationale content cut { from to type } }\n  }\n  invariantViolations { invariantId description severity nodes { id label name } }\n  graph {\n    nodes { id label name internetExposed crownJewel runtimeAlert }\n    edges { type from to probability attack { id tactic } }\n  }\n}",
+								"query": "query Dashboard {\n  posture { criticalPaths runtimeConfirmed policyViolations nodes edges }\n  attackPaths {\n    id\n    score\n    runtimeConfirmed\n    directAccess\n    nodes { id label name internetExposed crownJewel crownJewelBasis classification secretsScrubbed runtimeAlert severity cvss }\n    priority\n    priorityLabel\n    priorityReason\n    steps { edgeType from to probability attack { id name tactic } }\n    remediations { title kind filename rationale content cut { from to type } }\n  }\n  invariantViolations { invariantId description severity nodes { id label name } }\n  graph {\n    nodes { id label name internetExposed crownJewel runtimeAlert }\n    edges { type from to probability attack { id tactic } }\n    total\n  }\n}",
 								"variables": ""
 							}
 						},
-						"description": "Everything the dashboard polls: posture, ranked attack paths with kill chain + generated remediations, policy violations, and the full graph. Paths are computed by an in-process Dijkstra by default; set ANALYZER_DB_PATHS=true to compute them in-database (AGE Cypher, safe-railed, bounded by ANALYZER_MAX_HOPS)."
+						"description": "Everything the dashboard polls: posture, ranked attack paths with kill chain + generated remediations, policy violations, and the graph - at most 10,000 nodes a page, with `total` saying how many there are (see 'Environment graph'). Paths are computed by an in-process Dijkstra by default; set ANALYZER_DB_PATHS=true to compute them in-database (AGE Cypher, safe-railed, bounded by ANALYZER_MAX_HOPS)."
 					}
 				},
 				{
@@ -902,7 +902,7 @@
 								"variables": ""
 							}
 						},
-						"description": "Cheap analysis fingerprint. Clients poll this every few seconds and only refetch the full dashboard when version/passes change, instead of re-pulling the whole graph."
+						"description": "Cheap analysis fingerprint. Clients poll this every few seconds and only refetch the full dashboard when version/passes change, instead of re-pulling the whole graph. It describes the latest complete pass and moves once per pass, when its risk simulation lands, so a refetch gets paths, violations and risk from one pass. prVerdict gets each pass before its simulation, so its analysedAt can be one pass ahead of analyzedAt here."
 					},
 					"response": []
 				},
@@ -962,7 +962,7 @@
 								"variables": "{\n\t\"slug\": \"owner/name\",\n\t\"sha\": \"REPLACE_WITH_COMMIT_SHA\"\n}"
 							}
 						},
-						"description": "What the engine says about ONE commit, for a CI merge gate. This is the query behind `perspectivegraph gate` and the GitHub Action.\n\nIt reports THREE states, not two, and the third is why it exists:\n\n- `analysed: true`, `criticalPaths: 0` - clean. The engine looked and found nothing.\n- `analysed: true`, `criticalPaths: N` - blocked. N critical paths run through this commit, listed in `paths`.\n- `analysed: false` - UNKNOWN. Nothing carrying this commit ever reached the graph. This is NOT clean: a pipeline whose scanner output never arrived would otherwise get the same green light as one that is genuinely safe, which is the silent false negative this product exists to make visible.\n\n`analysedAt` dates the pass that produced `criticalPaths`. A gate must ignore a verdict older than its own ingest - the commit can already be in the graph while the paths still describe the estate as it was before it arrived, and that reads as zero paths.\n\nThe commit gets into the graph via the `slug` and `sha` query parameters on the ingest webhooks (see 'Ingest - scanner webhooks'). Without them nothing is stamped and every verdict here is UNKNOWN.\n\n`attribution` and `routes` say how each of `paths` stands with the commit under the rule the engine's own commit status uses (PR_ATTRIBUTION): `counts` true for the routes that turn the status red, `change` introduced, worsened, later or recorded for those, preexisting for a route that was there before the commit. `criticalPaths` stays the per-commit count. The dashboard's page for a commit (#verdict/<owner>/<repo>/<sha>, where a check's Details link goes when DASHBOARD_URL is set) reads them."
+						"description": "What the engine says about ONE commit, for a CI merge gate. This is the query behind `perspectivegraph gate` and the GitHub Action.\n\nIt reports THREE states, not two, and the third is why it exists:\n\n- `analysed: true`, `criticalPaths: 0` - clean. The engine looked and found nothing.\n- `analysed: true`, `criticalPaths: N` - blocked. N critical paths run through this commit, listed in `paths`.\n- `analysed: false` - UNKNOWN. The engine's latest pass has not seen this commit: nothing carrying it reached the graph, or it arrived after that pass read the graph and the next pass will see it. This is NOT clean: a pipeline whose scanner output never arrived would otherwise get the same green light as one that is genuinely safe, which is the silent false negative this product exists to make visible.\n\n`analysedAt` is when the pass that produced `criticalPaths` read the graph, and `analysed`, `criticalPaths` and `paths` all come from that one pass. A gate must ignore a verdict dated before its own ingest was applied - a pass that read the graph earlier saw the estate as it was before, or only part of the report, and that can read as zero paths.\n\nThe commit gets into the graph via the `slug` and `sha` query parameters on the ingest webhooks (see 'Ingest - scanner webhooks'). Without them nothing is stamped and every verdict here is UNKNOWN.\n\n`attribution` and `routes` say how each of `paths` stands with the commit under the rule the engine's own commit status uses (PR_ATTRIBUTION): `counts` true for the routes that turn the status red, `change` introduced, worsened, later or recorded for those, preexisting for a route that was there before the commit. `criticalPaths` stays the per-commit count. The dashboard's page for a commit (#verdict/<owner>/<repo>/<sha>, where a check's Details link goes when DASHBOARD_URL is set) reads them."
 					},
 					"response": []
 				},
@@ -1577,11 +1577,40 @@
 						"body": {
 							"mode": "graphql",
 							"graphql": {
-								"query": "{ graph { nodes { id label name internetExposed exposedPorts exposedManagementPorts crownJewel runtimeAlert severity cvss } edges { type from to probability attack { id tactic } } } }",
+								"query": "{ graph { nodes { id label name internetExposed exposedPorts exposedManagementPorts crownJewel runtimeAlert severity cvss } edges { type from to probability attack { id tactic } } total } }",
 								"variables": ""
 							}
 						},
-						"description": "The full node/edge view the graph canvas renders."
+						"description": "The node/edge view the graph canvas renders. It is paged: at most 10,000 nodes come back, by id, unless `limit` asks for fewer, and `offset` reads the next page; `total` says how many nodes the scope holds, so a client can tell a whole graph from a first page. The edges are the ones between the nodes returned."
+					}
+				},
+				{
+					"name": "Graph around a route",
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"url": {
+							"raw": "{{apiUrl}}/graphql",
+							"host": [
+								"{{apiUrl}}"
+							],
+							"path": [
+								"graphql"
+							]
+						},
+						"body": {
+							"mode": "graphql",
+							"graphql": {
+								"query": "query($around:[String!]){ graph(around:$around){ nodes { id label name internetExposed crownJewel runtimeAlert } edges { type from to probability attack { id tactic } } total } }",
+								"variables": "{\n\t\"around\": [\"LoadBalancer:edge-alb\", \"Container:ba8322df0e416b02\"]\n}"
+							}
+						},
+						"description": "What the dashboard asks for when it shows one route on the graph: the nodes named in `around` - pass the ids of an attack path's nodes - and every node one hop from them, with the edges between those. The named nodes always come back; the neighbours fill up to the page size, by id. `total` is the size of the whole scope, for the dashboard's \"11 of 20 assets\". The ids here are the seeded demo's; `make seed` first."
 					}
 				},
 				{
