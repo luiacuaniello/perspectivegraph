@@ -3,6 +3,7 @@ dist/
 .astro/
 # Generated from the repository's Markdown by scripts/sync-docs.mjs on every build.
 src/content/docs/
-src/assets/logo.svg
+src/assets/wordmark-light.svg
+src/assets/wordmark-dark.svg
 public/img/
 public/social-card.png
