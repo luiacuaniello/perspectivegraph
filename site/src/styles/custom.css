@@ -12,6 +12,54 @@
   --sl-color-accent-high: #0f2f2b;
 }
 
+/* Starlight sizes the header logo to the bar's full height, which suits a square mark. The
+   wordmark is wide: at that height its capitals would stand nearly twice as tall as the title
+   text it replaces, so it is set to sit like text. */
+.site-title img {
+  height: 1.375rem;
+}
+
+/* The front page's mark (landing/index.mdx): the strokes take the heading colour, faint, so the
+   node is what the eye lands on. Small above the title on a phone, larger beside it. */
+.hero-html svg {
+  width: min(100%, 9rem);
+  height: auto;
+  margin-inline: auto;
+  color: var(--sl-color-white);
+}
+
+@media (min-width: 50rem) {
+  .hero-html svg {
+    width: min(100%, 16rem);
+  }
+}
+
+.hero-html .pg-arms {
+  fill: currentColor;
+  fill-opacity: 0.15;
+}
+
+.hero-html .pg-rays {
+  fill: none;
+  stroke: #e3a33a;
+  stroke-opacity: 0.45;
+  stroke-width: 2;
+  stroke-dasharray: 9 8;
+}
+
+.hero-html .pg-node {
+  fill: #e3a33a;
+}
+
+:root[data-theme="light"] .hero-html .pg-rays {
+  stroke: #b8811f;
+  stroke-opacity: 0.6;
+}
+
+:root[data-theme="light"] .hero-html .pg-node {
+  fill: #b8811f;
+}
+
 /* A badge is a 20px image inside a link, and a row of them put targets smaller than WCAG 2.2's
    24px minimum side by side. The padding makes each link a 24px target. */
 .sl-markdown-content a:has(> img) {

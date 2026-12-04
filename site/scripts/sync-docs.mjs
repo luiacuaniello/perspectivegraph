@@ -137,9 +137,9 @@ function convert(file) {
   let text = readFileSync(join(REPO, file), "utf8");
   let title;
   if (file === "README.md") {
-    // The README opens with GitHub's front matter: a centred logo and wordmark, the tagline, and
-    // a row of badges. The site has its own logo, the tagline is on the front page, and badges
-    // render one per line outside GitHub's centred paragraph.
+    // The README opens with GitHub's front matter: the centred wordmark, the tagline, and a row
+    // of badges. The site has the wordmark in its header, the tagline is on the front page, and
+    // badges render one per line outside GitHub's centred paragraph.
     text = text
       .replace(/^<h1[\s\S]*?<\/h1>\s*/, "")
       .replace(/^<p align="center"><strong>[\s\S]*?<\/p>\s*/, "")
@@ -236,7 +236,10 @@ if (strays.length) {
 }
 copyFileSync(join(SITE, "landing", "index.mdx"), join(OUT, "index.mdx"));
 mkdirSync(join(SITE, "src", "assets"), { recursive: true });
-copyFileSync(join(REPO, "docs", "logo.svg"), join(SITE, "src", "assets", "logo.svg"));
+// The header shows the wordmark, one drawing per theme.
+for (const asset of ["wordmark-light.svg", "wordmark-dark.svg"]) {
+  copyFileSync(join(REPO, "docs", asset), join(SITE, "src", "assets", asset));
+}
 // The front page shows the dashboard, and a shared link shows the same card the dashboard does.
 mkdirSync(IMG, { recursive: true });
 copyFileSync(join(REPO, "docs", "screenshot-overview.png"), join(IMG, "docs-screenshot-overview.png"));

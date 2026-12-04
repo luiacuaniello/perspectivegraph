@@ -1,8 +1,7 @@
 <h1 align="center">
-  <img src="docs/logo.svg" alt="" width="56" height="56">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/wordmark-dark.svg">
-    <img src="docs/wordmark-light.svg" alt="PerspectiveGraph" height="56">
+    <img src="docs/wordmark-light.svg" alt="PerspectiveGraph" height="44">
   </picture>
 </h1>
 

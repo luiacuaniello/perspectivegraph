@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { Logo } from "./icons";
+import { Wordmark } from "./Wordmark";
 
 // The dashboard has three destinations, not seven (four with the AI assistant). The old nav
 // mirrored the engine's modules (overview / paths / plan / graph / violations / search),
@@ -144,10 +145,10 @@ export function TopBar({
           className="flex shrink-0 items-center gap-2.5"
           aria-label="PerspectiveGraph - go to Today"
         >
-          <Logo className="h-7 w-7" />
-          <span className="hidden text-[15px] font-semibold tracking-tight text-slate-900 lg:inline">
-            PerspectiveGraph
-          </span>
+          {/* The mark where the bar is tight, the whole wordmark where it has room: the
+              wordmark already carries the mark in its v, so the two never sit side by side. */}
+          <Logo className="h-7 w-7 text-slate-900 lg:hidden" />
+          <Wordmark className="hidden h-[18px] w-[155px] text-slate-900 lg:block" />
         </button>
 
         <nav aria-label="Sections" className="hidden h-14 items-stretch gap-1 md:flex">
