@@ -47,3 +47,14 @@ export function meaningFor(c?: Calibration): string {
       return "adjust nothing yet: there are too few outcomes to say how far the scores are off.";
   }
 }
+
+// Wilson's 95% interval on an observed rate. A bin of three outcomes at 67% could be
+// anywhere from about 21% to 94%, and a dot drawn without that says it is exactly 67%.
+export function wilson(rate: number, n: number): [number, number] {
+  if (n <= 0) return [0, 1];
+  const z = 1.96;
+  const z2 = z * z;
+  const centre = (rate + z2 / (2 * n)) / (1 + z2 / n);
+  const half = (z * Math.sqrt((rate * (1 - rate)) / n + z2 / (4 * n * n))) / (1 + z2 / n);
+  return [Math.max(0, centre - half), Math.min(1, centre + half)];
+}

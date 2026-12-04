@@ -1,7 +1,7 @@
 import { type Calibration, type CalibrationTrendPoint } from "../api/client";
 import InfoTip from "./InfoTip";
 import { DiscriminationRow } from "./DiscriminationRow";
-import { isProvisional } from "./accuracyVerdict";
+import { isProvisional, wilson } from "./accuracyVerdict";
 
 // Sparkline draws a tiny trend line for a numeric series. It is normalised to its own range
 // so a change reads at a glance - which is also why it never stands alone: the caller prints
@@ -43,17 +43,6 @@ const VERDICT_STYLE: Record<string, { label: string; cls: string }> = {
   underconfident: { label: "underconfident", cls: "bg-amber-500/15 text-amber-800" },
   "insufficient-data": { label: "insufficient data", cls: "bg-slate-500/10 text-slate-600" },
 };
-
-// Wilson's 95% interval on a bin's observed rate. A bin of three outcomes at 67% could be
-// anywhere from about 21% to 94%, and a dot drawn without that says it is exactly 67%.
-function wilson(rate: number, n: number): [number, number] {
-  if (n <= 0) return [0, 1];
-  const z = 1.96;
-  const z2 = z * z;
-  const centre = (rate + z2 / (2 * n)) / (1 + z2 / n);
-  const half = (z * Math.sqrt((rate * (1 - rate)) / n + z2 / (4 * n * n))) / (1 + z2 / n);
-  return [Math.max(0, centre - half), Math.min(1, centre + half)];
-}
 
 // ReliabilityDiagram plots predicted (x) against observed (y) per bin over the unit
 // square, with the y=x diagonal as "perfect calibration". A dot above the line is

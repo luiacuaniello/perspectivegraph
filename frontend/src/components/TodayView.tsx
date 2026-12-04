@@ -454,6 +454,9 @@ function AccuracyCard({ calibration, onOpen }: { calibration?: Calibration; onOp
   // the direction is stated as a lean. The card used to headline "Underconfident" on
   // fourteen outcomes while the page it links to could not back it.
   const provisional = isProvisional(calibration);
+  // A lean needs a direction. Under 8 outcomes the backend gives none, only
+  // "insufficient-data", and the card read "leaning insufficient data".
+  const lean = verdict === "insufficient-data" ? "" : `leaning ${verdict.replace(/-/g, " ")} · `;
   // Neutral unless the verdict is uncertain: a calibration verdict is not "defended", so it
   // does not get the green that means that everywhere else.
   const tone =
@@ -475,7 +478,7 @@ function AccuracyCard({ calibration, onOpen }: { calibration?: Calibration; onOp
         {!has
           ? "no outcomes recorded yet · see how →"
           : provisional
-            ? `leaning ${verdict.replace(/-/g, " ")} · ${calibration!.samples} of ${PROVISIONAL_BELOW} tested routes · see how →`
+            ? `${lean}${calibration!.samples} of ${PROVISIONAL_BELOW} tested routes · see how →`
             : `measured against ${calibration!.samples} tested routes · see how →`}
       </div>
     </button>

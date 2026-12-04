@@ -84,6 +84,24 @@ describe("AccuracyView headline", () => {
     expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("Not enough outcomes yet");
     expect(screen.getByText(/14 of the 30 outcomes a verdict needs · leaning underconfident/)).toBeInTheDocument();
     expect(screen.getByRole("progressbar", { name: /Outcomes recorded/ })).toHaveAttribute("aria-valuenow", "14");
+    // The spread comes from the count and the rate: it said ±25 points at every count.
+    expect(screen.getByText(/14 of the 30 outcomes/)).toHaveAttribute(
+      "title",
+      "At 14 outcomes the 95% interval on the observed rate is roughly ±23 points, so treat the direction as a hypothesis and keep recording.",
+    );
+  });
+
+  // Under 8 outcomes the backend gives no verdict, only "insufficient-data", and the count
+  // went on "· leaning insufficient data": a lean toward nothing. Its hover text still told
+  // the reader to treat that direction as a hypothesis.
+  it("states no lean before the backend has a verdict", () => {
+    render(<AccuracyView calibration={calibration({ samples: 7, verdict: "insufficient-data" })} />);
+    expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("Not enough outcomes yet");
+    expect(screen.getByText("7 of the 30 outcomes a verdict needs")).toHaveAttribute(
+      "title",
+      "At 7 outcomes the 95% interval on the observed rate is roughly ±30 points, so keep recording.",
+    );
+    expect(screen.queryByText(/leaning/)).toBeNull();
   });
 
   it("headlines the verdict once there are enough", () => {

@@ -179,6 +179,20 @@ describe("TodayView", () => {
     expect(screen.getByText(/leaning underconfident · 14 of 30 tested routes/)).toBeInTheDocument();
   });
 
+  // Under 8 outcomes the backend gives no verdict, only "insufficient-data", and the card
+  // read "leaning insufficient data": a lean toward nothing.
+  it("states no lean before the backend has a verdict", () => {
+    renderToday({
+      calibration: {
+        samples: 7, brier: 0.2, logLoss: 0, ece: 0.3, meanPredicted: 0.6, observedRate: 0.43,
+        verdict: "insufficient-data", hasData: true, bins: [], persistent: false,
+      },
+    });
+    expect(screen.getByText("Not enough outcomes yet")).toBeInTheDocument();
+    expect(screen.getByText("7 of 30 tested routes · see how →")).toBeInTheDocument();
+    expect(screen.queryByText(/leaning/)).toBeNull();
+  });
+
   it("degrades honestly when no remediation was generated", () => {
     renderToday({ plan: [] });
     expect(screen.getByText("Nothing to fix")).toBeInTheDocument();

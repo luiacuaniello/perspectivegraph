@@ -3,7 +3,7 @@ import { fetchValidations, type AttackPath, type Calibration, type CalibrationTr
 import { CalibrationPanel } from "./CalibrationPanel";
 import InfoTip from "./InfoTip";
 import LabChecks from "./LabChecks";
-import { isProvisional, meaningFor, PROVISIONAL_BELOW } from "./accuracyVerdict";
+import { isProvisional, meaningFor, PROVISIONAL_BELOW, wilson } from "./accuracyVerdict";
 import { predictions, testFirst } from "./awaitingOutcomes";
 import { routeLabel } from "./routeChannels";
 import Badge from "./ui/Badge";
@@ -98,7 +98,14 @@ export default function AccuracyView({ calibration, trend, validation, paths, on
 // How far the sample is from the count a verdict needs, as a bar and a sentence. The count
 // is the headline's qualifier, so it sits under it rather than in a stat grid below.
 function SampleProgress({ calibration: c, provisional }: { calibration: Calibration; provisional: boolean }) {
-  const lean = c.verdict.replace(/-/g, " ");
+  // A lean needs a direction. Under 8 outcomes the backend gives none, only
+  // "insufficient-data", and this read "leaning insufficient data".
+  const lean = c.verdict === "insufficient-data" ? "" : ` · leaning ${c.verdict.replace(/-/g, " ")}`;
+  // The hover text works its spread out from this count and rate. It said ±25 points at
+  // any count, and asked the reader to doubt a direction even where none was shown.
+  const [lo, hi] = wilson(c.observedRate, c.samples);
+  const spread = Math.round(((hi - lo) / 2) * 100);
+  const advice = lean ? "treat the direction as a hypothesis and keep recording" : "keep recording";
   return (
     <div className="mt-2.5 flex max-w-[70ch] flex-col gap-1.5">
       {provisional && (
@@ -117,12 +124,12 @@ function SampleProgress({ calibration: c, provisional }: { calibration: Calibrat
         className="text-[12px] tabular-nums text-slate-700"
         title={
           provisional
-            ? `At ${c.samples} outcomes the 95% interval on the observed rate is roughly ±25 points, so treat the direction as a hypothesis and keep recording.`
+            ? `At ${c.samples} outcome${c.samples === 1 ? "" : "s"} the 95% interval on the observed rate is roughly ±${spread} points, so ${advice}.`
             : undefined
         }
       >
         {provisional
-          ? `${c.samples} of the ${PROVISIONAL_BELOW} outcomes a verdict needs · leaning ${lean}`
+          ? `${c.samples} of the ${PROVISIONAL_BELOW} outcomes a verdict needs${lean}`
           : `measured on ${c.samples} outcome${c.samples === 1 ? "" : "s"}`}
       </span>
     </div>
