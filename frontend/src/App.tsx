@@ -73,20 +73,15 @@ export default function App() {
   // not a destination you navigate away to.
   const [searchOpen, setSearchOpen] = useState(false);
   const [graphOpen, setGraphOpen] = useState(false);
-  // The fetched graph is stored WITH the scope it was fetched for, and the scope is
-  // checked on read. Keeping them apart and clearing the data from an effect on `app`
-  // left a window - one render between the scope changing and the effect running - in
-  // which the canvas drew the previous application's graph under the new application's
-  // label. Deriving closes that window by construction: data for another scope simply
-  // is not this scope's data.
-  const [graphFetch, setGraphFetch] = useState<{ app: string; data: GraphData } | null>(null);
-  const graphData = graphFetch && graphFetch.app === app ? graphFetch.data : null;
-  const [graphLoading, setGraphLoading] = useState(false);
-  // The in-flight guard is a ref, not state. As state it had to be in the effect's own
-  // dependencies while also being set inside it, so every fetch spent a render entering
-  // the effect only to fall out of the guard. `graphLoading` stays as state because the
-  // UI renders it; the ref is what decides whether to start another request.
-  const graphInFlight = useRef(false);
+  // The fetched graph is stored WITH the scope and the route it was fetched for, and both
+  // are checked on read (graphKey, below). Keeping them apart and clearing the data from an
+  // effect on `app` left a window - one render between the scope changing and the effect
+  // running - in which the canvas drew the previous application's graph under the new
+  // application's label. Deriving closes that window by construction: data for another
+  // scope or route simply is not this one's data.
+  const [graphFetch, setGraphFetch] = useState<{ key: string; data: GraphData } | null>(null);
+  // The key of a fetch that failed, so the loading line stops; the error banner says why.
+  const [graphFailed, setGraphFailed] = useState<string | null>(null);
   // Triage: hide suppressed paths by default; bump reloadKey to refetch after a
   // suppress / un-suppress so the board reflects the decision immediately.
   const [showSuppressed, setShowSuppressed] = useState(false);
@@ -247,6 +242,9 @@ export default function App() {
   // seconds would re-lay the canvas out under the reader's hands.
   const routeKey = selected?.nodes.map((n) => n.id).join("\u0000") ?? "";
   const routeIds = useMemo(() => (routeKey ? routeKey.split("\u0000") : undefined), [routeKey]);
+  const graphKey = `${app}\u0001${routeKey}`;
+  const graphData = graphFetch && graphFetch.key === graphKey ? graphFetch.data : null;
+  const graphLoading = graphOpen && !!routeIds && !graphData && graphFailed !== graphKey;
 
   const pathNeighbourhood = useMemo(() => {
     if (!graphData || !selected) return { nodes: [], edges: [] };
@@ -262,22 +260,30 @@ export default function App() {
     };
   }, [graphData, selected]);
 
-  // The environment graph is fetched only when someone opens it on a route, and
-  // kept afterwards so toggling back is instant. Pulling it on every dashboard
-  // poll is what made a real estate (thousands of nodes) time the request out.
+  // The graph is fetched only when someone opens it on a route, and only that route's
+  // neighbourhood: the server sends the route's nodes and the nodes one hop from them
+  // (graph(around:)), however large the estate. It used to send the whole environment for
+  // this page to cut down - on a real estate, tens of thousands of nodes to draw a dozen.
+  // The last neighbourhood is kept, so toggling back to the same route is instant. A
+  // response for a route or scope no longer shown is dropped (`stale`), and the effect
+  // fetches the one that is.
   useEffect(() => {
-    if (!graphOpen || graphData || graphInFlight.current) return;
-    graphInFlight.current = true;
-    setGraphLoading(true);
-    const forApp = app;
-    fetchGraph(app || undefined)
-      .then((data) => setGraphFetch({ app: forApp, data }))
-      .catch((e) => setError(String(e.message ?? e)))
-      .finally(() => {
-        graphInFlight.current = false;
-        setGraphLoading(false);
-      });
-  }, [graphOpen, graphData, app]);
+    if (!graphOpen || !routeIds || graphData) return;
+    let stale = false;
+    fetchGraph(app || undefined, routeIds).then(
+      (data) => {
+        if (!stale) setGraphFetch({ key: graphKey, data });
+      },
+      (e) => {
+        if (stale) return;
+        setError(String(e.message ?? e));
+        setGraphFailed(graphKey);
+      },
+    );
+    return () => {
+      stale = true;
+    };
+  }, [graphOpen, graphData, graphKey, app, routeIds]);
 
   // On a phone the list and the detail share one scrolling column, list first - so choosing
   // a route changed something below every other route, and nothing the user could see
@@ -512,7 +518,7 @@ export default function App() {
                           {routeLabel(selected)} in context
                           {pathNeighbourhood.nodes.length > 0 && (
                             <span className="text-slate-500">
-                              {" "}· {pathNeighbourhood.nodes.length} of {graphData?.nodes.length ?? 0} assets, one hop out
+                              {" "}· {pathNeighbourhood.nodes.length} of {graphData?.total ?? graphData?.nodes.length ?? 0} assets, one hop out
                             </span>
                           )}
                         </span>
@@ -529,8 +535,8 @@ export default function App() {
                       </div>
                       <div className="min-h-[24rem] flex-1">
                         <Suspense fallback={<div className="grid h-full place-items-center text-xs text-muted">Loading graph…</div>}>
-                          {graphLoading && !graphData && (
-                            <div className="grid h-full place-items-center text-xs text-muted">Loading the environment graph…</div>
+                          {graphLoading && (
+                            <div className="grid h-full place-items-center text-xs text-muted">Loading the graph around this route…</div>
                           )}
                           <GraphCanvas
                             nodes={pathNeighbourhood.nodes}
@@ -548,7 +554,9 @@ export default function App() {
                       onShowInGraph={() => {
                         // The button sits at the foot of a long detail. The graph that
                         // replaces it is shorter, so without this a phone is left
-                        // scrolled past it, looking at nothing.
+                        // scrolled past it, looking at nothing. Opening it again is
+                        // asking again, after a fetch that failed too.
+                        setGraphFailed(null);
                         setGraphOpen(true);
                         showDetail();
                       }}

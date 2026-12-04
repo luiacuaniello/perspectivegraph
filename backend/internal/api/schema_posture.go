@@ -42,7 +42,12 @@ func (a *API) postureTypes(t *schemaTypes) {
 		Name: "GraphView",
 		Fields: graphql.Fields{
 			"nodes": &graphql.Field{Type: graphql.NewList(nodeType)},
-			"edges": &graphql.Field{Type: graphql.NewList(edgeType)},
+			"edges": &graphql.Field{Type: graphql.NewList(edgeType), Description: "The edges between the nodes returned."},
+			"total": &graphql.Field{
+				Type: graphql.Int,
+				Description: "How many nodes the scope holds - the caller's applications, narrowed to app - " +
+					"before around, limit and offset select from them. Fewer nodes than this is part of the graph.",
+			},
 		},
 	})
 
@@ -95,7 +100,7 @@ func (a *API) postureTypes(t *schemaTypes) {
 			"sha":  &graphql.Field{Type: graphql.String, Description: "Commit the verdict is about."},
 			"analysed": &graphql.Field{
 				Type:        graphql.Boolean,
-				Description: "Whether anything carrying this commit has reached the graph. False means the engine has not seen it - treat that as UNKNOWN, never as safe.",
+				Description: "Whether the analyzer's latest pass read an asset carrying this commit. False means no pass has seen it yet - treat that as UNKNOWN, never as safe. criticalPaths, paths and analysedAt come from that same pass.",
 			},
 			"criticalPaths": &graphql.Field{
 				Type:        graphql.Int,
@@ -107,9 +112,10 @@ func (a *API) postureTypes(t *schemaTypes) {
 			},
 			"analysedAt": &graphql.Field{
 				Type: graphql.String,
-				Description: "When the pass that produced criticalPaths ran (RFC 3339). A gate must ignore " +
-					"a verdict older than its own ingest: the commit can be in the graph while the paths " +
-					"still describe the estate as it was before it arrived, which reads as zero paths.",
+				Description: "When the pass that produced criticalPaths read the graph (RFC 3339): every write " +
+					"that had committed by then is in it, and a later one may not be. A gate that ingested a " +
+					"report must ignore a verdict dated before the last of the report was applied: a pass " +
+					"that read part of it is analysed, and its paths describe only that part.",
 			},
 		},
 	})
@@ -186,10 +192,10 @@ func (a *API) postureTypes(t *schemaTypes) {
 		Name:        "Status",
 		Description: "Cheap analysis fingerprint for clients that poll to decide whether to refetch the full dashboard (avoids re-sending the whole graph every few seconds).",
 		Fields: graphql.Fields{
-			"version":     &graphql.Field{Type: graphql.String, Description: "Monotonic graph write version; changes when the graph changed.", Resolve: field[analyzer.Status](func(s analyzer.Status) any { return strconv.FormatInt(s.Version, 10) })},
+			"version":     &graphql.Field{Type: graphql.String, Description: "The graph write version the latest complete pass read: it moves when a pass over a changed graph is served, with its paths, risk and violations.", Resolve: field[analyzer.Status](func(s analyzer.Status) any { return strconv.FormatInt(s.Version, 10) })},
 			"passes":      &graphql.Field{Type: graphql.Int, Resolve: field[analyzer.Status](func(s analyzer.Status) any { return int(s.Passes) })},
 			"paths":       &graphql.Field{Type: graphql.Int, Resolve: field[analyzer.Status](func(s analyzer.Status) any { return s.Paths })},
-			"analyzedAt":  &graphql.Field{Type: graphql.String, Resolve: field[analyzer.Status](func(s analyzer.Status) any { return s.AnalyzedAt.UTC().Format(time.RFC3339) })},
+			"analyzedAt":  &graphql.Field{Type: graphql.String, Description: "When the latest complete pass read the graph (RFC 3339). prVerdict gets each pass before its risk simulation, so its analysedAt can be one pass ahead.", Resolve: field[analyzer.Status](func(s analyzer.Status) any { return s.AnalyzedAt.UTC().Format(time.RFC3339) })},
 			"prunedNodes": &graphql.Field{Type: graphql.Int, Description: "Lifetime stale nodes removed by the TTL pruner (0 when pruning is off).", Resolve: field[analyzer.Status](func(s analyzer.Status) any { return s.PrunedNodes })},
 			"prunedEdges": &graphql.Field{Type: graphql.Int, Description: "Lifetime stale edges removed by the TTL pruner.", Resolve: field[analyzer.Status](func(s analyzer.Status) any { return s.PrunedEdges })},
 			"lastPrunedAt": &graphql.Field{Type: graphql.String, Description: "When the pruner last removed something (empty when it never has).", Resolve: field[analyzer.Status](func(s analyzer.Status) any {
@@ -387,24 +393,24 @@ func (a *API) postureQueries(t *schemaTypes) graphql.Fields {
 					return nil, errors.New("prVerdict: slug and sha are required")
 				}
 
-				// "Analysed" is answered from the GRAPH, not from the paths: an asset
-				// carrying this commit may exist and reach nothing, which is the clean
-				// case and must not look like the never-ingested case.
+				// "Analysed", the paths and the date all come from ONE pass, read in one go.
+				// "Analysed" used to be answered from the live graph and the paths from the
+				// last pass, so an asset that reached the graph after the pass read it made the
+				// commit analysed while the paths still described the estate without it: zero
+				// paths, read as clean. Now the commit is analysed once a pass has read it, and
+				// that pass's paths are the ones counted.
+				//
+				// It is still answered from the graph the pass read, not from the paths: an
+				// asset carrying this commit may reach nothing, which is the clean case and
+				// must not look like the never-ingested case.
 				v := a.view(p.Context)
-				snap, err := v.snapshot()
+				pass, analysed, err := v.commitPass(slug, sha)
 				if err != nil {
 					return nil, err
 				}
-				analysed := false
-				for _, n := range snap.Nodes {
-					if stampedWith(n.Properties, slug, sha) {
-						analysed = true
-						break
-					}
-				}
 
 				var hit []analyzer.AttackPath
-				for _, ap := range v.latest() {
+				for _, ap := range pass.Paths {
 					for _, n := range ap.Nodes {
 						if stampedWith(n.Properties, slug, sha) {
 							hit = append(hit, ap)
@@ -416,7 +422,7 @@ func (a *API) postureQueries(t *schemaTypes) graphql.Fields {
 				// gate cannot distinguish "no path from this commit" from "the paths
 				// predate this commit", and the second one reads as zero.
 				analysedAt := ""
-				if at := v.status().AnalyzedAt; !at.IsZero() {
+				if at := pass.AnalyzedAt; !at.IsZero() {
 					analysedAt = at.UTC().Format(time.RFC3339Nano)
 				}
 				routes := make([]map[string]any, 0, len(hit))

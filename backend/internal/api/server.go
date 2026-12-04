@@ -166,9 +166,10 @@ func (a *API) Handler() (http.Handler, error) {
 		return a.limiter.Middleware(counting(name, h))
 	}
 
-	// Guard the query (depth + body size), give the request its heavy-analysis budget
-	// (compute.go), then memoize one snapshot per request.
-	mux.Handle("/graphql", secured("graphql", withQueryGuard(a.introspectionAllowed(), withComputeScope(withSnapshotCache(gql, a.manager)))))
+	// Guard the query (depth + body size), give the request its deadline and its
+	// heavy-analysis budget (compute.go), then memoize one snapshot per request - read
+	// once for all the requests that want it at the same time (snapflight.go).
+	mux.Handle("/graphql", secured("graphql", withQueryGuard(a.introspectionAllowed(), withRequestDeadline(withComputeScope(withSnapshotCache(gql, a.manager, &a.snapFlights))))))
 	// SIEM enrichment export (NDJSON) and OSCAL assessment-results, same scoping.
 	// Who the caller is and whether they may write - read by the dashboard to disable the
 	// actions the server would refuse. Behind auth like the data it describes.
@@ -194,7 +195,7 @@ func (a *API) Handler() (http.Handler, error) {
 	mux.Handle("POST /remediation/pr", secured("remediation_pr", http.HandlerFunc(a.openRemediationPR)))
 	// The merge gate: what a change adds to the attack paths, computed on a copy of the
 	// graph and never written (gate.go). A heavy analysis, so it gets the request budget.
-	mux.Handle("POST /gate/impact", secured("gate_impact", withComputeScope(http.HandlerFunc(a.handleGateImpact))))
+	mux.Handle("POST /gate/impact", secured("gate_impact", withRequestDeadline(withComputeScope(withSnapshotCache(http.HandlerFunc(a.handleGateImpact), a.manager, &a.snapFlights)))))
 	// AI-native layer (self-gated on ANTHROPIC_API_KEY): NL query, exec summary,
 	// and plain-English path explanation.
 	// Signed-in callers only, and a rate limit of their own: see aiGate.
@@ -528,9 +529,11 @@ type snapCtxKey struct{}
 
 // snapshotLoader memoizes one store snapshot for the lifetime of a request,
 // scoped to the request's tenant: a dashboard query asking for posture + graph
-// used to scan the store twice.
+// used to scan the store twice. The read itself is shared with the other requests
+// that want the same graph at the same time (snapshotFlights).
 type snapshotLoader struct {
 	manager *graph.Manager
+	flights *snapshotFlights
 	once    sync.Once
 	snap    graph.Snapshot
 	err     error
@@ -540,18 +543,19 @@ func (l *snapshotLoader) load(ctx context.Context) (graph.Snapshot, error) {
 	l.once.Do(func() {
 		// Lookup, not For: reading a tenant that has never been written must not
 		// create it. It simply has an empty graph.
-		store, ok := l.manager.Lookup(tenantOf(ctx))
+		tenant := tenantOf(ctx)
+		store, ok := l.manager.Lookup(tenant)
 		if !ok {
 			return
 		}
-		l.snap, l.err = store.Snapshot(ctx)
+		l.snap, l.err = l.flights.read(ctx, graph.NormalizeTenant(tenant), store)
 	})
 	return l.snap, l.err
 }
 
-func withSnapshotCache(next http.Handler, manager *graph.Manager) http.Handler {
+func withSnapshotCache(next http.Handler, manager *graph.Manager, flights *snapshotFlights) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ctx := context.WithValue(r.Context(), snapCtxKey{}, &snapshotLoader{manager: manager})
+		ctx := context.WithValue(r.Context(), snapCtxKey{}, &snapshotLoader{manager: manager, flights: flights})
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }

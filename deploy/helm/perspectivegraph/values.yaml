@@ -19,7 +19,8 @@ backend:
   # Requests/limits are REQUIRED for a production deployment. Left empty the pod is
   # BestEffort QoS: the kubelet evicts it first under node pressure, and an analyzer
   # pass over a large graph is exactly the memory spike that triggers that. Sized from
-  # the measured curve in docs/SCALE.md (a 100k-node pass allocates ~350 MB).
+  # the measured curve in docs/SCALE.md (a 100k-node pass allocates ~700 MB, and the
+  # CPU request is what keeps a pass inside ANALYZER_INTERVAL when the node is busy).
   resources: {}
     # requests:
     #   cpu: 500m
@@ -54,9 +55,11 @@ backend:
   coverageStaleAfter: ""
   graphStrict: ""
   analyzerInterval: 30s
-  # Scale knobs. analyzerWorkers bounds the per-seed pathfinding parallelism
-  # (0 = auto = CPUs; the result is identical, it only trades CPU for pass
-  # latency). analyzerIncremental keeps the graph resident and patches it with the
+  # Scale knobs. analyzerWorkers bounds how many cores a pass spreads over - the
+  # per-seed pathfinding and the risk simulation (0 = auto = CPUs; the result is
+  # identical, it only trades CPU for pass latency). Size backend.resources.requests.cpu
+  # with it: docs/SCALE.md derives the request from the pass's CPU time.
+  # analyzerIncremental keeps the graph resident and patches it with the
   # per-pass delta instead of re-reading it all each pass - the fetch-cost win on a
   # large AGE graph; off by default (trades memory for fetch cost).
   analyzerMaxHops: ""

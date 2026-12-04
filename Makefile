@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help chart-install up up-full up-demo up-aws prod-init prod-restore prod-smoke demo demo-needs demo-build demo-run up-search down logs run-backend build-backend test bench bench-cloudgoat kubehound-lab mcp reachability-lab-aws redteam-aws boundary-lab-aws entrypoints-lab-aws public-access-lab-aws terraform-lab-aws tidy run-frontend install-frontend lockfile sync-pins docs-site seed seed-discovery seed-load clean
+.PHONY: help chart-install up up-full up-demo up-aws prod-init prod-restore prod-smoke demo demo-needs demo-build demo-run up-search down logs run-backend build-backend test bench bench-age bench-cloudgoat kubehound-lab mcp reachability-lab-aws redteam-aws boundary-lab-aws entrypoints-lab-aws public-access-lab-aws terraform-lab-aws tidy run-frontend install-frontend lockfile sync-pins docs-site seed seed-discovery seed-load clean
 
 # CGO is disabled so the Go binaries link statically (Go's pure-Go DNS resolver
 # instead of the system one). This also sidesteps a macOS system-linker bug on
@@ -114,9 +114,13 @@ run-backend:
 test:
 	cd backend && $(GO) test ./...
 
-## bench: run the analyzer scaling benchmarks (pathfinding cost + parallel speedup)
+## bench: run the analyzer scaling benchmarks - pathfinding and the risk simulation, their cost as the graph grows from 10k to 100k nodes and their parallel speedup (about a minute and a half; docs/SCALE.md)
 bench:
-	cd backend && $(GO) test ./internal/analyzer -run '^$$' -bench 'BenchmarkFindCriticalPaths|BenchmarkPathfindWorkers' -benchmem
+	cd backend && $(GO) test ./internal/analyzer -run '^$$' -bench 'BenchmarkFindCriticalPaths|BenchmarkPathfindWorkers|BenchmarkRiskSimulation|BenchmarkPassGrowth' -benchmem -timeout 30m
+
+## bench-age: measure Apache AGE as the graph grows - an event's writes, whose cost per edge climbs with the edges already stored, and the analyzer's reads. Writes a graph of its own and drops it; about eight minutes. Needs Postgres+AGE (`make up`, or PERSPECTIVE_TEST_POSTGRES_DSN)
+bench-age:
+	cd backend && $(GO) test ./internal/graph/age -run '^$$' -bench BenchmarkAGEWrite -benchtime 1x -timeout 60m
 
 ## mcp: serve the engine as MCP tools on stdio, so an AI agent can query it (point an MCP client at this command). Needs the stack up.
 mcp:

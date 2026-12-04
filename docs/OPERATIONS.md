@@ -421,11 +421,19 @@ other ways instead:
 
 ## 7. High availability
 
-The analyzer/scheduler and connectors are **leader-gated** - extra replicas do not
-duplicate work or multiply API calls - and leadership **fails over on its own**. The
-election is a session-scoped PostgreSQL advisory lock: when the holder dies its
-connection drops, the lock is released server-side, and another replica takes it on its
-next check. No external coordinator, and no operator action.
+The connectors, the pruner, audit retention and the analyzer's side effects - commit
+statuses and PR comments, drift alerts, the posture history it records - are
+**leader-gated**: extra replicas do not repeat them or multiply the API calls to your
+clouds, and leadership **fails over on its own**. The election is a session-scoped
+PostgreSQL advisory lock: when the holder dies its connection drops, the lock is released
+server-side, and another replica takes it on its next check. No external coordinator, and
+no operator action.
+
+The analysis itself is not gated. Every replica runs the whole pass, so replicas add
+availability and read capacity, not analysis throughput, and each needs the CPU and
+memory of a single replica ([SCALE.md](SCALE.md#scaling-out-replicas)). A replica also
+sees a write made through another only at its next forced re-read of the graph, up to ten
+analyzer intervals later.
 
 What pins you to one replica is the **file** governance backend, not the election. With
 `GOVERNANCE_BACKEND=postgres` the suppressions, tickets, posture history, validations and

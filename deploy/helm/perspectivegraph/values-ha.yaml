@@ -8,10 +8,18 @@
 #     --set postgres.externalHost=db.internal --set ingress.host=pg.example.com \
 #     --set nats.externalUrl=nats://nats.internal:4222
 #
-# What makes more than one replica possible at all: the analyzer, the connectors and
-# every other at-most-once side effect are leader-gated on a PostgreSQL advisory lock,
-# so N replicas do not duplicate work, and leadership fails over on its own when the
-# holder dies. Reads and analysis then scale horizontally.
+# What makes more than one replica possible at all: the connectors, the pruner, the
+# audit retention and the analyzer's side effects - commit statuses and PR comments,
+# drift alerts, the history it records - are leader-gated on a PostgreSQL advisory lock,
+# so N replicas do not duplicate them, and leadership fails over on its own when the
+# holder dies.
+#
+# What replicas buy is availability and read capacity, not analysis throughput. Every
+# replica runs the whole analysis pass for itself, so each needs the CPU and memory of a
+# single-replica deployment (docs/SCALE.md). And a replica sees a write made through
+# another one only at its next forced re-read of the graph - up to ten analyzer intervals
+# later, five minutes at the default 30 s - so two replicas can briefly answer from two
+# different passes.
 #
 # You still need the database to be HA. Every replica shares one Postgres+AGE, so it is
 # the single point of failure this overlay does NOT remove - use a managed instance with

@@ -67,20 +67,28 @@ forever. Three things keep the graph honest over time.
   and convenience (`pg_dump` of the AGE-extended database, or a managed
   Postgres's PITR/replica); restore, or just re-run the collectors, to recover.
   For HA, run Postgres as a managed/replicated service (the chart can point at an
-  external one) - the backend is stateless and horizontally scalable, and
-  leader election already ensures only one replica fires side-effects.
+  external one) - the backend keeps no state of its own and runs as several
+  replicas, and leader election ensures only one replica fires side-effects. The
+  replicas buy availability and read capacity, not analysis throughput: each runs
+  the whole pass ([SCALE.md](../SCALE.md#scaling-out-replicas)).
 
 ### Scaling the analyzer
 
-The per-pass cost stays flat as the graph grows, with three layers you can tune:
+A pass is pathfinding plus a Monte Carlo simulation of the risk, and the simulation is
+most of it: on eight cores, 1.9 s of a 2.1 s pass on a 10k-node graph, and 21.6 s of
+22.4 s at 100k nodes ([SCALE.md](../SCALE.md#how-the-cost-grows) has the table and the sizing). The
+pass hands its paths to the merge gate before it simulates, so the gate and the alerts
+never wait for the simulation; the dashboard moves to the pass when it is complete, paths
+and risk together. Three layers you can tune:
 
 - **Change-detection (always on).** A pass is skipped entirely when nothing was
   written since the last one - a steady graph costs almost nothing.
-- **Parallel pathfinding (on by default).** Each internet-exposed entry point gets
-  an independent shortest-path search, fanned out across `ANALYZER_WORKERS`
-  goroutines (default = number of CPUs). The result is identical regardless of
-  worker count, so it's a pure speedup - ~2.9× at 8 workers on a 10k-node /
-  64-seed benchmark (`make bench`).
+- **Parallel passes (on by default).** Each internet-exposed entry point gets an
+  independent shortest-path search, and the simulation's trials are split into
+  runs, both fanned out across `ANALYZER_WORKERS` goroutines (default = number of
+  CPUs). The result is identical regardless of worker count, so it's a pure
+  speedup - about five times on the simulation at 8 workers on a 10k-node graph
+  (`make bench`).
 - **Incremental snapshotting (opt-in, `ANALYZER_INCREMENTAL=true`).** Instead of
   re-reading the whole graph each pass, the analyzer keeps it resident and patches
   it with just what changed since the last pass (filtered on the same `last_seen`
@@ -94,8 +102,10 @@ The per-pass cost stays flat as the graph grows, with three layers you can tune:
   ```
 
   Scale visibility on `/metrics`: graph size (`perspectivegraph_analyzer_graph_{nodes,edges}`),
-  snapshot mode (`..._snapshots_total{mode="full|delta"}`), and pathfinding latency
-  (`..._pathfind_seconds`). To load-test end-to-end, post a large synthetic attack
+  snapshot mode (`..._snapshots_total{mode="full|delta"}`), pathfinding latency
+  (`..._pathfind_seconds`) and the simulation's (`..._risk_seconds`), and how many API
+  requests shared one read of the graph (`perspectivegraph_api_snapshot_reads_total{result="read|shared"}`).
+  To load-test end-to-end, post a large synthetic attack
   surface with `make seed-load` (or `perspectivegraph genload --seeds 64 --width 1000 …`).
 
 > **On Apache AGE (an honest caveat).** AGE is a younger, less battle-tested

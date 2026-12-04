@@ -174,7 +174,7 @@ Suppressions, tickets, red-team verdicts and posture history. Each lives in memo
 |---|---|
 | `ANALYZER_INTERVAL`<br>Default: `30s`<br>Helm: `backend.analyzerInterval` | How often the attack paths are recomputed. |
 | `ANALYZER_MAX_HOPS`<br>Default: `12`<br>Helm: `backend.analyzerMaxHops` | The longest path searched for. |
-| `ANALYZER_WORKERS`<br>Default: `0` (one per CPU)<br>Helm: `backend.analyzerWorkers` | Parallel searches per pass. The result is the same either way; only the time changes. |
+| `ANALYZER_WORKERS`<br>Default: `0` (one per CPU)<br>Helm: `backend.analyzerWorkers` | How many cores a pass spreads over: the path searches and the risk simulation. The result is the same either way; only the time changes. Lower it to leave cores to the API while a pass runs. |
 | `ANALYZER_INCREMENTAL`<br>Default: `false`<br>Helm: `backend.analyzerIncremental` | Keeps the graph in memory and reads only what changed each pass: less database load on a large graph, more memory. |
 | `ANALYZER_DB_PATHS`<br>Default: `false`<br>Helm: `backend.analyzerDbPaths` | Computes paths in the database with Cypher instead of in process. Only for graphs known to be small: it enumerates paths. |
 | `GRAPH_SWEEP`<br>Default: `true`<br>Helm: `graph.sweep` | A source that describes a scope in full retracts what it no longer lists: a fixed CVE or a terminated instance leaves the graph at the next scan. |

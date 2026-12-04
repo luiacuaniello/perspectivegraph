@@ -1,6 +1,8 @@
 package api
 
 import (
+	"fmt"
+
 	"github.com/graphql-go/graphql"
 	"github.com/luiacuaniello/perspectivegraph/internal/attck"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
@@ -117,12 +119,20 @@ func (a *API) estateQueries(t *schemaTypes) graphql.Fields {
 			},
 		},
 		"graph": &graphql.Field{
-			Type:        graphViewType,
-			Description: "The node/edge view for graph visualization, optionally scoped to one application and paginated.",
+			Type: graphViewType,
+			Description: fmt.Sprintf("The node/edge view for graph visualization: the caller's graph, optionally "+
+				"narrowed to one application or to the neighbourhood of some nodes, at most %d nodes a call "+
+				"(total says how many there are).", MaxGraphNodes),
 			Args: graphql.FieldConfigArgument{
-				"app":    &graphql.ArgumentConfig{Type: graphql.String, Description: "Keep the connected component(s) around this application's nodes."},
-				"limit":  &graphql.ArgumentConfig{Type: graphql.Int, DefaultValue: 0},
-				"offset": &graphql.ArgumentConfig{Type: graphql.Int, DefaultValue: 0},
+				"app": &graphql.ArgumentConfig{Type: graphql.String, Description: "Keep the connected component(s) around this application's nodes."},
+				"around": &graphql.ArgumentConfig{
+					Type: graphql.NewList(graphql.NewNonNull(graphql.String)),
+					Description: "Keep these nodes and the nodes one hop from them: a route in context. The nodes " +
+						"named always come back; their neighbours fill the rest of limit, by id. offset does not apply.",
+				},
+				"limit": &graphql.ArgumentConfig{Type: graphql.Int, DefaultValue: 0,
+					Description: fmt.Sprintf("At most this many nodes, by id; 0, or more than %d, is %d.", MaxGraphNodes, MaxGraphNodes)},
+				"offset": &graphql.ArgumentConfig{Type: graphql.Int, DefaultValue: 0, Description: "Skip this many nodes, by id."},
 			},
 			Resolve: func(p graphql.ResolveParams) (any, error) {
 				snap, err := a.view(p.Context).snapshot()
@@ -134,13 +144,21 @@ func (a *API) estateQueries(t *schemaTypes) graphql.Fields {
 				if app != "" {
 					nodes, edges = filterByApp(snap, app)
 				}
+				total := len(nodes)
 				limit, _ := p.Args["limit"].(int)
-				offset, _ := p.Args["offset"].(int)
-				nodes, edges = paginate(nodes, edges, limit, offset)
+				if limit <= 0 || limit > MaxGraphNodes {
+					limit = MaxGraphNodes
+				}
+				if around, given := p.Args["around"].([]any); given {
+					nodes, edges = neighbourhood(nodes, edges, stringsOf(around), limit)
+				} else {
+					offset, _ := p.Args["offset"].(int)
+					nodes, edges = paginate(nodes, edges, limit, offset)
+				}
 				a.auditView(p.Context, "view.graph", map[string]any{
 					"nodes": len(nodes), "edges": len(edges), "app": app,
 				})
-				return map[string]any{"nodes": nodes, "edges": edges}, nil
+				return map[string]any{"nodes": nodes, "edges": edges, "total": total}, nil
 			},
 		},
 		"search": &graphql.Field{

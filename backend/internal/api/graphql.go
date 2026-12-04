@@ -7,6 +7,7 @@ package api
 import (
 	"context"
 	"fmt"
+	"maps"
 	"sort"
 	"sync"
 	"time"
@@ -75,6 +76,7 @@ type API struct {
 	ai               ai.Client          // AI-native layer (nil/Nop → disabled)
 	aiLimiter        *ratelimit.Limiter // per-client cap on /ai/* (nil → none)
 	heavySlots       chan struct{}      // process-wide cap on heavy analyses; see compute.go
+	snapFlights      snapshotFlights    // graph reads shared by concurrent requests; see snapflight.go
 	batches          BatchTracker       // ingest batch progress, for the merge gate (nil → none)
 	// The merge gate's POST /gate/impact (gate.go): the collectors that parse a report,
 	// by source, and the normalizer a change goes through. nil collectors → disabled.
@@ -466,6 +468,72 @@ func applications(snap graph.Snapshot) []string {
 		out = append(out, s)
 	}
 	sort.Strings(out)
+	return out
+}
+
+// MaxGraphNodes is the most nodes one graph query returns. A real estate is tens of
+// thousands of nodes and several edges each, and the whole of it as one JSON answer is a
+// large allocation on the server and a hang in the browser - for a picture Cytoscape
+// cannot lay out anyway. A client that wants more pages through with offset; one that
+// wants a route in context asks for around.
+const MaxGraphNodes = 10_000
+
+// neighbourhood keeps the nodes named in around that the graph holds, then the nodes one
+// hop from them, by id, until limit nodes in all - the named ones always among them, so a
+// route is never cut out of its own context - and the edges between the nodes kept. A
+// name the graph does not hold (another application's node, for an app-scoped caller)
+// adds nothing.
+func neighbourhood(nodes []ontology.Node, edges []ontology.Edge, around []string, limit int) ([]ontology.Node, []ontology.Edge) {
+	byID := make(map[string]ontology.Node, len(nodes))
+	for _, n := range nodes {
+		byID[n.ID] = n
+	}
+	core := map[string]bool{}
+	var out []ontology.Node
+	for _, id := range around {
+		if n, ok := byID[id]; ok && !core[id] {
+			core[id] = true
+			out = append(out, n)
+		}
+	}
+	near := map[string]bool{}
+	for _, e := range edges {
+		for _, hop := range [2][2]string{{e.From, e.To}, {e.To, e.From}} {
+			if _, held := byID[hop[1]]; held && core[hop[0]] && !core[hop[1]] {
+				near[hop[1]] = true
+			}
+		}
+	}
+	next := make([]string, 0, len(near))
+	for id := range near {
+		next = append(next, id)
+	}
+	sort.Strings(next)
+	keep := maps.Clone(core)
+	for _, id := range next {
+		if len(out) >= limit {
+			break
+		}
+		keep[id] = true
+		out = append(out, byID[id])
+	}
+	var kept []ontology.Edge
+	for _, e := range edges {
+		if keep[e.From] && keep[e.To] {
+			kept = append(kept, e)
+		}
+	}
+	return out, kept
+}
+
+// stringsOf reads a GraphQL list of strings.
+func stringsOf(list []any) []string {
+	out := make([]string, 0, len(list))
+	for _, v := range list {
+		if s, ok := v.(string); ok {
+			out = append(out, s)
+		}
+	}
 	return out
 }
 

@@ -98,6 +98,14 @@ var (
 		Buckets: prometheus.DefBuckets,
 	})
 
+	// AnalyzerRiskSeconds is the Monte Carlo's share of a pass: on a large graph most of it.
+	// The paths are published before it starts, so it delays the risk figure, not the paths.
+	AnalyzerRiskSeconds = prometheus.NewHistogram(prometheus.HistogramOpts{
+		Name:    "perspectivegraph_analyzer_risk_seconds",
+		Help:    "Duration of the risk simulation within a pass (Monte Carlo over ANALYZER_WORKERS).",
+		Buckets: []float64{0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300},
+	})
+
 	// Snapshot acquisition cost and mode: a full re-read of the graph vs an
 	// incremental delta patched onto the in-process cache (the scale win on a
 	// large, slowly-changing graph).
@@ -175,6 +183,14 @@ var (
 		Help: "Heavy GraphQL analyses refused, by reason (budget|busy).",
 	}, []string{"reason"})
 
+	// APISnapshotReads counts the API's reads of a tenant's graph: "read" when a request
+	// read the store, "shared" when it took a read another request had in flight. A high
+	// shared share is concurrent load the store did not have to carry.
+	APISnapshotReads = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "perspectivegraph_api_snapshot_reads_total",
+		Help: "API graph reads, by result (read|shared).",
+	}, []string{"result"})
+
 	ConnectorRuns = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "perspectivegraph_connector_runs_total",
 		Help: "Agentless connector collection runs, by source and result (ok|error).",
@@ -194,16 +210,18 @@ func init() {
 		IngestEvents, IngestNodes, IngestEdges,
 		NormalizeEvents, BrokerDeadLettered, BrokerConnected,
 		AnalyzerPasses, AnalyzerPassSeconds, AnalyzerCriticalPaths,
-		AnalyzerGraphNodes, AnalyzerGraphEdges, AnalyzerPathfindSeconds,
+		AnalyzerGraphNodes, AnalyzerGraphEdges, AnalyzerPathfindSeconds, AnalyzerRiskSeconds,
 		AnalyzerSnapshotSeconds, AnalyzerSnapshots,
 		GraphPrunedNodes, GraphPrunedEdges, GraphPendingEdges, GraphSwept, GraphSweeps, AuditPrunedRecords,
-		HTTPRequests, APIHeavyRefused, AuthDenied, IngestSignatures,
+		HTTPRequests, APIHeavyRefused, APISnapshotReads, AuthDenied, IngestSignatures,
 		ConnectorRuns, ConnectorEvents,
 	)
 	// Both results exist from the first scrape, so a panel or a ratio reads 0 rather than
 	// "no data" on an instance that has not failed yet.
 	NormalizeEvents.WithLabelValues("ok")
 	NormalizeEvents.WithLabelValues("error")
+	APISnapshotReads.WithLabelValues("read")
+	APISnapshotReads.WithLabelValues("shared")
 }
 
 // Handler serves the Prometheus exposition format for our registry.

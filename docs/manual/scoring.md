@@ -128,7 +128,10 @@ The per-path product answers "how exploitable is *this* route". Three analyses g
   marginalized over the attacker-profile mixture (`mixtureCompromiseProbability = Σ_c P(c)·R_c`, with
   `R_c` conditioning every edge on `p(e|c)`), so the headline shares the per-path score's correlation
   model rather than assuming independent edges - the independent number stays as the baseline, plus a
-  per-profile `profileCompromise` breakdown.
+  per-profile `profileCompromise` breakdown. An analyzer pass spreads the trials over its
+  `ANALYZER_WORKERS`: each worker counts a contiguous run of trial indices and the counts are added
+  in order, so the figures are the same for any number of workers
+  (`TestRiskSimulationSameForAnyWorkerCount`).
 - **What-if simulation.** Remove a set of edges (a proposed remediation) and recompute paths +
   risk on the *same trials* (common random numbers), so the before/after delta is the cut's own
   effect: never negative, and exactly 0 for a cut no route crosses. `riskReduction` is the drop in

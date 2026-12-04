@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/andprobe"
+	"github.com/luiacuaniello/perspectivegraph/internal/api"
 )
 
 // runAndProbe is the #6 (Bayesian Attack Graph) DECISION tool: does your environment
@@ -31,7 +32,7 @@ import (
 // AND node. Use this to decide whether #6 is worth building, not as proof it is.
 func runAndProbe(args []string) error {
 	fs := flag.NewFlagSet("andprobe", flag.ContinueOnError)
-	api := fs.String("api", "http://localhost:8080", "API base URL")
+	apiURL := fs.String("api", "http://localhost:8080", "API base URL")
 	token := fs.String("token", os.Getenv("API_TOKEN"), "bearer token, if API auth is on")
 	top := fs.Int("top", 10, "how many candidate nodes to list")
 	allNodes := fs.Bool("all-nodes", false, "analyze every graph node (topology exploration), not just critical-path nodes (the #6 decision)")
@@ -40,43 +41,58 @@ func runAndProbe(args []string) error {
 	}
 
 	client := &http.Client{Timeout: 30 * time.Second}
-	q := []byte(`{"query":"{ attackPaths { nodes { id name label } } graph { edges { type from to } nodes { id name label } } }"}`)
-	st, rb, err := apiRequest(client, http.MethodPost, *api+"/graphql", *token, q)
-	if err != nil {
+	var paths struct {
+		AttackPaths []struct {
+			Nodes []probeNode `json:"nodes"`
+		} `json:"attackPaths"`
+	}
+	if err := probeQuery(client, *apiURL, *token, `{ attackPaths { nodes { id name label } } }`, nil, &paths); err != nil {
 		return err
 	}
-	if st >= 300 {
-		return fmt.Errorf("graphql returned %d: %s", st, string(rb))
-	}
-	var resp struct {
-		Data struct {
-			AttackPaths []struct {
-				Nodes []probeNode `json:"nodes"`
-			} `json:"attackPaths"`
-			Graph struct {
-				Edges []struct {
-					Type, From, To string
-				} `json:"edges"`
-				Nodes []probeNode `json:"nodes"`
-			} `json:"graph"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(rb, &resp); err != nil {
-		return err
-	}
-	if !*allNodes && len(resp.Data.AttackPaths) == 0 {
+	if !*allNodes && len(paths.AttackPaths) == 0 {
 		return fmt.Errorf("no attack paths surfaced yet (seed the graph, or use --all-nodes to inspect the whole topology)")
 	}
 
+	// The edges to read: every edge into a node on a critical path, which graph(around:)
+	// returns with the routes' nodes and their neighbours - or, with --all-nodes, the whole
+	// graph, as much of it as one query returns.
+	query, vars := `{ graph { edges { type from to } nodes { id name label } total } }`, map[string]any(nil)
+	if !*allNodes {
+		var around []string
+		for _, p := range paths.AttackPaths {
+			for _, n := range p.Nodes {
+				around = append(around, n.ID)
+			}
+		}
+		query = `query($around: [String!]) { graph(around: $around) { edges { type from to } nodes { id name label } total } }`
+		vars = map[string]any{"around": around}
+	}
+	var g struct {
+		Graph struct {
+			Edges []struct {
+				Type, From, To string
+			} `json:"edges"`
+			Nodes []probeNode `json:"nodes"`
+			Total int         `json:"total"`
+		} `json:"graph"`
+	}
+	if err := probeQuery(client, *apiURL, *token, query, vars, &g); err != nil {
+		return err
+	}
+	if len(g.Graph.Nodes) >= api.MaxGraphNodes {
+		fmt.Printf("andprobe: the graph query stopped at %d of %d nodes, so some incoming edges are missing "+
+			"and the counts below are a lower bound\n", len(g.Graph.Nodes), g.Graph.Total)
+	}
+
 	info := map[string]probeNode{}
-	for _, n := range resp.Data.Graph.Nodes {
+	for _, n := range g.Graph.Nodes {
 		info[n.ID] = n
 	}
 	// Incoming prerequisite categories per node (from the whole graph), plus the raw
 	// edge types feeding it (for display).
 	cats := map[string]map[string]bool{}
 	etypes := map[string]map[string]bool{}
-	for _, e := range resp.Data.Graph.Edges {
+	for _, e := range g.Graph.Edges {
 		c := edgeCategory[e.Type]
 		if c == "" {
 			continue
@@ -93,11 +109,11 @@ func runAndProbe(args []string) error {
 	// just the nodes reached after a seed on a critical path (the #6 decision).
 	targets := map[string]bool{}
 	if *allNodes {
-		for _, n := range resp.Data.Graph.Nodes {
+		for _, n := range g.Graph.Nodes {
 			targets[n.ID] = true
 		}
 	} else {
-		for _, p := range resp.Data.AttackPaths {
+		for _, p := range paths.AttackPaths {
 			for i := 1; i < len(p.Nodes); i++ {
 				targets[p.Nodes[i].ID] = true
 			}
@@ -105,7 +121,7 @@ func runAndProbe(args []string) error {
 	}
 
 	pathsThrough := 0
-	for _, p := range resp.Data.AttackPaths {
+	for _, p := range paths.AttackPaths {
 		for i := 1; i < len(p.Nodes); i++ {
 			if len(cats[p.Nodes[i].ID]) >= 2 {
 				pathsThrough++
@@ -127,7 +143,7 @@ func runAndProbe(args []string) error {
 		return info[candidates[i]].Name < info[candidates[j]].Name
 	})
 
-	nPaths := len(resp.Data.AttackPaths)
+	nPaths := len(paths.AttackPaths)
 	frac := 0.0
 	if nPaths > 0 {
 		frac = float64(pathsThrough) / float64(nPaths)
@@ -160,6 +176,34 @@ func runAndProbe(args []string) error {
 
 type probeNode struct {
 	ID, Name, Label string
+}
+
+// probeQuery posts a GraphQL query and decodes its data into out.
+func probeQuery(client *http.Client, api, token, query string, vars map[string]any, out any) error {
+	body, err := json.Marshal(map[string]any{"query": query, "variables": vars})
+	if err != nil {
+		return err
+	}
+	st, rb, err := apiRequest(client, http.MethodPost, api+"/graphql", token, body)
+	if err != nil {
+		return err
+	}
+	if st >= 300 {
+		return fmt.Errorf("graphql returned %d: %s", st, string(rb))
+	}
+	var resp struct {
+		Data   json.RawMessage `json:"data"`
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	if err := json.Unmarshal(rb, &resp); err != nil {
+		return err
+	}
+	if len(resp.Errors) > 0 {
+		return fmt.Errorf("graphql: %s", resp.Errors[0].Message)
+	}
+	return json.Unmarshal(resp.Data, out)
 }
 
 // edgeCategory maps an edge type to the kind of attacker prerequisite it represents.

@@ -49,6 +49,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"sort"
+	"sync"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/graph"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
@@ -347,6 +348,53 @@ type RiskOptions struct {
 	// headline trials in a fix's verification - and the verification reads only the
 	// point estimate.
 	PointOnly bool
+	// Parallel spreads the trials over the analyzer's workers (ANALYZER_WORKERS, see
+	// SetPathWorkers). Every trial is a pure function of its index and every aggregate an
+	// integer count, so the result is the same for any number of workers.
+	//
+	// Only the analyzer's pass sets it. A request leaves it off: the API bounds its heavy
+	// analyses by counting them, one core each (api/compute.go), and one request fanning
+	// out over every core would break that bound for the rest.
+	Parallel bool
+}
+
+// workersFor is how many goroutines a simulation runs `tasks` independent units of work
+// on: one, unless the caller asked for Parallel.
+func (o RiskOptions) workersFor(tasks int) int {
+	if !o.Parallel {
+		return 1
+	}
+	return resolvedWorkers(tasks)
+}
+
+// forChunks splits the indices [0,n) into k contiguous chunks and calls fn(c, lo, hi)
+// for each, one goroutine per chunk when k > 1 and inline otherwise. fn must only write
+// state of its own chunk. Every chunk runs; the error returned is the first by chunk
+// order, so it does not depend on which goroutine finished first.
+func forChunks(n, k int, fn func(c, lo, hi int) error) error {
+	if k > n {
+		k = n
+	}
+	if k <= 1 {
+		return fn(0, 0, n)
+	}
+	errs := make([]error, k)
+	var wg sync.WaitGroup
+	for c := 0; c < k; c++ {
+		lo, hi := c*n/k, (c+1)*n/k
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[c] = fn(c, lo, hi)
+		}()
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // SimulateRisk runs `iterations` Monte Carlo trials over the snapshot. seed makes
@@ -379,31 +427,53 @@ func SimulateRiskWith(ctx context.Context, snap graph.Snapshot, iterations int, 
 		return sim, nil // nothing to reach, or nothing to reach from
 	}
 
-	t := newTrials(g)
-	hits := make([]int, len(g.ids))
+	// Each chunk of trials counts for itself (see forChunks), and the counts are added up
+	// after: integer sums, so the split never shows in the result.
+	type tally struct {
+		hits        []int // per crown jewel, in g.jewels order
+		any, jewels int
+	}
+	chunks := opt.workersFor(iterations)
+	tallies := make([]tally, chunks)
+	err := forChunks(iterations, chunks, func(c, lo, hi int) error {
+		t := newTrials(g)
+		tl := tally{hits: make([]int, len(g.jewels))}
+		for it := lo; it < hi; it++ {
+			// Checked on a stride rather than every trial: a context check is cheap but not
+			// free, and a trial is cheaper still, so testing each one would show up in the
+			// hot loop. 256 bounds the overshoot to well under a millisecond.
+			if (it-lo)&(cancelCheckStride-1) == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			t.run(trialKey(seed, streamTrials, 0, uint64(it)), g.p) // #nosec G115 -- it is non-negative
+			reached := false
+			for k, j := range g.jewels {
+				if t.reached(j) {
+					tl.hits[k]++
+					tl.jewels++
+					reached = true
+				}
+			}
+			if reached {
+				tl.any++
+			}
+		}
+		tallies[c] = tl
+		return nil
+	})
+	if err != nil {
+		return RiskSimulation{}, err
+	}
+	hits := make([]int, len(g.jewels))
 	anyHits, totalCompromised := 0, 0
-	for it := 0; it < iterations; it++ {
-		// Checked on a stride rather than every trial: a context check is cheap but not
-		// free, and a trial is cheaper still, so testing each one would show up in the
-		// hot loop. 256 bounds the overshoot to well under a millisecond.
-		if it&(cancelCheckStride-1) == 0 {
-			if err := ctx.Err(); err != nil {
-				return RiskSimulation{}, err
-			}
+	for _, tl := range tallies {
+		for k, h := range tl.hits {
+			hits[k] += h
 		}
-		t.run(trialKey(seed, streamTrials, 0, uint64(it)), g.p) // #nosec G115 -- it is non-negative
-		compromised, anyThis := 0, false
-		for _, j := range g.jewels {
-			if t.reached(j) {
-				hits[j]++
-				compromised++
-				anyThis = true
-			}
-		}
-		if anyThis {
-			anyHits++
-		}
-		totalCompromised += compromised
+		anyHits += tl.any
+		totalCompromised += tl.jewels
 	}
 
 	n := float64(iterations)
@@ -415,25 +485,24 @@ func SimulateRiskWith(ctx context.Context, snap graph.Snapshot, iterations int, 
 		// posterior and re-run reachability, so the UI can show how much the headline
 		// rests on soft inputs - tight where the evidence is strong, wide where it's a
 		// guess. Kept in the SensitivityLow/High fields to preserve the API.
-		var err error
-		sim.SensitivityLow, sim.SensitivityHigh, err = anyCompromiseCredibleBand(ctx, g, seed, sim.AnyCompromiseProbability)
+		sim.SensitivityLow, sim.SensitivityHigh, err = anyCompromiseCredibleBand(ctx, g, seed, sim.AnyCompromiseProbability, opt)
 		if err != nil {
 			return RiskSimulation{}, err
 		}
 		// Correlation-aware headline: marginalize the reachability over the attacker-
 		// profile mixture, so it's consistent with the per-path mixture score (see the
 		// field docs).
-		sim.MixtureCompromiseProbability, sim.ProfileCompromise, err = mixtureCompromise(ctx, g, iterations, seed)
+		sim.MixtureCompromiseProbability, sim.ProfileCompromise, err = mixtureCompromise(ctx, g, iterations, seed, opt)
 		if err != nil {
 			return RiskSimulation{}, err
 		}
 	}
-	for _, j := range g.jewels {
+	for k, j := range g.jewels {
 		node := g.nodes[g.ids[j]]
-		lo, hi := wilson(hits[j], iterations)
+		lo, hi := wilson(hits[k], iterations)
 		sim.CrownJewels = append(sim.CrownJewels, CrownJewelRisk{
 			ID: g.ids[j], Name: node.Name, Label: string(node.Label),
-			CompromiseProbability: float64(hits[j]) / n, CILow: lo, CIHigh: hi,
+			CompromiseProbability: float64(hits[k]) / n, CILow: lo, CIHigh: hi,
 		})
 	}
 	sort.Slice(sim.CrownJewels, func(i, j int) bool {
@@ -462,43 +531,53 @@ func SimulateRiskWith(ctx context.Context, snap graph.Snapshot, iterations int, 
 // nonlinear, so the posterior can lean to one side of the point estimate - is kept.
 //
 // Each posterior draw is keyed by the sample and the edge, like the trials, so the band
-// does not depend on the order the snapshot lists edges in either.
-func anyCompromiseCredibleBand(ctx context.Context, g *mcGraph, seed uint64, nominal float64) (lo, hi float64, err error) {
+// does not depend on the order the snapshot lists edges in either - nor on how the
+// samples are split across workers: task 0 is the control run and task o+1 posterior
+// sample o, each a pure function of its index, and each chunk of tasks has its own
+// trials, buffer and generator.
+func anyCompromiseCredibleBand(ctx context.Context, g *mcGraph, seed uint64, nominal float64, opt RiskOptions) (lo, hi float64, err error) {
 	if len(g.seeds) == 0 || len(g.jewels) == 0 {
 		return 0, 0, nil
 	}
-	t := newTrials(g)
-	rate := func(prob []float64) float64 {
-		anyHits := 0
-		for it := 0; it < bandInner; it++ {
-			t.run(trialKey(seed, streamBand, 0, uint64(it)), prob) // #nosec G115 -- it is non-negative
-			if t.anyJewel() {
-				anyHits++
+	const tasks = bandOuter + 1
+	rates := make([]float64, tasks)
+	err = forChunks(tasks, opt.workersFor(tasks), func(_, from, to int) error {
+		t := newTrials(g)
+		src := rand.NewPCG(0, 0)
+		rng := rand.New(src) // #nosec G404 -- deterministic PRNG for reproducible Monte Carlo, not security-sensitive
+		sampled := make([]float64, len(g.p))
+		for task := from; task < to; task++ {
+			if e := ctx.Err(); e != nil {
+				return e
 			}
+			prob := g.p
+			if task > 0 {
+				sample := trialKey(seed, streamBeta, uint64(task-1), 0) // #nosec G115 -- task is positive
+				for e := range sampled {
+					src.Seed(sample, g.key[e])
+					a, b := betaParams(g.p[e], g.conf[e], g.evid[e])
+					sampled[e] = sampleBeta(rng, a, b)
+				}
+				prob = sampled
+			}
+			anyHits := 0
+			for it := 0; it < bandInner; it++ {
+				t.run(trialKey(seed, streamBand, 0, uint64(it)), prob) // #nosec G115 -- it is non-negative
+				if t.anyJewel() {
+					anyHits++
+				}
+			}
+			rates[task] = float64(anyHits) / float64(bandInner)
 		}
-		return float64(anyHits) / float64(bandInner)
+		return nil
+	})
+	if err != nil {
+		return 0, 0, err
 	}
-	control := rate(g.p)
-
-	src := rand.NewPCG(0, 0)
-	rng := rand.New(src) // #nosec G404 -- deterministic PRNG for reproducible Monte Carlo, not security-sensitive
-	sampled := make([]float64, len(g.p))
-	rates := make([]float64, bandOuter)
-	for o := 0; o < bandOuter; o++ {
-		if e := ctx.Err(); e != nil {
-			return 0, 0, e
-		}
-		sample := trialKey(seed, streamBeta, uint64(o), 0) // #nosec G115 -- o is non-negative
-		for e := range sampled {
-			src.Seed(sample, g.key[e])
-			a, b := betaParams(g.p[e], g.conf[e], g.evid[e])
-			sampled[e] = sampleBeta(rng, a, b)
-		}
-		rates[o] = rate(sampled)
-	}
-	sort.Float64s(rates)
-	lo = nominal + rates[pctIndex(0.05, bandOuter)] - control
-	hi = nominal + rates[pctIndex(0.95, bandOuter)] - control
+	control, outer := rates[0], rates[1:]
+	sort.Float64s(outer)
+	lo = nominal + outer[pctIndex(0.05, bandOuter)] - control
+	hi = nominal + outer[pctIndex(0.95, bandOuter)] - control
 	// Guarantee the band brackets the point estimate (only ever widening it).
 	const eps = 1e-3
 	if lo > nominal-eps {
@@ -523,8 +602,10 @@ func anyCompromiseCredibleBand(ctx context.Context, g *mcGraph, seed uint64, nom
 // conditioning on the shared c introduces the graph-wide positive correlation the
 // independent headline drops - the same latent-capability mechanism as the per-path
 // mixture, so the two are consistent. Every profile runs the headline's trials, so a
-// more capable attacker never reaches less. Deterministic from `seed`.
-func mixtureCompromise(ctx context.Context, g *mcGraph, iterations int, seed uint64) (float64, []ProfileCompromise, error) {
+// more capable attacker never reaches less. Deterministic from `seed`, and split across
+// workers the way the headline is: each chunk of trials runs every profile and counts
+// for itself.
+func mixtureCompromise(ctx context.Context, g *mcGraph, iterations int, seed uint64, opt RiskOptions) (float64, []ProfileCompromise, error) {
 	profs := currentProfiles()
 	if iterations <= 0 || len(g.seeds) == 0 || len(g.jewels) == 0 || len(profs) == 0 {
 		return 0, nil, nil
@@ -542,22 +623,37 @@ func mixtureCompromise(ctx context.Context, g *mcGraph, iterations int, seed uin
 			byProfile[c][e] = probs[c]
 		}
 	}
-	out := make([]ProfileCompromise, 0, len(profs))
-	mixture := 0.0
-	t := newTrials(g)
-	for ci, c := range profs {
-		cond := byProfile[ci]
-		anyHits := 0
-		for it := 0; it < iterations; it++ {
-			if it&(cancelCheckStride-1) == 0 {
-				if err := ctx.Err(); err != nil {
-					return 0, nil, err
+	chunks := opt.workersFor(iterations)
+	counts := make([][]int, chunks) // counts[chunk][profile]
+	err := forChunks(iterations, chunks, func(c, lo, hi int) error {
+		t := newTrials(g)
+		n := make([]int, len(profs))
+		for ci := range profs {
+			cond := byProfile[ci]
+			for it := lo; it < hi; it++ {
+				if (it-lo)&(cancelCheckStride-1) == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				t.run(trialKey(seed, streamTrials, 0, uint64(it)), cond) // #nosec G115 -- it is non-negative
+				if t.anyJewel() {
+					n[ci]++
 				}
 			}
-			t.run(trialKey(seed, streamTrials, 0, uint64(it)), cond) // #nosec G115 -- it is non-negative
-			if t.anyJewel() {
-				anyHits++
-			}
+		}
+		counts[c] = n
+		return nil
+	})
+	if err != nil {
+		return 0, nil, err
+	}
+	out := make([]ProfileCompromise, 0, len(profs))
+	mixture := 0.0
+	for ci, c := range profs {
+		anyHits := 0
+		for _, n := range counts {
+			anyHits += n[ci]
 		}
 		rc := float64(anyHits) / float64(iterations)
 		out = append(out, ProfileCompromise{Profile: c.Name, Prior: c.Prior, Probability: rc})

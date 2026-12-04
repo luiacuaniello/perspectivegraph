@@ -259,10 +259,13 @@ func serverVerdict(o serverOpts, log io.Writer) (gateVerdict, error) {
 		}
 	}
 
-	// The freshness floor. `analysed` is answered from the graph and `criticalPaths`
-	// from the last analyzer pass, so a commit can be present while the paths still
-	// describe the estate as it was before it arrived - which reads as zero. Requiring a
-	// pass strictly newer than our own ingest closes that gap.
+	// The freshness floor. A report can reach the graph as several messages, and a pass
+	// that read the graph between them saw part of it: the commit is `analysed`, and the
+	// paths describe only what had landed - possibly the clean part. Requiring a pass that
+	// read the graph after the last of our report was applied closes that. Against an
+	// older engine it also closes a wider gap: that one answered `analysed` from the live
+	// graph and dated a pass when it ended, so the paths could predate the commit
+	// entirely.
 	//
 	// It only applies when we ingested. On a steady graph the analyzer skips recomputing
 	// for up to ten ticks, so in poll-only mode a floor would time out on a verdict that
