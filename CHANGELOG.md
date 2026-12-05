@@ -9,6 +9,20 @@ When a release needs you to **do** something - set a new variable, change a requ
 send - that is in [docs/UPGRADING.md](docs/UPGRADING.md). Read it before upgrading; a
 version absent from it needs no action.
 
+## [1.43.0](https://github.com/luiacuaniello/perspectivegraph/compare/v1.42.1...v1.43.0) (2026-12-05)
+
+
+### Features
+
+* a new logo - the v of the wordmark narrows to a node ([#467](https://github.com/luiacuaniello/perspectivegraph/issues/467)) ([e85fac8](https://github.com/luiacuaniello/perspectivegraph/commit/e85fac82dcbc4f61501b4684c9ad627aba4bfb42))
+* parallel risk simulation, graph paging and a stricter merge gate ([#469](https://github.com/luiacuaniello/perspectivegraph/issues/469)) ([8af3b67](https://github.com/luiacuaniello/perspectivegraph/commit/8af3b67a99afbe4fb6f9e25d75933cb9c7a43199))
+* shared graph version, set-based AGE writes, gate lane, tracing ([#470](https://github.com/luiacuaniello/perspectivegraph/issues/470)) ([994de79](https://github.com/luiacuaniello/perspectivegraph/commit/994de79eec6a8a51374e9b5f26f201205d564e7d))
+
+
+### Bug Fixes
+
+* **dashboard:** no "leaning" clause before there is a lean ([#466](https://github.com/luiacuaniello/perspectivegraph/issues/466)) ([faf81fc](https://github.com/luiacuaniello/perspectivegraph/commit/faf81fc447b855455c89dc0542d0d859c91d4dc6))
+
 ## [1.42.1](https://github.com/luiacuaniello/perspectivegraph/compare/v1.42.0...v1.42.1) (2026-12-02)
 
 
