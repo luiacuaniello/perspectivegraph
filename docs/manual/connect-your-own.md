@@ -66,8 +66,8 @@ holds your account's attack paths, so keep it there, and erase it when you are d
 ## On one machine
 
 `make prod-init DOMAIN=<name>` on a VM with Docker sets up the rest: TLS that renews itself,
-every credential generated into files, the backend refusing to start without them, NATS with
-a password, a daily backup and a restore tested in CI on every change. [Production on one
+every credential generated into files, the backend refusing to start without them, an event
+bus with no port, a daily backup and a restore tested in CI on every change. [Production on one
 machine](single-vm.md) is the whole procedure. Then connect the estate:
 
 **AWS, from an EC2 instance.** The backend reads the account with the instance's own role: add

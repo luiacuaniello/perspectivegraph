@@ -10,9 +10,9 @@ GO := CGO_ENABLED=0 go
 help:
 	@grep -E '^## ' $(MAKEFILE_LIST) | sed 's/## //' | awk -F': ' '{printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
 
-## up: start infra (Postgres+AGE, NATS) via docker compose
+## up: start infra (Postgres+AGE) via docker compose - the event bus runs inside the backend
 up:
-	docker compose up -d postgres nats
+	docker compose up -d postgres
 
 ## up-full: BUILD + run the whole stack in containers (infra + backend + dashboard on :3000)
 up-full:
@@ -74,7 +74,7 @@ demo-run:
 up-aws:
 	@bash scripts/up-aws.sh
 
-## prod-init: production on ONE machine - secrets, .env, Caddy TLS, NATS auth, daily backups, started (DOMAIN=<name>)
+## prod-init: production on ONE machine - secrets, .env, Caddy TLS, daily backups, started (DOMAIN=<name>)
 prod-init:
 	@bash scripts/prod-init.sh $(DOMAIN)
 
@@ -90,9 +90,9 @@ prod-smoke:
 up-search:
 	docker compose --profile search up -d
 
-## down: stop and remove the WHOLE stack (infra + app + optional search/sso profiles)
+## down: stop and remove the WHOLE stack (infra + app + optional search/sso profiles, and the NATS container an older checkout ran)
 down:
-	docker compose --profile app --profile search --profile sso down
+	docker compose --profile app --profile search --profile sso down --remove-orphans
 
 ## logs: tail infra logs
 logs:
@@ -106,9 +106,9 @@ tidy:
 build-backend:
 	cd backend && $(GO) build -o bin/perspectivegraph ./cmd/perspectivegraph
 
-## run-backend: run the backend (all layers) locally
+## run-backend: run the backend (all layers) locally, the event bus inside it with its stream in .data/nats (for a NATS of your own: NATS_URL=<url> NATS_EMBEDDED_DIR= make run-backend)
 run-backend:
-	cd backend && $(GO) run ./cmd/perspectivegraph
+	cd backend && NATS_EMBEDDED_DIR="$${NATS_EMBEDDED_DIR-$(CURDIR)/.data/nats}" $(GO) run ./cmd/perspectivegraph
 
 ## test: run Go tests
 test:

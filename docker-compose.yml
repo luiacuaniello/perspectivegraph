@@ -1,13 +1,16 @@
 # PerspectiveGraph stack.
 #
-#   docker compose up -d                          # infra only (Postgres+AGE, NATS)
+#   docker compose up -d                          # infra only (Postgres+AGE)
 #   docker compose --profile app up -d --build    # full stack incl. backend + dashboard
 #   docker compose --profile app --profile search up -d --build   # + OpenSearch
 #
+# The event bus runs inside the backend (NATS_EMBEDDED_DIR, below): there is no NATS
+# container, and nothing listens for it.
+#
 # Infra ports bind to 127.0.0.1 (loopback only) so a laptop demo never exposes
-# Postgres/NATS/OpenSearch to the LAN. Every service drops new privileges; the
+# Postgres/OpenSearch to the LAN. Every service drops new privileges; the
 # backend additionally runs read-only, non-root and with all capabilities
-# dropped (it's a static binary that writes nothing to disk).
+# dropped (it's a static binary; it writes only to its volume).
 
 # Shared hardening applied to every service.
 x-hardening: &hardening
@@ -44,35 +47,9 @@ services:
       timeout: 5s
       retries: 10
 
-  # ── Event bus: NATS JetStream ───────────────────────────────────────
-  nats:
-    <<: *hardening
-    # -scratch: the nats-server binary and nothing else. That removed twenty of this
-    # image's twenty-three findings, which were all in the Alpine userland it never used.
-    image: nats:2.15.3-scratch@sha256:cf783105b65fd68ed9c40fdae8f624f97177c1fc1b705b4939eb25f27df22019
-    container_name: perspective-nats
-    command: ["-js", "-m", "8222"]
-    ports:
-      - "127.0.0.1:4222:4222"   # client
-      - "127.0.0.1:8222:8222"   # monitoring
-    # No healthcheck: Compose runs one INSIDE the container, and a scratch image has no
-    # wget and no shell to run it with. `nats-ready` below is the replacement - the same
-    # thing the Helm chart does with an initContainer, and busybox is already in this file
-    # and scans clean. Do not "restore" a healthcheck here without changing the image back.
-
-  # Waits for the broker, then exits. The backend gates on it completing rather than on a
-  # nats healthcheck, because the backend does not retry its first NATS connection: it
-  # returns an error and dies, and Compose would restart it into the same race.
-  nats-ready:
-    image: busybox:1.37@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028
-    command: ["sh", "-c", "until nc -z nats 4222; do sleep 1; done"]
-    depends_on:
-      nats:
-        condition: service_started
-    restart: "no"
-
   # One-shot: make the governance volume writable by the non-root backend (uid 65532),
-  # so file-backed persistence (VALIDATIONS_PATH etc.) survives restarts. Exits at once.
+  # so file-backed persistence (VALIDATIONS_PATH etc.) and the bus's stream survive
+  # restarts. Exits at once.
   gov-init:
     image: busybox:1.37@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028
     command: ["sh", "-c", "mkdir -p /govdata && chown -R 65532:65532 /govdata"]
@@ -99,8 +76,6 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      nats-ready:
-        condition: service_completed_successfully
       gov-init:
         condition: service_completed_successfully
     environment:
@@ -116,17 +91,19 @@ services:
       # auto: Apache AGE, which the bundled Postgres has; tables runs on any PostgreSQL.
       GRAPH_STORE: ${GRAPH_STORE:-auto}
       AGE_GRAPH_NAME: ${AGE_GRAPH_NAME:-perspective}
-      # `-`, not `:-`: NATS_URL= in .env empties it, which running the bus inside the
-      # backend instead (NATS_EMBEDDED_DIR, below) needs - the two together refuse to start.
-      NATS_URL: ${NATS_URL-nats://nats:4222}
-      # NATS transport security (off by default). For a TLS-enabled NATS use a
-      # tls:// NATS_URL and, for a private CA / mutual TLS, mount the PEMs and point
-      # these at them. In a service mesh leave them empty (the mesh wraps it).
+      # The bus runs inside the backend, keeping its stream on the backend's volume: no
+      # port, no NATS container, nothing to authenticate. To use a NATS server of your own
+      # instead, set NATS_URL to it and NATS_EMBEDDED_DIR= (empty) in .env - `-`, not `:-`,
+      # so that an empty value turns it off; with both set the backend refuses to start.
+      NATS_EMBEDDED_DIR: ${NATS_EMBEDDED_DIR-/var/lib/perspectivegraph/nats}
+      NATS_URL: ${NATS_URL-}
+      # NATS transport security, for a NATS of your own (off by default). For a
+      # TLS-enabled NATS use a tls:// NATS_URL and, for a private CA / mutual TLS, mount
+      # the PEMs and point these at them. In a service mesh leave them empty.
       NATS_TLS_CA: ${NATS_TLS_CA:-}
       NATS_TLS_CERT: ${NATS_TLS_CERT:-}
       NATS_TLS_KEY: ${NATS_TLS_KEY:-}
-      # Credentials for a NATS that requires them (the bundled one here does not; it is
-      # bound to localhost). See .env.example.
+      # Credentials for a NATS of your own that requires them. See .env.example.
       NATS_USER: ${NATS_USER:-}
       NATS_PASSWORD: ${NATS_PASSWORD:-}
       API_ADDR: ":8080"
@@ -241,7 +218,6 @@ services:
       NATS_STREAM: ${NATS_STREAM:-}
       NATS_SUBJECT: ${NATS_SUBJECT:-}
       NATS_MAX_AGE: ${NATS_MAX_AGE:-}
-      NATS_EMBEDDED_DIR: ${NATS_EMBEDDED_DIR:-}
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
       ALERT_WEBHOOK_FORMAT: ${ALERT_WEBHOOK_FORMAT:-}
       GITLAB_TOKEN: ${GITLAB_TOKEN:-}

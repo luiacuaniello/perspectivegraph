@@ -65,11 +65,6 @@ secret ingest_hmac_secret "$(hex)"
 secret api_tokens "$(hex):admin"
 secret store_encryption_key "$(hex)"
 secret export_signing_key "$(hex)"
-secret nats_password "$(hex)"
-# What nats-server reads, derived from nats_password every time so the two cannot disagree.
-# The user is the NATS_USER docker-compose.vm.yml gives the backend.
-printf 'authorization {\n  user: perspectivegraph\n  password: "%s"\n}\n' "$(cat secrets/nats_password)" >secrets/nats_auth.conf
-chmod 644 secrets/nats_auth.conf
 
 # ── 2. The instance ─────────────────────────────────────────────────────────────────────
 if [ -f .env ]; then
@@ -121,7 +116,10 @@ fi
 say "building Caddy's image"
 docker compose build caddy
 say "starting: pulling the release's signed images"
-docker compose up -d
+# --remove-orphans: an upgrade drops the containers of services the release no longer has -
+# the NATS server an older recipe ran, now that the bus runs inside the backend. Those of a
+# profile left out of COMPOSE_PROFILES are not orphans, and stay.
+docker compose up -d --remove-orphans
 
 # Asked of Caddy on this machine, by name, so it holds before DNS has propagated and where
 # the cloud's network does not route a machine back to its own public address. -k because

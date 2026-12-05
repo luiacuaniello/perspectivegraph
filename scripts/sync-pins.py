@@ -2,9 +2,9 @@
 """Carry an image pin from the file Dependabot updates to the files it does not read.
 
 Dependabot moves NATS in the chart's values.yaml and Keycloak in docker-compose.yml. The
-same pins, tag and digest, also sit where no Dependabot ecosystem looks: NATS in the
-compose stack, in the image list Artifact Hub scans and in the CI job that runs a real
-broker; Keycloak in the Kubernetes manifest of the SSO demo. A Go test holds each set equal
+same pins, tag and digest, also sit where no Dependabot ecosystem looks: NATS in the image
+list Artifact Hub scans and in the CI job that runs a real broker; Keycloak in the
+Kubernetes manifest of the SSO demo. A Go test holds each set equal
 (internal/config), so a Dependabot pull request for either fails until the rest follow -
 three times for NATS in two months. This makes that one command, run on the pull
 request's branch:
@@ -28,7 +28,7 @@ PINS = [
         "NATS",
         re.compile(r"nats:[0-9][^\s@\"']*@sha256:[0-9a-f]{64}"),
         "deploy/helm/perspectivegraph/values.yaml",
-        ["docker-compose.yml", "deploy/helm/perspectivegraph/Chart.yaml", ".github/workflows/ci.yml"],
+        ["deploy/helm/perspectivegraph/Chart.yaml", ".github/workflows/ci.yml"],
     ),
     (
         "Keycloak",

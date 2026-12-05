@@ -121,7 +121,7 @@ keeps them across upgrades, and [the chart's page](deploy/helm/perspectivegraph/
 lists the other choices.
 
 On a single VM with Docker and a DNS name, `make prod-init DOMAIN=perspectivegraph.example.com`
-sets up TLS, credentials, an authenticated message bus and daily backups
+sets up TLS, credentials, a message bus with no port and daily backups
 ([production on one machine](docs/manual/single-vm.md)). From there,
 [connect your own infrastructure](docs/manual/connect-your-own.md) points it at your AWS
 accounts and clusters, and the [operations runbook](docs/OPERATIONS.md) covers what a real

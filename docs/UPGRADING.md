@@ -252,11 +252,41 @@ one directory, is gone.
   [OPERATIONS](OPERATIONS.md#keeping-secrets-out-of-the-environment) has the credentials,
   and the hand-assembled recipe in [§2](OPERATIONS.md#2-secure-configuration-reference) the
   TLS certificate.
-- **`NATS_URL=` in `.env` now empties it.** It used to give `nats://nats:4222`, which is
-  still what an unset `NATS_URL` gives. An empty one is how the bus is run inside the
-  backend instead, with `NATS_EMBEDDED_DIR` (see the
-  [configuration reference](manual/configuration.md#event-bus-nats-jetstream)); left empty
-  without it, the backend looks for NATS on its own `localhost` and does not start.
+
+### Docker Compose: the bus runs inside the backend, and the NATS container is gone
+
+**Affects you if** you run the stack with Docker Compose: the demo, `make up-full`, the
+single-VM recipe, or your own `.env` on `docker-compose.yml`. The Helm chart keeps its NATS
+and is not affected.
+
+The backend runs the event bus inside its own process, with its stream on the backend's
+volume (`NATS_EMBEDDED_DIR`, in the
+[configuration reference](manual/configuration.md#event-bus-nats-jetstream)). The `nats` and
+`nats-ready` services are gone from `docker-compose.yml`, and ports 4222 and 8222 with them.
+The single-VM recipe loses its NATS password, and `deploy/nats/nats.conf` is removed.
+
+- **Single VM.** `make prod-init`, the upgrade, removes the old `perspective-nats`
+  container. `secrets/nats_password` and `secrets/nats_auth.conf` are no longer read:
+  delete them. The old stream's volume stays until you remove it -
+  `docker volume ls` names it, `<project>_perspective-natsdata`.
+- **Your own `.env`.** Unset or empty, `NATS_URL` now means the bus inside the backend. A
+  `NATS_URL` naming the compose NATS (`nats://nats:4222`) stops the backend: `NATS_URL` and
+  `NATS_EMBEDDED_DIR` both set refuse to start. Remove it. `NATS_USER` and `NATS_PASSWORD`
+  set for the old container are ignored, with a warning; remove them too. To keep a NATS
+  server of your own, set `NATS_URL` to it and `NATS_EMBEDDED_DIR=` (empty): an empty value
+  turns the bus inside the backend off.
+- **Events in flight.** The old container's stream does not move into the backend: what
+  was accepted and not yet applied when you upgrade is dropped, with the dead letters and
+  the merge gate's batch records. Upgrade when no report is on its way. A connector's next
+  run sends its estate again; a merge-gate check that was waiting on its report fails
+  closed, and is run again.
+- **Anything else on the compose stack.** `make down` removes the old container
+  (`--remove-orphans`); with `docker compose` alone, `docker compose up -d
+  --remove-orphans`.
+- **Contributors.** `make up` starts Postgres alone, and `make run-backend` keeps the bus's
+  stream in `.data/nats`. A `.env` with `NATS_URL=nats://localhost:4222` makes it refuse
+  to start: empty it. The broker's integration tests need a NATS server of their own
+  ([CONTRIBUTING](../CONTRIBUTING.md#dev-loop)).
 
 ---
 

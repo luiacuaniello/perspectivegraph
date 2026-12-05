@@ -28,17 +28,17 @@ func samePin(t *testing.T, image string, pin *regexp.Regexp, files [][]string) {
 	}
 }
 
-// NATS is pinned by tag AND digest in four places that no tool keeps together: the compose
-// stack, the chart's default, the image list Artifact Hub scans and reports on the chart's
-// page, and the CI job that runs the store contract test against a real broker. A bump
-// that reaches some of them - Dependabot updates the chart's values, not a chart
-// annotation or a workflow's docker run - leaves the badge scoring an image nobody deploys,
-// or the tests exercising a broker the release does not ship. The Node pin broke exactly
-// that way. `make sync-pins` carries the values' pin to the other three.
+// NATS is pinned by tag AND digest in three places that no tool keeps together: the
+// chart's default, the image list Artifact Hub scans and reports on the chart's page, and
+// the CI job that runs the store contract test against a real broker. (The compose stack
+// runs the bus inside the backend, and pins no NATS image.) A bump that reaches some of
+// them - Dependabot updates the chart's values, not a chart annotation or a workflow's
+// docker run - leaves the badge scoring an image nobody deploys, or the tests exercising a
+// broker the release does not ship. The Node pin broke exactly that way. `make sync-pins`
+// carries the values' pin to the other two.
 func TestNATSImageIsTheSameEverywhere(t *testing.T) {
 	samePin(t, "NATS", regexp.MustCompile(`nats:[0-9][^\s@"']*@sha256:[0-9a-f]{64}`), [][]string{
 		{"deploy", "helm", "perspectivegraph", "values.yaml"},
-		{"docker-compose.yml"},
 		{"deploy", "helm", "perspectivegraph", "Chart.yaml"},
 		{".github", "workflows", "ci.yml"},
 	})

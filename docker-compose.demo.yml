@@ -6,7 +6,7 @@
 # anything appears. The releases already publish both images - signed with cosign,
 # with an SBOM and SLSA provenance attached - so a first look should be a pull.
 #
-# It is an OVERRIDE, not a second stack: everything else - NATS, the hundred-odd backend
+# It is an OVERRIDE, not a second stack: everything else - the hundred-odd backend
 # settings, the ports, the health checks - keeps coming from docker-compose.yml, so this
 # file cannot drift away from the thing it demonstrates. Postgres+AGE joined the list of
 # images the release publishes when it stopped being `apache/age` and started being built
