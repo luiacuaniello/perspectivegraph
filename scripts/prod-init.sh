@@ -78,6 +78,14 @@ if [ -f .env ]; then
   existing=$(sed -n 's/^DOMAIN=//p' .env)
   [ "$existing" = "$domain" ] ||
     die ".env serves $existing, not $domain. To change the name, edit DOMAIN in .env (Caddy then asks for a certificate for the new one)."
+  # docker-compose.secrets.yml is part of docker-compose.vm.yml now, and Compose stops on a
+  # file COMPOSE_FILE names that is not there. Rewritten in place, with no copy beside it:
+  # .env keeps its mode, and what an operator added to it is not left readable elsewhere.
+  if grep -q '^COMPOSE_FILE=.*docker-compose\.secrets\.yml' .env; then
+    env_now=$(sed -e '/^COMPOSE_FILE=/s/docker-compose\.secrets\.yml://' -e '/^COMPOSE_FILE=/s/:docker-compose\.secrets\.yml//' .env)
+    printf '%s\n' "$env_now" >.env
+    say "updated   .env: docker-compose.secrets.yml is part of docker-compose.vm.yml now"
+  fi
   say "kept      .env"
 else
   (
@@ -86,7 +94,7 @@ else
 # The single-VM production stack, written by scripts/prod-init.sh on $(date -u +%Y-%m-%d).
 # docker compose reads this file, so its commands need no -f flags in this directory.
 # The credentials are not here: they are the files in ./secrets.
-COMPOSE_FILE=docker-compose.yml:docker-compose.demo.yml:docker-compose.secrets.yml:docker-compose.vm.yml
+COMPOSE_FILE=docker-compose.yml:docker-compose.demo.yml:docker-compose.vm.yml
 COMPOSE_PROFILES=app
 DOMAIN=$domain
 # The backup service writes ./backups as this user.

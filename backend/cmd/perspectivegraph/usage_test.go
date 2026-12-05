@@ -41,6 +41,7 @@ func TestFirstContactWithTheBinary(t *testing.T) {
 		{args: "mcp -h", stderr: "Usage of mcp", refused: "help requested"},
 		{args: "ingest -h", stderr: "usage: perspectivegraph ingest", refused: "help requested"},
 		{args: "verify-audit -h", stderr: "Usage of verify-audit", refused: "help requested"},
+		{args: "copy-graph -h", stdout: "usage: perspectivegraph copy-graph", refused: "help requested"},
 		// healthz takes no flags; -h must describe it, not go and probe a server.
 		{args: "healthz -h", stdout: "usage: perspectivegraph healthz", refused: "connection refused"},
 

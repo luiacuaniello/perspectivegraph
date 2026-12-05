@@ -677,9 +677,10 @@ THREATINTEL=on KEV_HOLDOUT=on KEV_HOLDOUT_PATH=/var/lib/pg/holdout.json make run
 Two things to expect, both structural:
 
 - **Nothing appears for a window.** A forecast must be sealed before its outcome exists,
-  so the dataset cannot be built retroactively. Without `KEV_HOLDOUT_PATH` it never
-  matures at all, because a 30-day window outlives most uptimes; the backend warns when
-  that path is unset.
+  so the dataset cannot be built retroactively. The forecasts wait in the database under
+  `GOVERNANCE_BACKEND=postgres`, otherwise in `KEV_HOLDOUT_PATH`. With neither they live in
+  memory and never mature at all, because a 30-day window outlives most uptimes; the
+  backend warns.
 - **The level will look pessimistic, and that is not the engine being wrong.** The graded
   event (CISA confirms and catalogues the CVE) is *narrower* than the modelled one (an
   attacker traverses this hop). So this track publishes **no recommended scale and no
@@ -690,3 +691,8 @@ Two things to expect, both structural:
 It appears as its own section on the Accuracy page and as `calibration.edge` in GraphQL,
 never merged into the headline verdict - the same separation the `path` and `target`
 scopes already enforce, for the same reason.
+
+The holdout reads each tenant's graph whole once a day to list its CVEs. With replicas, that
+runs on the replica that analyses the tenant ([SCALE.md](../SCALE.md#scaling-out-replicas)),
+not on each of them. A forecast graded twice at once, its tenant changing hands during a
+pass, still files one verdict: one sample, not two.

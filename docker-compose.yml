@@ -113,8 +113,12 @@ services:
       # this at a managed/external DB and set "require" (encrypt) or "verify-full"
       # (encrypt + verify cert) - the connection carries the attack map.
       POSTGRES_SSLMODE: ${POSTGRES_SSLMODE:-disable}
+      # auto: Apache AGE, which the bundled Postgres has; tables runs on any PostgreSQL.
+      GRAPH_STORE: ${GRAPH_STORE:-auto}
       AGE_GRAPH_NAME: ${AGE_GRAPH_NAME:-perspective}
-      NATS_URL: ${NATS_URL:-nats://nats:4222}
+      # `-`, not `:-`: NATS_URL= in .env empties it, which running the bus inside the
+      # backend instead (NATS_EMBEDDED_DIR, below) needs - the two together refuse to start.
+      NATS_URL: ${NATS_URL-nats://nats:4222}
       # NATS transport security (off by default). For a TLS-enabled NATS use a
       # tls:// NATS_URL and, for a private CA / mutual TLS, mount the PEMs and point
       # these at them. In a service mesh leave them empty (the mesh wraps it).
@@ -204,6 +208,8 @@ services:
       # GOVERNANCE_BACKEND=postgres (oldest first, checkpointed so the rest still
       # verifies); the file-backed chain is rotated instead. e.g. 2160h = 90 days.
       AUDIT_RETENTION: ${AUDIT_RETENTION:-}
+      # A read repeated within this window is one audit record. Empty → 1m; 0 → every read.
+      AUDIT_READS_WINDOW: ${AUDIT_READS_WINDOW:-}
       # At-rest encryption + export signing (security hardening). Empty → plaintext
       # on disk / unsigned exports.
       STORE_ENCRYPTION_KEY: ${STORE_ENCRYPTION_KEY:-}
@@ -235,6 +241,7 @@ services:
       NATS_STREAM: ${NATS_STREAM:-}
       NATS_SUBJECT: ${NATS_SUBJECT:-}
       NATS_MAX_AGE: ${NATS_MAX_AGE:-}
+      NATS_EMBEDDED_DIR: ${NATS_EMBEDDED_DIR:-}
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
       ALERT_WEBHOOK_FORMAT: ${ALERT_WEBHOOK_FORMAT:-}
       GITLAB_TOKEN: ${GITLAB_TOKEN:-}

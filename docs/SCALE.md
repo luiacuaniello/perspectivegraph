@@ -139,21 +139,28 @@ version where it was, so an unchanged resync costs no replica an analysis pass.
 1,500, edges in batches of 3,000, as the chunks of a large event arrive - reads it back
 whole and as an empty delta, and writes it all again unchanged, as a connector's next run
 does. On one laptop (Apple M1), against the bundled database in Docker for Mac, the rows
-marked `SET` measured before the change:
+marked `SET` measured before the change, the others the median of three runs:
 
 | graph | nodes/s | edges/s | per edge, first fifth → last fifth | full read | empty delta | unchanged resync |
 |---|---|---|---|---|---|---|
 | 10k nodes / 45k edges, `SET` | 1,230 | 667 | 0.77 → 2.4 ms | 0.56 s | 79 ms | |
-| 10k nodes / 45k edges | 60,493 | 61,474 | 0.017 → 0.016 ms | 0.55 s | 75 ms | 0.60 s |
+| 10k nodes / 45k edges | 56,161 | 55,963 | 0.021 → 0.017 ms | 0.56 s | 76 ms | 0.63 s |
 | 25k nodes / 112k edges, `SET` | 836 | 328 | 1.1 → 5.3 ms | 1.4 s | 111 ms | |
-| 25k nodes / 112k edges | 72,050 | 55,094 | 0.020 → 0.015 ms | 1.0 s | 86 ms | 1.5 s |
-| 25k nodes / 112k edges over 20 labels | 33,840 | 34,565 | 0.029 → 0.030 ms | 2.2 s | 260 ms | 3.0 s |
+| 25k nodes / 112k edges | 64,594 | 47,418 | 0.021 → 0.021 ms | 1.2 s | 104 ms | 2.1 s |
+| 25k nodes / 112k edges over 20 labels | 30,081 | 32,103 | 0.031 → 0.032 ms | 2.5 s | 295 ms | 3.3 s |
+| 100k nodes / 450k edges | 54,283 | 25,228 | 0.038 → 0.042 ms | 4.7 s | 295 ms | 12.2 s |
 
 The rates move with whatever else the machine is doing; the column to watch is the cost
-per edge, which now stays level as the graph fills. The last row spreads the same graph's
-vertices over all twenty labels, as an estate does: an edge's ends are looked up in every
-label's table, which halves the rate and leaves it level. Extrapolated at these rates, the
-450k edges of a 100k-node graph take ten seconds or so, not an hour.
+per edge, which now stays level as the graph fills. The row over twenty labels spreads the
+same graph's vertices over all of them, as an estate does: an edge's ends are looked up in
+every label's table, which lowers the rate by about a third and leaves it level. On 100k
+nodes an edge costs about twice what it does on 10k, and still as much at the end of the
+load as at the start: the 450k edges take 18 s, where `SET` extrapolated to well over an
+hour.
+
+The same benchmark runs against the store on plain PostgreSQL tables too
+(`GRAPH_STORE=tables`), with `make bench-storage`: [ADR 0001](adr/0001-graph-storage.md)
+weighs the two stores on its numbers.
 
 ## Simulating risk
 
@@ -261,31 +268,51 @@ against your own size and shape before treating them as more than that.
 
 ## Scaling out (replicas)
 
-Replicas buy availability and read capacity, not analysis throughput. What that means in
-practice:
+Replicas buy availability and read capacity, and analysis throughput once there is more
+than one tenant. What that means in practice:
 
-- **Reads scale out; the analysis does not.** Every replica serves its own API reads, and
-  every replica runs the whole analysis pass for itself: N replicas do the work N times,
-  and each needs the CPU and memory of a single-replica deployment. What is not repeated is
-  what would be harmful to repeat. Connector collection, the pruner, audit retention and
-  the analyzer's side effects - commit statuses and PR/MR comments, drift alerts, the
-  posture history it records - are gated behind a **leader election** (`internal/leader`):
-  a PostgreSQL *session-scoped* advisory lock, so if the leader dies its connection drops,
-  the lock releases, and another replica takes over on its next check. No external
-  coordinator. This is active whenever the store backend is `apache-age`.
-- **Every replica sees every write at its next pass.** A pass is skipped while the graph's
+- **The analysis is shared out by tenant.** Each tenant is analysed by one replica at a
+  time, the holder of its **lease** (`internal/leader`): a PostgreSQL *session-scoped*
+  advisory lock per tenant, a replica's all on one connection. The replicas count
+  themselves through the same locks, and each holds its share - the tenants over the
+  replicas, rounded up - so one that joins gets its share at the next tick of the others,
+  and when one dies its connection drops, its leases are released and the rest take its
+  tenants at their next tick. With one tenant, one replica analyses it and the others serve
+  it and stand by; with ten tenants and three replicas, each analyses three or four. No
+  external coordinator. This is active when the store backend is `apache-age` and
+  `GOVERNANCE_BACKEND=postgres`; without a governance database there is nowhere to share a
+  pass, and every replica analyses every tenant, as before.
+- **Every replica serves the holder's passes.** The holder publishes each pass in the
+  governance database (`analysis_passes`) in the two steps it is published in: its paths as
+  soon as they are known - what the merge gate reads - then the rest once its risk is. The
+  other replicas look every two seconds and serve what they load, without computing it: the
+  same paths, risk and commits, the same `status { fingerprint }`, so a dashboard behind a
+  load balancer refetches when the pass changes, not whenever it reaches another replica. A
+  replica that starts serves the passes already published at once, rather than nothing
+  until its first pass, minutes on a large graph. Size each replica for the largest tenant
+  it may come to hold - after a failure, any replica can take any tenant - but a replica
+  serving a tenant holds its paths, not its graph.
+- **The holder acts for its tenants, once.** Commit statuses and PR/MR comments, drift
+  alerts, the posture history, the pruning and the KEV holdout come from the replica
+  holding the tenant and no other. It saves the merge gate's impact ledger before it publishes a pass, and the other
+  replicas load the ledger with the pass, so a replica that takes the tenant over carries on
+  from the last holder, drift and count of passes included. Connector collection and the
+  audit log's retention and anchors, done once per deployment, stay behind a **leader election**: one advisory lock,
+  which one replica holds. Both are session-scoped, so they need a connection in session
+  mode - not a PgBouncer in transaction mode - and both sessions ask the server to probe
+  their connection: a replica that vanishes without closing it, its node lost, releases its
+  locks within about half a minute, rather than the two hours of the Linux default.
+- **The holder sees every write at its next pass.** A pass is skipped while the graph's
   version has not moved since the last one, and on AGE that version lives in the graph
   itself: one row, moved by the transaction that changed what an analysis reads - a write,
   a prune, a sweep - whichever replica ran it. A write that changes nothing, such as a
-  connector's unchanged resync, does not move it, so a steady estate costs each replica a
-  version read per interval. The forced re-read of the whole graph stays as a safety net
-  against a change made behind the engine's back, once an hour at the default 30 s. The
-  API's `status { fingerprint }` is that version, the same on every replica serving the
-  same pass, so a dashboard behind a load balancer refetches when the graph changes, not
-  whenever it reaches another replica. Two replicas can still be up to one interval
-  apart, and only the leader records the posture history for that reason: two replicas a
-  pass apart would close and reopen each other's paths, and count reopens that never
-  happened. (On the in-memory store there is one process and the version is its own.)
+  connector's unchanged resync, does not move it, so a steady estate costs a version read
+  per interval. The forced re-read of the whole graph stays as a safety net against a
+  change made behind the engine's back, once an hour at the default 30 s.
+  `perspectivegraph_analyzer_checks_total{tenant}` counts the ticks at which the holder
+  found a tenant current, a pass or an unchanged graph: summed over the replicas, a tenant
+  whose count stops is analysed by no one. (On the in-memory store there is one process
+  and the version is its own.)
 - **A merge gate's report does not queue behind a resync.** An ingest that names a commit
   (`?sha=`) - a CI job waiting on the gate's verdict - is published on a lane of its own,
   `<NATS_SUBJECT base>.gate.<source>`, drained by a second durable consumer,
@@ -300,7 +327,7 @@ practice:
   twenty-four duplicate vertices, and the first write of a new label failed when two
   replicas raced to create its table. Each write now holds a transaction-scoped advisory
   lock on its tenant's graph - transaction-scoped, so it works through a PgBouncer in
-  transaction mode, unlike the leader election above. Readers never take it.
+  transaction mode, unlike the leases and the leader election above. Readers never take it.
 - **The governance stores can live in the database.** `GOVERNANCE_BACKEND=postgres`
   moves **suppressions, tickets, posture history, red-team validations, the KEV
   holdout and the merge gate's impact ledger** into PostgreSQL, where every replica reads
@@ -312,15 +339,20 @@ practice:
 - **The audit log follows them.** It is a tamper-evident hash chain, so it could not be
   moved by repeating the same port: two replicas reading the same tail would both claim
   it as `prev_hash` and fork the chain, after which `Verify` reports tampering on a log
-  nobody touched. Under `GOVERNANCE_BACKEND=postgres` each append instead takes a
-  transaction-scoped advisory lock, reads the tail and writes inside that transaction, so
-  every replica appends to **one** chain. The file backend is the single-writer one: with
-  `AUDIT_LOG_PATH` and no governance database, keep `backend.replicas: 1`.
+  nobody touched. Under `GOVERNANCE_BACKEND=postgres` the log is a chain per tenant, and
+  one for the system; each append takes a transaction-scoped advisory lock on its chain,
+  reads the chain's tail and writes inside that transaction, so every replica extends the
+  **same** chains, and one tenant's appends never wait for another's. A read repeated
+  within `AUDIT_READS_WINDOW` is one record per window, so the volume follows the
+  principals and what they look at, not how often a dashboard polls. The file backend is
+  the single-writer one: with `AUDIT_LOG_PATH` and no governance database, keep
+  `backend.replicas: 1`.
 
 In practice: with `GOVERNANCE_BACKEND=postgres`, run N replicas against a shared AGE -
-every replica reads the same governance rows and appends to the same audit chain, and the
-leader election keeps the side effects at once each. On the file backend, stay at one
-replica.
+every replica reads the same governance rows and the same passes and appends to the same
+audit chains, the leases give each tenant's analysis and side effects to one replica, and
+the leader election the connectors and the audit log's retention and anchors. On the file
+backend, stay at one replica.
 
 `values-ha.yaml` is that shape ready to apply, as an overlay on the production profile:
 it sets both, raises the replicas, spreads them across nodes and adds a disruption budget
@@ -347,10 +379,12 @@ nothing is given up, because the chain moved into the database rather than being
   re-reading it.
 - **Pathfind-dominated (deep/wide graph)**: raise `ANALYZER_WORKERS` up to the core count;
   consider a lower `ANALYZER_MAX_HOPS` if paths beyond N hops are not actionable.
-- **Database**: for a production-size graph use an external, resourced Postgres+AGE - which
-  on AWS and GCP means one you run yourself, since only Azure offers AGE as a managed
-  service ([OPERATIONS.md §3](OPERATIONS.md#3-the-database-postgresql--apache-age) has the
-  matrix). The bundled demo database is not sized for scale.
+- **Database**: for a production-size graph use an external, resourced PostgreSQL - a
+  managed one, with the graph in plain tables, or one you run with AGE
+  ([OPERATIONS.md §3](OPERATIONS.md#3-the-database-postgresql--apache-age) has the
+  matrix). Plain tables read a snapshot 13 to 27 times faster
+  ([ADR 0001](adr/0001-graph-storage.md#measured)). The bundled demo database is not sized
+  for scale.
 
 The `PerspectiveGraphAnalyzerPassSlow` alert (see
 [deploy/observability](../deploy/observability)) fires when p95 pass time crosses the

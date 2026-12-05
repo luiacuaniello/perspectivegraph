@@ -13,7 +13,7 @@ Environment-variable names below are the actual configuration keys (see
 
 | Concern | Demo default | Production |
 |---|---|---|
-| Database | bundled Postgres+AGE image | external, encrypted Postgres+AGE - **managed only on Azure**, self-managed elsewhere (§3) |
+| Database | bundled Postgres+AGE image | external, encrypted PostgreSQL: a managed one, with the graph in plain tables, or one with AGE (§3) |
 | API auth | open | `API_TOKENS` and/or OIDC (`OIDC_*`) required |
 | Ingest auth | open | per-tenant HMAC (`INGEST_HMAC_SECRETS`) + `INGEST_RATE_RPS` |
 | Transport | plaintext | TLS in-app (`TLS_CERT_FILE`/`TLS_KEY_FILE`) or at the ingress; `POSTGRES_SSLMODE`; `NATS_TLS_*` |
@@ -73,7 +73,7 @@ neither alone is sufficient.
 Three ready-to-use hardened profiles apply the settings above:
 
 - **Kubernetes (recommended):** `deploy/helm/perspectivegraph/values-production.yaml` -
-  auth + ingest HMAC on, external Postgres+AGE with `sslMode: verify-full`, TLS at the
+  auth + ingest HMAC on, an external PostgreSQL with `sslMode: verify-full`, TLS at the
   ingress, durable audit log, and secrets sourced from your own manager
   (`secrets.existingSecret`, e.g. Vault / Sealed Secrets / External Secrets).
 
@@ -104,13 +104,23 @@ Three ready-to-use hardened profiles apply the settings above:
   machine can hold, not for one that needs a database you can fail over.
 
 - **Docker Compose, assembled by hand:** `.env.production.example` (copy to `.env`,
-  fill in, `chmod 600`) plus the `docker-compose.prod.yml` override for the in-app TLS cert
-  mount - for when the backend serves TLS itself with a certificate of yours, or the
-  pieces above are ones you already run.
+  fill in, `chmod 600`) - for when the pieces above are ones you already run, or the
+  backend serves TLS itself with a certificate of yours.
 
   ```bash
   cp .env.production.example .env   # then fill it in and: chmod 600 .env
-  docker compose --profile app -f docker-compose.yml -f docker-compose.prod.yml up -d
+  docker compose --profile app up -d
+  ```
+
+  What `.env` cannot hold, a mount, goes in a `docker-compose.override.yml` beside it, which
+  Compose reads on its own as long as no `-f` flag or `COMPOSE_FILE` names the files. For the
+  certificate, with `tls.crt` and `tls.key` in `./tls`:
+
+  ```yaml
+  services:
+    backend:
+      volumes:
+        - ./tls:/etc/pg/tls:ro
   ```
 
 ### Keeping secrets out of the environment
@@ -128,9 +138,10 @@ inherits it. A mounted file keeps the value out of all of that, and it is what m
 Docker secrets, Swarm secrets, a Vault Agent sidecar and a Kubernetes Secret mounted as a
 volume work without the credential ever passing through the environment.
 
-**Docker.** An overlay ships with the repo. On one machine, `make prod-init` creates the
-files and the rest of the production stack with them - see
-[Production on one machine](manual/single-vm.md). By hand:
+**Docker.** On one machine, `make prod-init` creates the files and
+[`docker-compose.vm.yml`](../docker-compose.vm.yml) mounts every one - see
+[Production on one machine](manual/single-vm.md). In a stack you assemble yourself, create
+them:
 
 ```bash
 mkdir -p secrets && chmod 700 secrets
@@ -139,8 +150,21 @@ printf '%s' "tok-$(openssl rand -hex 16):admin" > secrets/api_tokens
 printf '%s' "$(openssl rand -hex 32)"        > secrets/postgres_password
 printf '%s' "$(openssl rand -hex 32)"        > secrets/store_encryption_key
 chmod 644 secrets/*
+```
 
-docker compose -f docker-compose.yml -f docker-compose.secrets.yml --profile app up -d
+and mount each as `docker-compose.vm.yml` does, in a `docker-compose.override.yml`. For one
+of them:
+
+```yaml
+services:
+  backend:
+    environment:
+      API_TOKENS_FILE: /run/secrets/api_tokens
+      API_TOKENS: ""     # so a value left in .env cannot win over the file
+    secrets: [api_tokens]
+secrets:
+  api_tokens:
+    file: ./secrets/api_tokens
 ```
 
 The files are 644 and the directory 700, and not the other way round: Compose mounts each
@@ -149,8 +173,8 @@ backend as uid 65532, Postgres as 999 - so on Linux a 600 file of yours is one n
 read, and the backend refuses to start. The directory is what keeps other users of the
 machine out. (Docker Desktop maps ownership, which hides the difference on a laptop.)
 
-It mounts each file at `/run/secrets/…`, points the matching `*_FILE` variable at it,
-blanks the environment-borne version so a stale value cannot win, and sets
+`docker-compose.vm.yml` mounts each file at `/run/secrets/…`, points the matching `*_FILE`
+variable at it, blanks the environment-borne version so a stale value cannot win, and sets
 `PG_ENV=production`. `secrets/` is gitignored. Verify with
 `docker inspect perspective-backend | grep -i secret` - you should see only paths.
 
@@ -167,44 +191,59 @@ managers add one); nothing else is touched, so a passphrase may begin or end wit
 
 ## 3. The database: PostgreSQL + Apache AGE
 
-The graph lives in PostgreSQL with the [Apache AGE](https://age.apache.org) extension, and
-that extension - not the DSN - is what decides your deployment. **Most managed PostgreSQL
-services do not offer AGE**, so "point it at a managed Postgres+AGE" is not advice you can
-act on everywhere, and it is worth settling before anything else in this runbook.
+The graph lives in PostgreSQL, kept one of two ways, which `GRAPH_STORE` picks
+([ADR 0001](adr/0001-graph-storage.md)):
+
+- **In plain tables**, a schema per graph. Any PostgreSQL holds them, managed or not: no
+  extension, no image of its own, no superuser.
+- **In the [Apache AGE](https://age.apache.org) extension**, as every install kept it before
+  there was a choice. Few managed services offer AGE, so where the database runs decides
+  whether this way is open to you.
+
+The default, `auto`, keeps the graph in AGE wherever the extension is installed - the bundled
+image and CloudNativePG install it - and in plain tables where it is not. A graph moves from
+AGE to plain tables with `perspectivegraph copy-graph`
+([UPGRADING](UPGRADING.md#the-graph-in-plain-tables)).
 
 ### Where you can actually get one
 
-| Where | AGE | What it costs you |
-|---|---|---|
-| **Azure Database for PostgreSQL flexible server** | **yes** (PostgreSQL 16 and below) | The only managed service that ships it. Turned on with two server parameters (recipe below). Not available on PostgreSQL 17, and AGE is excluded from Azure's in-place major-version upgrade |
-| **CloudNativePG** in your cluster - `postgres.cloudnativepg.enabled` in the chart | yes | Replicas, failover, verified TLS and backups to object storage, run by the operator. The storage, the operator's upgrades and restore drills are yours ([Kubernetes](manual/kubernetes.md#a-production-database-cloudnativepg)) |
-| **Self-managed** on Kubernetes or a VM | yes | Backups, failover, patching and TLS become yours. The `apache/age` image, or the one this project builds in `deploy/postgres`, already preloads the extension |
-| **AWS RDS / Aurora PostgreSQL** | **no** | Not on the extension allow-list. Requests go to `rds-postgres-extensions-request@amazon.com` |
-| **Google Cloud SQL / AlloyDB** | **no** | Not in the supported-extensions list |
-| The bundled `perspectivegraph-postgres` container | yes | **Demo only.** Not sized, backed up or tuned for production, whatever its vulnerability report says |
+| Where | Plain tables | AGE | What it costs you |
+|---|---|---|---|
+| **AWS RDS / Aurora PostgreSQL** | **yes** | no | Managed: replicas, failover and backups are the service's. AGE is not on its extension allow-list |
+| **Google Cloud SQL / AlloyDB** | **yes** | no | Managed, as above. AGE is not in its supported-extensions list |
+| **Azure Database for PostgreSQL flexible server** | **yes** | **yes** (PostgreSQL 16, 17 and 18) | Managed, as above. AGE is turned on with two server parameters (recipe below); Azure's in-place major-version upgrade does not support it on every version: check its list before you upgrade |
+| **CloudNativePG** in your cluster - `postgres.cloudnativepg.enabled` in the chart | yes | yes | Replicas, failover, verified TLS and backups to object storage, run by the operator. The storage, the operator's upgrades and restore drills are yours ([Kubernetes](manual/kubernetes.md#a-production-database-cloudnativepg)) |
+| **Self-managed** on Kubernetes or a VM | yes | yes | Backups, failover, patching and TLS become yours. For AGE, the `apache/age` image or the one this project builds in `deploy/postgres`, which preload the extension |
+| The bundled `perspectivegraph-postgres` container | yes | yes | **Demo only.** Not sized, backed up or tuned for production, whatever its vulnerability report says |
 
-So on AWS and GCP today the honest choice is to run Postgres+AGE yourself - on Kubernetes,
-under CloudNativePG, which the chart sets up. One thing makes that a smaller decision than it
-looks: the graph is **derived** state - every node and edge
-is reconstructible by re-ingesting the feeds - so a lost database is a re-seed rather than a
-data-loss event (§4). Losing it costs you history, not the map.
+So on AWS and GCP a managed database is open to you, with the graph in plain tables; AGE
+there means running PostgreSQL yourself - on Kubernetes, under CloudNativePG, which the chart
+sets up. One thing makes either a smaller decision than it looks: the graph is **derived**
+state - every node and edge is reconstructible by re-ingesting the feeds - so a lost database
+is a re-seed rather than a data-loss event (§4). Losing it costs you history, not the map.
 
 ### What the engine needs of it
 
-Tested against **PostgreSQL 17 + AGE 1.7.0** - the images the chart deploys, bundled and
-under CloudNativePG, and the one the CI integration job runs. Other combinations are not
-tested here.
+Tested against **PostgreSQL 17**: with AGE 1.7.0 - the images the chart deploys, bundled and
+under CloudNativePG, and the one the CI integration job runs - and, for plain tables, without
+it, on the image the AGE one is built from. Other combinations are not tested here.
 
-**The role does not need to be a superuser.** These grants are enough:
+**The role does not need to be a superuser.** For plain tables one grant is enough: the
+backend creates a schema for each tenant's graph, and owns it.
 
 ```sql
 GRANT CONNECT, CREATE ON DATABASE perspectivegraph TO perspective;
+```
+
+AGE needs two more:
+
+```sql
 GRANT USAGE ON SCHEMA ag_catalog TO perspective;
 GRANT SELECT ON ag_catalog.ag_graph, ag_catalog.ag_label TO perspective;
 ```
 
-What the connection does need is AGE actually loaded, and there are only two ways that
-happens:
+And with AGE the connection needs the library actually loaded, which happens only two
+ways:
 
 - the role may run `LOAD 'age'` - a **superuser-only** command, which is what the bundled
   demo does and what no managed service permits; or
@@ -219,11 +258,11 @@ SELECT extversion FROM pg_extension WHERE extname = 'age';   -- is it installed
 SHOW shared_preload_libraries;                                -- is it preloaded
 ```
 
-**Let the backend create its own graph.** AGE keeps each graph in a schema owned by
-whoever called `create_graph`, and a role that does not own that schema is refused on the
-first write with `permission denied for schema ...`. If an administrator pre-creates the
-graph, hand it over with `ALTER SCHEMA <graph> OWNER TO <role>` (and the tables in it)
-rather than leaving the engine a tenant in someone else's schema.
+**Let the backend create its own graph.** Each graph is a schema owned by whoever created
+it - AGE's `create_graph`, or the backend for plain tables - and a role that does not own
+that schema is refused on the first write with `permission denied for schema ...`. If an
+administrator pre-creates the graph, hand it over with `ALTER SCHEMA <graph> OWNER TO <role>`
+(and the tables in it) rather than leaving the engine a tenant in someone else's schema.
 
 ### Azure Database for PostgreSQL
 
@@ -257,22 +296,22 @@ POSTGRES_DSN=postgres://user:pass@db.internal:5432/perspectivegraph?sslmode=veri
 
 ## 4. Backup & restore (the graph is sensitive data)
 
-The graph in Postgres+AGE is your source of truth and a map of the attack surface - back
+The graph in PostgreSQL is your source of truth and a map of the attack surface - back
 it up and test the restore. On one machine the [single-VM recipe](manual/single-vm.md) does
 both: a dump every day, `scripts/prod-restore.sh` to bring one back, and CI restores one on
 every change. Under CloudNativePG the operator's backups are physical copies, which need
 none of what follows ([Kubernetes](manual/kubernetes.md#a-production-database-cloudnativepg)).
 
 ```bash
-# Backup: the whole database - the graph's schema, AGE's catalog and, with
-# GOVERNANCE_BACKEND=postgres, triage, tickets, verdicts and the audit chain.
+# Backup: the whole database - the graphs' schemas, AGE's catalog where it has one and,
+# with GOVERNANCE_BACKEND=postgres, triage, tickets, verdicts and the audit chain.
 pg_dump --format=custom --no-owner --dbname="$POSTGRES_DSN" --file pg-graph.dump
 
-# Restore into a new, empty database: the dump creates the AGE extension itself.
+# Restore into a new, empty database: the dump creates the AGE extension itself, if any.
 createdb perspectivegraph_restore
 pg_restore --no-owner --exit-on-error --dbname=perspectivegraph_restore pg-graph.dump
 
-# Re-attach AGE's catalog to the restored schema - not optional, see below.
+# With AGE only: re-attach its catalog to the restored schema - not optional, see below.
 psql -d perspectivegraph_restore -v ON_ERROR_STOP=1 <<'SQL'
 BEGIN;
 SET LOCAL session_replication_role = replica;
@@ -286,15 +325,18 @@ SQL
 ```
 
 Notes:
-- **The last step is what makes the restore work.** AGE names each graph in its own catalog
-  by a raw OID - the OID of the graph's schema, in `ag_graph.graphid` and `ag_label.graph` -
-  and `pg_dump` writes it as a plain number. The schema the restore creates gets a new OID,
-  so without the fix every query fails with `graph with oid N does not exist` (measured on
-  AGE 1.7.0; the recipe here before 1.36.0 stopped at `pg_restore` and had this flaw). The
-  fix sets both columns back to the value `create_graph` gives them. The foreign key between
-  them does not cascade, hence `session_replication_role`: a superuser, or on PostgreSQL 15
-  and later a role granted `SET ON PARAMETER session_replication_role`.
-- The new database needs nothing beforehand: the dump creates the extension, and its
+- **With the graph in plain tables there is no last step:** `pg_restore` alone brings it
+  back, as any other table.
+- **With AGE, the last step is what makes the restore work.** AGE names each graph in its
+  own catalog by a raw OID - the OID of the graph's schema, in `ag_graph.graphid` and
+  `ag_label.graph` - and `pg_dump` writes it as a plain number. The schema the restore
+  creates gets a new OID, so without the fix every query fails with
+  `graph with oid N does not exist` (measured on AGE 1.7.0; the recipe here before 1.36.0
+  stopped at `pg_restore` and had this flaw). The fix sets both columns back to the value
+  `create_graph` gives them. The foreign key between them does not cascade, hence
+  `session_replication_role`: a superuser, or on PostgreSQL 15 and later a role granted
+  `SET ON PARAMETER session_replication_role`.
+- The new database needs nothing beforehand: the dump creates AGE's extension, and its
   catalog rows come back with the data.
 - Store dumps encrypted (they contain A1 from the threat model). Apply the same retention
   and access controls you would to a secrets store. Keep `STORE_ENCRYPTION_KEY` apart from
@@ -335,14 +377,15 @@ Pin to a signed, digest-referenced image and verify it before rollout (see
   they are refused (API and ingest; `anonymous_ai` and `anonymous_gate` are visitors turned
   away from the paid and the heavy endpoints); `perspectivegraph_ingest_signatures_total{version}`
   shows whether anything still signs v1; `perspectivegraph_graph_pending_edges` counts
-  edges waiting for an endpoint. The pending count is refreshed by each replica's own
-  analyzer pass, so on a replica that wrote nothing it can lag by a few passes.
+  edges waiting for an endpoint. The pending count is refreshed by the passes of the
+  replica analysing the tenant, so it can trail the writes until the next one.
   `perspectivegraph_graph_sweeps_total{source,result}` counts complete snapshots applied
   and `perspectivegraph_graph_swept_total{kind}` what they removed (`node`, `edge`) or set
   waiting (`parked`); a jump in removals for one source is the thing to look at when an
   asset disappears unexpectedly - the log line names the scope.
-- Suggested SLOs to alert on: ingest error rate, analyzer pass duration vs
-  `ANALYZER_INTERVAL`, connector `last_error`, and `auth.deny` spikes (possible
+- Suggested SLOs to alert on: ingest error rate, every tenant checked
+  (`perspectivegraph_analyzer_checks_total`, summed over the replicas), analyzer pass
+  duration vs `ANALYZER_INTERVAL`, connector `last_error`, and `auth.deny` spikes (possible
   credential stuffing) from the audit log.
 - **Ready-to-use**: [`deploy/observability`](../deploy/observability) ships a Grafana
   dashboard and Prometheus alert rules for exactly these signals - import the dashboard,
@@ -364,7 +407,7 @@ a database outage presented as a clean bill of health, one layer below where
 
 Two changes close that:
 
-- **`PG_ENV=production` now refuses to start** when Apache AGE is unavailable, instead of
+- **`PG_ENV=production` now refuses to start** when the graph store is unavailable, instead of
   falling back. Set `PG_ENV=demo` if you genuinely want the in-memory store, or
   `GRAPH_STRICT=true` to get the same refusal outside production.
 - When the fallback *does* engage (demo profiles), `/healthz` reports 503 with the reason,
@@ -433,26 +476,41 @@ queue) and `failed` (a collector that kept refusing). What each trace holds:
 
 ## 7. High availability
 
-The connectors, the pruner, audit retention and the analyzer's side effects - commit
-statuses and PR comments, drift alerts, the posture history it records - are
-**leader-gated**: extra replicas do not repeat them or multiply the API calls to your
-clouds, and leadership **fails over on its own**. The election is a session-scoped
-PostgreSQL advisory lock: when the holder dies its connection drops, the lock is released
-server-side, and another replica takes it on its next check. No external coordinator, and
-no operator action.
+The analysis is **shared out by tenant**. Each tenant is analysed by one replica at a time,
+the holder of its lease - a session-scoped PostgreSQL advisory lock per tenant - and the
+replicas count themselves through the same locks, so each holds its share: with one tenant
+one replica analyses it and the others stand by, with ten tenants and three replicas each
+analyses three or four. The holder publishes every pass in the governance database, and
+the other replicas serve it within two seconds without computing it: the same paths, risk
+and `status { fingerprint }`. It also performs the tenant's side effects - commit statuses
+and PR comments, drift alerts, the posture history it records, the pruning - so extra
+replicas do not repeat them. The connectors and audit retention, done once per deployment,
+are **leader-gated** on one more advisory lock: extra replicas do not multiply the API calls
+to your clouds.
 
-The analysis itself is not gated. Every replica runs the whole pass, so replicas add
-availability and read capacity, not analysis throughput, and each needs the CPU and
-memory of a single replica ([SCALE.md](SCALE.md#scaling-out-replicas)). On Apache AGE the
-graph's version lives in the database, so a write made through one replica is seen by every
-replica at its next pass, one analyzer interval later at most.
+Both **fail over on their own**. When a replica dies its connection drops, its locks are
+released server-side, and the others take its tenants, or the leadership, at their next
+check: the next analyzer tick, 30 s at the default. A replica that vanishes without closing
+its connection - its node lost, the network cut - is noticed by the server within about
+half a minute, because the lock sessions ask for TCP keepalives. No external coordinator,
+and no operator action. The locks are session-scoped, so the backend needs a connection in
+session mode: not through a PgBouncer in transaction mode.
+
+Size each replica for the largest tenant it may hold: after a failure, any replica may take
+any tenant ([SCALE.md](SCALE.md#scaling-out-replicas)). On Apache AGE the graph's version
+lives in the database, so a write made through any replica is seen by the tenant's holder
+at its next pass, one analyzer interval later at most.
+`perspectivegraph_analyzer_tenants` says how many tenants a replica analyses, 0 on one that
+stands by.
 
 What pins you to one replica is the **file** governance backend, not the election. With
 `GOVERNANCE_BACKEND=postgres` the suppressions, tickets, posture history, validations,
-KEV holdout and the merge gate's impact ledger are all shared - and so is the **audit log**: the chain moves into the
-database, where each append takes a transaction-scoped advisory lock, reads the tail and
-writes in the same transaction, so several replicas extend one chain instead of forking
-it. Keep the database HA at the managed-Postgres layer.
+KEV holdout, the merge gate's impact ledger and the analysis passes are all shared - and so is the **audit log**: the chains move into the
+database, one per tenant and one for the system, where each append takes a
+transaction-scoped advisory lock on its chain, reads the chain's tail and writes in the
+same transaction, so several replicas extend each chain instead of forking it, and one
+tenant's appends do not wait for another's. Keep the database HA at the managed-Postgres
+layer.
 
 So the Kubernetes recipe for more than one backend is `governanceBackend: postgres` **and**
 `persistence.enabled: false` - the PVC then holds nothing, and its ReadWriteOnce mode would
@@ -479,9 +537,9 @@ file you can archive.
 
 Two single points of failure it does **not** remove, and neither is hidden:
 
-- **The database.** Every replica shares one Postgres+AGE. Use a managed instance with a
-  replica and automatic failover - §3 covers where AGE is actually available, which is
-  narrower than it looks.
+- **The database.** Every replica shares one PostgreSQL. Use a managed instance with a
+  replica and automatic failover - with the graph in plain tables, any of them; §3 covers
+  where AGE is actually available, which is narrower than it looks.
 - **The event bus.** The bundled NATS is one replica whose JetStream store lives on an
   `emptyDir`, so rescheduling the pod drops in-flight events (the backend recreates the
   stream on reconnecting, so ingest resumes on its own). The HA overlay therefore
@@ -490,27 +548,30 @@ Two single points of failure it does **not** remove, and neither is hidden:
   there (`nats stream edit PERSPECTIVE --replicas 3`): the backend sets only the stream's
   subjects, retention and age limit, and keeps every other setting you make. What that outage costs is the
   events in flight, not the graph - the graph is derived and the feeds re-ingest it - but
-  the analyzer is blind for the duration.
+  the analyzer is blind for the duration. The bus can also run inside the backend
+  (`NATS_EMBEDDED_DIR`), which takes the NATS server out of a single-node install; it
+  serves that one process, so it is no answer here.
 
 ### Retention and rotation
 
 An append-only chain nobody may delete from grows forever, and "forever" is the absence of
 a retention policy rather than one. Both backends can be bounded, differently:
 
-**Postgres chain - `AUDIT_RETENTION`.** Set a window and the leader prunes records older
-than it, oldest first, on a cadence derived from the window (a sixth of it, clamped to
-between an hour and a day - so a 90-day window checks in daily):
+**Postgres chains - `AUDIT_RETENTION`.** Set a window and the leader prunes every chain's
+records older than it, oldest first, on a cadence derived from the window (a sixth of it,
+clamped to between an hour and a day - so a 90-day window checks in daily):
 
 ```bash
 AUDIT_RETENTION=2160h   # 90 days; unset (the default) keeps everything, as before
 ```
 
-Pruning removes a **prefix** and records a checkpoint holding the sequence and hash of the
-last record removed, so what survives still verifies link-by-link back to it - see the
-[threat model](THREAT-MODEL.md#retention-and-one-honest-tension) for why that is the only
-shape of deletion this log allows. `verify-audit` says what was pruned rather than quietly
-reporting a shorter chain, the prune is itself an entry in the chain it shortened, and
-`perspectivegraph_audit_pruned_records_total` counts what has gone.
+Pruning removes a **prefix** of each chain and records a checkpoint holding the sequence and
+hash of the last record removed, so what survives still verifies link-by-link back to it -
+see the [threat model](THREAT-MODEL.md#retention-and-one-honest-tension) for why that is the
+only shape of deletion this log allows. `verify-audit` says what was pruned rather than
+quietly reporting a shorter chain, the prune is itself an entry in the system chain - how
+many records went from which chain - and `perspectivegraph_audit_pruned_records_total`
+counts what has gone.
 
 **File chain - rotate it.** There is no automatic pruning, and the two obvious ways to
 rotate are both wrong: `logrotate` with `copytruncate` leaves the process writing at its old
@@ -533,11 +594,22 @@ Verify the chain wherever it lives - the subcommand follows it:
 ```bash
 perspectivegraph verify-audit /var/log/perspectivegraph/audit.log   # file backend
 perspectivegraph verify-audit -postgres                             # governance database
+perspectivegraph verify-audit -postgres -tenant acme                # one tenant's chain
 ```
 
 `-postgres` reads `POSTGRES_DSN` (or the discrete `POSTGRES_*` keys, `_FILE` variants
 included) exactly as the server does, so a DSN with a password in it never has to be typed
-into a command line where every process on the host can read it.
+into a command line where every process on the host can read it. It reports chain by chain:
+the system chain, each tenant's, and the legacy chain - the single one releases before 1.43.0
+wrote every tenant's records to, pruned and verified like the others.
+
+A chain shows that nothing inside it was changed, not that it was cut short or deleted
+whole. So the leader records every hour, in the system chain, where every other chain ends
+(`audit.anchor`), and verification fails on a chain that no longer reaches the record an
+anchor names, retention apart. The records written since the last anchor are the most that
+could go unnoticed. The leader also logs each anchor's sequence and hash
+(`audit: chain heads anchored`): shipped off the machine with the rest of the application
+log, those lines are what someone able to rewrite the database could not rewrite with it.
 
 ## 8. Air-gapped and internal-registry installs
 
@@ -636,8 +708,9 @@ capability to gain.
       `INGEST_HMAC_ACCEPT_V1` left at its default `false`, so a captured ingest request
       cannot be replayed.
 - [ ] TLS everywhere (`TLS_*`, `POSTGRES_SSLMODE=verify-full`, `NATS_TLS_*`).
-- [ ] External Postgres+AGE chosen with §3 open (managed on Azure, self-managed on AWS/GCP),
-      its role non-superuser, and the demo image out of the deployment.
+- [ ] External PostgreSQL chosen with §3 open (any managed one with the graph in plain tables;
+      AGE managed on Azure only), its role non-superuser, and the demo image out of the
+      deployment.
 - [ ] Secrets in a manager/mounted files, not inline in compose/Helm values.
 - [ ] Connector role is read-only and reviewed; `GITHUB_TOKEN` scoped to one repo, and
       `REPO_ALLOWLIST` names the repositories it may write to (empty = no writes).

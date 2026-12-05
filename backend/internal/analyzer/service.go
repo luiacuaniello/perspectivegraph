@@ -17,24 +17,26 @@ import (
 )
 
 // Sink receives the critical paths found on each analysis pass of a tenant (e.g. the
-// action layer that posts PR comments and commit statuses). It is optional, it runs on
-// the leader only, and it is called on every pass the analyzer computes - with no paths
-// too, which is how a commit status that was red learns that its route is gone.
+// action layer that posts PR comments and commit statuses). It is optional, it runs on the
+// replica that holds the tenant only (see Partition), and it is called on every pass that
+// replica computes - with no paths too, which is how a commit status that was red learns
+// that its route is gone.
 type Sink interface {
 	OnCriticalPaths(ctx context.Context, tenant string, paths []AttackPath)
 }
 
-// PassObserver sees every pass the analyzer computes, on every replica, leader or not,
-// before the sink acts on it. It is for state built from the sequence of passes - which
-// routes were there before a commit arrived - that must not start from nothing when
-// leadership moves to another replica.
+// PassObserver sees every pass this replica computes, before the sink acts on it. It is for
+// state built from the sequence of passes - which routes were there before a commit
+// arrived - that must not start from nothing when another replica takes the tenant over:
+// see PassRecorder and PassResumer.
 type PassObserver interface {
 	ObservePass(tenant string, snap graph.Snapshot, paths []AttackPath)
 }
 
-// PassRecorder is a PassObserver whose state outlives the process. The leader records it
-// once a pass is observed, before the sink acts on the pass; a replica that starts resumes
-// from what was recorded, rather than from nothing.
+// PassRecorder is a PassObserver whose state outlives the process. The replica holding the
+// tenant records it once a pass is observed, before it shares the pass and before the sink
+// acts on it; a replica that starts, follows the tenant or takes it over resumes from what
+// was recorded, rather than from nothing.
 type PassRecorder interface {
 	RecordPass(ctx context.Context, tenant string) error
 }
@@ -61,8 +63,9 @@ const forceRescanEvery = 10
 const forceRescanShared = 120
 
 // Leader reports whether this process should perform at-most-once external
-// actions (drift webhooks, PR comments). In a single-replica deploy it is always
-// true; with replicas, a leader election makes exactly one process the actor.
+// actions (drift webhooks, PR comments) when every replica analyses every tenant - the
+// default, without a Partition. In a single-replica deploy it is always true; with
+// replicas, a leader election makes exactly one process the actor.
 type Leader interface {
 	IsLeader(ctx context.Context) bool
 }
@@ -91,6 +94,11 @@ type tenantState struct {
 	lastVersion int64 // the version the latest analysed pass read, for change detection
 	skips       int   // consecutive version-unchanged ticks skipped
 	hasRun      bool
+
+	// The numbers of the passes gate and latest are, as shared (WithPassStore): saved by
+	// this replica, or loaded from the one that holds the tenant. 0 when not shared.
+	gateSeq int64
+	apiSeq  int64
 
 	// Staleness pruning bookkeeping.
 	lastPrune    time.Time // when the pruner last ran for this tenant
@@ -125,6 +133,8 @@ type Service struct {
 	policy   *policy.Engine
 	notifier notify.Notifier
 	leader   Leader
+	part     Partition // which tenants this replica analyses (nil: every one)
+	passes   PassStore // where the passes are shared among the replicas (nil: not shared)
 	maxHops  int
 	dbPaths  bool // compute critical paths in the DB (opt-in) instead of in-process Dijkstra
 
@@ -141,8 +151,12 @@ type Service struct {
 	// doesn't depend on the validation store directly).
 	calibrator func(tenant string) (brier, ece float64, samples int)
 
+	followEvery   time.Duration
+	followFailing bool // the last look for shared passes failed; read by the following goroutine only
+
 	mu     sync.RWMutex
 	states map[string]*tenantState
+	owned  map[string]bool // the tenants this replica analyses, as last assigned
 }
 
 // graphVersion reads the version a pass compares to the last one it published. The store's
@@ -172,7 +186,7 @@ func NewService(manager *graph.Manager, interval time.Duration, sink Sink) *Serv
 	}
 	return &Service{manager: manager, interval: interval, sink: sink,
 		notifier: notify.Noop{}, leader: alwaysLeader{}, maxHops: DefaultMaxHops,
-		states: map[string]*tenantState{}}
+		followEvery: followEvery, states: map[string]*tenantState{}, owned: map[string]bool{}}
 }
 
 // WithMaxHops bounds the length of attack paths found. A non-positive value
@@ -266,8 +280,9 @@ func (s *Service) WithIncremental(on bool) *Service {
 }
 
 // WithLeader gates external side-effects (drift alerts, PR comments) on
-// leadership, so multiple replicas don't duplicate them. Returns the service for
-// chaining; a nil leader keeps the default (always leader).
+// leadership, so multiple replicas don't duplicate them, when every replica analyses every
+// tenant: a Partition (WithPartition) gates them on the tenant instead. Returns the service
+// for chaining; a nil leader keeps the default (always leader).
 func (s *Service) WithLeader(l Leader) *Service {
 	if l != nil {
 		s.leader = l
@@ -437,8 +452,20 @@ func (s *Service) Violations(tenant string) []policy.Violation {
 	return out
 }
 
-// Run computes immediately, then on every tick, until ctx is cancelled.
+// Run computes immediately, then on every tick, until ctx is cancelled. With a pass store it
+// first serves the passes already shared - its own from before a restart included, rather
+// than nothing until its first pass, minutes on a large graph - and then keeps loading those
+// of the tenants other replicas analyse.
 func (s *Service) Run(ctx context.Context) error {
+	if s.passes != nil {
+		s.followOnce(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.follow(ctx)
+		}()
+		defer func() { <-done }()
+	}
 	s.runOnce(ctx)
 	t := time.NewTicker(s.interval)
 	defer t.Stop()
@@ -453,7 +480,7 @@ func (s *Service) Run(ctx context.Context) error {
 }
 
 func (s *Service) runOnce(ctx context.Context) {
-	for _, tenant := range s.manager.Tenants() {
+	for _, tenant := range s.assign(ctx) {
 		s.runTenant(ctx, tenant)
 	}
 }
@@ -480,8 +507,8 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 	pruned := s.maybePrune(ctx, tenant, store, st)
 
 	// Trend and calibration samples go to the history only from a replica that records it
-	// (recordsHistory): on a store every replica shares, that is the leader alone.
-	records := s.recordsHistory(ctx)
+	// (recordsHistory): on a store every replica shares, the one that holds the tenant.
+	records := s.recordsHistory(ctx, tenant)
 
 	// Calibration trend: sample each pass (verdicts change independently of the graph,
 	// so record it before change-detection can skip the rest of the work).
@@ -506,6 +533,7 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 	if versioned {
 		if st.hasRun && version == st.lastVersion && st.skips < rescanEvery && pruned == 0 {
 			st.skips++
+			metrics.AnalyzerChecks.WithLabelValues(tenant).Inc()
 			// The graph is steady, so don't recompute - but keep the exposure trend
 			// continuous by sampling the cached posture (coalesced, flushes ~1/min).
 			if records {
@@ -523,8 +551,11 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 	// dated when it ended, which claimed for it every write that landed while it ran - and
 	// a gate that waits for a pass newer than its own ingest took one that had read the
 	// graph before the ingest arrived: zero paths, a green build for a commit that opened
-	// a route.
+	// a route. The date keeps the microseconds PostgreSQL keeps, cut down rather than
+	// rounded: the replicas serving this pass read it back from the database, and a date
+	// rounded there could come back later than the read - newer than an ingest it missed.
 	start := time.Now()
+	dated := start.UTC().Truncate(time.Microsecond)
 	ctx, span := tracing.Start(ctx, "analyzer.pass", tracing.String("perspectivegraph.tenant", tenant))
 	defer span.End()
 	if versioned {
@@ -576,8 +607,9 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 	// pass's risk, or on the first pass beside no risk at all.
 	s.mu.Lock()
 	prev := st.gate.Paths
-	firstPass := !st.hasRun
-	st.gate = Pass{Paths: paths, AnalyzedAt: start, commits: commitIndex(snap)}
+	// A tenant taken over has the previous holder's last pass to compare with.
+	firstPass := !st.hasRun && st.gateSeq == 0
+	st.gate = Pass{Paths: paths, AnalyzedAt: dated, commits: commitIndex(snap)}
 	st.hasRun = true
 	if versioned {
 		st.lastVersion = version
@@ -586,28 +618,43 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 	s.mu.Unlock()
 	metrics.AnalyzerCriticalPaths.WithLabelValues(tenant).Set(float64(len(paths)))
 
-	// The observer's state is derived from the passes, so every replica keeps it - the one
-	// that becomes leader must already know what each commit found when it arrived - and
-	// the leader records it below, for a replica that starts. It hears the pass together
-	// with the paths: until it has, a commit it has not met counts every route through it
-	// (impact.Ledger.Judge), so the gap fails closed.
+	// The observer's state is derived from the passes. The replica holding the tenant
+	// records it below, before it shares the pass, and every other replica loads it with the
+	// pass (PassResumer) - one that starts, or takes the tenant over, must know what each
+	// commit found when it arrived. It hears the pass together with the paths: until it has,
+	// a commit it has not met counts every route through it (impact.Ledger.Judge), so the
+	// gap fails closed.
 	if s.observer != nil {
 		s.observer.ObservePass(tenant, snap, paths)
 	}
 
-	// External side-effects (drift alerts, PR comments) are at-most-once across
-	// the fleet: only the leader fires them, so adding replicas never duplicates
-	// outbound notifications. Every replica still updated its own cache above.
-	isLeader := s.leader.IsLeader(ctx)
-	span.SetAttributes(tracing.Bool("perspectivegraph.leader", isLeader))
+	// External side-effects (drift alerts, PR comments) are at-most-once across the fleet:
+	// only the replica holding the tenant fires them, so adding replicas never duplicates
+	// outbound notifications.
+	holder := s.Holds(ctx, tenant)
+	span.SetAttributes(tracing.Bool("perspectivegraph.holder", holder))
 
-	if r, ok := s.observer.(PassRecorder); ok && isLeader {
+	if r, ok := s.observer.(PassRecorder); ok && holder {
 		if err := r.RecordPass(ctx, tenant); err != nil {
 			slog.Warn("analyzer: the pass observer's state was not recorded; the next pass records it", "tenant", tenant, "err", err)
 		}
 	}
 
-	if !firstPass && isLeader {
+	// Then the pass goes to the other replicas, which serve it to the merge gate as soon as
+	// they load it, a couple of seconds from now.
+	var seq int64
+	if s.passes != nil && holder {
+		s.mu.RLock()
+		gate := st.gate
+		s.mu.RUnlock()
+		if seq = s.saveGate(ctx, tenant, version, gate); seq > 0 {
+			s.mu.Lock()
+			st.gateSeq = seq
+			s.mu.Unlock()
+		}
+	}
+
+	if !firstPass && holder {
 		if drift := diffPaths(tenant, prev, paths); !drift.Empty() {
 			notify.LogDrift(drift)
 			go func() {
@@ -618,10 +665,10 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 		}
 	}
 
-	// The sink posts PR/MR comments and commit statuses - also leader-only, at most once
-	// per fleet. It hears a pass with no paths too: a status that went red on a route
+	// The sink posts PR/MR comments and commit statuses - also the holder's alone, at most
+	// once per fleet. It hears a pass with no paths too: a status that went red on a route
 	// must be told when the last route is gone, or it stays red.
-	if isLeader && s.sink != nil {
+	if holder && s.sink != nil {
 		s.sink.OnCriticalPaths(ctx, tenant, paths)
 	}
 
@@ -649,17 +696,28 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 	st.latest = paths
 	st.violations = violations
 	st.risk = risk
-	st.analyzedAt = start
+	st.analyzedAt = dated
 	st.version, st.shared = version, versioned && shared
 	st.passes++
+	rest := restPayload{Violations: violations, Risk: risk, Shared: st.shared, Passes: st.passes,
+		PrunedNodes: st.prunedNodes, PrunedEdges: st.prunedEdges, LastPrunedAt: st.lastPrunedAt}
 	s.mu.Unlock()
 
 	metrics.AnalyzerPasses.Inc()
+	metrics.AnalyzerChecks.WithLabelValues(tenant).Inc()
 	metrics.AnalyzerPassSeconds.Observe(time.Since(start).Seconds())
 
+	if seq > 0 && s.Holds(ctx, tenant) {
+		s.saveComplete(ctx, tenant, seq, rest)
+		s.mu.Lock()
+		st.apiSeq = seq
+		s.mu.Unlock()
+	}
+
 	// Temporal history: fold this pass into the per-path lifecycle (age, MTTR, reopens)
-	// and the posture trend, which carries the risk - so it waits for it.
-	if records {
+	// and the posture trend, which carries the risk - so it waits for it. Asked again: the
+	// simulation can take minutes, and the tenant another replica's by now.
+	if s.recordsHistory(ctx, tenant) {
 		obs := make([]history.Observation, len(paths))
 		for i, p := range paths {
 			obs[i] = history.Observation{ID: p.ID, Route: p.Route(), Score: p.Score}
@@ -680,18 +738,18 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 // from (history.PGStore).
 type sharedHistory interface{ Shared() bool }
 
-// recordsHistory reports whether this replica writes passes and samples into the
-// temporal history. Into a store of its own it always does: the API it serves reads
-// that store. Into one every replica shares, only the leader does. Two replicas whose
-// views of the graph differ for a moment - one has read a write the other has not yet -
-// would otherwise close and reopen each other's paths on every pass: reopens counted
-// that never happened, resolution times reset, an MTTR that is wrong.
-func (s *Service) recordsHistory(ctx context.Context) bool {
+// recordsHistory reports whether this replica writes the tenant's passes and samples into
+// the temporal history. Into a store of its own it always does: the API it serves reads
+// that store. Into one every replica shares, only the replica holding the tenant does. Two
+// replicas whose views of the graph differ for a moment - one has read a write the other
+// has not yet - would otherwise close and reopen each other's paths on every pass: reopens
+// counted that never happened, resolution times reset, an MTTR that is wrong.
+func (s *Service) recordsHistory(ctx context.Context, tenant string) bool {
 	if s.history == nil {
 		return false
 	}
 	if sh, ok := s.history.(sharedHistory); ok && sh.Shared() {
-		return s.leader.IsLeader(ctx)
+		return s.Holds(ctx, tenant)
 	}
 	return true
 }
@@ -800,11 +858,11 @@ func materializeSnapshot(st *tenantState) graph.Snapshot {
 }
 
 // maybePrune removes stale graph elements for a tenant when a TTL is configured,
-// throttled to s.pruneEvery and gated on leadership so multiple replicas don't
-// race on the same deletes. It returns the number of elements removed (0 when
-// pruning is off, not due, this replica isn't leader, or nothing was stale).
+// throttled to s.pruneEvery and done by the replica holding the tenant alone, so multiple
+// replicas don't race on the same deletes. It returns the number of elements removed (0
+// when pruning is off, not due, this replica doesn't hold the tenant, or nothing was stale).
 func (s *Service) maybePrune(ctx context.Context, tenant string, store graph.Store, st *tenantState) int {
-	if s.ttl <= 0 || !s.leader.IsLeader(ctx) {
+	if s.ttl <= 0 || !s.Holds(ctx, tenant) {
 		return 0
 	}
 	now := time.Now()

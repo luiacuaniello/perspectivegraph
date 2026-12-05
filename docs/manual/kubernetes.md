@@ -48,8 +48,9 @@ helm install perspective deploy/helm/perspectivegraph \
 Bring your own Postgres/NATS by disabling the bundled ones and pointing the chart at
 the external endpoints. Read
 [the database matrix](../OPERATIONS.md#3-the-database-postgresql--apache-age) before you
-pick one: Apache AGE is a managed offering on Azure only, so on AWS and GCP "external"
-means an instance you run - or one the chart hands to CloudNativePG, the
+pick one: any managed PostgreSQL holds the graph in plain tables, which `graph.store: auto`
+picks wherever Apache AGE is not installed; AGE is a managed offering on Azure only, so on
+AWS and GCP it means an instance you run - or one the chart hands to CloudNativePG, the
 [next section](#a-production-database-cloudnativepg).
 
 ```bash

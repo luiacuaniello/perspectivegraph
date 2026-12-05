@@ -28,7 +28,6 @@ import (
 	"github.com/luiacuaniello/perspectivegraph/internal/api"
 	"github.com/luiacuaniello/perspectivegraph/internal/audit"
 	"github.com/luiacuaniello/perspectivegraph/internal/auth"
-	"github.com/luiacuaniello/perspectivegraph/internal/broker"
 	"github.com/luiacuaniello/perspectivegraph/internal/config"
 	"github.com/luiacuaniello/perspectivegraph/internal/connector"
 	awsconn "github.com/luiacuaniello/perspectivegraph/internal/connector/aws"
@@ -37,8 +36,6 @@ import (
 	"github.com/luiacuaniello/perspectivegraph/internal/coverage"
 	"github.com/luiacuaniello/perspectivegraph/internal/cryptostore"
 	"github.com/luiacuaniello/perspectivegraph/internal/graph"
-	"github.com/luiacuaniello/perspectivegraph/internal/graph/age"
-	"github.com/luiacuaniello/perspectivegraph/internal/graph/memory"
 	"github.com/luiacuaniello/perspectivegraph/internal/ingestion"
 	"github.com/luiacuaniello/perspectivegraph/internal/kevholdout"
 	"github.com/luiacuaniello/perspectivegraph/internal/metrics"
@@ -86,6 +83,20 @@ func main() {
 	// runSealStores.
 	if len(os.Args) >= 2 && os.Args[1] == "seal-stores" {
 		if err := runSealStores(os.Args[2:], os.Stdout); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return
+			}
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	// Operator utility: copy the tenants' graphs from Apache AGE into plain tables, for
+	// GRAPH_STORE=tables, and exit. Dispatched on the subcommand alone, as verify-audit is.
+	// See runCopyGraph.
+	if len(os.Args) >= 2 && os.Args[1] == "copy-graph" {
+		if err := runCopyGraph(os.Args[2:], os.Stdout); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				return
 			}
@@ -383,10 +394,10 @@ func run(parent context.Context, cfg config.Config) error {
 	}
 
 	// ── Graph core ──────────────────────────────────────────────────
-	// One isolated store (Apache AGE graph, or in-memory) per tenant. The default tenant
-	// and every tenant the configuration names are opened now; any other only when it is
-	// first written to.
-	factory, backend, err := storeFactory(ctx, cfg)
+	// One isolated store (an Apache AGE graph, a schema of plain tables, or in-memory) per
+	// tenant. The default tenant and every tenant the configuration names are opened now;
+	// any other only when it is first written to.
+	factory, backend, err := storeFactory(ctx, cfg, &cl)
 	if err != nil {
 		return err
 	}
@@ -400,17 +411,7 @@ func run(parent context.Context, cfg config.Config) error {
 	}
 
 	// ── Event bus ───────────────────────────────────────────────────
-	bus, err := broker.Connect(ctx, cfg.NATSURL, cfg.NATSStream, cfg.NATSSubject, broker.Options{
-		TLS: broker.TLSConfig{
-			CAFile:   cfg.NATSTLSCAFile,
-			CertFile: cfg.NATSTLSCertFile,
-			KeyFile:  cfg.NATSTLSKeyFile,
-		},
-		User:     cfg.NATSUser,
-		Password: cfg.NATSPassword,
-		MaxAge:   cfg.NATSMaxAge,
-		OnClosed: fatal,
-	})
+	bus, err := openBus(ctx, cfg, fatal)
 	if err != nil {
 		return err
 	}
@@ -463,6 +464,7 @@ func run(parent context.Context, cfg config.Config) error {
 	}
 	restoreLedger(ctx, attribution, govDB)
 	analyzerSvc := newAnalyzer(cfg, manager, sinks, notifier, elector, historyStore, attribution)
+	shareAnalysis(cfg, backend, govDB, analyzerSvc, &cl)
 
 	// ── Agentless connectors (optional; PULL from external systems) ──
 	// Leader-only, so replicas don't multiply API calls. Feeds the same bus as the
@@ -493,7 +495,7 @@ func run(parent context.Context, cfg config.Config) error {
 	if err != nil {
 		return err
 	}
-	if err := startKEVHoldout(ctx, cfg, intel, govDB, validationStore, manager); err != nil {
+	if err := startKEVHoldout(ctx, cfg, intel, govDB, validationStore, manager, analyzerSvc.Holds); err != nil {
 		return err
 	}
 	// Sample the calibration trend each analyzer pass, so the dashboard can show the
@@ -600,16 +602,43 @@ func auditRetention(ctx context.Context, log *audit.PGLog, window time.Duration,
 			if !elector.IsLeader(ctx) {
 				continue
 			}
+			// What was pruned before a failure is gone all the same, so it is counted.
 			removed, err := log.PruneBefore(ctx, time.Now().Add(-window))
-			if err != nil {
-				slog.Error("audit retention: prune failed", "err", err)
-				continue
-			}
 			if removed > 0 {
 				metrics.AuditPrunedRecords.Add(float64(removed))
 				slog.Info("audit retention: pruned records older than the window",
 					"removed", removed, "retention", window)
 			}
+			if err != nil {
+				slog.Error("audit retention: prune failed", "err", err)
+			}
+		}
+	}
+}
+
+// auditAnchorEvery is how often the leader anchors the audit chains: how much of a chain's
+// end, at most, could be cut off without verification noticing.
+const auditAnchorEvery = time.Hour
+
+// auditAnchors records where every audit chain ends, every interval, until ctx ends (see
+// audit.PGLog.Anchor). Leader-gated like retention: every replica anchoring would write
+// the same heads into the system chain N times.
+func auditAnchors(ctx context.Context, log *audit.PGLog, every time.Duration, elector analyzer.Leader) {
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if !elector.IsLeader(ctx) {
+				continue
+			}
+			actx, cancel := context.WithTimeout(ctx, time.Minute)
+			if _, err := log.Anchor(actx); err != nil {
+				slog.Error("audit: the chains' heads could not be anchored", "err", err)
+			}
+			cancel()
 		}
 	}
 }
@@ -663,69 +692,6 @@ func buildConnectors(ctx context.Context, cfg config.Config, pub connector.Publi
 		WithLeader(elector).
 		WithTenant(cfg.ConnectorTenant).
 		WithTimeout(cfg.ConnectorTimeout)
-}
-
-// storeFactory probes Apache AGE once and returns a per-tenant store factory.
-// Each tenant gets its own AGE graph (the default tenant keeps the configured
-// graph name so existing data is preserved). On probe failure it falls back to
-// in-memory stores for zero-dependency local dev - UNLESS GRAPH_STRICT is set,
-// in which case it returns an error and the process refuses to start rather than
-// silently dropping persistence (data that "works" in the demo but is lost on
-// restart is its own kind of incident).
-// backendMemoryDegraded names the graph backend when Apache AGE was unreachable and the
-// engine fell back to memory. It is a constant rather than a literal in two places
-// because the health signal depends on the two agreeing: if the producer's spelling
-// drifted from the consumer's, degradedReason would return "" forever and /healthz would
-// go back to reporting a broken engine as healthy - silently, and with every test still
-// passing.
-const backendMemoryDegraded = "memory-degraded"
-
-func storeFactory(ctx context.Context, cfg config.Config) (graph.StoreFactory, string, error) {
-	graphName := func(tenant string) string {
-		if tenant == graph.DefaultTenant {
-			return cfg.AGEGraph
-		}
-		return cfg.AGEGraph + "_" + tenant
-	}
-
-	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	s, err := age.OpenOrCreate(probeCtx, cfg.PostgresDSN, cfg.AGEGraph)
-	if err == nil {
-		_ = s.Close()
-		slog.Info("graph core: Apache AGE (per-tenant graphs)", "default_graph", cfg.AGEGraph)
-		refresh := age.StampRefresh(cfg.GraphTTL)
-		return func(ctx context.Context, tenant string) (graph.Store, error) {
-			s, err := age.OpenOrCreate(ctx, cfg.PostgresDSN, graphName(tenant))
-			if err != nil {
-				return nil, err
-			}
-			// A write that changes nothing but last_seen rewrites it only once it is this
-			// stale: a connector resyncing an unchanged estate writes almost nothing.
-			s.SetStampRefresh(refresh)
-			return s, nil
-		}, "apache-age", nil
-	}
-
-	if cfg.GraphStrict {
-		return nil, "", fmt.Errorf("GRAPH_STRICT is set but Apache AGE is unavailable: %w", err)
-	}
-	// Fail-closed in a declared production deployment, for the same reason every other
-	// gate here does: the degraded mode does not look degraded. Falling back leaves the
-	// engine computing over an empty, volatile graph, and an empty graph yields "no
-	// attack paths" - which reads as good news. That is the precise failure this product
-	// exists to make visible, arriving one layer below where ingestCoverage can see it,
-	// with only a warning scrolling past to say so.
-	if isProduction(cfg.Env) {
-		return nil, "", fmt.Errorf("PG_ENV=production but Apache AGE is unavailable, and falling back to "+
-			"in-memory stores would silently discard the graph while still reporting healthy - so an empty "+
-			"board would read as \"no attack paths\" rather than \"no database\". Fix POSTGRES_DSN / the "+
-			"database, or set PG_ENV=demo to accept the in-memory fallback: %w", err)
-	}
-	slog.Warn("Apache AGE UNAVAILABLE - falling back to IN-MEMORY stores (data is NOT persisted; set GRAPH_STRICT=true to fail instead)", "err", err)
-	return func(context.Context, string) (graph.Store, error) {
-		return memory.New(), nil
-	}, backendMemoryDegraded, nil
 }
 
 // hmacSecrets builds the tenant→secret map from the single-secret (default
@@ -1020,47 +986,23 @@ func (h *requestIDHandler) WithGroup(name string) slog.Handler {
 	return &requestIDHandler{inner: h.inner.WithGroup(name)}
 }
 
-// runKEVHoldout drives the holdout on its own slow ticker: one pass per day is ample
-// for a 30-day window, and it keeps the KEV/EPSS fetch off the analyzer's hot path.
-// The first pass runs immediately so a fresh install starts sealing forecasts at once
-// rather than a day late.
-func runKEVHoldout(ctx context.Context, runner *kevholdout.Runner, manager *graph.Manager, window time.Duration) {
+// runKEVHoldout drives the holdout on its own slow ticker: a pass per tenant per day is ample
+// for a 30-day window, and it keeps the KEV/EPSS fetch off the analyzer's hot path. A tenant's
+// pass runs on the replica that acts for it (holds), so the replicas do not each read every
+// graph whole once a day. It looks every few minutes, so a tenant held at start, or taken
+// over, gets its first pass soon after rather than a day late.
+func runKEVHoldout(ctx context.Context, runner *kevholdout.Runner, manager *graph.Manager, window time.Duration, holds func(context.Context, string) bool) {
 	// A pass a day, but never coarser than the window itself (a short test window must
 	// still get several passes).
 	every := 24 * time.Hour
 	if window/6 < every {
 		every = max(window/6, time.Minute)
 	}
-	t := time.NewTicker(every)
+	t := time.NewTicker(min(every, 5*time.Minute))
 	defer t.Stop()
+	last := map[string]time.Time{}
 	for {
-		for _, tenant := range manager.Tenants() {
-			store, err := manager.For(ctx, tenant)
-			if err != nil {
-				slog.Warn("kev holdout: graph unavailable", "tenant", tenant, "err", err)
-				continue
-			}
-			snap, err := store.Snapshot(ctx)
-			if err != nil {
-				slog.Warn("kev holdout: snapshot failed", "tenant", tenant, "err", err)
-				continue
-			}
-			cves := make([]string, 0, 64)
-			for _, n := range snap.Nodes {
-				if n.Label == ontology.LabelCVE && n.Name != "" {
-					cves = append(cves, n.Name)
-				}
-			}
-			res, err := runner.Run(ctx, tenant, cves)
-			if err != nil {
-				slog.Warn("kev holdout: pass failed", "tenant", tenant, "err", err)
-				continue
-			}
-			if res.Sealed > 0 || res.Graded > 0 {
-				slog.Info("kev holdout pass", "tenant", tenant,
-					"sealed", res.Sealed, "graded", res.Graded, "entered_kev", res.Exploited, "cves", len(cves))
-			}
-		}
+		kevHoldoutRound(ctx, runner, manager, holds, last, every)
 		select {
 		case <-ctx.Done():
 			return
@@ -1069,12 +1011,49 @@ func runKEVHoldout(ctx context.Context, runner *kevholdout.Runner, manager *grap
 	}
 }
 
+// kevHoldoutRound runs the holdout for each tenant this replica holds and has not run it for
+// in the last period, and notes in last when it did. A pass that fails waits for the next
+// period too: a graph that cannot be read whole is not read again every few minutes.
+func kevHoldoutRound(ctx context.Context, runner *kevholdout.Runner, manager *graph.Manager, holds func(context.Context, string) bool, last map[string]time.Time, every time.Duration) {
+	for _, tenant := range manager.Tenants() {
+		if time.Since(last[tenant]) < every || !holds(ctx, tenant) {
+			continue
+		}
+		last[tenant] = time.Now()
+		store, err := manager.For(ctx, tenant)
+		if err != nil {
+			slog.Warn("kev holdout: graph unavailable", "tenant", tenant, "err", err)
+			continue
+		}
+		snap, err := store.Snapshot(ctx)
+		if err != nil {
+			slog.Warn("kev holdout: snapshot failed", "tenant", tenant, "err", err)
+			continue
+		}
+		cves := make([]string, 0, 64)
+		for _, n := range snap.Nodes {
+			if n.Label == ontology.LabelCVE && n.Name != "" {
+				cves = append(cves, n.Name)
+			}
+		}
+		res, err := runner.Run(ctx, tenant, cves)
+		if err != nil {
+			slog.Warn("kev holdout: pass failed", "tenant", tenant, "err", err)
+			continue
+		}
+		if res.Sealed > 0 || res.Graded > 0 {
+			slog.Info("kev holdout pass", "tenant", tenant,
+				"sealed", res.Sealed, "graded", res.Graded, "entered_kev", res.Exploited, "cves", len(cves))
+		}
+	}
+}
+
 // degradedReason turns the chosen graph backend into the human-readable cause /healthz
 // reports, or "" when nothing is wrong.
 //
 // The demo profile is deliberately exempt, and getting this wrong is easy. There is no
-// way to ASK for the in-memory store: it is only ever reached by falling back when Apache
-// AGE is unreachable. So `make run-backend` - the documented zero-dependency local path,
+// way to ASK for the in-memory store: it is only ever reached by falling back when the
+// graph store cannot be opened. So `make run-backend` - the documented zero-dependency local path,
 // no database at all - takes exactly the same branch as a production database outage.
 // Marking both degraded would have made local development report unhealthy and, because
 // the dashboard container waits on the backend being healthy, would have stopped it
@@ -1087,7 +1066,7 @@ func degradedReason(backend, env string) string {
 	if backend != backendMemoryDegraded || !isDeclaredEnvironment(env) {
 		return ""
 	}
-	return "graph store fell back to memory: Apache AGE was unreachable at startup, " +
+	return "graph store fell back to memory: it could not be opened at startup, " +
 		"so the graph is neither persisted nor complete and any \"no attack paths\" answer is meaningless"
 }
 

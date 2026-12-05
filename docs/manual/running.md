@@ -46,7 +46,7 @@ forever. Three things keep the graph honest over time.
 
 - **Staleness pruning (`GRAPH_TTL`).** Every node and edge is stamped with a
   `last_seen` time on each observation. When `GRAPH_TTL` is set, the analyzer
-  (leader-only, on a derived cadence ≈ TTL/6) removes anything not re-observed
+  (on the replica holding the tenant, on a derived cadence ≈ TTL/6) removes anything not re-observed
   within the window, so a **departed asset stops generating phantom paths**.
   Pruning a node detaches its edges; elements that predate the stamp are
   *grandfathered* (never pruned) so turning the feature on can't wipe legacy
@@ -62,15 +62,15 @@ forever. Three things keep the graph honest over time.
   Prometheus has `perspectivegraph_graph_pruned_{nodes,edges}_total`.
 
 - **The graph is *derived* state - that's your DR story.** Everything in
-  Postgres+AGE is reconstructible by re-ingesting the source feeds, so a lost
+  the graph is reconstructible by re-ingesting the source feeds, so a lost
   database is a *re-seed*, not a data-loss event. Back up Postgres for history
-  and convenience (`pg_dump` of the AGE-extended database, or a managed
-  Postgres's PITR/replica); restore, or just re-run the collectors, to recover.
+  and convenience (`pg_dump` of the database, or a managed Postgres's
+  PITR/replica); restore, or just re-run the collectors, to recover.
   For HA, run Postgres as a managed/replicated service (the chart can point at an
   external one) - the backend keeps no state of its own and runs as several
-  replicas, and leader election ensures only one replica fires side-effects. The
-  replicas buy availability and read capacity, not analysis throughput: each runs
-  the whole pass ([SCALE.md](../SCALE.md#scaling-out-replicas)).
+  replicas. Each tenant is analysed by one of them, which publishes its passes for
+  the others to serve and fires its side effects; with several tenants the replicas
+  share the analysis out ([SCALE.md](../SCALE.md#scaling-out-replicas)).
 
 ### Scaling the analyzer
 
@@ -134,7 +134,8 @@ has the other settings. What a trace holds:
   upload and the engine's work read as one trace. Under the default sampler, the caller's
   decision to record it or not is followed.
 - **An analysis pass.** Each pass that reads the graph is a trace of its own,
-  `analyzer.pass`, with the tenant, the graph version it read, whether this replica leads
+  `analyzer.pass`, with the tenant, the graph version it read, whether this replica holds
+  the tenant (`perspectivegraph.holder`, see [Scaling out](../SCALE.md#scaling-out-replicas))
   and how many paths it found. Under it: `graph.snapshot` (the read, with its node and edge
   counts), `analyzer.pathfind` and `analyzer.simulate`. A pass skipped because nothing
   changed records nothing.

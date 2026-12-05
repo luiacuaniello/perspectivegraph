@@ -94,7 +94,7 @@ export default defineConfig({
         },
         {
           label: "Project",
-          items: ["roadmap", "support", "releases", "contributing", "adopters", "governance"],
+          items: ["roadmap", "adr/0001-graph-storage", "support", "releases", "contributing", "adopters", "governance"],
         },
       ],
     }),

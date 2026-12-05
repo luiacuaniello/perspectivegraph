@@ -3,12 +3,15 @@ package kevholdout
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"testing"
 	"time"
 
 	_ "github.com/lib/pq"
 	"github.com/luiacuaniello/perspectivegraph/internal/pgmigrate"
+	"github.com/luiacuaniello/perspectivegraph/internal/threatintel"
+	"github.com/luiacuaniello/perspectivegraph/internal/validation"
 )
 
 func pgStore(t *testing.T) *PGStore {
@@ -116,5 +119,76 @@ func TestTheSameCVEForTwoTenantsIsTwoForecasts(t *testing.T) {
 	pending := s.Pending()
 	if len(pending) != 1 || pending[0].Tenant != "globex" {
 		t.Errorf("grading acme's forecast disturbed globex's: %+v", pending)
+	}
+}
+
+type sinkFunc func(context.Context, validation.Record) (validation.Record, error)
+
+func (f sinkFunc) Put(ctx context.Context, r validation.Record) (validation.Record, error) {
+	return f(ctx, r)
+}
+
+// Two replicas that grade one forecast at once - the second reads it before the first has
+// filed its verdict and dropped it, as when the tenant changes hands during a pass - file one
+// verdict between them, not two copies of one sample in the calibration.
+func TestAForecastGradedTwiceAtOnceIsOneVerdict(t *testing.T) {
+	holdout := pgStore(t)
+	verdicts, err := validation.NewPG(holdout.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	tenant := fmt.Sprintf("kevtwice_%d", time.Now().UnixNano())
+	cves := []string{"CVE-2024-0001"}
+	seal := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	at := seal.Add(DefaultWindow + time.Hour)
+	intel := &fakeIntel{enabled: true, table: map[string]threatintel.Intel{"CVE-2024-0001": {EPSS: 0.3}}}
+
+	second := NewRunner(intel, holdout, verdicts, DefaultWindow, nil)
+	second.now = func() time.Time { return at }
+	// The first replica's verdict reaches the store only after the second has graded the
+	// same forecast.
+	interleaved := sinkFunc(func(ctx context.Context, r validation.Record) (validation.Record, error) {
+		res, err := second.Run(ctx, tenant, cves)
+		if err != nil || res.Graded != 1 {
+			t.Fatalf("the second replica graded %d forecasts (%v), want the one the first is grading", res.Graded, err)
+		}
+		return verdicts.Put(ctx, r)
+	})
+	first := NewRunner(intel, holdout, interleaved, DefaultWindow, nil)
+	first.now = func() time.Time { return at }
+
+	if !holdout.seal(snap(tenant, "CVE-2024-0001", seal)) {
+		t.Fatal("the forecast was not sealed")
+	}
+	if res, err := first.Run(ctx, tenant, cves); err != nil || res.Graded != 1 {
+		t.Fatalf("the first replica graded %d forecasts (%v)", res.Graded, err)
+	}
+	recs, err := verdicts.List(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("%d verdicts filed for one forecast graded twice, want 1: %+v", len(recs), recs)
+	}
+	t.Cleanup(func() { _ = verdicts.Delete(context.Background(), tenant, recs[0].ID) })
+}
+
+// A verdict is named by the forecast it grades: the same forecast gives the same name, and a
+// forecast of another tenant, another CVE or another seal gives another.
+func TestAVerdictIsNamedByItsForecast(t *testing.T) {
+	at := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	id := verdictID("acme", snap("acme", "CVE-2024-1", at))
+	if again := verdictID("acme", snap("acme", "CVE-2024-1", at.In(time.FixedZone("CET", 3600)))); again != id {
+		t.Fatalf("one forecast named %s and %s", id, again)
+	}
+	for name, other := range map[string]string{
+		"another tenant": verdictID("globex", snap("globex", "CVE-2024-1", at)),
+		"another CVE":    verdictID("acme", snap("acme", "CVE-2024-2", at)),
+		"another seal":   verdictID("acme", snap("acme", "CVE-2024-1", at.Add(time.Microsecond))),
+	} {
+		if other == id {
+			t.Errorf("%s: same verdict name %s", name, id)
+		}
 	}
 }

@@ -199,7 +199,7 @@ the AWS connector, not as an empty board.
 
 GKE, AKS, a cluster of your own: the same chart. The Kubernetes connector reads any cluster,
 and CloudNativePG runs on any of them - leave out the AWS lines, and keep the operator for the
-database: Apache AGE is a managed offering on Azure alone
+database, or point the chart at a managed PostgreSQL, where the graph goes into plain tables
 ([the database matrix](../OPERATIONS.md#3-the-database-postgresql--apache-age)). Of the clouds
 themselves, only AWS is read live today: the Azure connector reads exported files, and there is
 no GCP connector.

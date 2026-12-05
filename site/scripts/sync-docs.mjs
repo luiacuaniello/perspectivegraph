@@ -59,6 +59,7 @@ export const PAGES = {
   "docs/UPGRADING.md": "upgrading",
   "docs/API-STABILITY.md": "api-stability",
   "docs/THREAT-MODEL.md": "threat-model",
+  "docs/adr/0001-graph-storage.md": "adr/0001-graph-storage",
   "SECURITY.md": "security-policy",
   "CONTRIBUTING.md": "contributing",
   "ROADMAP.md": "roadmap",

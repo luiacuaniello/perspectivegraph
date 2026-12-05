@@ -152,7 +152,11 @@ func (h *HMACVerifier) Require(rec audit.Recorder, next http.Handler) http.Handl
 		secret, ok := h.secrets[tenant]
 		if !ok {
 			metrics.AuthDenied.WithLabelValues("ingest", "unknown_tenant").Inc()
-			rec.Record(r.Context(), "auth.deny", "hmac", "", tenant, map[string]any{"reason": "unknown tenant", "remote": h.ips.Of(r)})
+			// A tenant no one configured is the caller's word, not a tenant: the denial goes to
+			// the system's audit chain, the name it claimed in its fields. Recorded as the
+			// record's tenant, every name a caller made up would open an audit chain of its own.
+			rec.Record(r.Context(), "auth.deny", "hmac", "", "", map[string]any{
+				"reason": "unknown tenant", "tenant": tenant, "remote": h.ips.Of(r)})
 			unauthorized(w, "unknown tenant")
 			return
 		}

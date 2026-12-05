@@ -18,6 +18,7 @@ import (
 	"github.com/luiacuaniello/perspectivegraph/internal/metrics"
 	"github.com/luiacuaniello/perspectivegraph/internal/tracing"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
+	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -118,6 +119,8 @@ type Broker struct {
 	kv atomic.Pointer[kvHolder]
 	// sweeper applies complete snapshots once their batch is applied (snapshot.go).
 	sweeper Sweeper
+	// ns is the server Embedded started, which Close stops; nil after Connect.
+	ns *server.Server
 }
 
 type kvHolder struct{ jetstream.KeyValue }
@@ -162,17 +165,22 @@ type Options struct {
 }
 
 func Connect(ctx context.Context, url, stream, subject string, o Options) (*Broker, error) {
-	b := &Broker{stream: stream, dlq: dlqSubjectFor(stream), maxAge: o.MaxAge}
-	if b.maxAge <= 0 {
-		b.maxAge = DefaultMaxAge
-	}
-	b.streamSubject, b.base = normalizeSubject(subject)
-
+	b := newBroker(stream, subject, o)
 	nc, err := nats.Connect(url, b.connectOptions(o)...)
 	if err != nil {
 		return nil, fmt.Errorf("nats connect: %w", err)
 	}
 	return b.finishConnect(ctx, nc, stream)
+}
+
+// newBroker is a broker for stream and subject, not yet connected.
+func newBroker(stream, subject string, o Options) *Broker {
+	b := &Broker{stream: stream, dlq: dlqSubjectFor(stream), maxAge: o.MaxAge}
+	if b.maxAge <= 0 {
+		b.maxAge = DefaultMaxAge
+	}
+	b.streamSubject, b.base = normalizeSubject(subject)
+	return b
 }
 
 // connectOptions are the client options Connect dials with.
@@ -187,7 +195,9 @@ func (b *Broker) connectOptions(o Options) []nats.Option {
 		nats.MaxReconnects(-1),
 		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
 			metrics.BrokerConnected.Set(0)
-			slog.Warn("broker disconnected, reconnecting", "err", err)
+			if !b.closing.Load() {
+				slog.Warn("broker disconnected, reconnecting", "err", err)
+			}
 		}),
 		nats.ReconnectHandler(func(nc *nats.Conn) {
 			metrics.BrokerConnected.Set(1)
@@ -240,6 +250,7 @@ func (b *Broker) finishConnect(ctx context.Context, nc *nats.Conn, stream string
 	fail := func(err error) (*Broker, error) {
 		b.closing.Store(true)
 		nc.Close()
+		b.stopServer()
 		return nil, err
 	}
 	js, err := jetstream.New(nc)
@@ -251,8 +262,11 @@ func (b *Broker) finishConnect(ctx context.Context, nc *nats.Conn, stream string
 		return fail(err)
 	}
 
-	slog.Info("broker connected", "url", nc.ConnectedUrlRedacted(), "stream", stream,
-		"subject", b.streamSubject, "max_age", b.maxAge)
+	url := nc.ConnectedUrlRedacted()
+	if b.ns != nil {
+		url = "in-process"
+	}
+	slog.Info("broker connected", "url", url, "stream", stream, "subject", b.streamSubject, "max_age", b.maxAge)
 	return b, nil
 }
 
@@ -522,12 +536,14 @@ func keepInProgress(msg jetstream.Msg, every time.Duration) (stop func()) {
 	return func() { close(done) }
 }
 
-// Close drains and closes the underlying connection. OnClosed is not called for it.
+// Close drains and closes the underlying connection, and stops the embedded server if
+// there is one. OnClosed is not called for it.
 func (b *Broker) Close() {
+	b.closing.Store(true)
 	if b.nc != nil {
-		b.closing.Store(true)
 		_ = b.nc.Drain()
 	}
+	b.stopServer()
 }
 
 // subjectFor is the bulk lane's subject for an event from source, gateSubjectFor the gate
