@@ -1,6 +1,8 @@
 package terraform
 
 import (
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 
@@ -101,7 +103,7 @@ func (p *Plan) networkACLs(v View, b *netBundle) []string {
 	for i, sn := range b.Subnets {
 		at[sn.SubnetID] = i
 	}
-	for _, sn := range sortedKeys(keysOf(assoc)) {
+	for _, sn := range slices.Sorted(maps.Keys(assoc)) {
 		if i, ok := at[sn]; ok {
 			b.Subnets[i].NetworkACLID = assoc[sn]
 			continue
@@ -201,12 +203,4 @@ func hasKey(keys []entryKey, k entryKey) bool {
 		}
 	}
 	return false
-}
-
-func keysOf(m map[string]string) map[string]bool {
-	out := make(map[string]bool, len(m))
-	for k := range m {
-		out[k] = true
-	}
-	return out
 }

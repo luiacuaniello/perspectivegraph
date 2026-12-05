@@ -22,6 +22,7 @@ import (
 	"github.com/luiacuaniello/perspectivegraph/internal/ratelimit"
 	"github.com/luiacuaniello/perspectivegraph/internal/reqid"
 	"github.com/luiacuaniello/perspectivegraph/internal/secwatch"
+	"github.com/luiacuaniello/perspectivegraph/internal/tracing"
 )
 
 const (
@@ -212,7 +213,7 @@ func (a *API) Handler() (http.Handler, error) {
 
 	// reqid is OUTERMOST so every request has an id, including the ones rejected by
 	// CORS, the rate limiter or auth - those are exactly the ones someone asks about.
-	return reqid.Middleware(a.withCORS(mux)), nil
+	return reqid.Middleware(a.withCORS(tracing.Handler(mux))), nil
 }
 
 // counting records the response status class for a named handler.

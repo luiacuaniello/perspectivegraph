@@ -8,7 +8,7 @@ import (
 	"log/slog"
 	"time"
 
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 )
 
 // PGStore keeps the temporal state in PostgreSQL, so every replica reads the same
@@ -82,15 +82,32 @@ func (p *PGStore) observe(ctx context.Context, tenant string, open []Observation
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// One statement for the whole pass. It was one round trip per path, inside a five-second
+	// write timeout: a pass of a few thousand paths against a database a couple of
+	// milliseconds away ran out of time, and the pass went unrecorded - silently, since a
+	// history write never fails a pass. A path listed twice is upserted once, with its last
+	// copy: ON CONFLICT DO UPDATE refuses to touch one row twice in a statement, and the
+	// second of two upserts in a row left the row as the last copy said.
 	ids := make([]string, 0, len(open))
+	routes := make([]string, 0, len(open))
+	scores := make([]float64, 0, len(open))
+	at := make(map[string]int, len(open))
 	for _, o := range open {
-		ids = append(ids, o.ID)
+		if i, dup := at[o.ID]; dup {
+			routes[i], scores[i] = o.Route, o.Score
+			continue
+		}
+		at[o.ID] = len(ids)
+		ids, routes, scores = append(ids, o.ID), append(routes, o.Route), append(scores, o.Score)
+	}
+	if len(ids) > 0 {
 		// A path that was resolved and is back is a REGRESSION, not a continuation:
 		// first_seen restarts so "open for" reflects this occurrence rather than the
 		// original one months ago, and the reopen is counted.
 		const q = `
 			INSERT INTO history_paths (tenant, id, route, score, first_seen, last_seen, open, resolved_at, reopens)
-			VALUES ($1, $2, $3, $4, $5, $5, true, NULL, 0)
+			SELECT $1, u.id, u.route, u.score, $5, $5, true, NULL, 0
+			FROM unnest($2::text[], $3::text[], $4::double precision[]) AS u(id, route, score)
 			ON CONFLICT (tenant, id) DO UPDATE SET
 				route = EXCLUDED.route,
 				score = EXCLUDED.score,
@@ -99,8 +116,8 @@ func (p *PGStore) observe(ctx context.Context, tenant string, open []Observation
 				resolved_at = NULL,
 				first_seen = CASE WHEN history_paths.open THEN history_paths.first_seen ELSE EXCLUDED.first_seen END,
 				reopens = history_paths.reopens + CASE WHEN history_paths.open THEN 0 ELSE 1 END`
-		if _, err := tx.ExecContext(ctx, q, tenant, o.ID, o.Route, o.Score, now); err != nil {
-			return fmt.Errorf("upsert path %s: %w", o.ID, err)
+		if _, err := tx.ExecContext(ctx, q, tenant, pq.Array(ids), pq.Array(routes), pq.Array(scores), now); err != nil {
+			return fmt.Errorf("upsert %d paths: %w", len(ids), err)
 		}
 	}
 
@@ -108,7 +125,7 @@ func (p *PGStore) observe(ctx context.Context, tenant string, open []Observation
 	const resolve = `
 		UPDATE history_paths SET open = false, resolved_at = $2
 		WHERE tenant = $1 AND open AND NOT (id = ANY($3))`
-	if _, err := tx.ExecContext(ctx, resolve, tenant, now, pqStrings(ids)); err != nil {
+	if _, err := tx.ExecContext(ctx, resolve, tenant, now, pq.Array(ids)); err != nil {
 		return fmt.Errorf("resolve closed paths: %w", err)
 	}
 	return tx.Commit()

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/luiacuaniello/perspectivegraph/internal/tracing"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -83,6 +84,16 @@ func (b *Broker) messageLimit() int {
 // message limit, and returns the batch id and how many messages it took. The id is empty
 // when the batch cannot be tracked - the events are still published.
 func (b *Broker) PublishBatch(ctx context.Context, events []ontology.Event) (string, int, error) {
+	return b.publishBatch(ctx, events, b.subjectFor)
+}
+
+// PublishGateBatch is PublishBatch on the gate lane, for an ingest a merge gate may be
+// waiting on: it is consumed beside the bulk lane rather than behind it (see durableName).
+func (b *Broker) PublishGateBatch(ctx context.Context, events []ontology.Event) (string, int, error) {
+	return b.publishBatch(ctx, events, b.gateSubjectFor)
+}
+
+func (b *Broker) publishBatch(ctx context.Context, events []ontology.Event, subjectFor func(string) string) (string, int, error) {
 	var bodies [][]byte
 	var subjects []string
 	for _, ev := range events {
@@ -92,7 +103,7 @@ func (b *Broker) PublishBatch(ctx context.Context, events []ontology.Event) (str
 		}
 		for _, c := range chunks {
 			bodies = append(bodies, c)
-			subjects = append(subjects, b.subjectFor(ev.Source))
+			subjects = append(subjects, subjectFor(ev.Source))
 		}
 	}
 	if len(bodies) == 0 {
@@ -124,6 +135,14 @@ func (b *Broker) PublishBatch(ctx context.Context, events []ontology.Event) (str
 	if snapshot && id == "" {
 		slog.Warn("a complete snapshot was published untracked: nothing it omits will be retracted")
 	}
+	// One span for the batch, its context in every message: each message's handling is
+	// then a child of it, in whichever replica consumes it.
+	ctx, span := tracing.StartKind(ctx, tracing.KindProducer, "publish "+subjects[0],
+		tracing.String("messaging.system", "nats"),
+		tracing.String("messaging.destination.name", subjects[0]),
+		tracing.Int("messaging.batch.message_count", len(bodies)),
+		tracing.String("perspectivegraph.batch.id", id))
+	defer span.End()
 	for i, body := range bodies {
 		msg := &nats.Msg{Subject: subjects[i], Data: body, Header: nats.Header{}}
 		if id != "" {
@@ -134,7 +153,9 @@ func (b *Broker) PublishBatch(ctx context.Context, events []ontology.Event) (str
 				msg.Header.Set(hdrSnapshot, "1")
 			}
 		}
+		tracing.Inject(ctx, msg.Header)
 		if _, err := b.js.PublishMsg(ctx, msg); err != nil {
+			span.RecordError(err)
 			return "", 0, fmt.Errorf("publish %q: %w", subjects[i], err)
 		}
 	}

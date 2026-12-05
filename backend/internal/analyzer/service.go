@@ -3,7 +3,7 @@ package analyzer
 import (
 	"context"
 	"log/slog"
-	"strings"
+	"strconv"
 	"sync"
 	"time"
 
@@ -12,6 +12,7 @@ import (
 	"github.com/luiacuaniello/perspectivegraph/internal/metrics"
 	"github.com/luiacuaniello/perspectivegraph/internal/notify"
 	"github.com/luiacuaniello/perspectivegraph/internal/policy"
+	"github.com/luiacuaniello/perspectivegraph/internal/tracing"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
 
@@ -31,6 +32,13 @@ type PassObserver interface {
 	ObservePass(tenant string, snap graph.Snapshot, paths []AttackPath)
 }
 
+// PassRecorder is a PassObserver whose state outlives the process. The leader records it
+// once a pass is observed, before the sink acts on the pass; a replica that starts resumes
+// from what was recorded, rather than from nothing.
+type PassRecorder interface {
+	RecordPass(ctx context.Context, tenant string) error
+}
+
 // riskSeed fixes the Monte Carlo seed for the cached, per-pass risk simulation
 // so the dashboard sees stable numbers between polls (and we don't recompute it
 // on every request - only once per analyzer pass).
@@ -46,6 +54,11 @@ const DefaultMaxHops = 12
 // ingest the change would otherwise serve a stale cache; forcing a periodic
 // rescan re-reads the shared graph. At a 30s interval, 10 ⇒ ≤5 min staleness.
 const forceRescanEvery = 10
+
+// forceRescanShared is forceRescanEvery for a store that keeps its version itself
+// (graph.SharedVersioner): every replica sees every write there, so the rescan is only a
+// safety net - against a graph changed behind the store's back - and an hour at 30 s.
+const forceRescanShared = 120
 
 // Leader reports whether this process should perform at-most-once external
 // actions (drift webhooks, PR comments). In a single-replica deploy it is always
@@ -68,6 +81,7 @@ type tenantState struct {
 	violations []policy.Violation
 	analyzedAt time.Time
 	version    int64 // the store version the published pass read
+	shared     bool  // version is the store's own, the same on every replica
 	passes     int64
 
 	// What the merge gate reads (see Pass): the latest pass's paths, published before its
@@ -131,8 +145,24 @@ type Service struct {
 	states map[string]*tenantState
 }
 
-// versioner is implemented by graph.VersionedStore.
-type versioner interface{ Version() int64 }
+// graphVersion reads the version a pass compares to the last one it published. The store's
+// own version, when it keeps one (shared), is every replica's; otherwise the version is
+// this process's write count. A store whose version cannot be read (ok false) is taken as
+// changed.
+func (s *Service) graphVersion(ctx context.Context, tenant string, store graph.Store) (version int64, ok, shared bool) {
+	if sv, has := graph.As[graph.SharedVersioner](store); has {
+		v, err := sv.GraphVersion(ctx)
+		if err != nil {
+			slog.Warn("analyzer: graph version unreadable; analysing anyway", "tenant", tenant, "err", err)
+			return 0, false, true
+		}
+		return v, true, true
+	}
+	if vs, has := store.(*graph.VersionedStore); has {
+		return vs.Version(), true, false
+	}
+	return 0, false, false
+}
 
 func NewService(manager *graph.Manager, interval time.Duration, sink Sink) *Service {
 	if interval <= 0 {
@@ -354,7 +384,13 @@ type Status struct {
 	// Version is the store version the pass read.
 	Version int64
 	Passes  int64
-	Paths   int
+	// Fingerprint moves when the pass the API serves changes, and is the same on every
+	// replica serving the same one: the graph version it read, where the store keeps the
+	// version itself (graph.SharedVersioner). Otherwise the version counts this process's
+	// writes and the passes this process ran, so it is "version:passes" - one replica's.
+	// Empty before the first pass.
+	Fingerprint string
+	Paths       int
 	// AnalyzedAt is when the pass read the graph (see Pass).
 	AnalyzedAt time.Time
 	// Staleness pruning visibility (zero values when TTL pruning is off).
@@ -369,11 +405,23 @@ func (s *Service) Status(tenant string) Status {
 	defer s.mu.RUnlock()
 	if st := s.states[graph.NormalizeTenant(tenant)]; st != nil {
 		return Status{
-			Version: st.version, Passes: st.passes, Paths: len(st.latest), AnalyzedAt: st.analyzedAt,
+			Version: st.version, Passes: st.passes, Fingerprint: st.fingerprint(),
+			Paths: len(st.latest), AnalyzedAt: st.analyzedAt,
 			PrunedNodes: st.prunedNodes, PrunedEdges: st.prunedEdges, LastPrunedAt: st.lastPrunedAt,
 		}
 	}
 	return Status{}
+}
+
+// fingerprint is Status.Fingerprint.
+func (st *tenantState) fingerprint() string {
+	switch {
+	case st.passes == 0:
+		return ""
+	case st.shared:
+		return strconv.FormatInt(st.version, 10)
+	}
+	return strconv.FormatInt(st.version, 10) + ":" + strconv.FormatInt(st.passes, 10)
 }
 
 // Violations returns the invariant violations from a tenant's latest complete pass.
@@ -443,16 +491,20 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 		}
 	}
 
-	// Change detection: skip when nothing was written since the last pass - but
-	// force a periodic rescan so a replica that didn't ingest the change (its
-	// per-process write counter wouldn't move) can't serve a stale cache forever.
-	// The version is taken before the graph is read, so a write during the read moves
-	// it past this one and the next tick recomputes; it is recorded only when the pass
-	// publishes, so a pass that fails is retried at the next tick rather than skipped.
-	version, versioned := int64(0), false
-	if v, ok := any(store).(versioner); ok {
-		cur := v.Version()
-		if st.hasRun && cur == st.lastVersion && st.skips < forceRescanEvery && pruned == 0 {
+	// Change detection: skip when nothing was written since the last pass. A store that
+	// keeps its version itself says so for every replica's writes; otherwise the version
+	// counts this process's, and a periodic rescan bounds how long a replica that did not
+	// ingest a change can serve a stale cache. The version is taken before the graph is
+	// read, so a write during the read moves it past this one and the next tick
+	// recomputes; it is recorded only when the pass publishes, so a pass that fails is
+	// retried at the next tick rather than skipped.
+	version, versioned, shared := s.graphVersion(ctx, tenant, store)
+	rescanEvery := forceRescanEvery
+	if shared {
+		rescanEvery = forceRescanShared
+	}
+	if versioned {
+		if st.hasRun && version == st.lastVersion && st.skips < rescanEvery && pruned == 0 {
 			st.skips++
 			// The graph is steady, so don't recompute - but keep the exposure trend
 			// continuous by sampling the cached posture (coalesced, flushes ~1/min).
@@ -464,7 +516,6 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 			}
 			return
 		}
-		version, versioned = cur, true
 	}
 
 	// The pass is dated here, before the graph is read: every write that committed by
@@ -474,14 +525,24 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 	// graph before the ingest arrived: zero paths, a green build for a commit that opened
 	// a route.
 	start := time.Now()
-	snap, err := s.acquireSnapshot(ctx, tenant, store, st, pruned > 0)
+	ctx, span := tracing.Start(ctx, "analyzer.pass", tracing.String("perspectivegraph.tenant", tenant))
+	defer span.End()
+	if versioned {
+		span.SetAttributes(tracing.Int64("perspectivegraph.graph_version", version))
+	}
+	sctx, snapSpan := tracing.Start(ctx, "graph.snapshot")
+	snap, err := s.acquireSnapshot(sctx, tenant, store, st, pruned > 0)
+	snapSpan.SetAttributes(tracing.Int("perspectivegraph.nodes", len(snap.Nodes)), tracing.Int("perspectivegraph.edges", len(snap.Edges)))
+	snapSpan.RecordError(err)
+	snapSpan.End()
 	if err != nil {
+		span.RecordError(err)
 		slog.Error("analyzer: snapshot failed", "tenant", tenant, "err", err)
 		return
 	}
 	metrics.AnalyzerGraphNodes.WithLabelValues(tenant).Set(float64(len(snap.Nodes)))
 	metrics.AnalyzerGraphEdges.WithLabelValues(tenant).Set(float64(len(snap.Edges)))
-	if parker, ok := graph.AsEdgeParker(store); ok {
+	if parker, ok := graph.As[graph.EdgeParker](store); ok {
 		if _, waiting, err := parker.PendingEdges(ctx, 0); err == nil {
 			metrics.GraphPendingEdges.WithLabelValues(tenant).Set(float64(waiting))
 		}
@@ -490,12 +551,16 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 	// DB-side Cypher finder. The snapshot is needed regardless for the policy
 	// invariants and the Monte Carlo risk model below.
 	pfStart := time.Now()
-	paths := CriticalPathsVia(ctx, store, snap, s.maxHops, s.dbPaths)
+	pctx, pfSpan := tracing.Start(ctx, "analyzer.pathfind")
+	paths := CriticalPathsVia(pctx, store, snap, s.maxHops, s.dbPaths)
 	metrics.AnalyzerPathfindSeconds.Observe(time.Since(pfStart).Seconds())
 	// Triage: assign each path a composite priority and lead with the highest, so
 	// the dashboard's default view (and attackPaths(limit:N)) is the actionable
 	// Top-N, not a wall of every reachable route.
 	Prioritize(paths)
+	pfSpan.SetAttributes(tracing.Int("perspectivegraph.paths", len(paths)))
+	pfSpan.End()
+	span.SetAttributes(tracing.Int("perspectivegraph.paths", len(paths)))
 
 	var violations []policy.Violation
 	if s.policy != nil {
@@ -521,10 +586,11 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 	s.mu.Unlock()
 	metrics.AnalyzerCriticalPaths.WithLabelValues(tenant).Set(float64(len(paths)))
 
-	// The observer's state is derived and in-process, so every replica keeps it - the one
-	// that becomes leader must already know what each commit found when it arrived. It
-	// hears the pass together with the paths: until it has, a commit it has not met
-	// counts every route through it (impact.Ledger.Judge), so the gap fails closed.
+	// The observer's state is derived from the passes, so every replica keeps it - the one
+	// that becomes leader must already know what each commit found when it arrived - and
+	// the leader records it below, for a replica that starts. It hears the pass together
+	// with the paths: until it has, a commit it has not met counts every route through it
+	// (impact.Ledger.Judge), so the gap fails closed.
 	if s.observer != nil {
 		s.observer.ObservePass(tenant, snap, paths)
 	}
@@ -533,6 +599,13 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 	// the fleet: only the leader fires them, so adding replicas never duplicates
 	// outbound notifications. Every replica still updated its own cache above.
 	isLeader := s.leader.IsLeader(ctx)
+	span.SetAttributes(tracing.Bool("perspectivegraph.leader", isLeader))
+
+	if r, ok := s.observer.(PassRecorder); ok && isLeader {
+		if err := r.RecordPass(ctx, tenant); err != nil {
+			slog.Warn("analyzer: the pass observer's state was not recorded; the next pass records it", "tenant", tenant, "err", err)
+		}
+	}
 
 	if !firstPass && isLeader {
 		if drift := diffPaths(tenant, prev, paths); !drift.Empty() {
@@ -561,8 +634,12 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 	// scratch on the next pass, and publishing a half-run one would put a wrong
 	// probability in the cache every replica then reads.
 	riskStart := time.Now()
-	risk, err := SimulateRiskWith(ctx, snap, DefaultRiskIterations, riskSeed, RiskOptions{Parallel: true})
+	rctx, simSpan := tracing.Start(ctx, "analyzer.simulate", tracing.Int("perspectivegraph.iterations", DefaultRiskIterations))
+	risk, err := SimulateRiskWith(rctx, snap, DefaultRiskIterations, riskSeed, RiskOptions{Parallel: true})
+	simSpan.RecordError(err)
+	simSpan.End()
 	if err != nil {
+		span.RecordError(err)
 		slog.Warn("analyzer: risk simulation abandoned", "tenant", tenant, "err", err)
 		return
 	}
@@ -573,7 +650,7 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 	st.violations = violations
 	st.risk = risk
 	st.analyzedAt = start
-	st.version = version
+	st.version, st.shared = version, versioned && shared
 	st.passes++
 	s.mu.Unlock()
 
@@ -585,7 +662,7 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 	if records {
 		obs := make([]history.Observation, len(paths))
 		for i, p := range paths {
-			obs[i] = history.Observation{ID: p.ID, Route: routeOf(p), Score: p.Score}
+			obs[i] = history.Observation{ID: p.ID, Route: p.Route(), Score: p.Score}
 		}
 		s.history.ObservePass(tenant, obs, risk.AnyCompromiseProbability*100)
 	}
@@ -638,7 +715,7 @@ func (s *Service) acquireSnapshot(ctx context.Context, tenant string, store grap
 	// no write can slip through the gap between the read and the watermark.
 	watermark := start.Unix()
 
-	ds, canDelta := graph.AsDeltaStore(store)
+	ds, canDelta := graph.As[graph.DeltaStore](store)
 	full := !s.incremental || !canDelta || !st.cacheValid || pruned || st.passesSinceFull >= fullSnapshotEvery
 
 	// A delta carries no deletions. Whatever left the graph since the cache was built - a
@@ -647,7 +724,7 @@ func (s *Service) acquireSnapshot(ctx context.Context, tenant string, store grap
 	// the read moves it again and the next pass rebuilds too.
 	epoch, epochKnown := int64(0), false
 	if s.incremental {
-		if re, ok := graph.AsRemovalEpocher(store); ok {
+		if re, ok := graph.As[graph.RemovalEpocher](store); ok {
 			e, err := re.RemovalEpoch(ctx)
 			if err != nil {
 				full = true
@@ -736,7 +813,7 @@ func (s *Service) maybePrune(ctx context.Context, tenant string, store graph.Sto
 	}
 	st.lastPrune = now
 
-	pruner, ok := graph.AsPruner(store)
+	pruner, ok := graph.As[graph.Pruner](store)
 	if !ok {
 		return 0 // store can't prune (e.g. a bare custom Store); nothing to do
 	}
@@ -785,26 +862,15 @@ func diffPaths(tenant string, prev, cur []AttackPath) notify.DriftEvent {
 	return ev
 }
 
-// routeOf renders a path as "seed → … → jewel" for human-readable history.
-func routeOf(p AttackPath) string {
-	names := make([]string, 0, len(p.Nodes))
-	for _, n := range p.Nodes {
-		names = append(names, n.Name)
-	}
-	return strings.Join(names, " → ")
-}
-
 func pathSummary(p AttackPath) notify.PathSummary {
-	names := make([]string, 0, len(p.Nodes))
 	kev := false
 	for _, n := range p.Nodes {
-		names = append(names, n.Name)
 		if n.Label == ontology.LabelCVE && n.Bool(ontology.PropKEV) {
 			kev = true
 		}
 	}
 	return notify.PathSummary{
-		ID: p.ID, Route: strings.Join(names, " → "), Score: p.Score,
+		ID: p.ID, Route: p.Route(), Score: p.Score,
 		RuntimeConfirmed: p.RuntimeConfirmed, KEV: kev,
 	}
 }

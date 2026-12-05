@@ -81,13 +81,17 @@ one event carrying a chain of containers (N nodes, N-1 edges), written to an emp
 and then again unchanged - the second is what a connector pass does every fifteen
 minutes:
 
-| event | 1.18.1: first write / again | 1.19: first write / again |
-|---|---|---|
-| 500 nodes, 499 edges | 2.0 s / 2.0 s | 0.95 s / 0.65 s |
-| 2,000 nodes, 1,999 edges | 10.1 s / 11.0 s | 3.6 s / 2.6 s |
-| 5,000 nodes, 4,999 edges | 36.4 s / 40.4 s | 9.8 s / 6.7 s |
+| event | 1.18.1: first write / again | 1.19: first write / again | without `SET`: first write / again |
+|---|---|---|---|
+| 500 nodes, 499 edges | 2.0 s / 2.0 s | 0.95 s / 0.65 s | 0.07 s / 0.04 s |
+| 2,000 nodes, 1,999 edges | 10.1 s / 11.0 s | 3.6 s / 2.6 s | 0.13 s / 0.09 s |
+| 5,000 nodes, 4,999 edges | 36.4 s / 40.4 s | 9.8 s / 6.7 s | 0.30 s / 0.28 s |
 
-Three things made the old column grow faster than the event:
+The last column is the write path of [As the graph grows](#as-the-graph-grows), which does
+not go through Cypher's `SET`. Its second write finds every row unchanged and writes none;
+once the rows' `last_seen` is due a refresh it rewrites that alone, 0.43 s at 5,000 nodes.
+
+Three things made the first column grow faster than the event:
 
 - **A transaction per element.** Each node and edge paid BEGIN, the AGE setup, its
   statement and a COMMIT. An event is now one transaction.
@@ -112,28 +116,44 @@ chunk.
 
 ### As the graph grows
 
-The table above writes into an empty graph. Into one that already holds edges, each edge
-costs more than the one before. Every edge write ends in `SET` and `REMOVE`, and AGE finds
-the row each of them changes with a sequential scan of the edge label's table
-(`cypher_set.c` in AGE's source), not through an index: adding an index on the edge id
-changed nothing, nor did a primary key. `make bench-age` measures it. It writes the
-layered graph of [How the cost grows](#how-the-cost-grows) into a graph of its own - nodes
-in batches of 1,500, edges in batches of 3,000 - then reads it back whole and as an empty
-delta. On one laptop, against the bundled database in Docker for Mac, with other work
-running on it:
+The table above writes into an empty graph. Into one that already held edges, each edge
+used to cost more than the one before. Every element was a Cypher statement ending in `SET`,
+and AGE finds the row a `SET` changes with a sequential scan of the label's table
+(`cypher_set.c` in AGE's source), whatever indexes it has: an index on the edge id changed
+nothing, nor did a primary key. On the 25k-node graph below the last fifth of the edges
+cost almost five times the first; extrapolated, the 450k edges of a 100k-node graph took
+well over an hour to write, the last ones around 20 ms each, and a connector rewriting an
+estate that size paid the same again, under the tenant's write lock - longer than the
+default fifteen-minute `CONNECTOR_INTERVAL`.
 
-| graph | nodes/s | edges/s | per edge, first fifth → last fifth | full read | empty delta |
-|---|---|---|---|---|---|
-| 10k nodes / 45k edges | 1,230 | 667 | 0.77 → 2.4 ms | 0.56 s | 79 ms |
-| 25k nodes / 112k edges | 836 | 328 | 1.1 → 5.3 ms | 1.4 s | 111 ms |
+Writes no longer go through `SET`. A batch goes into AGE's label tables with a few
+set-based SQL statements per label, and every row is found through an index: a vertex by
+its id, an edge by its two ends. The per-key merge `SET` did is done by AGE's own `||` on
+the stored properties. A row that already holds what the write would put there is not
+written at all, except to refresh a `last_seen` older than a quarter of `GRAPH_TTL` (an
+hour at most); and a write that changes nothing an analysis reads leaves the graph's
+version where it was, so an unchanged resync costs no replica an analysis pass.
 
-The rates move with whatever else the machine is doing; the growth is the point. On the
-25k-node graph the last fifth of the edges cost almost five times the first, and the edge
-rate is half the 10k graph's. Extrapolated, the 450k edges of a 100k-node graph take well
-over an hour to write, the last ones around 20 ms each, and a connector that rewrites an
-estate that size pays the same order of cost, under the tenant's write lock - longer than
-the default fifteen-minute `CONNECTOR_INTERVAL`. The way out is a write path that does not
-go through Cypher's `SET`.
+`make bench-age` measures it. It writes the layered graph of
+[How the cost grows](#how-the-cost-grows) into a graph of its own - nodes in batches of
+1,500, edges in batches of 3,000, as the chunks of a large event arrive - reads it back
+whole and as an empty delta, and writes it all again unchanged, as a connector's next run
+does. On one laptop (Apple M1), against the bundled database in Docker for Mac, the rows
+marked `SET` measured before the change:
+
+| graph | nodes/s | edges/s | per edge, first fifth → last fifth | full read | empty delta | unchanged resync |
+|---|---|---|---|---|---|---|
+| 10k nodes / 45k edges, `SET` | 1,230 | 667 | 0.77 → 2.4 ms | 0.56 s | 79 ms | |
+| 10k nodes / 45k edges | 60,493 | 61,474 | 0.017 → 0.016 ms | 0.55 s | 75 ms | 0.60 s |
+| 25k nodes / 112k edges, `SET` | 836 | 328 | 1.1 → 5.3 ms | 1.4 s | 111 ms | |
+| 25k nodes / 112k edges | 72,050 | 55,094 | 0.020 → 0.015 ms | 1.0 s | 86 ms | 1.5 s |
+| 25k nodes / 112k edges over 20 labels | 33,840 | 34,565 | 0.029 → 0.030 ms | 2.2 s | 260 ms | 3.0 s |
+
+The rates move with whatever else the machine is doing; the column to watch is the cost
+per edge, which now stays level as the graph fills. The last row spreads the same graph's
+vertices over all twenty labels, as an estate does: an edge's ends are looked up in every
+label's table, which halves the rate and leaves it level. Extrapolated at these rates, the
+450k edges of a 100k-node graph take ten seconds or so, not an hour.
 
 ## Simulating risk
 
@@ -253,14 +273,28 @@ practice:
   a PostgreSQL *session-scoped* advisory lock, so if the leader dies its connection drops,
   the lock releases, and another replica takes over on its next check. No external
   coordinator. This is active whenever the store backend is `apache-age`.
-- **A replica sees another's writes late.** A pass is skipped while this process's write
-  counter has not moved, and a write through another replica does not move it: that
-  replica reads the change at its forced re-read of the graph, every tenth interval - up to
-  five minutes at the default 30 s. Until then two replicas can answer from two different
-  passes. Only the leader records the posture history for the same reason: two replicas a
-  write apart would close and reopen each other's paths on every pass, and count reopens
-  that never happened.
-- **Graph writes converge.** Replicas share one consumer, so two events that name the
+- **Every replica sees every write at its next pass.** A pass is skipped while the graph's
+  version has not moved since the last one, and on AGE that version lives in the graph
+  itself: one row, moved by the transaction that changed what an analysis reads - a write,
+  a prune, a sweep - whichever replica ran it. A write that changes nothing, such as a
+  connector's unchanged resync, does not move it, so a steady estate costs each replica a
+  version read per interval. The forced re-read of the whole graph stays as a safety net
+  against a change made behind the engine's back, once an hour at the default 30 s. The
+  API's `status { fingerprint }` is that version, the same on every replica serving the
+  same pass, so a dashboard behind a load balancer refetches when the graph changes, not
+  whenever it reaches another replica. Two replicas can still be up to one interval
+  apart, and only the leader records the posture history for that reason: two replicas a
+  pass apart would close and reopen each other's paths, and count reopens that never
+  happened. (On the in-memory store there is one process and the version is its own.)
+- **A merge gate's report does not queue behind a resync.** An ingest that names a commit
+  (`?sha=`) - a CI job waiting on the gate's verdict - is published on a lane of its own,
+  `<NATS_SUBJECT base>.gate.<source>`, drained by a second durable consumer,
+  `normalizer-gate`, beside the `normalizer` that drains the rest. With one consumer a
+  gate's scan of one image waited behind whatever had arrived before it, and a connector
+  resyncing a large account is thousands of messages: the build waited for all of them, or
+  the gate gave up and said UNKNOWN. Every replica consumes both lanes side by side, so a
+  gate's event now waits at most for the one bulk event being written.
+- **Graph writes converge.** Replicas share the same two consumers, so two events that name the
   same asset are written at the same time. AGE has no unique constraint: before this was
   locked, eight concurrent writers of the same fifty nodes left between ten and
   twenty-four duplicate vertices, and the first write of a new label failed when two
@@ -268,8 +302,9 @@ practice:
   lock on its tenant's graph - transaction-scoped, so it works through a PgBouncer in
   transaction mode, unlike the leader election above. Readers never take it.
 - **The governance stores can live in the database.** `GOVERNANCE_BACKEND=postgres`
-  moves **suppressions, tickets, posture history, red-team validations and the KEV
-  holdout** into PostgreSQL, where every replica reads the same rows. The schema is
+  moves **suppressions, tickets, posture history, red-team validations, the KEV
+  holdout and the merge gate's impact ledger** into PostgreSQL, where every replica reads
+  the same rows. The schema is
   created and upgraded on startup under an advisory lock, so replicas starting together
   during a rolling update cannot collide, and a release rolled back onto a database a
   newer one migrated refuses to start rather than writing a schema it does not

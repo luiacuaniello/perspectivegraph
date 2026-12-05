@@ -46,6 +46,7 @@
 package custodian
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -230,7 +231,7 @@ func (b *builder) ec2(r map[string]any) {
 	b.upsert(ontology.Node{ID: nodeID, Label: ontology.LabelVirtualMachine, Name: nameFrom(tg, id), Properties: props})
 	b.vms = append(b.vms, nodeID)
 	placement, _ := r["Placement"].(map[string]any)
-	if region := first(ingestion.RegionFromZone(str(placement["AvailabilityZone"])), b.region); region != "" {
+	if region := cmp.Or(ingestion.RegionFromZone(str(placement["AvailabilityZone"])), b.region); region != "" {
 		b.regionOf[nodeID] = region
 	}
 
@@ -253,11 +254,11 @@ const profileNameConfidence = 0.5
 func (b *builder) linkInstanceRoles() {
 	for _, l := range b.pending {
 		p := ingestion.IMDSAssumeProb(l.httpTokens)
-		if arn := first(b.profileRole[l.profileARN], b.profileRole[l.profileName]); arn != "" {
+		if arn := cmp.Or(b.profileRole[l.profileARN], b.profileRole[l.profileName]); arn != "" {
 			b.edge(ontology.EdgeAssumes, l.vm, b.roleNode(arn, ""), p)
 			continue
 		}
-		account := first(ingestion.AccountFromARN(l.profileARN), b.account)
+		account := cmp.Or(ingestion.AccountFromARN(l.profileARN), b.account)
 		roleID := b.roleNode(roleARN(account, l.profileName), l.profileName)
 		b.edges = append(b.edges, ontology.Edge{
 			Type: ontology.EdgeAssumes, From: l.vm, To: roleID,
@@ -304,7 +305,7 @@ func (b *builder) iamRole(r map[string]any) {
 	}
 	nodeID := ontology.NewID(ontology.LabelIAMRole, arn)
 	props := map[string]any{ontology.PropARN: str(r["Arn"])}
-	if acct := first(ingestion.AccountFromARN(arn), b.account); acct != "" {
+	if acct := cmp.Or(ingestion.AccountFromARN(arn), b.account); acct != "" {
 		props[ontology.PropAccount] = acct
 	}
 	// GetAccountAuthorizationDetails lists a role's instance profiles; take them when a
@@ -333,7 +334,7 @@ func (b *builder) iamProfile(r map[string]any) {
 		}
 		arn := str(m["Arn"])
 		if arn == "" && str(m["RoleName"]) != "" {
-			arn = roleARN(first(ingestion.AccountFromARN(str(r["Arn"])), b.account), str(m["RoleName"]))
+			arn = roleARN(cmp.Or(ingestion.AccountFromARN(str(r["Arn"])), b.account), str(m["RoleName"]))
 		}
 		if arn != "" {
 			b.mapProfile(str(r["Arn"]), str(r["InstanceProfileName"]), arn)
@@ -496,7 +497,7 @@ func blockLevel(bucket, account map[string]bool, setting string) string {
 }
 
 func (b *builder) database(r map[string]any) {
-	id := first(str(r["DBInstanceIdentifier"]), str(r["Name"]))
+	id := cmp.Or(str(r["DBInstanceIdentifier"]), str(r["Name"]))
 	if id == "" {
 		return
 	}
@@ -505,7 +506,7 @@ func (b *builder) database(r map[string]any) {
 	if b.account != "" {
 		props[ontology.PropAccount] = b.account
 	}
-	region := first(ingestion.RegionFromARN(str(r["DBInstanceArn"])), b.region)
+	region := cmp.Or(ingestion.RegionFromARN(str(r["DBInstanceArn"])), b.region)
 	if region != "" {
 		props["region"] = region
 	}
@@ -525,12 +526,12 @@ func (b *builder) database(r map[string]any) {
 }
 
 func (b *builder) loadBalancer(r map[string]any) {
-	name := first(str(r["LoadBalancerName"]), str(r["Name"]))
+	name := cmp.Or(str(r["LoadBalancerName"]), str(r["Name"]))
 	if name == "" {
 		return
 	}
 	tg := tags(r)
-	region := first(ingestion.RegionFromARN(str(r["LoadBalancerArn"])), b.region)
+	region := cmp.Or(ingestion.RegionFromARN(str(r["LoadBalancerArn"])), b.region)
 	nodeID := ingestion.RegionalID(ontology.LabelLoadBalancer, b.account, region, name) // unique per account and Region, see database
 	props := map[string]any{}
 	if b.account != "" {
@@ -647,15 +648,6 @@ func boolish(v any) bool {
 	default:
 		return false
 	}
-}
-
-func first(vals ...string) string {
-	for _, v := range vals {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
 }
 
 // sameRegion reports whether a load balancer and an instance can be in one Region. An

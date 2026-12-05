@@ -1,6 +1,6 @@
 # Running it: freshness, backup and scaling
 
-*Part of the [PerspectiveGraph manual](../MANUAL.md).* Keeping the graph fresh, backing it up and restoring it, and scaling the analyzer.
+*Part of the [PerspectiveGraph manual](../MANUAL.md).* Keeping the graph fresh, backing it up and restoring it, scaling the analyzer, and tracing what it does.
 
 ## Operating it: freshness, backup & DR
 
@@ -115,3 +115,43 @@ and risk together. Three layers you can tune:
 > and AGE stores are held to one shared contract-test suite, and `GRAPH_STRICT`
 > makes a misconfigured DB fail loudly. Because the graph is rebuildable, an AGE
 > issue is an availability concern, not a correctness or data-durability one.
+
+## Tracing
+
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` (Helm `tracing.endpoint`) to a collector's OTLP/HTTP
+address, and the backend sends it spans; [the configuration reference](configuration.md#tracing)
+has the other settings. What a trace holds:
+
+- **A report, end to end.** The ingest request is a server span, `POST /ingest/{source}`.
+  Publishing it is a producer span, `publish <subject>`, and every message carries the
+  trace in its headers (W3C `traceparent`), so its handling joins the same trace in
+  whichever replica takes the message: a consumer span, `process <subject>`, with the graph
+  write under it, `graph.apply`. A redelivery is another consumer span with a higher
+  `messaging.delivery.attempt`, and a write whose edges wait for an endpoint is marked
+  `perspectivegraph.edges_waiting`.
+- **The caller's trace.** A request that arrives with a `traceparent` - a CI pipeline that
+  traces its own steps - makes the ingest a child of the caller's span, so the scan, the
+  upload and the engine's work read as one trace. Under the default sampler, the caller's
+  decision to record it or not is followed.
+- **An analysis pass.** Each pass that reads the graph is a trace of its own,
+  `analyzer.pass`, with the tenant, the graph version it read, whether this replica leads
+  and how many paths it found. Under it: `graph.snapshot` (the read, with its node and edge
+  counts), `analyzer.pathfind` and `analyzer.simulate`. A pass skipped because nothing
+  changed records nothing.
+- **Every API request**, as a server span named after its route. `/healthz` and `/metrics`
+  are left out: probes and scrapes would bury the rest.
+
+A log line written inside a recorded span carries its `trace_id` and `span_id`, which is
+what a log search and a trace viewer join on.
+
+Spans leave in batches - every five seconds, or 512 at a time - from a queue of 2,048. An
+export refused with a 429, 502, 503 or 504, or cut off on the way, is tried again - four
+attempts within ten seconds, honouring `Retry-After`; any other refusal is not. When the queue is full a span
+is dropped rather than slow anything down. `perspectivegraph_tracing_spans_total{outcome}`
+counts the spans `exported`, `dropped` and `failed`, and a failing collector is logged once
+a minute. On shutdown the backend exports what is still queued, waiting five seconds at
+most.
+
+The exporter speaks OTLP over HTTP with protobuf, and nothing else: point it at the
+collector's OTLP/HTTP port, 4318 by default, not gRPC's 4317. It is written for this
+engine, so tracing adds no dependency to the build.

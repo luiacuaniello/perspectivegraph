@@ -17,6 +17,7 @@ import (
 	"github.com/luiacuaniello/perspectivegraph/internal/metrics"
 	"github.com/luiacuaniello/perspectivegraph/internal/ratelimit"
 	"github.com/luiacuaniello/perspectivegraph/internal/reqid"
+	"github.com/luiacuaniello/perspectivegraph/internal/tracing"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
 
@@ -36,6 +37,13 @@ type Publisher interface {
 // broker.PublishBatch). The id is empty when the batch cannot be tracked.
 type BatchPublisher interface {
 	PublishBatch(ctx context.Context, events []ontology.Event) (id string, messages int, err error)
+}
+
+// GatePublisher is a BatchPublisher with a lane for an ingest a merge gate may be waiting
+// on - one that names a commit - so it is not queued behind a connector's resync (see
+// broker.PublishGateBatch).
+type GatePublisher interface {
+	PublishGateBatch(ctx context.Context, events []ontology.Event) (id string, messages int, err error)
 }
 
 // tooLarge is implemented by a Publisher's error for an event holding one element too
@@ -127,7 +135,7 @@ func (s *Server) Handler() http.Handler {
 	// Generic pre-normalized events (one Event or a JSON array of Events).
 	mux.Handle("POST /ingest/events", guard(http.HandlerFunc(s.handleEvents)))
 	// Outermost, as on the API: a rejected webhook is the one an operator asks about.
-	return reqid.Middleware(mux)
+	return reqid.Middleware(tracing.Handler(mux))
 }
 
 func (s *Server) handleConnectors(w http.ResponseWriter, _ *http.Request) {
@@ -170,7 +178,8 @@ func (s *Server) handleTool(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	s.publishAll(w, r.Context(), events)
+	// A report that names a commit comes from CI, and a merge gate may be waiting on it.
+	s.publishAll(w, r.Context(), events, opts.CommitSHA != "")
 }
 
 // declareSnapshot settles whether an ingest is a complete snapshot, whose omissions the
@@ -240,10 +249,12 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	s.publishAll(w, r.Context(), events)
+	s.publishAll(w, r.Context(), events, false)
 }
 
-func (s *Server) publishAll(w http.ResponseWriter, ctx context.Context, events []ontology.Event) {
+// publishAll puts a request's events on the bus, on the gate lane when gate is set and the
+// publisher has one.
+func (s *Server) publishAll(w http.ResponseWriter, ctx context.Context, events []ontology.Event, gate bool) {
 	tenant := auth.PrincipalFromContext(ctx).Tenant
 	// The vocabulary is a closed set, and this is the door an arbitrary one comes
 	// through: /ingest/events takes pre-normalized Events, so a poster chooses every
@@ -273,7 +284,11 @@ func (s *Server) publishAll(w http.ResponseWriter, ctx context.Context, events [
 	}
 	batch, messages := "", 0
 	if bp, ok := s.pub.(BatchPublisher); ok {
-		id, n, err := bp.PublishBatch(ctx, events)
+		publish := bp.PublishBatch
+		if gp, ok := s.pub.(GatePublisher); ok && gate {
+			publish = gp.PublishGateBatch
+		}
+		id, n, err := publish(ctx, events)
 		if err != nil {
 			fail(err)
 			return

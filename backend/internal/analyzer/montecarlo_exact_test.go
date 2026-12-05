@@ -205,7 +205,7 @@ func TestSimulateRiskAgreesWithExactEnumeration(t *testing.T) {
 		}
 		prob := make([]float64, len(snap.Edges))
 		for i, e := range snap.Edges {
-			prob[i] = clampProb(e.ExploitProbability)
+			prob[i] = graph.ClampProbability(e.ExploitProbability)
 		}
 		anyP, perJewel := exactRisk(snap, prob)
 		within(t, fmt.Sprintf("graph %d any", g), sim.AnyCompromiseProbability, anyP, trials)

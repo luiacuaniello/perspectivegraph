@@ -29,7 +29,6 @@ import (
 	"github.com/luiacuaniello/perspectivegraph/internal/audit"
 	"github.com/luiacuaniello/perspectivegraph/internal/auth"
 	"github.com/luiacuaniello/perspectivegraph/internal/broker"
-	"github.com/luiacuaniello/perspectivegraph/internal/clientip"
 	"github.com/luiacuaniello/perspectivegraph/internal/config"
 	"github.com/luiacuaniello/perspectivegraph/internal/connector"
 	awsconn "github.com/luiacuaniello/perspectivegraph/internal/connector/aws"
@@ -37,25 +36,18 @@ import (
 	k8sconn "github.com/luiacuaniello/perspectivegraph/internal/connector/kubernetes"
 	"github.com/luiacuaniello/perspectivegraph/internal/coverage"
 	"github.com/luiacuaniello/perspectivegraph/internal/cryptostore"
-	"github.com/luiacuaniello/perspectivegraph/internal/exportsign"
 	"github.com/luiacuaniello/perspectivegraph/internal/graph"
 	"github.com/luiacuaniello/perspectivegraph/internal/graph/age"
 	"github.com/luiacuaniello/perspectivegraph/internal/graph/memory"
-	"github.com/luiacuaniello/perspectivegraph/internal/history"
-	"github.com/luiacuaniello/perspectivegraph/internal/impact"
 	"github.com/luiacuaniello/perspectivegraph/internal/ingestion"
 	"github.com/luiacuaniello/perspectivegraph/internal/kevholdout"
 	"github.com/luiacuaniello/perspectivegraph/internal/metrics"
 	"github.com/luiacuaniello/perspectivegraph/internal/normalization"
 	"github.com/luiacuaniello/perspectivegraph/internal/notify"
-	"github.com/luiacuaniello/perspectivegraph/internal/ratelimit"
 	"github.com/luiacuaniello/perspectivegraph/internal/reqid"
 	"github.com/luiacuaniello/perspectivegraph/internal/search"
-	"github.com/luiacuaniello/perspectivegraph/internal/secwatch"
-	"github.com/luiacuaniello/perspectivegraph/internal/suppress"
 	"github.com/luiacuaniello/perspectivegraph/internal/threatintel"
-	"github.com/luiacuaniello/perspectivegraph/internal/ticket"
-	"github.com/luiacuaniello/perspectivegraph/internal/validation"
+	"github.com/luiacuaniello/perspectivegraph/internal/tracing"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
 
@@ -384,6 +376,11 @@ func run(parent context.Context, cfg config.Config) error {
 	if err != nil {
 		return err
 	}
+	// First, so it is closed last: the closers run in reverse, and the spans of everything
+	// that stops before it are then exported.
+	if err := startTracing(cfg, &cl); err != nil {
+		return err
+	}
 
 	// ── Graph core ──────────────────────────────────────────────────
 	// One isolated store (Apache AGE graph, or in-memory) per tenant. The default tenant
@@ -464,6 +461,7 @@ func run(parent context.Context, cfg config.Config) error {
 	if err != nil {
 		return err
 	}
+	restoreLedger(ctx, attribution, govDB)
 	analyzerSvc := newAnalyzer(cfg, manager, sinks, notifier, elector, historyStore, attribution)
 
 	// ── Agentless connectors (optional; PULL from external systems) ──
@@ -513,6 +511,8 @@ func run(parent context.Context, cfg config.Config) error {
 	// (which reports it), so an empty board can say what it was actually built from.
 	coverageStore := coverage.New().WithStaleAfter(cfg.CoverageStaleAfter)
 
+	// The bus is a GatePublisher: a report naming a commit takes the gate lane.
+	var _ ingestion.GatePublisher = bus
 	ingestSrv := ingestion.NewServer(bus, ingestCollectors()...).
 		WithHMAC(hmac).WithAudit(auditRec).WithRateLimit(ingestLimiter).
 		WithConnectorStatus(func() any { return connSched.Status() }).
@@ -527,7 +527,30 @@ func run(parent context.Context, cfg config.Config) error {
 		provider, model := ai.Provider(aiCfg)
 		slog.Info("AI-native layer enabled", "provider", provider, "model", model)
 	}
-	apiHandler, err := buildAPI(manager, analyzerSvc, indexer, authn, auditRec, apiLimiter, suppressStore, historyStore, ticketStore, validationStore, cfg.CORSAllowedOrigins, exportSigner, exfilWatcher, authGuard, authInfoFromConfig(cfg, authn.Enabled()), prOpener, aiClient, aiLimiter, bus, coverageStore, degradedReason(backend, cfg.Env), cfg.MetricsAddr != "", ips, cfg.GraphQLIntrospection, gateNormalizer, attribution)
+	apiHandler, err := api.New(manager, analyzerSvc, indexer).
+		WithVersion(buildVersion()).
+		WithAttribution(attribution).
+		WithGate(allCollectors(), gateNormalizer).
+		WithAuth(authn, auditRec).
+		WithRateLimit(apiLimiter).
+		WithSuppress(suppressStore).
+		WithHistory(historyStore).
+		WithTickets(ticketStore).
+		WithValidation(validationStore).
+		WithCORSOrigins(cfg.CORSAllowedOrigins).
+		WithExportSigner(exportSigner).
+		WithAbuseWatchers(exfilWatcher, authGuard).
+		WithClientIP(ips).
+		WithIntrospection(cfg.GraphQLIntrospection).
+		WithAuthInfo(authInfoFromConfig(cfg, authn.Enabled())).
+		WithRemediationPR(prOpener).
+		WithAI(aiClient).
+		WithAIRateLimit(aiLimiter).
+		WithIngestBatches(bus).
+		WithCoverage(coverageStore).
+		WithDegraded(degradedReason(backend, cfg.Env)).
+		WithMetricsElsewhere(cfg.MetricsAddr != "").
+		Handler()
 	if err != nil {
 		return err
 	}
@@ -671,8 +694,16 @@ func storeFactory(ctx context.Context, cfg config.Config) (graph.StoreFactory, s
 	if err == nil {
 		_ = s.Close()
 		slog.Info("graph core: Apache AGE (per-tenant graphs)", "default_graph", cfg.AGEGraph)
+		refresh := age.StampRefresh(cfg.GraphTTL)
 		return func(ctx context.Context, tenant string) (graph.Store, error) {
-			return age.OpenOrCreate(ctx, cfg.PostgresDSN, graphName(tenant))
+			s, err := age.OpenOrCreate(ctx, cfg.PostgresDSN, graphName(tenant))
+			if err != nil {
+				return nil, err
+			}
+			// A write that changes nothing but last_seen rewrites it only once it is this
+			// stale: a connector resyncing an unchanged estate writes almost nothing.
+			s.SetStampRefresh(refresh)
+			return s, nil
 		}, "apache-age", nil
 	}
 
@@ -812,10 +843,6 @@ func authInfoFromConfig(cfg config.Config, authEnabled bool) api.AuthInfo {
 		}
 	}
 	return info
-}
-
-func buildAPI(manager *graph.Manager, svc *analyzer.Service, idx search.Indexer, authn auth.Authenticator, rec audit.Recorder, limiter *ratelimit.Limiter, suppressStore suppress.Suppressions, historyStore history.Temporal, ticketStore ticket.Tickets, validationStore validation.Verdicts, corsOrigins []string, exportSigner *exportsign.Signer, exfilWatcher, authGuard *secwatch.Watcher, authInfo api.AuthInfo, prOpener action.PROpener, aiClient ai.Client, aiLimiter *ratelimit.Limiter, batches api.BatchTracker, coverageStore *coverage.Store, degraded string, metricsElsewhere bool, ips *clientip.Resolver, introspection string, gateNormalizer func(*graph.Manager) *normalization.Normalizer, attribution *impact.Ledger) (http.Handler, error) {
-	return api.New(manager, svc, idx).WithVersion(buildVersion()).WithAttribution(attribution).WithGate(allCollectors(), gateNormalizer).WithAuth(authn, rec).WithRateLimit(limiter).WithSuppress(suppressStore).WithHistory(historyStore).WithTickets(ticketStore).WithValidation(validationStore).WithCORSOrigins(corsOrigins).WithExportSigner(exportSigner).WithAbuseWatchers(exfilWatcher, authGuard).WithClientIP(ips).WithIntrospection(introspection).WithAuthInfo(authInfo).WithRemediationPR(prOpener).WithAI(aiClient).WithAIRateLimit(aiLimiter).WithIngestBatches(batches).WithCoverage(coverageStore).WithDegraded(degraded).WithMetricsElsewhere(metricsElsewhere).Handler()
 }
 
 // serveHTTP runs srv until ctx ends. A listener that fails - a port already taken, a
@@ -966,9 +993,21 @@ func (h *requestIDHandler) Enabled(ctx context.Context, l slog.Level) bool {
 }
 
 func (h *requestIDHandler) Handle(ctx context.Context, r slog.Record) error {
-	if id := reqid.FromContext(ctx); id != "" {
+	id := reqid.FromContext(ctx)
+	var sc tracing.SpanContext
+	if ctx != nil {
+		sc = tracing.SpanContextFrom(ctx)
+	}
+	if id != "" || sc.Sampled {
 		r = r.Clone()
-		r.AddAttrs(slog.String("request_id", id))
+		if id != "" {
+			r.AddAttrs(slog.String("request_id", id))
+		}
+		// The trace a line belongs to, when it was recorded: what a trace viewer and a log
+		// search join on.
+		if sc.Sampled {
+			r.AddAttrs(slog.String("trace_id", sc.TraceID.String()), slog.String("span_id", sc.SpanID.String()))
+		}
 	}
 	return h.inner.Handle(ctx, r)
 }

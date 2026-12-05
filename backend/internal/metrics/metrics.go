@@ -200,6 +200,13 @@ var (
 		Name: "perspectivegraph_connector_events_total",
 		Help: "Events emitted by agentless connectors, by source.",
 	}, []string{"source"})
+
+	// TracingSpans counts the sampled spans the tracer handled, when tracing is on: a
+	// trace viewer cannot show what it never received, so the losses are counted here.
+	TracingSpans = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "perspectivegraph_tracing_spans_total",
+		Help: "Sampled spans, by outcome: exported; dropped (the export queue was full, or the process was stopping); failed (the collector refused them or could not be reached).",
+	}, []string{"outcome"})
 )
 
 func init() {
@@ -214,7 +221,7 @@ func init() {
 		AnalyzerSnapshotSeconds, AnalyzerSnapshots,
 		GraphPrunedNodes, GraphPrunedEdges, GraphPendingEdges, GraphSwept, GraphSweeps, AuditPrunedRecords,
 		HTTPRequests, APIHeavyRefused, APISnapshotReads, AuthDenied, IngestSignatures,
-		ConnectorRuns, ConnectorEvents,
+		ConnectorRuns, ConnectorEvents, TracingSpans,
 	)
 	// Both results exist from the first scrape, so a panel or a ratio reads 0 rather than
 	// "no data" on an instance that has not failed yet.
@@ -222,6 +229,9 @@ func init() {
 	NormalizeEvents.WithLabelValues("error")
 	APISnapshotReads.WithLabelValues("read")
 	APISnapshotReads.WithLabelValues("shared")
+	for _, outcome := range []string{"exported", "dropped", "failed"} {
+		TracingSpans.WithLabelValues(outcome)
+	}
 }
 
 // Handler serves the Prometheus exposition format for our registry.

@@ -389,30 +389,6 @@ const (
 	readTimeout  = 5 * time.Second
 )
 
-// pqStrings renders a string slice as a Postgres text[] literal. Written here rather
-// than pulled in with lib/pq's Array so the dependency list stays where it is.
-func pqStrings(vals []string) string {
-	if len(vals) == 0 {
-		return "{}"
-	}
-	out := make([]byte, 0, len(vals)*16)
-	out = append(out, '{')
-	for i, v := range vals {
-		if i > 0 {
-			out = append(out, ',')
-		}
-		out = append(out, '"')
-		for _, c := range []byte(v) {
-			if c == '"' || c == '\\' {
-				out = append(out, '\\')
-			}
-			out = append(out, c)
-		}
-		out = append(out, '"')
-	}
-	return string(append(out, '}'))
-}
-
 func (s *Store) Stats(tenant string) Stats {
 	if s == nil {
 		return Stats{}

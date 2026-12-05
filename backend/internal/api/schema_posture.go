@@ -193,7 +193,8 @@ func (a *API) postureTypes(t *schemaTypes) {
 		Description: "Cheap analysis fingerprint for clients that poll to decide whether to refetch the full dashboard (avoids re-sending the whole graph every few seconds).",
 		Fields: graphql.Fields{
 			"version":     &graphql.Field{Type: graphql.String, Description: "The graph write version the latest complete pass read: it moves when a pass over a changed graph is served, with its paths, risk and violations.", Resolve: field[analyzer.Status](func(s analyzer.Status) any { return strconv.FormatInt(s.Version, 10) })},
-			"passes":      &graphql.Field{Type: graphql.Int, Resolve: field[analyzer.Status](func(s analyzer.Status) any { return int(s.Passes) })},
+			"passes":      &graphql.Field{Type: graphql.Int, Description: "The passes this replica has published: one replica's count, never comparable across replicas.", Resolve: field[analyzer.Status](func(s analyzer.Status) any { return int(s.Passes) })},
+			"fingerprint": &graphql.Field{Type: graphql.String, Description: "Poll this and refetch when it changes. It moves when the served pass changes, and on a database-backed graph it is the graph version that pass read - the same on every replica serving it, so a dashboard behind a load balancer does not refetch on every poll. Empty before the first pass.", Resolve: field[analyzer.Status](func(s analyzer.Status) any { return s.Fingerprint })},
 			"paths":       &graphql.Field{Type: graphql.Int, Resolve: field[analyzer.Status](func(s analyzer.Status) any { return s.Paths })},
 			"analyzedAt":  &graphql.Field{Type: graphql.String, Description: "When the latest complete pass read the graph (RFC 3339). prVerdict gets each pass before its risk simulation, so its analysedAt can be one pass ahead.", Resolve: field[analyzer.Status](func(s analyzer.Status) any { return s.AnalyzedAt.UTC().Format(time.RFC3339) })},
 			"prunedNodes": &graphql.Field{Type: graphql.Int, Description: "Lifetime stale nodes removed by the TTL pruner (0 when pruning is off).", Resolve: field[analyzer.Status](func(s analyzer.Status) any { return s.PrunedNodes })},
@@ -317,7 +318,7 @@ func (a *API) postureQueries(t *schemaTypes) graphql.Fields {
 		},
 		"status": &graphql.Field{
 			Type:        statusType,
-			Description: "Cheap analysis fingerprint; poll this and only refetch the full dashboard when it changes.",
+			Description: "Cheap analysis status; poll its fingerprint and only refetch the full dashboard when it changes.",
 			Resolve: func(p graphql.ResolveParams) (any, error) {
 				return a.view(p.Context).status(), nil
 			},

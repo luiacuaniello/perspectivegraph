@@ -247,3 +247,74 @@ func TestSharedHistoryIsRecordedByTheLeaderOnly(t *testing.T) {
 		t.Errorf("a replica's own history is its to write, leader or not, got %+v", *own)
 	}
 }
+
+// sharedVersionStore keeps its version itself, as the AGE store does in its database: every
+// replica reads the same one. The test moves it for each write, as a committing
+// transaction does, whichever replica's.
+type sharedVersionStore struct {
+	graph.Store
+	version int64
+	err     error
+}
+
+func (s *sharedVersionStore) GraphVersion(context.Context) (int64, error) { return s.version, s.err }
+
+// Two replicas over one database. A write through one is analysed by the other at its next
+// tick, and both then serve the same fingerprint - a dashboard behind a load balancer sees
+// one value, not one per replica. Counting its own process's writes, the replica that did
+// not ingest the write served the old paths for up to ten ticks, and the two replicas'
+// "version:passes" never agreed.
+func TestAWriteThroughAnyReplicaIsAnalysedAtTheNextTick(t *testing.T) {
+	ctx := context.Background()
+	shared := &sharedVersionStore{Store: memory.New()}
+	replica := func() (*Service, *graph.VersionedStore) {
+		t.Helper()
+		mgr, err := graph.NewManager(ctx, func(context.Context, string) (graph.Store, error) { return shared, nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		store, err := mgr.For(ctx, graph.DefaultTenant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return NewService(mgr, time.Minute, nil), store
+	}
+	a, viaA := replica()
+	b, _ := replica()
+	seedOnePath(t, viaA)
+	shared.version = 1
+	a.runTenant(ctx, graph.DefaultTenant)
+	b.runTenant(ctx, graph.DefaultTenant)
+	fa, fb := a.Status(graph.DefaultTenant).Fingerprint, b.Status(graph.DefaultTenant).Fingerprint
+	if fa != "1" || fb != fa {
+		t.Fatalf("two replicas that analysed graph version 1 serve fingerprints %q and %q, want both %q", fa, fb, "1")
+	}
+
+	// The route closes, written through A.
+	if err := viaA.UpsertNode(ctx, ontology.Node{ID: "role", Label: ontology.LabelIAMRole, Name: "admin",
+		Properties: map[string]any{ontology.PropCrownJewel: false}}); err != nil {
+		t.Fatal(err)
+	}
+	shared.version = 2
+	b.runTenant(ctx, graph.DefaultTenant)
+	if got := len(b.Latest(graph.DefaultTenant)); got != 0 {
+		t.Fatalf("the replica that did not take the write still serves %d path(s) at its next tick", got)
+	}
+	if got := b.Status(graph.DefaultTenant).Fingerprint; got != "2" {
+		t.Errorf("fingerprint after the write = %q, want %q", got, "2")
+	}
+
+	// Nothing written: the next tick skips, and the fingerprint stays.
+	passes := b.Status(graph.DefaultTenant).Passes
+	b.runTenant(ctx, graph.DefaultTenant)
+	if st := b.Status(graph.DefaultTenant); st.Passes != passes || st.Fingerprint != "2" {
+		t.Errorf("an unchanged graph was analysed again: %+v", st)
+	}
+
+	// A version that cannot be read is taken as a change: the pass runs.
+	shared.err = errors.New("the database went away")
+	b.runTenant(ctx, graph.DefaultTenant)
+	if st := b.Status(graph.DefaultTenant); st.Passes != passes+1 {
+		t.Errorf("with its version unreadable the graph was not analysed: %+v", st)
+	}
+}

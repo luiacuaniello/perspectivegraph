@@ -616,3 +616,29 @@ kevHoldout:
 alert:
   webhookUrl: ""
   webhookFormat: ""
+
+# OpenTelemetry tracing: spans over OTLP/HTTP (protobuf) to a collector - the
+# OpenTelemetry Collector, Jaeger, Tempo or a hosted backend. Off while endpoint and
+# tracesEndpoint are both empty. Each value sets the OpenTelemetry variable named in
+# docs/manual/configuration.md; empty leaves the backend's default.
+tracing:
+  # The collector's base URL; spans go to <endpoint>/v1/traces, e.g.
+  # "http://otel-collector.observability:4318".
+  endpoint: ""
+  # The traces URL in full, used as given; it wins over endpoint.
+  tracesEndpoint: ""
+  # Sent with every export: "key=value,key2=value2", values percent-encoded - where a
+  # hosted backend takes its API key, so it lands in the Secret (an existingSecret may
+  # carry OTEL_EXPORTER_OTLP_HEADERS, or leave it out).
+  headers: ""
+  # Only "http/protobuf" is spoken, and empty means it.
+  protocol: ""
+  # Empty: a service.name in resourceAttributes, else "perspectivegraph".
+  serviceName: ""
+  # always_on | always_off | traceidratio | parentbased_always_on (empty: the default)
+  # | parentbased_always_off | parentbased_traceidratio
+  sampler: ""
+  # The ratio a traceidratio sampler keeps, 0 to 1.
+  samplerArg: ""
+  # "key=value,..." describing the process, e.g. "deployment.environment.name=production".
+  resourceAttributes: ""

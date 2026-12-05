@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/luiacuaniello/perspectivegraph/internal/analyzer"
 	"github.com/luiacuaniello/perspectivegraph/internal/auth"
 	"github.com/luiacuaniello/perspectivegraph/internal/validation"
 )
@@ -112,23 +111,10 @@ func (a *API) pathFeatures(ctx context.Context, pathID string) (score float64, h
 	// application by naming its id.
 	for _, p := range a.scopedLatest(ctx) {
 		if p.ID == pathID {
-			return p.Score, len(p.Steps), p.CorrelatedHops, weakestBasis(p), p.Priority, true
+			return p.Score, len(p.Steps), p.CorrelatedHops, p.WeakestBasis(), p.Priority, true
 		}
 	}
 	return 0, 0, false, "", 0, false
-}
-
-// weakestBasis is the basis of the path's least-evidenced hop (lowest WeightConfidence)
-// - the provenance class calibration recalibrates the path under (a path is only as
-// trustworthy as its weakest hop). Empty when no hop carries a basis.
-func weakestBasis(p analyzer.AttackPath) string {
-	basis, best := "", 2.0
-	for _, st := range p.Steps {
-		if st.WeightBasis != "" && st.WeightConfidence < best {
-			basis, best = st.WeightBasis, st.WeightConfidence
-		}
-	}
-	return basis
 }
 
 // targetCompromise returns the model's predicted probability that a surfaced path's

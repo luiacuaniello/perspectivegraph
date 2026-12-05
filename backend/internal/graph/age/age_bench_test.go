@@ -15,19 +15,19 @@ import (
 // BenchmarkAGEWrite measures Apache AGE as the graph grows. It writes the layered graph the
 // analyzer benchmarks use into a graph of its own - nodes in batches of 1,500, edges in
 // batches of 3,000, as the chunks of a large event arrive - then reads it back whole, as a
-// pass without ANALYZER_INCREMENTAL does, and as a delta with nothing in it, as an
-// incremental pass over an unchanged graph does.
+// pass without ANALYZER_INCREMENTAL does, as a delta with nothing in it, as an incremental
+// pass over an unchanged graph does, and writes it all again unchanged, as a connector's
+// next run does (resync-s).
 //
-// The edge metrics are the ones to watch. Every edge write ends in SET and REMOVE, and AGE
-// finds the row each of them changes with a sequential scan of the edge label's table:
-// an index on it changes nothing, because the scan does not use one. So an edge costs more
-// the more edges the graph already holds. first-ms/edge and last-ms/edge are the cost over
-// the first and over the last fifth of the edges: on the 25k-node graph the last fifth
-// cost almost five times the first. docs/SCALE.md has the table.
+// first-ms/edge and last-ms/edge are the cost of an edge over the first and over the last
+// fifth of the edges, and the pair to watch: they must stay level. Written with Cypher's
+// SET, an edge cost more the more edges the graph already held - AGE finds the row a SET
+// changes by scanning its label's table - and on the 25k-node graph the last fifth cost
+// almost five times the first. docs/SCALE.md has both tables.
 //
 // It needs PostgreSQL with AGE: PERSPECTIVE_TEST_POSTGRES_DSN, by default the compose
-// database. It skips without one, and drops the graph it wrote. The two sizes take about
-// eight minutes on a laptop. Run: make bench-age
+// database. It skips without one, and drops the graph it wrote. The three graphs take
+// under half a minute on a laptop. Run: make bench-age
 func BenchmarkAGEWrite(b *testing.B) {
 	dsn := os.Getenv("PERSPECTIVE_TEST_POSTGRES_DSN")
 	if dsn == "" {
@@ -35,10 +35,17 @@ func BenchmarkAGEWrite(b *testing.B) {
 	}
 	ctx := context.Background()
 	for _, c := range []struct {
-		name  string
-		width int
-	}{{"10k_nodes", 1000}, {"25k_nodes", 2500}} {
-		nodes, edges := layeredGraph(64, 32, 10, c.width, 5, 42)
+		name   string
+		width  int
+		labels []ontology.Label
+	}{
+		{"10k_nodes", 1000, []ontology.Label{ontology.LabelContainer}},
+		{"25k_nodes", 2500, []ontology.Label{ontology.LabelContainer}},
+		// An estate spreads its vertices over every label, and an edge's ends are looked up
+		// in every label's table: the same graph, its nodes dealt over all twenty.
+		{"25k_nodes_20_labels", 2500, everyLabel},
+	} {
+		nodes, edges := layeredGraph(64, 32, 10, c.width, 5, 42, c.labels)
 		b.Run(c.name, func(b *testing.B) {
 			var cost writeCost
 			for i := 0; i < b.N; i++ {
@@ -56,6 +63,7 @@ func BenchmarkAGEWrite(b *testing.B) {
 			b.ReportMetric(cost.lastMsPerEdge, "last-ms/edge")
 			b.ReportMetric(cost.snapshot.Seconds(), "snapshot-s")
 			b.ReportMetric(cost.delta.Seconds()*1000, "delta-ms")
+			b.ReportMetric(cost.resync.Seconds(), "resync-s")
 		})
 	}
 }
@@ -64,7 +72,7 @@ func BenchmarkAGEWrite(b *testing.B) {
 type writeCost struct {
 	nodes, edges                  time.Duration
 	firstMsPerEdge, lastMsPerEdge float64
-	snapshot, delta               time.Duration
+	snapshot, delta, resync       time.Duration
 }
 
 // writeAndRead writes nodes and then edges into s, timing the edges a fifth at a time, and
@@ -114,6 +122,28 @@ func writeAndRead(ctx context.Context, b *testing.B, s *Store, nodes []ontology.
 		b.Fatal(err)
 	}
 	c.delta = time.Since(start)
+
+	// A resync of an estate that did not change - a connector's next run: every row is
+	// found and none is written, and the graph's version stays where it was.
+	before, err := s.GraphVersion(ctx)
+	if err != nil {
+		b.Fatal(err)
+	}
+	start = time.Now()
+	for i := 0; i < len(nodes); i += 1500 {
+		if err := s.UpsertBatch(ctx, nodes[i:min(i+1500, len(nodes))], nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for i := 0; i < len(edges); i += 3000 {
+		if err := s.UpsertBatch(ctx, nil, edges[i:min(i+3000, len(edges))]); err != nil {
+			b.Fatal(err)
+		}
+	}
+	c.resync = time.Since(start)
+	if after, err := s.GraphVersion(ctx); err != nil || after != before {
+		b.Fatalf("a resync of an unchanged graph moved its version %d -> %d (%v)", before, after, err)
+	}
 	return c
 }
 
@@ -160,13 +190,13 @@ func dropGraph(ctx context.Context, b *testing.B, s *Store) {
 // layeredGraph is the analyzer benchmarks' layered graph (genLayeredGraph there), with
 // duplicate edges dropped: a store merges them, and the benchmark checks that every edge
 // it wrote is there to read back.
-func layeredGraph(seeds, jewels, layers, width, fanout int, seed int64) ([]ontology.Node, []ontology.Edge) {
+func layeredGraph(seeds, jewels, layers, width, fanout int, seed int64, labels []ontology.Label) ([]ontology.Node, []ontology.Edge) {
 	rng := rand.New(rand.NewSource(seed))
 	id := func(layer, i int) string { return fmt.Sprintf("n-%d-%d", layer, i) }
 	var nodes []ontology.Node
 	for l := 0; l < layers; l++ {
 		for i := 0; i < width; i++ {
-			n := ontology.Node{ID: id(l, i), Label: ontology.LabelContainer, Name: id(l, i), Properties: map[string]any{}}
+			n := ontology.Node{ID: id(l, i), Label: labels[(l*width+i)%len(labels)], Name: id(l, i), Properties: map[string]any{}}
 			if l == 0 && i < seeds {
 				n.Properties[ontology.PropInternetExposed] = true
 			}
@@ -193,4 +223,13 @@ func layeredGraph(seeds, jewels, layers, width, fanout int, seed int64) ([]ontol
 		}
 	}
 	return nodes, edges
+}
+
+// everyLabel is the ontology's vertex labels.
+var everyLabel = []ontology.Label{
+	ontology.LabelVirtualMachine, ontology.LabelFunction, ontology.LabelContainer, ontology.LabelVPC,
+	ontology.LabelLoadBalancer, ontology.LabelDatabase, ontology.LabelBucket, ontology.LabelAPI,
+	ontology.LabelRepository, ontology.LabelImage, ontology.LabelPackage, ontology.LabelLibrary,
+	ontology.LabelUser, ontology.LabelIAMRole, ontology.LabelServiceAccount, ontology.LabelIdentityProvider,
+	ontology.LabelCVE, ontology.LabelWeakness, ontology.LabelMisconfiguration, ontology.LabelSecret,
 }

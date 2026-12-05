@@ -1,6 +1,7 @@
 package aws
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -136,7 +137,7 @@ func (t *sdkTransport) restAPIs(ctx context.Context) ([]restAPIJSON, error) {
 				}
 				for _, r := range res.Items {
 					for verb, m := range r.ResourceMethods {
-						method := restMethodJSON{Path: aws.ToString(r.Path), HTTPMethod: first(aws.ToString(m.HttpMethod), verb),
+						method := restMethodJSON{Path: aws.ToString(r.Path), HTTPMethod: cmp.Or(aws.ToString(m.HttpMethod), verb),
 							AuthorizationType: aws.ToString(m.AuthorizationType), APIKeyRequired: aws.ToBool(m.ApiKeyRequired)}
 						if in := m.MethodIntegration; in != nil {
 							method.IntegrationType, method.IntegrationURI = string(in.Type), aws.ToString(in.Uri)
@@ -221,13 +222,4 @@ func (t *sdkTransport) httpAPIs(ctx context.Context) ([]httpAPIJSON, error) {
 		}
 		next = page.NextToken
 	}
-}
-
-func first(vals ...string) string {
-	for _, v := range vals {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
 }

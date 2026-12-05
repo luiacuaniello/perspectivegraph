@@ -39,6 +39,7 @@ import (
 	"github.com/luiacuaniello/perspectivegraph/internal/suppress"
 	"github.com/luiacuaniello/perspectivegraph/internal/threatintel"
 	"github.com/luiacuaniello/perspectivegraph/internal/ticket"
+	"github.com/luiacuaniello/perspectivegraph/internal/tracing"
 	"github.com/luiacuaniello/perspectivegraph/internal/validation"
 )
 
@@ -252,6 +253,61 @@ func openHistory(cfg config.Config, govDB *sql.DB, sealer cryptostore.Sealer) (h
 		slog.Warn("history store: in-memory only - path age / MTTR / trend reset on restart (set HISTORY_PATH to persist)")
 	}
 	return historyStore, nil
+}
+
+// startTracing installs the OpenTelemetry tracer when an OTLP endpoint is configured, and
+// registers its shutdown, which exports what is still queued.
+func startTracing(cfg config.Config, cl *closers) error {
+	t, err := tracing.New(tracing.Config{
+		Endpoint:           cfg.OTelEndpoint,
+		TracesEndpoint:     cfg.OTelTracesEndpoint,
+		Headers:            cfg.OTelHeaders,
+		Protocol:           cfg.OTelProtocol,
+		ServiceName:        cfg.OTelServiceName,
+		Sampler:            cfg.OTelSampler,
+		SamplerArg:         cfg.OTelSamplerArg,
+		ResourceAttributes: cfg.OTelResourceAttributes,
+		Version:            buildVersion(),
+	})
+	if err != nil {
+		return fmt.Errorf("tracing: %w", err)
+	}
+	if t == nil {
+		return nil
+	}
+	tracing.Install(t)
+	cl.add(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := t.Shutdown(ctx); err != nil {
+			slog.Warn("tracing: the last spans were not all exported", "err", err)
+		}
+		tracing.Install(nil)
+	})
+	slog.Info("tracing: spans exported over OTLP/HTTP", "endpoint", t.Endpoint(), "sampler", cfg.OTelSampler)
+	return nil
+}
+
+// restoreLedger keeps the impact ledger in the governance database, when there is one, and
+// loads what the leader last saved there: a restart, a deploy or a replica added resumes it,
+// and the commits already in the graph keep the "before" they arrived against. With the
+// file backend it stays in memory. A load that fails starts it from nothing, as a restart
+// with no database does: the commits already in the graph are judged by the per-commit
+// rule, which counts more routes, never fewer - not a reason to refuse to start.
+func restoreLedger(ctx context.Context, ledger *impact.Ledger, govDB *sql.DB) {
+	if ledger == nil {
+		return
+	}
+	if govDB == nil {
+		slog.Info("impact ledger: in memory - after a restart, the commits already in the graph are judged by the per-commit rule (GOVERNANCE_BACKEND=postgres keeps it)")
+		return
+	}
+	n, err := ledger.WithStore(impact.NewPGStore(govDB)).Restore(ctx)
+	if err != nil {
+		slog.Warn("impact ledger: not restored - the commits already in the graph are judged by the per-commit rule", "err", err)
+		return
+	}
+	slog.Info("impact ledger: postgres-backed", "tenants_restored", n)
 }
 
 // newAnalyzer builds the attack-path analyzer and sets the model knobs it reads.

@@ -143,6 +143,29 @@ type AttackPath struct {
 func (p AttackPath) Source() ontology.Node { return p.Nodes[0] }
 func (p AttackPath) Target() ontology.Node { return p.Nodes[len(p.Nodes)-1] }
 
+// Route is the path as people read it, its node names joined: "seed → … → jewel".
+func (p AttackPath) Route() string {
+	names := make([]string, 0, len(p.Nodes))
+	for _, n := range p.Nodes {
+		names = append(names, n.Name)
+	}
+	return strings.Join(names, " → ")
+}
+
+// WeakestBasis is the basis of the path's least-evidenced hop (lowest WeightConfidence) -
+// the provenance class calibration recalibrates the path under, a path being only as
+// trustworthy as its weakest hop. Empty when no hop carries a basis. A verdict records it,
+// so the API's and the red-team oracle's verdicts segment alike.
+func (p AttackPath) WeakestBasis() string {
+	basis, best := "", 2.0
+	for _, st := range p.Steps {
+		if st.WeightBasis != "" && st.WeightConfidence < best {
+			basis, best = st.WeightBasis, st.WeightConfidence
+		}
+	}
+	return basis
+}
+
 // pathWorkers configures how many goroutines fan out the per-seed shortest-path
 // searches in FindCriticalPaths. Each internet-exposed seed gets an independent
 // Dijkstra over the same immutable adjacency, so the work parallelizes cleanly
@@ -291,7 +314,7 @@ const dbPathTimeout = 10 * time.Second
 // timeout means a runaway enumeration falls back to Dijkstra rather than hanging.
 func CriticalPathsVia(ctx context.Context, store graph.Store, snap graph.Snapshot, maxHops int, useDB bool) []AttackPath {
 	if useDB {
-		if pf, ok := graph.AsPathStore(store); ok {
+		if pf, ok := graph.As[graph.PathStore](store); ok {
 			qctx, cancel := context.WithTimeout(ctx, dbPathTimeout)
 			defer cancel()
 			if raws, err := pf.CriticalPaths(qctx, maxHops); err == nil {
@@ -345,25 +368,12 @@ func attackPathFromRaw(rp graph.RawPath) (AttackPath, bool) {
 	}
 	steps := make([]Step, 0, len(rp.Edges))
 	for i, e := range rp.Edges {
-		p := clampProb(e.ExploitProbability)
+		p := graph.ClampProbability(e.ExploitProbability)
 		method, conf := resolutionOf(e.Properties)
 		basis, basisConf, evid := weightBasisOf(e, rp.Nodes[i], rp.Nodes[i+1])
 		steps = append(steps, Step{EdgeType: e.Type, From: e.From, To: e.To, Probability: p, ResolutionMethod: method, ResolutionConfidence: conf, WeightBasis: basis, WeightConfidence: basisConf, EvidenceCount: evid, WeightCause: weightCauseOf(e, rp.Nodes[i+1])})
 	}
 	return assembleAttackPath(rp.Nodes, steps), true
-}
-
-// clampProb keeps an edge probability in the (0,1] the scoring assumes: a missing
-// or non-positive weight stays traversable but costly rather than making -ln(p)
-// infinite, and anything above 1 is a bad input, not a certainty.
-func clampProb(p float64) float64 {
-	if p <= 0 {
-		return 0.01
-	}
-	if p > 1 {
-		return 1
-	}
-	return p
 }
 
 // directAccessConfidence is how much to trust a direct-access path: the grant that makes
@@ -662,7 +672,7 @@ func pathConfidence(steps []Step) (float64, string) {
 func buildAdjacency(edges []ontology.Edge, nodes map[string]ontology.Node) map[string][]outEdge {
 	adj := make(map[string][]outEdge)
 	for _, e := range edges {
-		p := clampProb(e.ExploitProbability)
+		p := graph.ClampProbability(e.ExploitProbability)
 		method, conf := resolutionOf(e.Properties)
 		basis, basisConf, evid := weightBasisOf(e, nodes[e.From], nodes[e.To])
 		adj[e.From] = append(adj[e.From], outEdge{

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/metrics"
+	"github.com/luiacuaniello/perspectivegraph/internal/tracing"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -54,9 +55,32 @@ var redeliveryBackoff = []time.Duration{
 // the production values set: an event older than that would land already stale.
 const DefaultMaxAge = 7 * 24 * time.Hour
 
-// durableName is the one consumer that drains the stream. Every replica binds the same
-// durable, so JetStream hands each event to exactly one of them.
-const durableName = "normalizer"
+// durableName is the consumer that drains the stream's bulk lane, and gateDurable the one
+// that drains its gate lane. Every replica binds the same two durables, so JetStream hands
+// each event to exactly one of them.
+//
+// Two lanes. The stream binds base.>, and the durables drain it on disjoint subjects:
+//
+//   - base.<source>, every event as it always was, goes to durableName;
+//   - base.gate.<source>, an ingest that names a commit - a scan a merge gate may be
+//     waiting on (PublishGateBatch) - goes to gateDurable.
+//
+// One consumer took events in the order they arrived, so a gate's scan of one image queued
+// behind whatever had been published before it: a connector's resync of a large account
+// is thousands of messages, and the build waited for all of them, or the gate gave up and
+// said UNKNOWN. A replica consumes the two lanes side by side, so a gate's event waits for
+// the bulk event being written at most - the graph's write lock serializes the two - and
+// not for the backlog.
+//
+// The filters must not overlap: under InterestPolicy an event two consumers want is
+// delivered to both. base.* matches one token after the base, so base.gate.trivy - two -
+// is the gate lane's alone, and every subject an earlier release published to is still
+// the bulk lane's.
+const (
+	durableName = "normalizer"
+	gateDurable = "normalizer-gate"
+	gateToken   = "gate"
+)
 
 // ackWait is how long JetStream waits for an ack before redelivering, and progressEvery
 // how often an event still being handled asks for more time. The pair covers two
@@ -248,8 +272,10 @@ func (b *Broker) ensure(ctx context.Context) error {
 	// published before the first consumer exists is discarded on arrival - measured on
 	// NATS 2.15. On a fresh install the ingest listener can accept a scan before the
 	// consumer goroutine has run.
-	if _, err := b.js.CreateOrUpdateConsumer(ctx, b.stream, consumerConfig(b.streamSubject)); err != nil {
-		return fmt.Errorf("create consumer %q: %w", durableName, err)
+	for _, c := range b.consumerConfigs() {
+		if _, err := b.js.CreateOrUpdateConsumer(ctx, b.stream, c); err != nil {
+			return fmt.Errorf("create consumer %q: %w", c.Durable, err)
+		}
 	}
 	// The batch bucket is bookkeeping for the merge gate, not delivery: without it events
 	// still flow, and a gate waiting on a batch reports UNKNOWN. So its failure is logged,
@@ -336,13 +362,21 @@ func dlqStreamConfig(stream string, maxAge time.Duration) jetstream.StreamConfig
 	}
 }
 
-func consumerConfig(filter string) jetstream.ConsumerConfig {
+func consumerConfig(durable, filter string) jetstream.ConsumerConfig {
 	return jetstream.ConsumerConfig{
-		Durable:       durableName,
+		Durable:       durable,
 		FilterSubject: filter,
 		AckPolicy:     jetstream.AckExplicitPolicy,
 		AckWait:       ackWait,
 		MaxDeliver:    maxDeliver,
+	}
+}
+
+// consumerConfigs are the two lanes' consumers, the gate lane first.
+func (b *Broker) consumerConfigs() []jetstream.ConsumerConfig {
+	return []jetstream.ConsumerConfig{
+		consumerConfig(gateDurable, b.base+"."+gateToken+".*"),
+		consumerConfig(durableName, b.base+".*"),
 	}
 }
 
@@ -355,45 +389,98 @@ func (b *Broker) Publish(ctx context.Context, ev ontology.Event) error {
 		return err
 	}
 	subject := b.subjectFor(ev.Source)
+	ctx, span := tracing.StartKind(ctx, tracing.KindProducer, "publish "+subject,
+		tracing.String("messaging.system", "nats"),
+		tracing.String("messaging.destination.name", subject),
+		tracing.Int("messaging.batch.message_count", len(bodies)))
+	defer span.End()
 	for _, data := range bodies {
-		if _, err := b.js.Publish(ctx, subject, data); err != nil {
+		msg := &nats.Msg{Subject: subject, Data: data, Header: nats.Header{}}
+		tracing.Inject(ctx, msg.Header)
+		if _, err := b.js.PublishMsg(ctx, msg); err != nil {
+			span.RecordError(err)
 			return fmt.Errorf("publish %q: %w", subject, err)
 		}
 	}
 	return nil
 }
 
-// Consume invokes handler for every event on the durable consumer Connect created.
-// Failing events are redelivered with backoff up to maxDeliver times, then terminated.
+// Consume invokes handler for every event on the two consumers Connect created, the gate
+// lane's and the bulk lane's, side by side. Failing events are redelivered with backoff up
+// to maxDeliver times, then terminated.
 //
-// It blocks until ctx is cancelled, and returns an error if the consumer stops on its
-// own first - the connection closed, or someone deleted the consumer. That used to go
+// It blocks until ctx is cancelled, and returns an error if a consumer stops on its own
+// first - the connection closed, or someone deleted the consumer. That used to go
 // unnoticed: Consume sat on ctx while nothing arrived, so the process looked healthy and
 // ingested nothing.
 func (b *Broker) Consume(ctx context.Context, handler func(context.Context, ontology.Event) error) error {
-	cons, err := b.js.Consumer(ctx, b.stream, durableName)
-	if err != nil {
-		return fmt.Errorf("consumer %q: %w", durableName, err)
+	var lanes []jetstream.ConsumeContext
+	defer func() {
+		for _, cc := range lanes {
+			cc.Stop()
+		}
+	}()
+	for _, c := range b.consumerConfigs() {
+		cons, err := b.js.Consumer(ctx, b.stream, c.Durable)
+		if err != nil {
+			return fmt.Errorf("consumer %q: %w", c.Durable, err)
+		}
+		cc, err := cons.Consume(b.deliver(ctx, handler),
+			jetstream.PullMaxMessages(pullBuffer),
+			jetstream.ConsumeErrHandler(func(_ jetstream.ConsumeContext, err error) {
+				slog.Warn("broker consumer error", "consumer", c.Durable, "err", err)
+			}),
+		)
+		if err != nil {
+			return fmt.Errorf("start consume %q: %w", c.Durable, err)
+		}
+		lanes = append(lanes, cc)
 	}
 
-	cc, err := cons.Consume(func(msg jetstream.Msg) {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-lanes[0].Closed():
+	case <-lanes[1].Closed():
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return errors.New("broker consumer stopped: the connection closed or a consumer was deleted")
+}
+
+// deliver is the consume callback: handle one message, then ack it, or have it redelivered
+// later, or dead-letter it.
+func (b *Broker) deliver(ctx context.Context, handler func(context.Context, ontology.Event) error) jetstream.MessageHandler {
+	return func(msg jetstream.Msg) {
+		// The message's own context, the child of the span that published it: ctx is the
+		// consumer's, shared by every delivery, so it is never reassigned here.
+		mctx, span := tracing.StartKind(tracing.Extract(ctx, msg.Headers()), tracing.KindConsumer, "process "+msg.Subject(),
+			tracing.String("messaging.system", "nats"),
+			tracing.String("messaging.destination.name", msg.Subject()))
+		defer span.End()
+		attempt := uint64(1)
+		if meta, merr := msg.Metadata(); merr == nil {
+			attempt = meta.NumDelivered
+		}
+		span.SetAttributes(tracing.Int64("messaging.delivery.attempt", int64(attempt)))
 		var ev ontology.Event
 		if err := json.Unmarshal(msg.Data(), &ev); err != nil {
+			span.RecordError(err)
 			slog.Error("drop malformed event", "err", err)
 			metrics.NormalizeEvents.WithLabelValues("error").Inc()
 			b.deadLetter(ctx, msg.Data())
 			_ = msg.Term() // poison message - do not redeliver
 			return
 		}
+		span.SetAttributes(tracing.String("perspectivegraph.source", ev.Source), tracing.String("perspectivegraph.tenant", ev.Tenant),
+			tracing.Int("perspectivegraph.nodes", len(ev.Nodes)), tracing.Int("perspectivegraph.edges", len(ev.Edges)))
 		stop := keepInProgress(msg, progressEvery)
-		err := handler(ctx, ev)
+		err := handler(mctx, ev)
 		stop()
 		if err != nil {
+			span.RecordError(err)
 			metrics.NormalizeEvents.WithLabelValues("error").Inc()
-			attempt := uint64(1)
-			if meta, merr := msg.Metadata(); merr == nil {
-				attempt = meta.NumDelivered
-			}
 			delay, giveUp := retryOrDeadLetter(attempt)
 			if giveUp {
 				slog.Error("handler failed, giving up after max deliveries - dead-lettering",
@@ -408,29 +495,10 @@ func (b *Broker) Consume(ctx context.Context, handler func(context.Context, onto
 			return
 		}
 		metrics.NormalizeEvents.WithLabelValues("ok").Inc()
-		b.recordSnapshot(ctx, msg.Headers(), ev) // before the mark, so a complete batch has all its records
-		b.markApplied(ctx, msg.Headers())
+		b.recordSnapshot(mctx, msg.Headers(), ev) // before the mark, so a complete batch has all its records
+		b.markApplied(mctx, msg.Headers())
 		_ = msg.Ack()
-		b.maybeSweep(ctx, msg.Headers())
-	},
-		jetstream.PullMaxMessages(pullBuffer),
-		jetstream.ConsumeErrHandler(func(_ jetstream.ConsumeContext, err error) {
-			slog.Warn("broker consumer error", "err", err)
-		}),
-	)
-	if err != nil {
-		return fmt.Errorf("start consume: %w", err)
-	}
-	defer cc.Stop()
-
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-cc.Closed():
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return errors.New("broker consumer stopped: the connection closed or the consumer was deleted")
+		b.maybeSweep(mctx, msg.Headers())
 	}
 }
 
@@ -462,8 +530,14 @@ func (b *Broker) Close() {
 	}
 }
 
+// subjectFor is the bulk lane's subject for an event from source, gateSubjectFor the gate
+// lane's (see durableName).
 func (b *Broker) subjectFor(source string) string {
 	return b.base + "." + sanitizeToken(source)
+}
+
+func (b *Broker) gateSubjectFor(source string) string {
+	return b.base + "." + gateToken + "." + sanitizeToken(source)
 }
 
 // deadLetter retains an undeliverable event in the DLQ stream and counts it.

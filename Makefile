@@ -118,7 +118,7 @@ test:
 bench:
 	cd backend && $(GO) test ./internal/analyzer -run '^$$' -bench 'BenchmarkFindCriticalPaths|BenchmarkPathfindWorkers|BenchmarkRiskSimulation|BenchmarkPassGrowth' -benchmem -timeout 30m
 
-## bench-age: measure Apache AGE as the graph grows - an event's writes, whose cost per edge climbs with the edges already stored, and the analyzer's reads. Writes a graph of its own and drops it; about eight minutes. Needs Postgres+AGE (`make up`, or PERSPECTIVE_TEST_POSTGRES_DSN)
+## bench-age: measure Apache AGE as the graph grows - an event's writes, whose cost per edge must stay level as edges accumulate, an unchanged resync, and the analyzer's reads. Writes graphs of its own and drops them; under a minute. Needs Postgres+AGE (`make up`, or PERSPECTIVE_TEST_POSTGRES_DSN)
 bench-age:
 	cd backend && $(GO) test ./internal/graph/age -run '^$$' -bench BenchmarkAGEWrite -benchtime 1x -timeout 60m
 

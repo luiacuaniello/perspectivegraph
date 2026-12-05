@@ -53,6 +53,19 @@ type Config struct {
 	// declared stable surface; bind it to an internal interface in production.
 	MetricsAddr string
 
+	// Tracing: OpenTelemetry spans over OTLP/HTTP (protobuf), off until an endpoint is
+	// set. The keys are the OpenTelemetry SDK's own (see internal/tracing), so a platform
+	// that sets them for every workload configures this one too. OTelHeaders is read as a
+	// secret: a hosted backend takes its API key there.
+	OTelEndpoint           string
+	OTelTracesEndpoint     string
+	OTelHeaders            string
+	OTelProtocol           string
+	OTelServiceName        string
+	OTelSampler            string
+	OTelSamplerArg         string
+	OTelResourceAttributes string
+
 	// TLS for the API + ingest servers. When both are set the servers speak HTTPS
 	// (TLS >= 1.2) directly; empty (the default) serves plain HTTP, expecting TLS
 	// to be terminated by a reverse proxy / ingress in front.
@@ -403,6 +416,16 @@ func Load() Config {
 		APIAddr:     getenv("API_ADDR", ":8080"),
 		IngestAddr:  getenv("INGEST_ADDR", ":8081"),
 		MetricsAddr: getenv("METRICS_ADDR", ""),
+
+		OTelEndpoint:           getenv("OTEL_EXPORTER_OTLP_ENDPOINT", ""),
+		OTelTracesEndpoint:     getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", ""),
+		OTelHeaders:            sec.get("OTEL_EXPORTER_OTLP_HEADERS", ""),
+		OTelProtocol:           getenv("OTEL_EXPORTER_OTLP_PROTOCOL", ""),
+		OTelServiceName:        getenv("OTEL_SERVICE_NAME", ""),
+		OTelSampler:            getenv("OTEL_TRACES_SAMPLER", "parentbased_always_on"),
+		OTelSamplerArg:         getenv("OTEL_TRACES_SAMPLER_ARG", ""),
+		OTelResourceAttributes: getenv("OTEL_RESOURCE_ATTRIBUTES", ""),
+
 		TLSCertFile: getenv("TLS_CERT_FILE", ""),
 		TLSKeyFile:  getenv("TLS_KEY_FILE", ""),
 

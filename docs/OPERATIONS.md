@@ -419,6 +419,18 @@ other ways instead:
     [API-STABILITY.md](API-STABILITY.md), and relocating it silently would break every
     existing scrape config.
 
+### Traces
+
+Off by default. Set `OTEL_EXPORTER_OTLP_ENDPOINT` (Helm `tracing.endpoint`) to an
+OpenTelemetry collector's OTLP/HTTP address and the backend sends spans: a report from the
+ingest request across the bus to the graph write, in whichever replica consumes it; each
+analysis pass; every API request. A request carrying a W3C `traceparent` joins the caller's
+trace, and a log line written inside a recorded span carries its `trace_id`.
+`perspectivegraph_tracing_spans_total{outcome}` counts spans `exported`, `dropped` (a full
+queue) and `failed` (a collector that kept refusing). What each trace holds:
+[Running it § Tracing](manual/running.md#tracing); the settings:
+[configuration reference § Tracing](manual/configuration.md#tracing).
+
 ## 7. High availability
 
 The connectors, the pruner, audit retention and the analyzer's side effects - commit
@@ -431,13 +443,13 @@ no operator action.
 
 The analysis itself is not gated. Every replica runs the whole pass, so replicas add
 availability and read capacity, not analysis throughput, and each needs the CPU and
-memory of a single replica ([SCALE.md](SCALE.md#scaling-out-replicas)). A replica also
-sees a write made through another only at its next forced re-read of the graph, up to ten
-analyzer intervals later.
+memory of a single replica ([SCALE.md](SCALE.md#scaling-out-replicas)). On Apache AGE the
+graph's version lives in the database, so a write made through one replica is seen by every
+replica at its next pass, one analyzer interval later at most.
 
 What pins you to one replica is the **file** governance backend, not the election. With
-`GOVERNANCE_BACKEND=postgres` the suppressions, tickets, posture history, validations and
-KEV holdout are all shared - and so is the **audit log**: the chain moves into the
+`GOVERNANCE_BACKEND=postgres` the suppressions, tickets, posture history, validations,
+KEV holdout and the merge gate's impact ledger are all shared - and so is the **audit log**: the chain moves into the
 database, where each append takes a transaction-scoped advisory lock, reads the tail and
 writes in the same transaction, so several replicas extend one chain instead of forking
 it. Keep the database HA at the managed-Postgres layer.

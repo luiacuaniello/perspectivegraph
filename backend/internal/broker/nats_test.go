@@ -142,7 +142,7 @@ func TestStreamConfigsBoundWhatTheyKeep(t *testing.T) {
 // The ack wait must be set, and longer than the interval at which a handler still
 // working asks for more time - otherwise the keep-alive arrives after the redelivery.
 func TestConsumerAckWaitOutlastsTheKeepAlive(t *testing.T) {
-	c := consumerConfig("perspective.events.>")
+	c := consumerConfig(durableName, "perspective.events.*")
 	if c.AckWait == 0 {
 		t.Fatal("AckWait unset: the 30s server default redelivers any event that takes longer")
 	}

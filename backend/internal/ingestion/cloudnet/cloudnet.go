@@ -37,6 +37,7 @@
 package cloudnet
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -464,7 +465,7 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 			sort.Strings(ns)
 			props["net_reachability"] = strings.Join(ns, "; ")
 		}
-		name := first(svc.ServiceName, svc.ServiceArn[strings.LastIndex(svc.ServiceArn, "/")+1:])
+		name := cmp.Or(svc.ServiceName, svc.ServiceArn[strings.LastIndex(svc.ServiceArn, "/")+1:])
 		g.upsert(ontology.Node{ID: id, Label: ontology.LabelContainer, Name: name, Properties: props})
 		if svc.TaskRoleArn != "" {
 			roleID := ontology.NewID(ontology.LabelIAMRole, svc.TaskRoleArn)
@@ -488,7 +489,7 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 		}
 	}
 	for _, lb := range b.LoadBalancers {
-		name := first(lb.LoadBalancerName, lbNameFromARN(lb.LoadBalancerArn))
+		name := cmp.Or(lb.LoadBalancerName, lbNameFromARN(lb.LoadBalancerArn))
 		if name == "" {
 			continue
 		}
@@ -500,7 +501,7 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 		if lb.LoadBalancerArn != "" {
 			props[ontology.PropARN] = lb.LoadBalancerArn
 		}
-		if acct := first(opts.Account, ingestion.AccountFromARN(lb.LoadBalancerArn)); acct != "" {
+		if acct := cmp.Or(opts.Account, ingestion.AccountFromARN(lb.LoadBalancerArn)); acct != "" {
 			props[ontology.PropAccount] = acct
 		}
 		if region := ingestion.RegionFromARN(lb.LoadBalancerArn); region != "" {
@@ -725,16 +726,6 @@ func lbExposure(scheme, typ, ipType string, sgs, subnets []string, listened inge
 	}
 	sort.Strings(ns)
 	return exposed, strings.Join(ns, "; ")
-}
-
-// first returns the first non-empty value.
-func first(vals ...string) string {
-	for _, v := range vals {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
 }
 
 // Node and edge properties for the ports exposure is decided on.

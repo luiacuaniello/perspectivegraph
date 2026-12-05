@@ -390,6 +390,7 @@ type SearchHit {
 
 type Status {
   analyzedAt: String
+  fingerprint: String
   lastPrunedAt: String
   passes: Int
   paths: Int

@@ -198,6 +198,15 @@ spec:
                 secretKeyRef:
                   name: {{ include "perspectivegraph.secretName" . }}
                   key: EXPORT_SIGNING_KEY
+            # Optional, unlike the keys above: a Secret brought through
+            # secrets.existingSecret before tracing existed has no such key, and a
+            # required one would stop its pods from starting on the upgrade.
+            - name: OTEL_EXPORTER_OTLP_HEADERS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "perspectivegraph.secretName" . }}
+                  key: OTEL_EXPORTER_OTLP_HEADERS
+                  optional: true
             {{- if include "perspectivegraph.natsAuth" . }}
             # NATS authentication: the same Secret the bundled server reads its password from.
             - name: NATS_PASSWORD
