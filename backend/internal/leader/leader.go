@@ -1,12 +1,12 @@
-// Package leader provides single-leader election so that, when the backend runs
-// with more than one replica, exactly one of them performs at-most-once external
-// actions (drift webhooks, PR/MR comments). Every replica still computes attack
-// paths locally to serve its own API reads - only the *side effects* are gated,
-// so adding replicas scales reads without duplicating outbound notifications.
+// Package leader coordinates the replicas through PostgreSQL session-scoped advisory locks:
+// the holder of a lock holds the role, and if it dies its connection drops, the lock is
+// released server-side, and another replica takes over at its next check - no external
+// coordinator.
 //
-// Election uses a PostgreSQL session-scoped advisory lock: the holder is the
-// leader, and if it dies the lock is released automatically, so another replica
-// takes over on its next check (no external coordinator needed).
+// Postgres elects one leader, for the work done once per deployment: the connectors' pulls,
+// the audit retention. Leases shares the tenants out, for the work done once per tenant: a
+// tenant's analysis passes and their side effects - commit statuses and PR/MR comments,
+// drift alerts, the history, the pruning.
 package leader
 
 import (
@@ -71,6 +71,7 @@ func (p *Postgres) IsLeader(ctx context.Context) bool {
 		slog.Warn("leader: cannot get connection", "err", err)
 		return false
 	}
+	keepAlive(ctx, conn)
 	var acquired bool
 	if err := conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock($1)", p.key).Scan(&acquired); err != nil {
 		slog.Warn("leader: advisory lock query failed", "err", err)

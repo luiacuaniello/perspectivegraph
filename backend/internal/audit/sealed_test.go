@@ -208,8 +208,9 @@ func TestSealFileRefusesWhatTheEngineNeverWrote(t *testing.T) {
 	}
 }
 
-// SealPG does the same for the chain in the database: the fields written before the key
-// are sealed in place, and the chain verifies with the key alone.
+// SealPG does the same for the chains in the database: the fields written before the key
+// are sealed in place - in the tenants' chains and in the legacy one - and the chains
+// verify with the key alone.
 func TestSealPGSealsTheFieldsWrittenBeforeTheKey(t *testing.T) {
 	plain, db := pgLog(t)
 	sealer, err := cryptostore.New(strings.Repeat("ab", 32))
@@ -220,6 +221,7 @@ func TestSealPGSealsTheFieldsWrittenBeforeTheKey(t *testing.T) {
 	plain.Record(ctx, "auth.deny", "mallory", "", "acme", map[string]any{"remote": "203.0.113.9"})
 	plain.Record(ctx, "view.attack_paths", "tok", "viewer", "acme", nil)
 	settled(t, plain)
+	appendLegacy(t, db, time.Now(), "carol", "acme")
 	keyed, err := OpenPG(db, WithSealer(sealer))
 	if err != nil {
 		t.Fatal(err)
@@ -230,20 +232,20 @@ func TestSealPGSealsTheFieldsWrittenBeforeTheKey(t *testing.T) {
 	if _, err := VerifyPG(ctx, db, WithSealer(sealer)); !errors.Is(err, cryptostore.ErrPlaintext) {
 		t.Fatalf("a chain with fields written before the key verified with it: %v, want ErrPlaintext", err)
 	}
-	if r, err := SealPG(ctx, db, sealer, true); err != nil || r.Plain != 2 || r.Sealed != 1 {
-		t.Fatalf("dry run: %+v, %v; want 2 plain, 1 sealed", r, err)
+	if r, err := SealPG(ctx, db, sealer, true); err != nil || r.Plain != 3 || r.Sealed != 1 {
+		t.Fatalf("dry run: %+v, %v; want 3 plain, 1 sealed", r, err)
 	}
 	if _, err := VerifyPG(ctx, db, WithSealer(sealer)); !errors.Is(err, cryptostore.ErrPlaintext) {
 		t.Fatalf("a dry run sealed something: %v", err)
 	}
-	if r, err := SealPG(ctx, db, sealer, false); err != nil || r.Plain != 2 {
+	if r, err := SealPG(ctx, db, sealer, false); err != nil || r.Plain != 3 {
 		t.Fatalf("seal: %+v, %v", r, err)
 	}
-	if n, err := VerifyPG(ctx, db, WithSealer(sealer)); err != nil || n != 3 {
-		t.Fatalf("the sealed chain: %d records, %v; want 3 verified with the key", n, err)
+	if n, err := VerifyPG(ctx, db, WithSealer(sealer)); err != nil || n != 4 {
+		t.Fatalf("the sealed chains: %d records, %v; want 4 verified with the key", n, err)
 	}
 	var raw string
-	if err := db.QueryRow(`SELECT string_agg(fields::text, ' ') FROM audit_log`).Scan(&raw); err != nil {
+	if err := db.QueryRow(`SELECT string_agg(fields::text, ' ') FROM audit_chain`).Scan(&raw); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(raw, "203.0.113.9") {
@@ -251,7 +253,7 @@ func TestSealPGSealsTheFieldsWrittenBeforeTheKey(t *testing.T) {
 	}
 
 	// A chain altered in the database is left as it is.
-	if _, err := db.Exec(`UPDATE audit_log SET subject = 'eve' WHERE seq = 1`); err != nil {
+	if _, err := db.Exec(`UPDATE audit_chain SET subject = 'eve' WHERE tenant = 'acme' AND seq = 1`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := SealPG(ctx, db, sealer, false); err == nil {

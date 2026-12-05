@@ -163,8 +163,39 @@ jobs:
           echo "::error::NATS never accepted connections"
           exit 1
 
-      - name: Run AGE store contract test
-        run: go test -run TestAGEStoreContract -v ./internal/graph/...
+      # The plain-table store (GRAPH_STORE=tables, docs/adr/0001-graph-storage.md) is held to
+      # the AGE store's contract, on the same database, and copy-graph carries a real AGE
+      # graph into it.
+      - name: Run graph store contract tests (AGE and plain tables)
+        run: |
+          go test -run 'TestAGEStoreContract|TestRelationalStoreContract' -v ./internal/graph/...
+          go test -count=1 -v ./internal/graph/graphcopy/...
+      # Plain tables are the store for a PostgreSQL without AGE, which is what most managed ones
+      # are: the store, and auto choosing it, on the base image the AGE image is built from,
+      # pulled through the mirror above. The cmd test skips where AGE is installed, so the
+      # step checks that it ran.
+      - name: Run the plain-table store on PostgreSQL without AGE
+        run: |
+          set -euo pipefail
+          base=$(awk '/^FROM / {print $2; exit}' "$GITHUB_WORKSPACE/deploy/postgres/Dockerfile")
+          docker run -d --name plain -p 5434:5432 \
+            -e POSTGRES_USER=perspective -e POSTGRES_PASSWORD=perspective -e POSTGRES_DB=perspectivegraph \
+            "$base"
+          # Over TCP: the server the image's first start runs its init scripts on listens on
+          # the socket alone, and stops before the real one starts.
+          ready=""
+          for _ in $(seq 1 60); do
+            if docker exec plain pg_isready -h 127.0.0.1 -U perspective -d perspectivegraph >/dev/null 2>&1; then
+              ready=1; break
+            fi
+            sleep 1
+          done
+          [ -n "$ready" ] || { echo "::error::plain Postgres never became ready"; docker logs plain; exit 1; }
+          export PERSPECTIVE_TEST_POSTGRES_DSN="host=localhost port=5434 user=perspective password=perspective dbname=perspectivegraph sslmode=disable"
+          go test -count=1 -run TestRelationalStoreContract -v ./internal/graph/
+          go test -count=1 ./internal/graph/relational/...
+          go test -count=1 -run TestStoreFactoryOnPlainPostgreSQL -v ./cmd/perspectivegraph/ | tee plain.log
+          grep -q -- '--- PASS: TestStoreFactoryOnPlainPostgreSQL' plain.log
       # Leader election's mutual-exclusion / failover needs a real Postgres
       # advisory lock; run it against the same service DB.
       - name: Run leader-election integration test

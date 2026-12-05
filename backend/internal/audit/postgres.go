@@ -13,38 +13,55 @@ import (
 
 	_ "github.com/lib/pq"
 
-	"github.com/luiacuaniello/perspectivegraph/internal/cryptostore"
 	"github.com/luiacuaniello/perspectivegraph/internal/reqid"
 )
 
-// auditLockKey is the advisory lock every append serialises on. Transaction-scoped, so
-// it is released by COMMIT or ROLLBACK - a replica that dies mid-append cannot wedge the
-// log for everyone else.
-const auditLockKey int64 = 8_040_192_255_102
+// chainLockClass namespaces the lock an append takes on its chain: the two-key form of the
+// advisory lock, keyed by hashtext(tenant), so an append waits for the appends to its own
+// chain and no other. Transaction-scoped, so it is released by COMMIT or ROLLBACK - a
+// replica that dies mid-append cannot wedge a chain for everyone else. The value spells
+// "PAUD": neither the graph write lock's class nor one of the leases' (leader.NewLeases).
+const chainLockClass = 0x50415544
 
-// PGLog is the tamper-evident audit log, in PostgreSQL.
+// legacyLockKey is the lock the legacy chain is appended under: audit_log, one chain for
+// every tenant, which replicas of earlier releases still append to during a rolling
+// upgrade. Retention takes it to prune that chain.
+const legacyLockKey int64 = 8_040_192_255_102
+
+// anchorAction is the system chain's record of where the other chains end (PGLog.Anchor).
+const anchorAction = "audit.anchor"
+
+// PGLog is the tamper-evident audit log, in PostgreSQL: a hash chain per tenant, and one
+// for the system - what belongs to no tenant, such as a denied credential, an alert or the
+// retention.
 //
 // A hash chain is only evidence if each record's predecessor is settled before the next
-// one is written. Two replicas appending at once would both read the same tail, both
-// claim it as prev_hash, and fork the chain - after which Verify reports tampering on a
-// log nobody touched. That failure is worse than having no audit log: it destroys trust
-// in the one control whose whole job is to be trustworthy.
+// one is written. Two replicas appending to one chain at once would both read the same
+// tail, both claim it as prev_hash, and fork the chain - after which verification reports
+// tampering on a log nobody touched. That failure is worse than having no audit log: it
+// destroys trust in the one control whose whole job is to be trustworthy.
 //
-// So appends take a transaction-scoped advisory lock, read the tail, and write inside
-// that same transaction - and because that lock is global, appends run through a queue
-// and a single writer per replica rather than inline on the request that caused them.
-// See the queue field for why that matters more than it looks.
+// So an append takes a transaction-scoped advisory lock on its chain, reads the chain's
+// tail, and writes inside that same transaction. The lock is the chain's, not the log's:
+// one tenant's appends do not queue behind another's. They still run through a queue and
+// a single writer per replica rather than inline on the request that caused them - see the
+// queue field for why that matters more than it looks.
+//
+// A tenant's trail is what gets asked for, checked and kept, so it is a chain of its own:
+// it verifies without walking every other tenant's, and since a record's tenant is part of
+// its hash, a record moved into another tenant's chain no longer verifies.
 type PGLog struct {
 	db     *sql.DB
 	sealer sealerLike
 
 	// queue decouples the append from the request that caused it.
 	//
-	// Record is called synchronously by the auth middleware on every denied request.
-	// Appending here takes a GLOBAL advisory lock, so doing that inline would serialise
-	// every replica's request path on one lock - and it would do so hardest during a
-	// credential-stuffing run, when denials spike. A security tool must not become a
-	// denial-of-service amplifier at the exact moment it is under attack.
+	// Record is called synchronously by the auth middleware on every denied request, and
+	// every denial goes to one chain, the system's. Appending here takes that chain's lock,
+	// so doing it inline would serialise every replica's request path on one lock - and it
+	// would do so hardest during a credential-stuffing run, when denials spike. A security
+	// tool must not become a denial-of-service amplifier at the exact moment it is under
+	// attack.
 	//
 	// The cost is that a crash can lose what is still queued. That is why a full queue
 	// is NOT a silent drop: it is counted and logged at error level, because an audit
@@ -64,6 +81,13 @@ type PGLog struct {
 	// grace period, and draining a few hundred serial transactions takes whatever the
 	// host's load makes it - a fixed 15 s made the suite fail on a busy machine.
 	drainTimeout time.Duration
+
+	// anchored is the hash of each chain's head as this log last anchored it, so that an
+	// anchor records only the chains that moved since (Anchor). The legacy chain's is
+	// apart: its name is no tenant's.
+	anchorMu       sync.Mutex
+	anchored       map[string]string
+	anchoredLegacy string
 }
 
 // defaultDrainTimeout bounds how long a graceful shutdown waits for the audit queue. The
@@ -113,6 +137,7 @@ func OpenPG(db *sql.DB, opts ...Option) (*PGLog, error) {
 		done:         make(chan struct{}),
 		closed:       make(chan struct{}),
 		drainTimeout: defaultDrainTimeout,
+		anchored:     map[string]string{},
 	}
 	// ONE writer per replica. The advisory lock is then almost always uncontended
 	// within a process, and contention across replicas is bounded by their count
@@ -227,37 +252,43 @@ func (l *PGLog) append(rec Record) error {
 	// gone, and its cancellation must not abandon the record of what it did.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	_, err := l.appendTo(ctx, rec)
+	return err
+}
 
+// appendTo chains rec onto the end of its tenant's chain, and returns it as written.
+func (l *PGLog) appendTo(ctx context.Context, rec Record) (Record, error) {
 	tx, err := l.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return rec, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// Serialise: without this two replicas read the same tail and fork the chain.
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, auditLockKey); err != nil {
-		return fmt.Errorf("acquire audit lock: %w", err)
+	// Serialise on the chain: without this two replicas read the same tail and fork it.
+	if err := lockChain(ctx, tx, rec.Tenant); err != nil {
+		return rec, err
 	}
-
 	var (
 		lastSeq  int64
 		lastHash string
 	)
 	err = tx.QueryRowContext(ctx,
-		`SELECT seq, hash FROM audit_log ORDER BY seq DESC LIMIT 1`).Scan(&lastSeq, &lastHash)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		// An empty table is not necessarily a new chain. Retention may have pruned every
-		// record, and then the chain continues from the checkpoint rather than restarting
-		// at 1 - restarting would leave the verifier expecting a sequence the log no
+		`SELECT seq, hash FROM audit_chain WHERE tenant = $1 ORDER BY seq DESC LIMIT 1`, rec.Tenant).
+		Scan(&lastSeq, &lastHash)
+	if errors.Is(err, sql.ErrNoRows) {
+		// An empty chain is not necessarily a new one. Retention may have pruned every
+		// record, and then the chain continues from its checkpoint rather than restarting
+		// at 1 - restarting would leave the verifier expecting a sequence the chain no
 		// longer has, and reporting the honest gap as tampering.
-		if cerr := tx.QueryRowContext(ctx,
-			`SELECT pruned_through_seq, pruned_through_hash FROM audit_log_checkpoint`).
-			Scan(&lastSeq, &lastHash); cerr != nil && !errors.Is(cerr, sql.ErrNoRows) {
-			return fmt.Errorf("read retention checkpoint: %w", cerr)
+		err = tx.QueryRowContext(ctx,
+			`SELECT pruned_through_seq, pruned_through_hash FROM audit_chain_checkpoint WHERE tenant = $1`,
+			rec.Tenant).Scan(&lastSeq, &lastHash)
+		if errors.Is(err, sql.ErrNoRows) {
+			err = nil // a new chain
 		}
-	case err != nil:
-		return fmt.Errorf("read chain tail: %w", err)
+	}
+	if err != nil {
+		return rec, fmt.Errorf("read the chain's tail: %w", err)
 	}
 
 	// Seq and the chain link are assigned HERE, not when the record was queued: the
@@ -265,27 +296,35 @@ func (l *PGLog) append(rec Record) error {
 	// verifier can check.
 	rec.Seq = lastSeq + 1
 	rec.PrevHash = lastHash
-	// The hash covers the record as the file log hashes it, so a log migrated from one
-	// backend to the other still verifies.
+	// The hash covers the record as the file log hashes it, tenant included, so a log
+	// migrated from one backend to the other still verifies.
 	rec.Hash = hashRecord(rec)
 
 	raw, err := json.Marshal(rec.Fields)
 	if err != nil {
-		return fmt.Errorf("encode fields: %w", err)
+		return rec, fmt.Errorf("encode fields: %w", err)
 	}
 	stored, err := l.sealFields(raw)
 	if err != nil {
-		return err
+		return rec, err
 	}
 
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO audit_log (seq, at, action, subject, role, tenant, fields, prev_hash, hash)
+		INSERT INTO audit_chain (tenant, seq, at, action, subject, role, fields, prev_hash, hash)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-		rec.Seq, rec.Time, rec.Action, rec.Subject, rec.Role, rec.Tenant, stored,
+		rec.Tenant, rec.Seq, rec.Time, rec.Action, rec.Subject, rec.Role, stored,
 		rec.PrevHash, rec.Hash); err != nil {
-		return fmt.Errorf("append record %d: %w", rec.Seq, err)
+		return rec, fmt.Errorf("append record %d: %w", rec.Seq, err)
 	}
-	return tx.Commit()
+	return rec, tx.Commit()
+}
+
+// lockChain takes the tenant's chain for the rest of the transaction.
+func lockChain(ctx context.Context, tx *sql.Tx, tenant string) error {
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1, hashtext($2))`, chainLockClass, tenant); err != nil {
+		return fmt.Errorf("lock the audit chain: %w", err)
+	}
+	return nil
 }
 
 // sealFields encrypts the fields blob when a key is configured. The chain columns stay
@@ -337,85 +376,147 @@ func (l *PGLog) Close() error {
 	}
 }
 
-// Checkpoint records how far retention has pruned the chain, and the hash of the last
-// record it removed. A log that has never been pruned has no checkpoint.
-type Checkpoint struct {
-	PrunedThroughSeq  int64
-	PrunedThroughHash string
-	PrunedRecords     int64
-	PrunedAt          time.Time
-}
-
-// ReadCheckpointPG returns the retention checkpoint, or ok=false if the log has never
-// been pruned. Callers use it to say what a verification actually covered: "N records
-// verified" means something different when M older ones were deliberately removed.
-func ReadCheckpointPG(ctx context.Context, db *sql.DB) (cp Checkpoint, ok bool, err error) {
-	if db == nil {
-		return Checkpoint{}, false, errors.New("audit: nil database handle")
-	}
-	err = db.QueryRowContext(ctx, `
-		SELECT pruned_through_seq, pruned_through_hash, pruned_records, pruned_at
-		FROM audit_log_checkpoint`).
-		Scan(&cp.PrunedThroughSeq, &cp.PrunedThroughHash, &cp.PrunedRecords, &cp.PrunedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Checkpoint{}, false, nil
-	}
-	if err != nil {
-		return Checkpoint{}, false, err
-	}
-	return cp, true, nil
-}
-
-// PruneBefore deletes records older than cutoff and moves the retention checkpoint,
-// reporting how many it removed.
+// PruneBefore deletes the records older than cutoff from every chain, the legacy one
+// included, moves each chain's retention checkpoint, and reports how many records it
+// removed.
 //
-// It prunes a PREFIX of the chain and nothing else. That restriction is the whole design:
+// It prunes a PREFIX of each chain and nothing else. That restriction is the whole design:
 // records leave in the order they arrived, the checkpoint keeps the hash of the last one
 // removed, and what survives still verifies link-by-link back to that checkpoint. Deleting
 // from the middle would be indistinguishable from an attacker erasing their own entry, so
 // it is not offered.
 //
-// It takes the same advisory lock an append does, so retention cannot run between an
-// appender reading the tail and writing its record.
+// Each chain is pruned under the lock its appends take, so retention cannot run between an
+// appender reading the tail and writing its record, and in a transaction of its own, so a
+// chain's appends wait for its own prune alone.
 func (l *PGLog) PruneBefore(ctx context.Context, cutoff time.Time) (removed int64, err error) {
 	if l == nil || l.db == nil {
 		return 0, nil
 	}
-	tx, err := l.db.BeginTx(ctx, nil)
+	cutoff = cutoff.UTC()
+	var (
+		chains []any
+		legacy map[string]any
+	)
+	// The prune is itself an auditable act, recorded in the system chain - after the
+	// chains' commits, because Record queues and would otherwise deadlock on the system
+	// chain's lock if a transaction here still held it. And recorded even when a chain
+	// fails: what the others pruned is gone all the same.
+	defer func() {
+		if removed == 0 {
+			return
+		}
+		fields := map[string]any{"removed": removed, "cutoff": cutoff.Format(time.RFC3339)}
+		if len(chains) > 0 {
+			fields["chains"] = chains
+		}
+		if legacy != nil {
+			fields["legacy"] = legacy
+		}
+		l.Record(ctx, "audit.prune", "retention", "", "", fields)
+	}()
+
+	n, through, err := pruneLegacy(ctx, l.db, cutoff)
 	if err != nil {
-		return 0, err
+		return removed, fmt.Errorf("prune the legacy chain: %w", err)
+	}
+	if n > 0 {
+		removed += n
+		legacy = map[string]any{"removed": n, "through_seq": through}
+	}
+	tenants, err := chainTenants(ctx, l.db)
+	if err != nil {
+		return removed, fmt.Errorf("list the audit chains: %w", err)
+	}
+	for _, tenant := range tenants {
+		n, through, err := pruneChain(ctx, l.db, tenant, cutoff)
+		if err != nil {
+			return removed, fmt.Errorf("prune %s: %w", chainRef{tenant: tenant}, err)
+		}
+		if n > 0 {
+			removed += n
+			chains = append(chains, map[string]any{"tenant": tenant, "removed": n, "through_seq": through})
+		}
+	}
+	return removed, nil
+}
+
+// pruneChain prunes the prefix of a tenant's chain older than cutoff.
+func pruneChain(ctx context.Context, db *sql.DB, tenant string, cutoff time.Time) (removed, through int64, err error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
-
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, auditLockKey); err != nil {
-		return 0, fmt.Errorf("acquire audit lock: %w", err)
+	if err := lockChain(ctx, tx, tenant); err != nil {
+		return 0, 0, err
 	}
 
 	// The newest record that is old enough to go. Everything at or below its seq leaves,
 	// and its hash becomes what the survivors chain back to.
-	var (
-		throughSeq  int64
-		throughHash string
-	)
+	var throughHash string
 	err = tx.QueryRowContext(ctx,
-		`SELECT seq, hash FROM audit_log WHERE at < $1 ORDER BY seq DESC LIMIT 1`, cutoff.UTC()).
-		Scan(&throughSeq, &throughHash)
+		`SELECT seq, hash FROM audit_chain WHERE tenant = $1 AND at < $2 ORDER BY seq DESC LIMIT 1`,
+		tenant, cutoff).Scan(&through, &throughHash)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, nil // nothing old enough
+		return 0, 0, nil // nothing old enough
 	}
 	if err != nil {
-		return 0, fmt.Errorf("find retention cutoff: %w", err)
+		return 0, 0, fmt.Errorf("find retention cutoff: %w", err)
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM audit_chain WHERE tenant = $1 AND seq <= $2`, tenant, through)
+	if err != nil {
+		return 0, 0, fmt.Errorf("prune: %w", err)
+	}
+	if removed, err = res.RowsAffected(); err != nil {
+		return 0, 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO audit_chain_checkpoint (tenant, pruned_through_seq, pruned_through_hash, pruned_records, pruned_at)
+		VALUES ($1, $2, $3, $4, now())
+		ON CONFLICT (tenant) DO UPDATE SET
+			pruned_through_seq  = EXCLUDED.pruned_through_seq,
+			pruned_through_hash = EXCLUDED.pruned_through_hash,
+			pruned_records      = audit_chain_checkpoint.pruned_records + EXCLUDED.pruned_records,
+			pruned_at           = EXCLUDED.pruned_at`,
+		tenant, through, throughHash, removed); err != nil {
+		return 0, 0, fmt.Errorf("move retention checkpoint: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
+	}
+	return removed, through, nil
+}
+
+// pruneLegacy prunes the prefix of the legacy chain older than cutoff, under the lock the
+// replicas of earlier releases append to it under.
+func pruneLegacy(ctx context.Context, db *sql.DB, cutoff time.Time) (removed, through int64, err error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, legacyLockKey); err != nil {
+		return 0, 0, fmt.Errorf("acquire audit lock: %w", err)
 	}
 
-	res, err := tx.ExecContext(ctx, `DELETE FROM audit_log WHERE seq <= $1`, throughSeq)
-	if err != nil {
-		return 0, fmt.Errorf("prune audit log: %w", err)
+	var throughHash string
+	err = tx.QueryRowContext(ctx,
+		`SELECT seq, hash FROM audit_log WHERE at < $1 ORDER BY seq DESC LIMIT 1`, cutoff).
+		Scan(&through, &throughHash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, nil // nothing old enough
 	}
-	removed, err = res.RowsAffected()
 	if err != nil {
-		return 0, err
+		return 0, 0, fmt.Errorf("find retention cutoff: %w", err)
 	}
-
+	res, err := tx.ExecContext(ctx, `DELETE FROM audit_log WHERE seq <= $1`, through)
+	if err != nil {
+		return 0, 0, fmt.Errorf("prune: %w", err)
+	}
+	if removed, err = res.RowsAffected(); err != nil {
+		return 0, 0, err
+	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO audit_log_checkpoint (id, pruned_through_seq, pruned_through_hash, pruned_records, pruned_at)
 		VALUES (true, $1, $2, $3, now())
@@ -424,123 +525,148 @@ func (l *PGLog) PruneBefore(ctx context.Context, cutoff time.Time) (removed int6
 			pruned_through_hash = EXCLUDED.pruned_through_hash,
 			pruned_records      = audit_log_checkpoint.pruned_records + EXCLUDED.pruned_records,
 			pruned_at           = EXCLUDED.pruned_at`,
-		throughSeq, throughHash, removed); err != nil {
-		return 0, fmt.Errorf("move retention checkpoint: %w", err)
+		through, throughHash, removed); err != nil {
+		return 0, 0, fmt.Errorf("move retention checkpoint: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
+	return removed, through, nil
+}
 
-	// The prune is itself an auditable act, so it goes into the chain it just shortened -
-	// after the commit, because Record queues and would otherwise deadlock on the lock
-	// this transaction is holding.
-	l.Record(ctx, "audit.prune", "retention", "", "", map[string]any{
-		"removed": removed, "through_seq": throughSeq, "cutoff": cutoff.UTC().Format(time.RFC3339),
+// Anchor records in the system chain where the other chains end - the head of every chain
+// that moved since the last anchor this log wrote, every chain's at its first - and
+// reports how many heads it recorded. It records nothing when no chain moved.
+//
+// A chain shows that nothing inside it was changed, not that it was cut short or deleted
+// whole: what is left of it still links up. The anchors show that. A chain that no longer
+// reaches the last record an anchor names fails verification - unless retention pruned it
+// past that record, which its checkpoint says.
+//
+// The anchor is appended now rather than queued, so that its own seq and hash can be
+// logged: copied off the database with the application log, they are what a rewrite of the
+// database itself cannot follow.
+func (l *PGLog) Anchor(ctx context.Context) (heads int, err error) {
+	if l == nil || l.db == nil {
+		return 0, nil
+	}
+	l.anchorMu.Lock()
+	defer l.anchorMu.Unlock()
+	chains, legacy, err := readHeads(ctx, l.db)
+	if err != nil {
+		return 0, fmt.Errorf("read the chains' heads: %w", err)
+	}
+	var moved []any
+	for _, h := range chains {
+		if l.anchored[h.tenant] != h.hash {
+			moved = append(moved, map[string]any{"tenant": h.tenant, "seq": h.seq, "hash": h.hash})
+		}
+	}
+	fields := map[string]any{}
+	if len(moved) > 0 {
+		fields["chains"] = moved
+	}
+	legacyMoved := legacy != nil && legacy.hash != l.anchoredLegacy
+	if legacyMoved {
+		fields["legacy"] = map[string]any{"seq": legacy.seq, "hash": legacy.hash}
+	}
+	if len(fields) == 0 {
+		return 0, nil
+	}
+	rec, err := l.appendTo(ctx, Record{
+		Time:    l.now().UTC().Truncate(storedPrecision),
+		Action:  anchorAction,
+		Subject: "audit",
+		Fields:  fields,
 	})
-	return removed, nil
-}
-
-// VerifyPG walks the chain and reports how many records held.
-//
-// It recomputes each record's hash from its contents and checks that every link points
-// at the record before it, which is what makes a deletion visible: removing a record
-// leaves the next one pointing at a hash that is no longer there.
-//
-// Retention is the one deletion that is allowed, and it is not taken on trust: the chain
-// is expected to start at record 1 unless a checkpoint says a prefix was pruned, in which
-// case it must resume exactly where the checkpoint left off, at the hash it recorded. A
-// forged checkpoint therefore cannot hide a deletion - it can only move where the chain is
-// expected to start, and the survivors still have to link to the hash it names.
-func VerifyPG(ctx context.Context, db *sql.DB, opts ...Option) (records int, err error) {
-	sealer := sealerFrom(opts)
-	return verifyPG(ctx, db, func(fields []byte) ([]byte, error) { return openFields(fields, sealer) })
-}
-
-// verifyPG is VerifyPG with the opening of each record's fields handed in: seal-stores
-// walks the chain with one that also reads the fields written before the key, before it
-// seals them.
-func verifyPG(ctx context.Context, db *sql.DB, open func([]byte) ([]byte, error)) (records int, err error) {
-	if db == nil {
-		return 0, errors.New("audit: nil database handle")
-	}
-
-	prev := ""
-	var expectSeq int64 = 1
-	cp, pruned, err := ReadCheckpointPG(ctx, db)
-	if err != nil {
-		return 0, fmt.Errorf("read retention checkpoint: %w", err)
-	}
-	if pruned {
-		expectSeq = cp.PrunedThroughSeq + 1
-		prev = cp.PrunedThroughHash
-	}
-
-	rows, err := db.QueryContext(ctx, `
-		SELECT seq, at, action, subject, role, tenant, fields, prev_hash, hash
-		FROM audit_log ORDER BY seq ASC`)
 	if err != nil {
 		return 0, err
+	}
+	for _, h := range chains {
+		l.anchored[h.tenant] = h.hash
+	}
+	heads = len(moved)
+	if legacyMoved {
+		l.anchoredLegacy = legacy.hash
+		heads++
+	}
+	slog.Info("audit: chain heads anchored", "heads", heads, "anchor_seq", rec.Seq, "anchor_hash", rec.Hash)
+	return heads, nil
+}
+
+// chainsCTE lists the tenants that have a chain, with one index probe per chain rather than
+// a read of every record, which is what DISTINCT would cost: PostgreSQL has no skip scan.
+const chainsCTE = `
+	WITH RECURSIVE chains(tenant) AS (
+		(SELECT tenant FROM audit_chain ORDER BY tenant LIMIT 1)
+		UNION ALL
+		SELECT (SELECT c.tenant FROM audit_chain c WHERE c.tenant > chains.tenant ORDER BY c.tenant LIMIT 1)
+		FROM chains WHERE chains.tenant IS NOT NULL
+	)`
+
+// queryer is a pool or a transaction.
+type queryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// chainTenants lists the tenants that have records in a chain, the system chain's "" first.
+func chainTenants(ctx context.Context, q queryer) ([]string, error) {
+	rows, err := q.QueryContext(ctx, chainsCTE+` SELECT tenant FROM chains WHERE tenant IS NOT NULL ORDER BY tenant`)
+	if err != nil {
+		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-
+	var tenants []string
 	for rows.Next() {
-		var (
-			rec    Record
-			fields []byte
-		)
-		if err := rows.Scan(&rec.Seq, &rec.Time, &rec.Action, &rec.Subject, &rec.Role,
-			&rec.Tenant, &fields, &rec.PrevHash, &rec.Hash); err != nil {
-			return records, err
+		var tenant string
+		if err := rows.Scan(&tenant); err != nil {
+			return nil, err
 		}
-		// A gap is indistinguishable from a deletion, so it is one.
-		if rec.Seq != expectSeq {
-			return records, fmt.Errorf("record %d: sequence jumps to %d - %d record(s) removed",
-				expectSeq, rec.Seq, rec.Seq-expectSeq)
-		}
-		if rec.PrevHash != prev {
-			return records, fmt.Errorf("record %d: prev_hash does not match the record before it", rec.Seq)
-		}
-
-		opened, err := open(fields)
-		if err != nil {
-			return records, fmt.Errorf("record %d: %w", rec.Seq, err)
-		}
-		if len(opened) > 0 && string(opened) != "null" {
-			if err := json.Unmarshal(opened, &rec.Fields); err != nil {
-				return records, fmt.Errorf("record %d: decode fields: %w", rec.Seq, err)
-			}
-		}
-
-		want := rec.Hash
-		rec.Time = rec.Time.UTC()
-		if got := hashRecord(rec); got != want {
-			return records, fmt.Errorf("record %d: contents do not match its hash - it was altered", rec.Seq)
-		}
-		prev = want
-		expectSeq++
-		records++
+		tenants = append(tenants, tenant)
 	}
-	return records, rows.Err()
+	return tenants, rows.Err()
 }
 
-func openFields(b []byte, sealer sealerLike) ([]byte, error) {
-	if sealer == nil || !sealer.Enabled() {
-		return b, nil
-	}
-	// Fields written before the key are the record's own JSON - an object, or null for a
-	// record that had none - and never the string a sealed blob is wrapped in. They get
-	// the refusal the file log gives, so that seal-stores is what the operator is pointed
-	// at rather than a parse error.
-	if !sealedFields(b) {
-		return nil, fmt.Errorf("%w (the fields are not a sealed string)", cryptostore.ErrPlaintext)
-	}
-	var encoded string
-	if err := json.Unmarshal(b, &encoded); err != nil {
-		return nil, fmt.Errorf("sealed fields are not a JSON string: %w", err)
-	}
-	sealed, err := base64.StdEncoding.DecodeString(encoded)
+// head is where a chain ended: its last record's seq and hash.
+type head struct {
+	tenant string
+	seq    int64
+	hash   string
+}
+
+// readHeads returns the head of every tenant's chain - the system chain's apart, the one
+// the anchors are written to - and the legacy chain's, nil if it has no records.
+func readHeads(ctx context.Context, q queryer) (chains []head, legacy *head, err error) {
+	rows, err := q.QueryContext(ctx, chainsCTE+`
+		SELECT h.tenant, h.seq, h.hash FROM chains
+		CROSS JOIN LATERAL (
+			SELECT c.tenant, c.seq, c.hash FROM audit_chain c
+			WHERE c.tenant = chains.tenant ORDER BY c.seq DESC LIMIT 1
+		) h
+		WHERE chains.tenant <> ''
+		ORDER BY h.tenant`)
 	if err != nil {
-		return nil, fmt.Errorf("sealed fields are not base64: %w", err)
+		return nil, nil, err
 	}
-	return sealer.Open(sealed)
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var h head
+		if err := rows.Scan(&h.tenant, &h.seq, &h.hash); err != nil {
+			return nil, nil, err
+		}
+		chains = append(chains, h)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	var h head
+	err = q.QueryRowContext(ctx, `SELECT seq, hash FROM audit_log ORDER BY seq DESC LIMIT 1`).Scan(&h.seq, &h.hash)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return chains, nil, nil
+	case err != nil:
+		return nil, nil, err
+	}
+	return chains, &h, nil
 }

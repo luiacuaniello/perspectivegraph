@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
@@ -140,6 +141,37 @@ func TestHMACPerTenant(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Errorf("unknown tenant: got %d, want 401", rec.Code)
+	}
+}
+
+// auditCalls is an audit.Recorder that keeps what it is given.
+type auditCalls []auditCall
+
+type auditCall struct {
+	action, tenant string
+	fields         map[string]any
+}
+
+func (a *auditCalls) Record(_ context.Context, action, _, _, tenant string, fields map[string]any) {
+	*a = append(*a, auditCall{action: action, tenant: tenant, fields: fields})
+}
+
+// A tenant no one configured is the caller's word, not a tenant: its denial goes to the
+// system's audit chain, with the name it claimed among its fields. Recorded as the
+// record's tenant, every name anyone made up - signed or not - would open an audit chain of
+// its own.
+func TestAnUnknownTenantIsDeniedInTheSystemChain(t *testing.T) {
+	v := NewHMACVerifier(map[string]string{"acme": "acme-secret"}, 1<<20, nil)
+	var calls auditCalls
+	h := v.Require(&calls, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusAccepted) }))
+	req := httptest.NewRequest(http.MethodPost, "/ingest/trivy", strings.NewReader(`{}`))
+	req.Header.Set(TenantHeader, "Ghost-Corp")
+	h.ServeHTTP(httptest.NewRecorder(), req)
+	if len(calls) != 1 {
+		t.Fatalf("recorded %d calls, want the one denial", len(calls))
+	}
+	if c := calls[0]; c.action != "auth.deny" || c.tenant != "" || c.fields["tenant"] != "ghost_corp" {
+		t.Fatalf("recorded %+v, want auth.deny in the system chain naming the tenant claimed", c)
 	}
 }
 

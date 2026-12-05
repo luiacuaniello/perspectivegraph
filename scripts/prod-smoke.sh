@@ -18,7 +18,8 @@
 #   * the backup service writes a dump as the operator, mode 600;
 #   * a restore of that dump brings back the graph as it was when the dump was taken, after
 #     more was ingested;
-#   * running prod-init again changes no credential.
+#   * running prod-init again changes no credential, and brings the COMPOSE_FILE of an
+#     older .env up to date.
 #
 # Linux is where it matters: a bind mount keeps the host's owners and modes, which Docker
 # Desktop papers over, so CI runs this on Linux.
@@ -143,10 +144,18 @@ done
 [ "$restored" = "$before" ] || die "after the restore the graph has $restored nodes, want $before (the dump's)"
 ok "the restore brought back the graph as dumped: $after -> $restored nodes"
 
-# ── Idempotence ─────────────────────────────────────────────────────────────────────────
+# ── Idempotence, and the upgrade of an older .env ───────────────────────────────────────
+# Run again as an upgrade is, on the .env an older prod-init wrote: its COMPOSE_FILE still
+# names docker-compose.secrets.yml, which is part of docker-compose.vm.yml now.
+sed -i.bak 's/^COMPOSE_FILE=.*/COMPOSE_FILE=docker-compose.yml:docker-compose.demo.yml:docker-compose.secrets.yml:docker-compose.vm.yml/' .env
+rm -f .env.bak
 sum=$(cat secrets/* | cksum)
 bash scripts/prod-init.sh >/dev/null
 [ "$(cat secrets/* | cksum)" = "$sum" ] || die "running prod-init again changed a credential"
-ok "running prod-init again kept every credential"
+grep -q '^COMPOSE_FILE=docker-compose.yml:docker-compose.demo.yml:docker-compose.vm.yml$' .env ||
+  die "prod-init left COMPOSE_FILE as $(grep '^COMPOSE_FILE=' .env), want the older .env brought up to date"
+code=$(gql -H "Authorization: Bearer $TOKEN")
+[ "$code" = 200 ] || die "after prod-init upgraded the older .env, the API answered $code, want 200"
+ok "running prod-init again kept every credential, and brought an older .env up to date"
 
 ok "PASS"

@@ -41,9 +41,10 @@ make prod-init DOMAIN=perspectivegraph.example.com
    NATS password. Each is 256 random bits, and none is ever replaced - a new database password
    would lock the backend out of the data the old one protects.
 2. **Writes `.env`**, the instance: its name, the compose files the stack is made of
-   (`docker-compose.yml`, the published images, the secrets overlay and
-   [`docker-compose.vm.yml`](../../docker-compose.vm.yml)), and who owns the backups. From
-   then on `docker compose` in this directory needs no `-f` flags.
+   (`docker-compose.yml`, the published images and
+   [`docker-compose.vm.yml`](../../docker-compose.vm.yml), which mounts the credentials),
+   and who owns the backups. From then on `docker compose` in this directory needs no `-f`
+   flags.
 3. **Starts it** and waits until the dashboard answers through Caddy. The first time, it
    also compiles Caddy - about a minute, with Go's toolchain image pulled once - and the
    first certificate takes a few seconds once the name resolves to the machine.
@@ -218,6 +219,7 @@ copy with `DOMAIN=localhost`, on Linux in CI on every change, and fails unless:
 - an unsigned report is refused at `/ingest/`, and a signed one is applied, through Caddy;
 - the backup service writes a dump as the operator, mode 600;
 - restoring that dump, after more was ingested, brings back the graph as it was when dumped;
-- running `prod-init` again changes no credential.
+- running `prod-init` again changes no credential, and brings the `COMPOSE_FILE` of an
+  `.env` an older release wrote up to date.
 
 Run it yourself with `make prod-smoke` (it needs ports 80 and 443 free, and Go).

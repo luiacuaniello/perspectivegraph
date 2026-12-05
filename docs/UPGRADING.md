@@ -85,6 +85,83 @@ backend the ledger stays in memory, as before.
 The schema migration makes the database newer than earlier releases understand, so they
 refuse to start against it: to roll back, restore the backup taken before the upgrade.
 
+### Replicas share the analysis out by tenant
+
+**Affects you if** you run more than one backend replica with `GOVERNANCE_BACKEND=postgres`,
+alert on `perspectivegraph_analyzer_passes_total`, or sum the analyzer's per-tenant gauges
+over the replicas.
+
+Each tenant is now analysed by one replica at a time, the holder of its lease - a
+PostgreSQL advisory lock per tenant, like the leader election's - and the replicas share the
+tenants out between them. The holder publishes each pass in a new table, `analysis_passes`,
+and the other replicas serve it from there within two seconds instead of computing it again.
+The holder also takes over the tenant's side effects from the leader: commit statuses and
+PR comments, drift alerts, the posture history, the pruning. It runs the tenant's KEV
+holdout too, which every replica used to run, each reading every graph whole once a day. The
+leader keeps the connectors and the audit retention. A replica that starts serves the passes already published at once,
+where it used to serve nothing until its first pass. Nothing to configure: it is on whenever
+the store is Apache AGE and the governance backend is PostgreSQL ([SCALE.md](SCALE.md#scaling-out-replicas)).
+
+- **The stalled-analyzer alert.** A replica holding no tenant computes no pass, and on a steady
+  graph the holder computes one an hour, so `rate(perspectivegraph_analyzer_passes_total[15m])
+  == 0` fires on a healthy deployment. The shipped rule in
+  `deploy/observability/prometheus-alerts.yaml` now reads
+  `sum by (tenant) (rate(perspectivegraph_analyzer_checks_total[15m])) == 0`: the ticks at which
+  the holder found the tenant current. Copy it if you keep your own rules.
+- **Per-tenant gauges come from the holder only.** `perspectivegraph_analyzer_critical_paths`,
+  `_graph_nodes`, `_graph_edges` and `perspectivegraph_graph_pending_edges` are exported by the
+  replica holding the tenant, so a sum over the replicas counts each tenant once; it used to
+  count it once per replica. `perspectivegraph_analyzer_tenants` is new: how many tenants a
+  replica holds, 0 on one standing by.
+- **During the rolling upgrade**, the replicas of the earlier release still analyse every
+  tenant, and their leader still acts on every tenant, while an upgraded replica acts on the
+  tenants it holds: until the last old replica is gone, a commit status or a drift alert can
+  be posted twice, and the posture history can see a path close and reopen once. Nothing to
+  clean up afterwards.
+- **A PgBouncer in transaction mode** in front of the database never worked with the leader
+  election and does not with the leases: the backend needs session mode.
+
+The schema migration makes the database newer than earlier releases understand, so they
+refuse to start against it: to roll back, restore the backup taken before the upgrade.
+
+### The audit log is a chain per tenant, and a repeated read is one record
+
+**Affects you if** the audit log is in PostgreSQL (`GOVERNANCE_BACKEND=postgres`) and you
+read its tables or the `audit.prune` records yourself, or you count audit records - one per
+request, or one per view of the attack map - on either backend.
+
+Each tenant's records now form a hash chain of their own, in a new table, `audit_chain`, and
+what belongs to no tenant - a denied credential, an alert, the retention - forms the
+system's. An append locks its own chain, so one tenant's audit writes no longer wait for
+every other tenant's. `audit_log` stays as it is: the replicas of the earlier release append
+to it until the rolling upgrade is done, then nothing does, and it is verified and pruned
+with the rest as the legacy chain.
+
+- **Anchors.** Every hour the leader records in the system chain where every other chain
+  ends (`audit.anchor`), so a chain cut short or deleted whole no longer verifies, and logs
+  the anchor's sequence and hash (`audit: chain heads anchored`). Ship that log line off the
+  machine: it is what a rewrite of the database itself cannot follow.
+- **`verify-audit -postgres`** reports chain by chain; `-tenant NAME` verifies one tenant's
+  chain, with the system chain that anchors it.
+- **Retention** prunes every chain, the legacy one included, and records it once, in the
+  system chain: `audit.prune`'s fields are `removed`, `cutoff`, `chains` (`tenant`,
+  `removed`, `through_seq` for each chain it pruned) and `legacy`. The top-level
+  `through_seq` is gone.
+- **An unknown tenant.** An ingest naming a tenant no one configured is denied in the
+  system chain, the name it claimed in the record's fields (`tenant`); it used to be the
+  record's tenant, and in a chain per tenant every made-up name would have opened a chain.
+- **Repeated reads**, on both backends. The first `api`, `view.attack_paths` or `view.graph`
+  record of a kind - one principal, one action, the same fields - is written at once, as
+  before; the same read made again within `AUDIT_READS_WINDOW` (a minute by default) is
+  counted, and the window ends with one record carrying the read's fields plus `repeats`,
+  `first` and `last`. A dashboard polling every five seconds wrote twelve `api` records a
+  minute per user; it now writes one. A read whose result changed is another kind, recorded at
+  once, and writes, exports, denials and ingests are still one record each. A crash loses
+  the repeats not yet written, never a first read. `AUDIT_READS_WINDOW=0` records every
+  read again.
+
+As for `analysis_passes`, rolling back means restoring the backup taken before the upgrade.
+
 ### Apache AGE is written without Cypher's SET
 
 **Affects you if** the backend's database role does not own the graph's tables, or you
@@ -93,7 +170,7 @@ read AGE's tables or the `last_seen` property yourself.
 Writes go into AGE's label tables with set-based SQL now, every row found through an
 index, and an element written again unchanged is not rewritten
 ([SCALE.md](SCALE.md#as-the-graph-grows) has the numbers: the cost per edge no longer grows
-with the graph). Three things follow:
+as the graph fills). Three things follow:
 
 - **A label table or index the backend cannot create fails the write.** It used to log a
   warning and write by scanning the table; the event is now retried and then dead-lettered,
@@ -106,6 +183,80 @@ with the graph). Three things follow:
 - **Each graph gets a one-row table, `_pg_version`**, created on the first write: the
   graph's version, which every replica reads to tell whether to analyse again. The API's
   new `status { fingerprint }` is that version.
+
+### The graph in plain tables
+
+**Affects you if** your PostgreSQL has no Apache AGE, or you mean to move the graph off it.
+
+The graph can be kept in plain PostgreSQL tables instead of Apache AGE
+([ADR 0001](adr/0001-graph-storage.md)). `GRAPH_STORE` (Helm: `graph.store`) picks the
+store: `age`, `tables`, or `auto`, the default - AGE where the extension is installed, plain
+tables where it is not.
+
+- **An install with AGE carries on as it was.** A database that holds a graph in AGE has
+  the extension, so `auto` keeps the graph there. Nothing to do.
+- **A PostgreSQL without AGE holds the graph now** - RDS, Aurora, Cloud SQL, AlloyDB. The
+  backend used to fall back to an in-memory graph there, or refuse to start in production;
+  it keeps the graph in plain tables instead, a schema per tenant named
+  `tables_<AGE_GRAPH_NAME>`, which its role needs `CREATE` on the database to make
+  ([OPERATIONS §3](OPERATIONS.md#what-the-engine-needs-of-it)).
+- **`ANALYZER_DB_PATHS` is AGE's alone.** With the graph in plain tables the backend
+  refuses to start with it set.
+- **A graph is never opened empty while the other store holds it.** The backend refuses to
+  start a tenant on plain tables while AGE holds its graph and the tables do not, and the
+  other way round. Under `auto` it refuses a graph both hold, too, and asks which is meant.
+
+To move a graph from AGE to plain tables, with every replica of the backend stopped - one
+still writing to AGE after the copy writes where the engine will no longer read:
+
+```bash
+perspectivegraph copy-graph -all -dry-run
+perspectivegraph copy-graph -all
+```
+
+Then set `GRAPH_STORE=tables` and start the backend. `copy-graph` reads the database and
+`AGE_GRAPH_NAME` from the environment, as the server does; with compose, run it as
+`docker compose --profile app run --rm backend copy-graph -all`. On Kubernetes, scale the
+backend to 0 and run it from wherever reaches the database with the backend's settings: a
+pod from the backend's image, or the release's binary over `kubectl port-forward`.
+
+Each graph is read whole under its write lock, copied into an empty schema in one
+transaction, and compared with what was read before the transaction commits; AGE is not
+written. A node AGE kept under two labels becomes one node with the newer label, and the
+run says how many it merged. `-dry-run` does all of it and keeps nothing; `-tenant NAME`
+copies one tenant's graph.
+
+The AGE graph stays as it was: it is the way back. Set `GRAPH_STORE=age` and the backend
+runs on it again, as it was at the copy; what was written since comes back as the
+connectors run. To copy again after going back, drop the tables' schema first
+(`DROP SCHEMA tables_<graph> CASCADE`): a copy goes into an empty schema only. Once you
+need no way back, `SELECT ag_catalog.drop_graph('<graph>', true)` frees the space.
+
+### Docker Compose: the credentials are in docker-compose.vm.yml, and prod.yml is gone
+
+**Affects you if** you run the single-VM recipe, or a compose stack of your own with
+`docker-compose.secrets.yml` or `docker-compose.prod.yml`.
+
+Seven compose files are five. `docker-compose.secrets.yml`, which mounted the credentials as
+files, is part of [`docker-compose.vm.yml`](../docker-compose.vm.yml) now: the single-VM
+stack resolves to exactly the configuration it did. `docker-compose.prod.yml`, which mounted
+one directory, is gone.
+
+- **Single VM.** Upgrade through `make prod-init`, as always: it takes
+  `docker-compose.secrets.yml` out of the `COMPOSE_FILE` line of your `.env`. Run
+  `docker compose` before it and Compose stops on the missing file.
+- **A stack of your own.** Drop the two files from your `-f` flags or `COMPOSE_FILE`. What
+  they mounted goes in a `docker-compose.override.yml` beside `docker-compose.yml`. Compose
+  reads it on its own only when no `-f` flag and no `COMPOSE_FILE` name the files; otherwise
+  name it with them.
+  [OPERATIONS](OPERATIONS.md#keeping-secrets-out-of-the-environment) has the credentials,
+  and the hand-assembled recipe in [§2](OPERATIONS.md#2-secure-configuration-reference) the
+  TLS certificate.
+- **`NATS_URL=` in `.env` now empties it.** It used to give `nats://nats:4222`, which is
+  still what an unset `NATS_URL` gives. An empty one is how the bus is run inside the
+  backend instead, with `NATS_EMBEDDED_DIR` (see the
+  [configuration reference](manual/configuration.md#event-bus-nats-jetstream)); left empty
+  without it, the backend looks for NATS on its own `localhost` and does not start.
 
 ---
 
