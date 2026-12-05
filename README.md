@@ -113,7 +113,7 @@ On Kubernetes, the chart is an
 ```bash
 helm install perspectivegraph oci://ghcr.io/luiacuaniello/charts/perspectivegraph \
   --set secrets.generate=true \
-  --version 1.42.1 # x-release-please-version
+  --version 1.43.0 # x-release-please-version
 ```
 
 A default install requires authentication. `secrets.generate=true` creates the credentials and
