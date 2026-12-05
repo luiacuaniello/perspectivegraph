@@ -120,6 +120,31 @@ var (
 		Help: "Snapshot acquisitions by mode (full|delta).",
 	}, []string{"mode"})
 
+	// AnalyzerTenants is how many tenants this replica analyses. With leases the replicas
+	// share the tenants out, and one that analyses none serves the passes the others
+	// publish: a replica at 0 beside others above it is working.
+	AnalyzerTenants = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "perspectivegraph_analyzer_tenants",
+		Help: "Tenants this replica analyses; the others it serves from the passes their holders publish.",
+	})
+
+	// AnalyzerChecks counts, per tenant, the ticks at which the replica analysing it found
+	// its analysis current: a pass computed, or the graph unchanged since the last one. A
+	// tenant whose sum over the replicas stops moving is analysed by no one. Passes alone
+	// cannot say that: on a steady graph a pass runs once an hour.
+	AnalyzerChecks = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "perspectivegraph_analyzer_checks_total",
+		Help: "Analyzer ticks that found a tenant's analysis current (a pass computed, or the graph unchanged), by tenant.",
+	}, []string{"tenant"})
+
+	// AnalyzerPassesLoaded counts the passes this replica loaded rather than computed: those
+	// of the tenants another replica analyses, by view - the merge gate's, published as soon
+	// as the paths are known, and the rest of the API's, once the risk is.
+	AnalyzerPassesLoaded = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "perspectivegraph_analyzer_passes_loaded_total",
+		Help: "Passes loaded from the replica that computed them, by view (gate|complete).",
+	}, []string{"view"})
+
 	// GraphPendingEdges is how many edges wait for an endpoint no event has brought yet.
 	// A few that come and go are feeds arriving out of order; a number that only grows
 	// is a feed naming assets nothing else describes, which never become routes.
@@ -218,7 +243,7 @@ func init() {
 		NormalizeEvents, BrokerDeadLettered, BrokerConnected,
 		AnalyzerPasses, AnalyzerPassSeconds, AnalyzerCriticalPaths,
 		AnalyzerGraphNodes, AnalyzerGraphEdges, AnalyzerPathfindSeconds, AnalyzerRiskSeconds,
-		AnalyzerSnapshotSeconds, AnalyzerSnapshots,
+		AnalyzerSnapshotSeconds, AnalyzerSnapshots, AnalyzerTenants, AnalyzerChecks, AnalyzerPassesLoaded,
 		GraphPrunedNodes, GraphPrunedEdges, GraphPendingEdges, GraphSwept, GraphSweeps, AuditPrunedRecords,
 		HTTPRequests, APIHeavyRefused, APISnapshotReads, AuthDenied, IngestSignatures,
 		ConnectorRuns, ConnectorEvents, TracingSpans,
@@ -229,6 +254,8 @@ func init() {
 	NormalizeEvents.WithLabelValues("error")
 	APISnapshotReads.WithLabelValues("read")
 	APISnapshotReads.WithLabelValues("shared")
+	AnalyzerPassesLoaded.WithLabelValues("gate")
+	AnalyzerPassesLoaded.WithLabelValues("complete")
 	for _, outcome := range []string{"exported", "dropped", "failed"} {
 		TracingSpans.WithLabelValues(outcome)
 	}

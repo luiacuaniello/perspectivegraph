@@ -132,11 +132,11 @@ func rewriteSealed(path string, s cryptostore.Sealer) error {
 }
 
 // SealPG seals the fields of the audit records written to the database before
-// STORE_ENCRYPTION_KEY was set: the fields are what the database keeps sealed, the chain
-// columns staying readable by design. As SealFile does, it walks the chain first, the
-// plaintext fields read with the rest, and refuses to seal one that does not verify; the
-// rows are sealed in one transaction, and the result has to verify with the key alone.
-// dryRun stops after the walk.
+// STORE_ENCRYPTION_KEY was set, in every chain: the fields are what the database keeps
+// sealed, the chain columns staying readable by design. As SealFile does, it walks the
+// chains first, the plaintext fields read with the rest, and refuses to seal chains that
+// do not verify; the rows are sealed in one transaction, and the result has to verify with
+// the key alone. dryRun stops after the walk.
 func SealPG(ctx context.Context, db *sql.DB, s cryptostore.Sealer, dryRun bool) (cryptostore.Report, error) {
 	var rep cryptostore.Report
 	if !s.Enabled() {
@@ -150,11 +150,11 @@ func SealPG(ctx context.Context, db *sql.DB, s cryptostore.Sealer, dryRun bool) 
 		rep.Sealed++
 		return openFields(fields, s)
 	}
-	n, err := verifyPG(ctx, db, migrating)
+	reports, err := verifyChains(ctx, db, nil, migrating)
 	if err != nil {
-		return rep, fmt.Errorf("the audit chain in the database does not verify, and sealing it would certify it: %w", err)
+		return rep, fmt.Errorf("the audit chains in the database do not verify, and sealing them would certify them: %w", err)
 	}
-	if n == 0 {
+	if countRecords(reports) == 0 {
 		return cryptostore.Report{Absent: true}, nil
 	}
 	if dryRun || rep.Plain == 0 {
@@ -166,52 +166,87 @@ func SealPG(ctx context.Context, db *sql.DB, s cryptostore.Sealer, dryRun bool) 
 		return rep, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	rows, err := tx.QueryContext(ctx, `SELECT seq, fields FROM audit_log ORDER BY seq`)
+	legacy, err := plaintextFields(ctx, tx, `SELECT '', seq, fields FROM audit_log ORDER BY seq`)
 	if err != nil {
 		return rep, err
 	}
-	type plaintext struct {
-		seq    int64
-		fields []byte
-	}
-	var todo []plaintext
-	for rows.Next() {
-		var p plaintext
-		if err := rows.Scan(&p.seq, &p.fields); err != nil {
-			_ = rows.Close()
-			return rep, err
-		}
-		if !sealedFields(p.fields) {
-			todo = append(todo, p)
-		}
-	}
-	if err := rows.Close(); err != nil {
+	hasTenantChains, err := hasChains(ctx, tx)
+	if err != nil {
 		return rep, err
 	}
-	for _, p := range todo {
-		raw := p.fields
-		if len(bytes.TrimSpace(raw)) == 0 {
-			raw = []byte("null")
-		}
-		sealed, err := s.Seal(raw)
-		if err != nil {
+	var chained []plaintext
+	if hasTenantChains {
+		if chained, err = plaintextFields(ctx, tx, `SELECT tenant, seq, fields FROM audit_chain ORDER BY tenant, seq`); err != nil {
 			return rep, err
 		}
-		wrapped, err := json.Marshal(base64.StdEncoding.EncodeToString(sealed))
+	}
+	for _, p := range legacy {
+		wrapped, err := sealedForm(s, p.fields)
 		if err != nil {
 			return rep, err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE audit_log SET fields = $1 WHERE seq = $2`, wrapped, p.seq); err != nil {
-			return rep, fmt.Errorf("seal record %d: %w", p.seq, err)
+			return rep, fmt.Errorf("seal record %d of the legacy chain: %w", p.seq, err)
+		}
+	}
+	for _, p := range chained {
+		wrapped, err := sealedForm(s, p.fields)
+		if err != nil {
+			return rep, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE audit_chain SET fields = $1 WHERE tenant = $2 AND seq = $3`,
+			wrapped, p.tenant, p.seq); err != nil {
+			return rep, fmt.Errorf("seal record %d of %s: %w", p.seq, chainRef{tenant: p.tenant}, err)
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return rep, err
 	}
 	if _, err := VerifyPG(ctx, db, WithSealer(s)); err != nil {
-		return rep, fmt.Errorf("the audit chain was sealed, but does not verify with the key: %w", err)
+		return rep, fmt.Errorf("the audit chains were sealed, but do not verify with the key: %w", err)
 	}
 	return rep, nil
+}
+
+// plaintext is a record whose fields were written before the key.
+type plaintext struct {
+	tenant string
+	seq    int64
+	fields []byte
+}
+
+// plaintextFields reads the records of query - tenant, seq, fields - whose fields are not
+// sealed.
+func plaintextFields(ctx context.Context, tx *sql.Tx, query string) ([]plaintext, error) {
+	rows, err := tx.QueryContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var todo []plaintext
+	for rows.Next() {
+		var p plaintext
+		if err := rows.Scan(&p.tenant, &p.seq, &p.fields); err != nil {
+			return nil, err
+		}
+		if !sealedFields(p.fields) {
+			todo = append(todo, p)
+		}
+	}
+	return todo, rows.Err()
+}
+
+// sealedForm is what the fields column holds once sealed: the sealed fields, base64'd into
+// a JSON string (see PGLog.sealFields).
+func sealedForm(s cryptostore.Sealer, raw []byte) ([]byte, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		raw = []byte("null")
+	}
+	sealed, err := s.Seal(raw)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(base64.StdEncoding.EncodeToString(sealed))
 }
 
 // sealedFields reports whether a fields column holds the sealed form - a JSON string -

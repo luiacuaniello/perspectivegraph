@@ -37,6 +37,14 @@ func (m *memStore) LoadLedgers(context.Context) (map[string][]byte, error) {
 	return out, nil
 }
 
+func (m *memStore) LoadLedger(_ context.Context, tenant string) ([]byte, bool, error) {
+	if m.failing != nil {
+		return nil, false, m.failing
+	}
+	state, ok := m.states[tenant]
+	return append([]byte(nil), state...), ok, nil
+}
+
 func (m *memStore) SaveLedger(_ context.Context, tenant string, state []byte) error {
 	if m.failing != nil {
 		return m.failing
@@ -115,6 +123,72 @@ func TestAChangeThatLandsWhileTheEngineIsDownArrivesAgainstTheSavedPass(t *testi
 	counted, preexisting, changes := eng.judged(eng.pass())
 	if counted != 1 || preexisting != 1 || changes[0] != Introduced {
 		t.Fatalf("counted %d (%d preexisting) %v, want one route introduced and one preexisting", counted, preexisting, changes)
+	}
+}
+
+// A replica that serves the passes another computes - or takes the tenant over - judges a
+// commit as the holder does: it loads the ledger the holder saved before publishing the
+// pass. Before it has, a commit it never met counts every route through it, which fails
+// closed. With nothing saved, or what was saved being what it holds, it keeps what it has;
+// a state that does not decode is reported and changes nothing.
+func TestAReplicaResumesTheLedgerTheHolderSaved(t *testing.T) {
+	ctx := context.Background()
+	saved := newMemStore()
+	holder := newLive(t, estate(t))
+	holder.ledger.WithStore(saved)
+	holder.pass()
+	must(t, holder.ledger.RecordPass(ctx, tenant))
+	holder.ingest(scan(
+		[]ontology.Node{node("cve-new", ontology.LabelCVE, nil)},
+		[]ontology.Edge{edge("lib", "cve-new", ontology.EdgeAffects, 0.5), edge("cve-new", "ledger", ontology.EdgeExploits, 0.9)},
+	))
+	paths := holder.pass()
+	must(t, holder.ledger.RecordPass(ctx, tenant))
+	counted, preexisting, changes := holder.judged(paths)
+
+	follower := &live{t: t, ledger: NewLedger().WithStore(saved)}
+	if c, pre, _ := follower.judged(paths); c != counted+preexisting || pre != 0 {
+		t.Fatalf("before resuming, the follower counted %d (%d preexisting), want every route by the per-commit rule", c, pre)
+	}
+	must(t, follower.ledger.ResumePass(ctx, tenant))
+	if c, pre, ch := follower.judged(paths); c != counted || pre != preexisting || !reflect.DeepEqual(ch, changes) {
+		t.Fatalf("after resuming, the follower counted %d (%d preexisting) %v, the holder %d (%d) %v", c, pre, ch, counted, preexisting, changes)
+	}
+
+	// Nothing saved for a tenant: it keeps what it has.
+	must(t, follower.ledger.ResumePass(ctx, "nobody"))
+	if _, ok := follower.ledger.tenants["nobody"]; ok {
+		t.Fatal("resuming a tenant with nothing saved created it")
+	}
+	unsaved := newLive(t, estate(t))
+	unsaved.ledger.WithStore(newMemStore())
+	unsaved.pass()
+	own := unsaved.ledger.tenants[tenant]
+	must(t, unsaved.ledger.ResumePass(ctx, tenant))
+	if own == nil || unsaved.ledger.tenants[tenant] != own {
+		t.Fatal("resuming a tenant with nothing saved dropped the state of the passes it had seen")
+	}
+	// What was saved is what it holds: not decoded again.
+	before := follower.ledger.tenants[tenant]
+	must(t, follower.ledger.ResumePass(ctx, tenant))
+	if follower.ledger.tenants[tenant] != before {
+		t.Fatal("resuming the state already held replaced it")
+	}
+	// A state that does not decode is reported, and the tenant keeps what it had.
+	saved.states[tenant] = []byte(`{"format":99}`)
+	if err := follower.ledger.ResumePass(ctx, tenant); err == nil {
+		t.Fatal("a state of another format resumed silently")
+	}
+	if follower.ledger.tenants[tenant] != before {
+		t.Fatal("a state that does not decode replaced the tenant's")
+	}
+	saved.failing = errors.New("the database is away")
+	if err := follower.ledger.ResumePass(ctx, tenant); err == nil {
+		t.Fatal("a store that cannot be read resumed silently")
+	}
+	var none *Ledger
+	if none.ResumePass(ctx, tenant) != nil || NewLedger().ResumePass(ctx, tenant) != nil {
+		t.Fatal("a ledger with no store resumes")
 	}
 }
 
@@ -291,6 +365,16 @@ func TestThePGStoreKeepsEachTenantsLatestState(t *testing.T) {
 	must(t, db.QueryRowContext(ctx, `SELECT count(*) FROM impact_ledger`).Scan(&rows))
 	if rows != 2 {
 		t.Errorf("%d rows for two tenants", rows)
+	}
+
+	// One tenant's state, as a replica that follows it loads it.
+	f := NewLedger().WithStore(s)
+	must(t, f.ResumePass(ctx, tenant))
+	if !reflect.DeepEqual(f.tenants[tenant], l.tenants[tenant]) || f.tenants["other"] != nil {
+		t.Fatalf("resumed %+v, saved %+v; other: %+v", f.tenants[tenant], l.tenants[tenant], f.tenants["other"])
+	}
+	if state, found, err := s.LoadLedger(ctx, "never-saved"); found || state != nil || err != nil {
+		t.Fatalf("a tenant never saved: %q found=%v err=%v", state, found, err)
 	}
 }
 

@@ -558,6 +558,17 @@ func (s *Store) lockForWrite(ctx context.Context, tx *sql.Tx) error {
 
 func (s *Store) Snapshot(ctx context.Context) (graph.Snapshot, error) {
 	var snap graph.Snapshot
+	err := s.withAGE(ctx, func(tx *sql.Tx) error {
+		var err error
+		snap, err = s.readGraph(ctx, tx)
+		return err
+	})
+	return snap, err
+}
+
+// readGraph reads every node and every edge, in the caller's transaction.
+func (s *Store) readGraph(ctx context.Context, tx *sql.Tx) (graph.Snapshot, error) {
+	var snap graph.Snapshot
 	nodeQ, err := s.cypherSQL(`MATCH (n) RETURN n.id, label(n), n.name, properties(n)`,
 		`id agtype, label agtype, name agtype, props agtype`, nil)
 	if err != nil {
@@ -568,7 +579,7 @@ func (s *Store) Snapshot(ctx context.Context) (graph.Snapshot, error) {
 	if err != nil {
 		return snap, err
 	}
-	err = s.withAGE(ctx, func(tx *sql.Tx) error {
+	err = func() error {
 		rows, err := tx.QueryContext(ctx, nodeQ.sql, nodeQ.args()...)
 		if err != nil {
 			return fmt.Errorf("query nodes: %w", err)
@@ -613,7 +624,7 @@ func (s *Store) Snapshot(ctx context.Context) (graph.Snapshot, error) {
 			})
 		}
 		return erows.Err()
-	})
+	}()
 	return snap, err
 }
 

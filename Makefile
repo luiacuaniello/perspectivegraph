@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help chart-install up up-full up-demo up-aws prod-init prod-restore prod-smoke demo demo-needs demo-build demo-run up-search down logs run-backend build-backend test bench bench-age bench-cloudgoat kubehound-lab mcp reachability-lab-aws redteam-aws boundary-lab-aws entrypoints-lab-aws public-access-lab-aws terraform-lab-aws tidy run-frontend install-frontend lockfile sync-pins docs-site seed seed-discovery seed-load clean
+.PHONY: help chart-install up up-full up-demo up-aws prod-init prod-restore prod-smoke demo demo-needs demo-build demo-run up-search down logs run-backend build-backend test bench bench-age bench-storage bench-cloudgoat kubehound-lab mcp reachability-lab-aws redteam-aws boundary-lab-aws entrypoints-lab-aws public-access-lab-aws terraform-lab-aws tidy run-frontend install-frontend lockfile sync-pins docs-site seed seed-discovery seed-load clean
 
 # CGO is disabled so the Go binaries link statically (Go's pure-Go DNS resolver
 # instead of the system one). This also sidesteps a macOS system-linker bug on
@@ -118,9 +118,13 @@ test:
 bench:
 	cd backend && $(GO) test ./internal/analyzer -run '^$$' -bench 'BenchmarkFindCriticalPaths|BenchmarkPathfindWorkers|BenchmarkRiskSimulation|BenchmarkPassGrowth' -benchmem -timeout 30m
 
-## bench-age: measure Apache AGE as the graph grows - an event's writes, whose cost per edge must stay level as edges accumulate, an unchanged resync, and the analyzer's reads. Writes graphs of its own and drops them; under a minute. Needs Postgres+AGE (`make up`, or PERSPECTIVE_TEST_POSTGRES_DSN)
+## bench-age: measure Apache AGE as the graph grows - an event's writes, whose cost per edge must stay level as edges accumulate, an unchanged resync, and the analyzer's reads. Writes graphs of its own and drops them; about a minute. Needs Postgres+AGE (`make up`, or PERSPECTIVE_TEST_POSTGRES_DSN)
 bench-age:
 	cd backend && $(GO) test ./internal/graph/age -run '^$$' -bench BenchmarkAGEWrite -benchtime 1x -timeout 60m
+
+## bench-storage: the graph-storage decision's benchmark (docs/adr/0001-graph-storage.md) - the same writes and reads against Apache AGE and against plain PostgreSQL tables, one store after the other (-p 1: side by side they would share the database). Writes graphs of its own and drops them; about two minutes. Needs Postgres+AGE (`make up`, or PERSPECTIVE_TEST_POSTGRES_DSN)
+bench-storage:
+	cd backend && $(GO) test -p 1 ./internal/graph/age ./internal/graph/relational -run '^$$' -bench 'Benchmark(AGE|Relational)Write' -benchtime 1x -timeout 60m
 
 ## mcp: serve the engine as MCP tools on stdio, so an AI agent can query it (point an MCP client at this command). Needs the stack up.
 mcp:

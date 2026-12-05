@@ -59,3 +59,35 @@ func TestGetdurRejectsNonPositiveAndMalformed(t *testing.T) {
 		}
 	}
 }
+
+// NATS_URL's default is for a bus that is not embedded. With NATS_EMBEDDED_DIR set and
+// NATS_URL not, the URL stays empty, so the two both set is always the operator's doing -
+// which startup refuses - and never a default colliding with a choice.
+func TestTheBusURLDefaultsOnlyWhenTheBusIsNotEmbedded(t *testing.T) {
+	t.Setenv("NATS_URL", "")
+	t.Setenv("NATS_EMBEDDED_DIR", "")
+	if got := Load().NATSURL; got != "nats://localhost:4222" {
+		t.Errorf("NATS_URL with neither set = %q, want the default nats://localhost:4222", got)
+	}
+	t.Setenv("NATS_EMBEDDED_DIR", "/var/lib/perspectivegraph/nats")
+	if cfg := Load(); cfg.NATSURL != "" || cfg.NATSEmbeddedDir != "/var/lib/perspectivegraph/nats" {
+		t.Errorf("with NATS_EMBEDDED_DIR set: NATSURL %q, NATSEmbeddedDir %q; want no URL and the directory",
+			cfg.NATSURL, cfg.NATSEmbeddedDir)
+	}
+	t.Setenv("NATS_URL", "nats://bus.internal:4222")
+	if cfg := Load(); cfg.NATSURL != "nats://bus.internal:4222" || cfg.NATSEmbeddedDir == "" {
+		t.Errorf("with both set: NATSURL %q, NATSEmbeddedDir %q; want both kept for startup to refuse",
+			cfg.NATSURL, cfg.NATSEmbeddedDir)
+	}
+}
+
+// GRAPH_STORE is read as the backend compares it: an operator's " Tables" is tables, and
+// nothing set is auto.
+func TestGraphStoreIsReadAsCompared(t *testing.T) {
+	for set, want := range map[string]string{"": "auto", " Tables ": "tables", "AGE": "age"} {
+		t.Setenv("GRAPH_STORE", set)
+		if got := Load().GraphStore; got != want {
+			t.Errorf("GRAPH_STORE=%q read as %q, want %q", set, got, want)
+		}
+	}
+}

@@ -154,7 +154,7 @@
 								"metrics"
 							]
 						},
-						"description": "Prometheus exposition: ingest/normalize/analyzer-pass/dead-letter counters + Go runtime. Scale metrics: perspectivegraph_analyzer_graph_{nodes,edges} (graph size), _analyzer_pathfind_seconds (parallel per-seed Dijkstra latency), _analyzer_snapshot_seconds + _analyzer_snapshots_total{mode=\"full|delta\"} (incremental snapshotting). Always open, unthrottled."
+						"description": "Prometheus exposition: ingest/normalize/analyzer-pass/dead-letter counters + Go runtime. Scale metrics: perspectivegraph_analyzer_graph_{nodes,edges} (graph size), _analyzer_pathfind_seconds (parallel per-seed Dijkstra latency), _analyzer_snapshot_seconds + _analyzer_snapshots_total{mode=\"full|delta\"} (incremental snapshotting). With replicas: _analyzer_tenants (the tenants a replica analyses) and _analyzer_checks_total{tenant} (a pass, or the graph found unchanged); the per-tenant gauges come from the replica analysing the tenant. Always open, unthrottled."
 					},
 					"response": []
 				},

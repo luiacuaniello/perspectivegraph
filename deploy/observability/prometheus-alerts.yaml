@@ -5,14 +5,17 @@ groups:
   - name: perspectivegraph
     rules:
       - alert: PerspectiveGraphAnalyzerStalled
-        # The analyzer is what keeps attack paths current. No completed pass = stale posture.
-        expr: rate(perspectivegraph_analyzer_passes_total[15m]) == 0
+        # The analyzer is what keeps attack paths current. At each tick the replica holding a
+        # tenant counts it current - a pass, or a graph unchanged since the last one - so a
+        # tenant whose count stops on every replica is analysed by no one. Passes alone cannot
+        # say it: a steady graph is passed once an hour, and a replica holding no tenant never.
+        expr: sum by (tenant) (rate(perspectivegraph_analyzer_checks_total[15m])) == 0
         for: 15m
         labels:
           severity: critical
         annotations:
-          summary: Analyzer has not completed a pass in 15m
-          description: perspectivegraph_analyzer_passes_total is not increasing; the attack-path view is going stale.
+          summary: Tenant {{ $labels.tenant }} has not been analysed in 15m
+          description: perspectivegraph_analyzer_checks_total{tenant} is not increasing on any replica; the tenant's attack-path view is going stale. Check perspectivegraph_analyzer_tenants and the analyzer's logs on each replica.
 
       - alert: PerspectiveGraphAnalyzerPassSlow
         # p95 pass time creeping past a typical ANALYZER_INTERVAL means passes overlap.

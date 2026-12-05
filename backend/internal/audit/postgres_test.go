@@ -38,13 +38,12 @@ func pgLog(t *testing.T) (*PGLog, *sql.DB) {
 	if _, err := pgmigrate.Apply(context.Background(), db); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	if _, err := db.Exec(`DELETE FROM audit_log`); err != nil {
-		t.Fatalf("reset: %v", err)
-	}
-	// The retention checkpoint says where the chain starts, so leaving one behind would
+	// The retention checkpoints say where the chains start, so leaving one behind would
 	// make the next test's fresh chain look like it had records removed.
-	if _, err := db.Exec(`DELETE FROM audit_log_checkpoint`); err != nil {
-		t.Fatalf("reset checkpoint: %v", err)
+	for _, table := range []string{"audit_chain", "audit_chain_checkpoint", "audit_log", "audit_log_checkpoint"} {
+		if _, err := db.Exec(`DELETE FROM ` + table); err != nil {
+			t.Fatalf("reset %s: %v", table, err)
+		}
 	}
 	l, err := OpenPG(db)
 	if err != nil {
@@ -173,7 +172,7 @@ func TestAlteringARecordIsDetected(t *testing.T) {
 		t.Fatalf("a clean chain failed verification: %v", err)
 	}
 
-	if _, err := db.Exec(`UPDATE audit_log SET subject = 'alice' WHERE seq = 3`); err != nil {
+	if _, err := db.Exec(`UPDATE audit_chain SET subject = 'alice' WHERE tenant = 'acme' AND seq = 3`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := VerifyPG(ctx, db); err == nil {
@@ -190,7 +189,7 @@ func TestDeletingARecordIsDetected(t *testing.T) {
 		l.Record(ctx, "api", "alice", "admin", "acme", nil)
 	}
 	settled(t, l)
-	if _, err := db.Exec(`DELETE FROM audit_log WHERE seq = 3`); err != nil {
+	if _, err := db.Exec(`DELETE FROM audit_chain WHERE tenant = 'acme' AND seq = 3`); err != nil {
 		t.Fatal(err)
 	}
 	_, err := VerifyPG(ctx, db)
@@ -231,7 +230,7 @@ func TestAFailedAppendIsTombstonedNotDropped(t *testing.T) {
 
 	var subject, marker string
 	if err := db.QueryRow(
-		`SELECT subject, coalesce(fields->>'audit_error','') FROM audit_log WHERE seq = 2`).
+		`SELECT subject, coalesce(fields->>'audit_error','') FROM audit_chain WHERE tenant = 'acme' AND seq = 2`).
 		Scan(&subject, &marker); err != nil {
 		t.Fatal(err)
 	}
@@ -255,10 +254,11 @@ func TestAnEmptyChainVerifies(t *testing.T) {
 
 // The reason the appends are asynchronous at all.
 //
-// Record is called by the auth middleware on EVERY denied request, and an append takes a
-// global advisory lock. Inline, that would serialise every replica's request path on one
-// lock - hardest during a credential-stuffing run, when denials spike. The control meant
-// to be watching the attack would become the thing that amplifies it.
+// Record is called by the auth middleware on EVERY denied request, and every denial goes to
+// the system chain, whose lock an append takes. Inline, that would serialise every
+// replica's request path on one lock - hardest during a credential-stuffing run, when
+// denials spike. The control meant to be watching the attack would become the thing that
+// amplifies it.
 func TestRecordDoesNotBlockOnASlowDatabase(t *testing.T) {
 	_, db := pgLog(t)
 	sealer := &countingSealer{per: 5 * time.Millisecond}
@@ -371,7 +371,7 @@ func TestNanosecondTimestampsStillVerify(t *testing.T) {
 
 	// And the stored instant must be the truncated one, not a rounded or shifted one.
 	var got time.Time
-	if err := db.QueryRow(`SELECT at FROM audit_log WHERE seq = 1`).Scan(&got); err != nil {
+	if err := db.QueryRow(`SELECT at FROM audit_chain WHERE tenant = 'acme' AND seq = 1`).Scan(&got); err != nil {
 		t.Fatal(err)
 	}
 	if want := pinned.Truncate(time.Microsecond); !got.UTC().Equal(want) {
@@ -407,7 +407,7 @@ func TestNULInFieldsCannotDeleteARecord(t *testing.T) {
 	// The surviving record must still name the path, minus the byte that cannot be stored.
 	var stored string
 	if err := db.QueryRow(
-		`SELECT fields->>'path' FROM audit_log WHERE seq = 2`).Scan(&stored); err != nil {
+		`SELECT fields->>'path' FROM audit_chain WHERE tenant = 'acme' AND seq = 2`).Scan(&stored); err != nil {
 		t.Fatal(err)
 	}
 	if stored != "/suppressions/b" {
@@ -424,7 +424,7 @@ func TestNULInSubjectAndTenantIsSanitised(t *testing.T) {
 		t.Fatalf("chain broken: %v", err)
 	}
 	var subject, tenant string
-	if err := db.QueryRow(`SELECT subject, tenant FROM audit_log WHERE seq = 1`).Scan(&subject, &tenant); err != nil {
+	if err := db.QueryRow(`SELECT subject, tenant FROM audit_chain WHERE seq = 1`).Scan(&subject, &tenant); err != nil {
 		t.Fatal(err)
 	}
 	if subject != "alice" || tenant != "acme" {
@@ -462,7 +462,7 @@ func TestSealedFieldsRoundTripThroughJSONB(t *testing.T) {
 
 	// And the plaintext must genuinely not be in the column.
 	var raw string
-	if err := db.QueryRow(`SELECT fields::text FROM audit_log WHERE seq = 1`).Scan(&raw); err != nil {
+	if err := db.QueryRow(`SELECT fields::text FROM audit_chain WHERE tenant = 'acme' AND seq = 1`).Scan(&raw); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(raw, "203.0.113.9") {
@@ -479,7 +479,7 @@ func TestRequestIDReachesThePostgresLog(t *testing.T) {
 	settled(t, l)
 
 	var got string
-	if err := db.QueryRow(`SELECT fields->>'request_id' FROM audit_log WHERE seq = 1`).Scan(&got); err != nil {
+	if err := db.QueryRow(`SELECT fields->>'request_id' FROM audit_chain WHERE tenant = 'acme' AND seq = 1`).Scan(&got); err != nil {
 		t.Fatal(err)
 	}
 	if got != "req-abc123" {
@@ -514,22 +514,34 @@ func TestPrunedChainStillVerifies(t *testing.T) {
 		t.Fatalf("removed %d records, want 6", removed)
 	}
 
-	// What survives is the prune's own record, and it verifies against the checkpoint.
-	n, err := VerifyPG(ctx, db)
+	// What survives is the prune's own record, in the system chain, and the tenant's
+	// chain verifies against its checkpoint.
+	reports, err := VerifyChainsPG(ctx, db, nil)
 	if err != nil {
 		t.Fatalf("a pruned chain failed verification: %v", err)
 	}
-	if n != 1 {
+	if n := countRecords(reports); n != 1 {
 		t.Errorf("verified %d records, want the 1 that was written after the prune", n)
 	}
-
-	cp, ok, err := ReadCheckpointPG(ctx, db)
-	if err != nil || !ok {
-		t.Fatalf("no checkpoint after a prune (ok=%v err=%v)", ok, err)
+	cp := reportOf(t, reports, "acme").Pruned
+	if cp == nil {
+		t.Fatal("no checkpoint after a prune")
 	}
 	if cp.PrunedThroughSeq != 6 || cp.PrunedRecords != 6 {
 		t.Errorf("checkpoint says through=%d total=%d, want 6 and 6", cp.PrunedThroughSeq, cp.PrunedRecords)
 	}
+}
+
+// reportOf is the report of the tenant's chain.
+func reportOf(t *testing.T, reports []ChainReport, tenant string) ChainReport {
+	t.Helper()
+	for _, r := range reports {
+		if !r.Legacy && r.Tenant == tenant {
+			return r
+		}
+	}
+	t.Fatalf("no report of chain %q in %+v", tenant, reports)
+	return ChainReport{}
 }
 
 // The danger of allowing any deletion at all is that it becomes a way to hide one. After
@@ -561,10 +573,10 @@ func TestTamperingAfterAPruneIsStillDetected(t *testing.T) {
 	settled(t, l2)
 
 	var seq int64
-	if err := db.QueryRow(`SELECT max(seq) FROM audit_log`).Scan(&seq); err != nil {
+	if err := db.QueryRow(`SELECT max(seq) FROM audit_chain WHERE tenant = 'acme'`).Scan(&seq); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`UPDATE audit_log SET subject = 'nobody' WHERE seq = $1`, seq); err != nil {
+	if _, err := db.Exec(`UPDATE audit_chain SET subject = 'nobody' WHERE tenant = 'acme' AND seq = $1`, seq); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := VerifyPG(ctx, db); err == nil {
@@ -601,10 +613,10 @@ func TestAGapAfterTheCheckpointIsDetected(t *testing.T) {
 	settled(t, l2)
 
 	var first int64
-	if err := db.QueryRow(`SELECT min(seq) FROM audit_log`).Scan(&first); err != nil {
+	if err := db.QueryRow(`SELECT min(seq) FROM audit_chain WHERE tenant = 'acme'`).Scan(&first); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`DELETE FROM audit_log WHERE seq = $1`, first); err != nil {
+	if _, err := db.Exec(`DELETE FROM audit_chain WHERE tenant = 'acme' AND seq = $1`, first); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := VerifyPG(ctx, db); err == nil {
@@ -633,11 +645,11 @@ func TestPruneLeavesRecordsInsideTheWindow(t *testing.T) {
 	if removed != 0 {
 		t.Fatalf("pruned %d records that were inside the window", removed)
 	}
-	if _, ok, _ := ReadCheckpointPG(ctx, db); ok {
-		t.Error("a no-op prune moved the checkpoint")
-	}
-	n, err := VerifyPG(ctx, db)
-	if err != nil || n != 4 {
+	reports, err := VerifyChainsPG(ctx, db, nil)
+	if n := countRecords(reports); err != nil || n != 4 {
 		t.Fatalf("verified %d records (err=%v), want the 4 still inside the window", n, err)
+	}
+	if reportOf(t, reports, "acme").Pruned != nil {
+		t.Error("a no-op prune moved the checkpoint")
 	}
 }

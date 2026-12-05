@@ -28,6 +28,8 @@ package kevholdout
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -236,6 +238,7 @@ func (r *Runner) Run(ctx context.Context, tenant string, cves []string) (Result,
 			res.Exploited++
 		}
 		rec := validation.Record{
+			ID:             verdictID(tenant, snap),
 			Tenant:         tenant,
 			Outcome:        outcome,
 			Scope:          validation.ScopeEdge,
@@ -287,6 +290,14 @@ func (r *Runner) Run(ctx context.Context, tenant string, cves []string) (Result,
 		return res, fmt.Errorf("kevholdout: persist: %w", err)
 	}
 	return res, nil
+}
+
+// verdictID names the verdict that grades one sealed forecast, the same wherever it is graded.
+// Two replicas that grade a forecast at once - its tenant changed hands during a pass - file
+// one verdict, the second replacing the first, not two copies of one sample in the calibration.
+func verdictID(tenant string, snap Snapshot) string {
+	sum := sha256.Sum256([]byte(tenant + "\x00" + snap.CVE + "\x00" + snap.SealedAt.UTC().Format(time.RFC3339Nano)))
+	return "vd-" + hex.EncodeToString(sum[:6])
 }
 
 func boolWord(b bool) string {

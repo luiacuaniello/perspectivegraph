@@ -15,13 +15,15 @@ import (
 	"github.com/luiacuaniello/perspectivegraph/internal/audit"
 	"github.com/luiacuaniello/perspectivegraph/internal/config"
 	"github.com/luiacuaniello/perspectivegraph/internal/cryptostore"
+	"github.com/luiacuaniello/perspectivegraph/internal/tenant"
 )
 
-// runVerifyAudit re-walks the tamper-evident audit chain and reports how many records
-// held, failing at the first one that does not.
+// runVerifyAudit re-walks the tamper-evident audit log and reports how many records held,
+// failing at the first one that does not. A file is one chain; the database holds a chain
+// per tenant, and the check walks each of them, or with -tenant one.
 //
-// The chain lives in one of two places, and the check has to follow it there. Under
-// GOVERNANCE_BACKEND=postgres the backend writes the chain to the database instead of to
+// The log lives in one of two places, and the check has to follow it there. Under
+// GOVERNANCE_BACKEND=postgres the backend writes the log to the database instead of to
 // AUDIT_LOG_PATH - that is what lets replicas exceed 1 - and a file-only verifier left
 // exactly that deployment with no way to run the check the threat model names as its
 // non-repudiation control. The control existed; the way to exercise it did not.
@@ -33,9 +35,14 @@ import (
 func runVerifyAudit(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("verify-audit", flag.ContinueOnError)
 	postgres := fs.Bool("postgres", false,
-		"verify the chain in the governance database (addressed by POSTGRES_DSN / POSTGRES_*) instead of in a file")
+		"verify the chains in the governance database (addressed by POSTGRES_DSN / POSTGRES_*) instead of a file")
+	only := fs.String("tenant", "",
+		"with -postgres, verify only this tenant's chain - and the system chain, whose anchors say where it ends")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *only != "" && !*postgres {
+		return errors.New("verify-audit: -tenant needs -postgres: a file-backed log is one chain")
 	}
 
 	sealer, err := cryptostore.New(os.Getenv("STORE_ENCRYPTION_KEY"))
@@ -43,46 +50,73 @@ func runVerifyAudit(args []string, out io.Writer) error {
 		return fmt.Errorf("verify-audit: %w", err)
 	}
 
-	var (
-		records int
-		invalid error
-		note    string // what retention has removed, printed under the result
-	)
-	if *postgres {
-		db, derr := openGovernanceDB("verify-audit")
-		if derr != nil {
-			return derr
-		}
-		defer func() { _ = db.Close() }()
-		// A whole chain, one row at a time, over a network: generous but bounded, so a
-		// wedged connection ends as an error rather than a command that never returns.
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-		defer cancel()
-		records, invalid = audit.VerifyPG(ctx, db, audit.WithSealer(sealer))
-		// Say what the verification actually covered. "N records verified" reads as "the
-		// whole log", and under a retention policy it is not - the operator should learn
-		// that here rather than from a compliance question later.
-		if cp, pruned, cerr := audit.ReadCheckpointPG(ctx, db); cerr == nil && pruned {
-			note = fmt.Sprintf(
-				"retention: %d older record(s) pruned through seq %d, last on %s - verified from seq %d\n",
-				cp.PrunedRecords, cp.PrunedThroughSeq, cp.PrunedAt.UTC().Format(time.RFC3339),
-				cp.PrunedThroughSeq+1)
-		}
-	} else {
+	if !*postgres {
 		if fs.NArg() == 0 {
 			return errors.New("verify-audit: need a log file path, or -postgres to read the chain from the governance database")
 		}
-		records, invalid = audit.Verify(fs.Arg(0), audit.WithSealer(sealer))
+		records, invalid := audit.Verify(fs.Arg(0), audit.WithSealer(sealer))
+		if invalid != nil {
+			return fmt.Errorf("audit chain INVALID after %d records: %w", records, invalid)
+		}
+		fmt.Fprintf(out, "audit chain OK: %d records verified\n", records)
+		return nil
+	}
+
+	db, err := openGovernanceDB("verify-audit")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = db.Close() }()
+	// Every chain, one row at a time, over a network: generous but bounded, so a wedged
+	// connection ends as an error rather than a command that never returns.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	var tenants []string
+	if *only != "" {
+		// As the engine spells it: the chains are keyed by the tenant's one spelling.
+		tenants = []string{tenant.Normalize(*only)}
+	}
+	reports, invalid := audit.VerifyChainsPG(ctx, db, tenants, audit.WithSealer(sealer))
+	records := 0
+	for _, r := range reports {
+		records += r.Records
 	}
 	if invalid != nil {
 		return fmt.Errorf("audit chain INVALID after %d records: %w", records, invalid)
 	}
 
-	fmt.Fprintf(out, "audit chain OK: %d records verified\n", records)
-	if note != "" {
-		fmt.Fprint(out, note)
+	fmt.Fprintf(out, "audit chain OK: %d records verified, in %d chain(s)\n", records, len(reports))
+	// Say what the verification actually covered, chain by chain. "N records verified"
+	// reads as "the whole log", and under a retention policy it is not - the operator should
+	// learn that here rather than from a compliance question later.
+	for _, r := range reports {
+		fmt.Fprintf(out, "  %s: %d record(s)%s\n", chainName(r), r.Records, prunedNote(r.Pruned))
+	}
+	if *only != "" {
+		fmt.Fprintln(out, "  the records written before the chains were per tenant are in the legacy chain: verify-audit -postgres covers it")
 	}
 	return nil
+}
+
+// chainName is how verify-audit names a chain.
+func chainName(r audit.ChainReport) string {
+	switch {
+	case r.Legacy:
+		return "legacy chain (every tenant, before the chains were per tenant)"
+	case r.Tenant == "":
+		return "system chain"
+	}
+	return fmt.Sprintf("tenant %q", r.Tenant)
+}
+
+// prunedNote says what retention has removed from a chain, and so where its verification
+// started.
+func prunedNote(cp *audit.Checkpoint) string {
+	if cp == nil {
+		return ""
+	}
+	return fmt.Sprintf(" - retention: %d older record(s) pruned through seq %d, last on %s - verified from seq %d",
+		cp.PrunedRecords, cp.PrunedThroughSeq, cp.PrunedAt.UTC().Format(time.RFC3339), cp.PrunedThroughSeq+1)
 }
 
 // openGovernanceDB connects to the database the governance stores use, and refuses early

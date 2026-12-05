@@ -8,18 +8,18 @@
 #     --set postgres.externalHost=db.internal --set ingress.host=pg.example.com \
 #     --set nats.externalUrl=nats://nats.internal:4222
 #
-# What makes more than one replica possible at all: the connectors, the pruner, the
-# audit retention and the analyzer's side effects - commit statuses and PR comments,
-# drift alerts, the history it records - are leader-gated on a PostgreSQL advisory lock,
-# so N replicas do not duplicate them, and leadership fails over on its own when the
-# holder dies.
+# What makes more than one replica possible at all: each tenant is analysed by one
+# replica, the holder of its lease (a PostgreSQL advisory lock), which publishes its
+# passes in the database for the others to serve and alone performs its side effects -
+# commit statuses and PR comments, drift alerts, the history, the pruning. The
+# connectors and the audit retention are leader-gated on one more lock. N replicas do not
+# duplicate any of it, and a dead replica's tenants and leadership fail over on their own.
 #
-# What replicas buy is availability and read capacity, not analysis throughput. Every
-# replica runs the whole analysis pass for itself, so each needs the CPU and memory of a
-# single-replica deployment (docs/SCALE.md). And a replica sees a write made through
-# another one only at its next forced re-read of the graph - up to ten analyzer intervals
-# later, five minutes at the default 30 s - so two replicas can briefly answer from two
-# different passes.
+# What replicas buy is availability and read capacity, and analysis throughput across
+# tenants: with ten tenants and three replicas each analyses three or four, with one tenant
+# one replica analyses it and the others serve its passes and stand by. Size each replica
+# for the largest tenant it may hold - after a failure any replica can take any tenant
+# (docs/SCALE.md).
 #
 # You still need the database to be HA. Every replica shares one Postgres+AGE, so it is
 # the single point of failure this overlay does NOT remove - use a managed instance with
@@ -60,8 +60,9 @@ disruptionBudget:
 #
 # governanceBackend "postgres" moves the suppressions, tickets, posture history,
 # validations and KEV holdout into the database, where every replica reads the same
-# rows - and takes the tamper-evident audit chain with them, serialised on an advisory
-# lock so replicas extend ONE chain instead of forking it.
+# rows - and takes the tamper-evident audit log with them, a chain per tenant, each
+# append serialised on its chain's advisory lock so replicas extend the same chains
+# instead of forking them.
 #
 # persistence must then be off: with governance in the database the PVC holds nothing,
 # but it is still ReadWriteOnce, so the replicas scheduled onto other nodes would hang

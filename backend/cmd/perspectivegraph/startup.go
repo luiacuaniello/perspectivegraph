@@ -70,6 +70,12 @@ func checkStartup(cfg config.Config) (*auth.TokenStore, error) {
 	if err := checkSecretConfig(cfg); err != nil {
 		return nil, err
 	}
+	if err := checkBusConfig(cfg); err != nil {
+		return nil, err
+	}
+	if err := checkGraphStoreConfig(cfg); err != nil {
+		return nil, err
+	}
 	if err := checkProductionConfig(cfg); err != nil {
 		return nil, err
 	}
@@ -81,6 +87,34 @@ func checkStartup(cfg config.Config) (*auth.TokenStore, error) {
 		return nil, err
 	}
 	return tokens, nil
+}
+
+// checkBusConfig refuses an event bus configured twice: NATS_URL names a NATS server to use,
+// and NATS_EMBEDDED_DIR runs one inside this process instead. Which of the two was meant is
+// a guess, and a wrong one is silent - the events go to a bus other than the one the
+// operator watches.
+func checkBusConfig(cfg config.Config) error {
+	if cfg.NATSURL != "" && cfg.NATSEmbeddedDir != "" {
+		return errors.New("NATS_URL and NATS_EMBEDDED_DIR are both set: NATS_URL names a NATS server to use, " +
+			"NATS_EMBEDDED_DIR runs one inside this process instead. Set only one of them")
+	}
+	return nil
+}
+
+// openBus connects to the NATS server NATS_URL names, or, with NATS_EMBEDDED_DIR set, starts
+// one inside this process. fatal is called if the bus is lost for good.
+func openBus(ctx context.Context, cfg config.Config, fatal func(error)) (*broker.Broker, error) {
+	o := broker.Options{MaxAge: cfg.NATSMaxAge, OnClosed: fatal}
+	if cfg.NATSEmbeddedDir != "" {
+		if cfg.NATSUser != "" || cfg.NATSPassword != "" || cfg.NATSTLSCAFile != "" || cfg.NATSTLSCertFile != "" || cfg.NATSTLSKeyFile != "" {
+			slog.Warn("the event bus runs inside this process, with no port to reach it by: " +
+				"NATS_USER, NATS_PASSWORD and NATS_TLS_* are not used")
+		}
+		return broker.Embedded(ctx, cfg.NATSEmbeddedDir, cfg.NATSStream, cfg.NATSSubject, o)
+	}
+	o.TLS = broker.TLSConfig{CAFile: cfg.NATSTLSCAFile, CertFile: cfg.NATSTLSCertFile, KeyFile: cfg.NATSTLSKeyFile}
+	o.User, o.Password = cfg.NATSUser, cfg.NATSPassword
+	return broker.Connect(ctx, cfg.NATSURL, cfg.NATSStream, cfg.NATSSubject, o)
 }
 
 // newSinks builds where the analyzer's findings go - the console and the forges, each held
@@ -139,10 +173,10 @@ func newSinks(cfg config.Config) (action.MultiSink, *impact.Ledger, *action.Repo
 // newLeader is the leader election that gates at-most-once external actions.
 func newLeader(cfg config.Config, backend string, cl *closers) analyzer.Leader {
 	// Leader election gates at-most-once external actions (drift alerts, PR
-	// comments) so multiple replicas don't duplicate them. With Apache AGE we use
-	// a Postgres advisory lock; in-memory (single process) is always the leader.
+	// comments) so multiple replicas don't duplicate them. With the graph in PostgreSQL
+	// we use a Postgres advisory lock; in-memory (single process) is always the leader.
 	var elector analyzer.Leader = leader.AlwaysLeader{}
-	if backend == "apache-age" {
+	if backend == backendAGE || backend == backendTables {
 		if pgLeader, err := leader.NewPostgres(cfg.PostgresDSN, "analyzer"); err != nil {
 			slog.Warn("leader election unavailable, defaulting to always-leader", "err", err)
 		} else {
@@ -346,6 +380,25 @@ func newAnalyzer(cfg config.Config, manager *graph.Manager, sinks action.MultiSi
 	return analyzerSvc
 }
 
+// shareAnalysis shares the tenants' analysis out among the replicas when they share a
+// database: each tenant is analysed by the replica holding its lease, which publishes its
+// passes in the governance database, and every other replica serves them from there.
+// Without a governance database there is nowhere to publish a pass, and every replica
+// analyses every tenant, as a single replica does.
+func shareAnalysis(cfg config.Config, backend string, govDB *sql.DB, svc *analyzer.Service, cl *closers) {
+	if (backend != backendAGE && backend != backendTables) || govDB == nil {
+		return
+	}
+	leases, err := leader.NewLeases(cfg.PostgresDSN, "analyzer")
+	if err != nil {
+		slog.Warn("analysis leases unavailable: every replica analyses every tenant", "err", err)
+		return
+	}
+	cl.add(func() { _ = leases.Close() })
+	svc.WithPartition(leases).WithPassStore(analyzer.NewPGPassStore(govDB))
+	slog.Info("analysis shared among the replicas: each tenant is analysed by the replica holding its lease, and every replica serves its passes")
+}
+
 // openAuditLog opens the tamper-evident audit log, or a recorder that records nothing when
 // none is configured.
 func openAuditLog(ctx context.Context, cfg config.Config, govDB *sql.DB, sealer cryptostore.Sealer, elector analyzer.Leader, cl *closers) (audit.Recorder, error) {
@@ -356,8 +409,8 @@ func openAuditLog(ctx context.Context, cfg config.Config, govDB *sql.DB, sealer 
 	// trail.
 	if cfg.AuditLogPath != "" || govDB != nil {
 		if govDB != nil {
-			// Shared chain: appends serialise on an advisory lock, so several
-			// replicas append to ONE chain rather than forking it.
+			// Shared chains, one per tenant: an append locks its chain, so several
+			// replicas extend each chain rather than forking it.
 			alog, aerr := audit.OpenPG(govDB, audit.WithSealer(sealer))
 			if aerr != nil {
 				return nil, aerr
@@ -367,7 +420,8 @@ func openAuditLog(ctx context.Context, cfg config.Config, govDB *sql.DB, sealer 
 			// skipped this would discard the tail of the trail.
 			cl.add(func() { _ = alog.Close() })
 			auditRec = alog
-			slog.Info("audit log enabled (postgres, shared chain)")
+			slog.Info("audit log enabled (postgres, a chain per tenant)")
+			go auditAnchors(ctx, alog, auditAnchorEvery, elector)
 			if cfg.AuditRetention > 0 {
 				go auditRetention(ctx, alog, cfg.AuditRetention, elector)
 				slog.Info("audit retention enabled - records older than this are pruned, oldest first (leader only)",
@@ -386,9 +440,22 @@ func openAuditLog(ctx context.Context, cfg config.Config, govDB *sql.DB, sealer 
 			auditRec = alog
 			slog.Info("audit log enabled", "path", cfg.AuditLogPath)
 		}
+		if cfg.AuditReadsWindow > 0 {
+			// The reads repeated within the window become one record. Added after the log,
+			// so it closes first: what it still holds is written before the log drains.
+			reads := audit.NewReads(auditRec, cfg.AuditReadsWindow, readActions...)
+			cl.add(func() { _ = reads.Close() })
+			auditRec = reads
+			slog.Info("audit: repeated reads folded into one record per window", "window", cfg.AuditReadsWindow)
+		}
 	}
 	return auditRec, nil
 }
+
+// readActions are the audit records of reads, which a window folds (AUDIT_READS_WINDOW):
+// the API's record of every request, and the views of the attack map and of the graph.
+// Writes, exports, denials and ingests are recorded one by one, always.
+var readActions = []string{"api", "view.attack_paths", "view.graph"}
 
 // newWatchers builds the abuse watchers: exfiltration of the attack map, and auth brute force.
 // A 0 threshold disables. Alerts are logged (WARN) and written to the audit log - ship those
@@ -635,8 +702,8 @@ func openGovernanceStores(cfg config.Config, govDB *sql.DB, sealer cryptostore.S
 }
 
 // startKEVHoldout starts the KEV holdout when it is enabled: a calibration dataset that
-// builds itself.
-func startKEVHoldout(ctx context.Context, cfg config.Config, intel threatintel.Source, govDB *sql.DB, validationStore validation.Verdicts, manager *graph.Manager) error {
+// builds itself. Each tenant's runs on the replica that holds it (holds).
+func startKEVHoldout(ctx context.Context, cfg config.Config, intel threatintel.Source, govDB *sql.DB, validationStore validation.Verdicts, manager *graph.Manager, holds func(context.Context, string) bool) error {
 	// Seals a per-CVE forecast today and grades it one window later against whether
 	// that CVE entered KEV meanwhile. Opt-in, and only meaningful with threat intel on
 	// (the forecast is derived from EPSS).
@@ -659,12 +726,13 @@ func startKEVHoldout(ctx context.Context, cfg config.Config, intel threatintel.S
 				}
 				hstore = fileHoldout
 			}
-			if cfg.KEVHoldoutPath == "" {
+			persistent := govDB != nil || cfg.KEVHoldoutPath != ""
+			if !persistent {
 				slog.Warn("kev holdout: in-memory only - a window outlives most uptimes, so no forecast will ever mature; set KEV_HOLDOUT_PATH")
 			}
 			runner := kevholdout.NewRunner(intel, hstore, validationStore, cfg.KEVHoldoutWindow, slog.Default())
-			go runKEVHoldout(ctx, runner, manager, cfg.KEVHoldoutWindow)
-			slog.Info("kev holdout enabled", "window", cfg.KEVHoldoutWindow, "persistent", cfg.KEVHoldoutPath != "")
+			go runKEVHoldout(ctx, runner, manager, cfg.KEVHoldoutWindow, holds)
+			slog.Info("kev holdout enabled", "window", cfg.KEVHoldoutWindow, "persistent", persistent)
 		}
 	}
 	return nil

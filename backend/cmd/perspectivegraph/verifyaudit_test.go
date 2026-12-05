@@ -123,8 +123,52 @@ func TestVerifyAuditReadsThePostgresChain(t *testing.T) {
 	if err := runVerifyAudit([]string{"-postgres"}, &out); err != nil {
 		t.Fatalf("verify: %v", err)
 	}
-	if got := out.String(); !strings.Contains(got, "audit chain OK: 3 records verified") {
+	got := out.String()
+	if !strings.Contains(got, "audit chain OK: 3 records verified") {
 		t.Errorf("got %q, want the 3-record OK line", got)
+	}
+	if !strings.Contains(got, `tenant "acme": 3 record(s)`) {
+		t.Errorf("got %q, want the chain the records are in", got)
+	}
+}
+
+// One tenant's chain verifies on its own - with the system chain, whose anchors say where
+// it ends - and the tenant is spelt as the engine spells it. Another tenant's broken chain
+// fails the whole verification, not this one.
+func TestVerifyAuditChecksOneTenantsChain(t *testing.T) {
+	db, dsn := govDB(t)
+	log, err := audit.OpenPG(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tenant := range []string{"acme", "acme", "globex"} {
+		log.Record(context.Background(), "view.graph", "token:abc123", "viewer", tenant, nil)
+	}
+	if err := log.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE audit_chain SET subject = 'eve' WHERE tenant = 'globex'`); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("POSTGRES_DSN", dsn)
+	t.Setenv("STORE_ENCRYPTION_KEY", "")
+
+	var out bytes.Buffer
+	if err := runVerifyAudit([]string{"-postgres", "-tenant", "ACME"}, &out); err != nil {
+		t.Fatalf("acme's chain: %v", err)
+	}
+	got := out.String()
+	if !strings.Contains(got, `tenant "acme": 2 record(s)`) || !strings.Contains(got, "system chain") || strings.Contains(got, "globex") {
+		t.Errorf("got %q, want acme's chain and the system chain alone", got)
+	}
+	if !strings.Contains(got, "legacy chain") {
+		t.Errorf("got %q, want it to say where the records before the chains are", got)
+	}
+	if err := runVerifyAudit([]string{"-postgres"}, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), `chain "globex"`) {
+		t.Errorf("every chain: %v, want globex's reported", err)
+	}
+	if err := runVerifyAudit([]string{"-tenant", "acme", "audit.log"}, &bytes.Buffer{}); err == nil {
+		t.Error("-tenant was accepted for a file, which is one chain")
 	}
 }
 
@@ -138,7 +182,7 @@ func TestVerifyAuditReportsPostgresTampering(t *testing.T) {
 
 	// Delete a record in the middle: the one after it now points at a hash that is no
 	// longer there, which is exactly what a chain exists to make visible.
-	if _, err := db.Exec(`DELETE FROM audit_log WHERE seq = 2`); err != nil {
+	if _, err := db.Exec(`DELETE FROM audit_chain WHERE tenant = 'acme' AND seq = 2`); err != nil {
 		t.Fatalf("tamper: %v", err)
 	}
 

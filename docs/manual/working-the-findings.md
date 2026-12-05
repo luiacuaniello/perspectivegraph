@@ -97,6 +97,6 @@ It's all in GraphQL (`history { trend mttrSeconds openPaths resolvedPaths
 oldestOpenSince }`, plus `firstSeen`/`openForSeconds`/`reopens` per path); set
 `HISTORY_PATH` so "open for 5 days" survives a restart (else it's in-memory).
 With `GOVERNANCE_BACKEND=postgres` every replica reads one shared history, and only the
-leader writes it: two replicas a write apart would otherwise close and reopen each other's
-paths on every pass, and the reopen counts and the MTTR would describe that instead of
-your estate.
+replica analysing the tenant writes it: two replicas a write apart would otherwise close and
+reopen each other's paths on every pass, and the reopen counts and the MTTR would describe
+that instead of your estate.

@@ -90,6 +90,38 @@ func TestSideEffectsGatedByLeadership(t *testing.T) {
 	}
 }
 
+// Pruning removes what a tenant's sources stopped reporting, and it is done by the replica
+// acting for the tenant alone: another one, analysing the tenant too, leaves the graph as it is.
+func TestOnlyTheReplicaActingForATenantPrunesIt(t *testing.T) {
+	ctx := context.Background()
+	mgr, err := graph.NewManager(ctx, func(context.Context, string) (graph.Store, error) { return memory.New(), nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := mgr.For(ctx, graph.DefaultTenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedStampedPath(t, store, "x", time.Now().Add(-48*time.Hour).Unix()) // not seen for two days
+	nodes := func() int {
+		t.Helper()
+		snap, err := store.Snapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(snap.Nodes)
+	}
+
+	NewService(mgr, time.Minute, nil).WithLeader(fakeLeader{leader: false}).WithTTL(24*time.Hour).runTenant(ctx, graph.DefaultTenant)
+	if n := nodes(); n != 2 {
+		t.Fatalf("a replica not acting for the tenant pruned its graph: %d node(s) left of 2", n)
+	}
+	NewService(mgr, time.Minute, nil).WithLeader(fakeLeader{leader: true}).WithTTL(24*time.Hour).runTenant(ctx, graph.DefaultTenant)
+	if n := nodes(); n != 0 {
+		t.Fatalf("the replica acting for the tenant left %d stale node(s)", n)
+	}
+}
+
 // The observer keeps state built from the sequence of passes - what each commit found
 // when it arrived - so it must see every pass on every replica: a follower that became
 // leader with an empty observer would judge every commit as if it had just arrived.
@@ -196,7 +228,7 @@ func TestAPassIsOneTrace(t *testing.T) {
 	}
 	pass := passes[0]
 	if pass.ParentID != "" || pass.Attrs["perspectivegraph.tenant"] != "acme" || pass.Attrs["perspectivegraph.paths"] != int64(1) ||
-		pass.Attrs["perspectivegraph.leader"] != true {
+		pass.Attrs["perspectivegraph.holder"] != true {
 		t.Errorf("the pass span: parent %q, attributes %v", pass.ParentID, pass.Attrs)
 	}
 	want := map[string]string{"graph.snapshot": "perspectivegraph.nodes", "analyzer.pathfind": "perspectivegraph.paths", "analyzer.simulate": "perspectivegraph.iterations"}
