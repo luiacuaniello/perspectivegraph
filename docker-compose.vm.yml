@@ -15,8 +15,9 @@
 #     redirect, and 443. It obtains and renews the certificate for DOMAIN, serves the
 #     dashboard and its API, and passes POST /ingest/* to the backend's ingest server - the
 #     signed write path. Every port docker-compose.yml binds to 127.0.0.1 is withdrawn, so
-#     on this machine nothing else listens either: the database, the broker and the backend
-#     are reached through `docker compose exec`, or not at all.
+#     on this machine nothing else listens either: the database and the backend are
+#     reached through `docker compose exec`, or not at all. The event bus runs inside the
+#     backend (docker-compose.yml), its stream on the backend's volume: it has no port.
 #   * Every credential in a file under ./secrets, mounted at /run/secrets and read through
 #     <KEY>_FILE, never in the environment: anything that can read /proc/<pid>/environ sees
 #     the environment, `docker inspect` prints it to anyone in the docker group, and every
@@ -25,7 +26,6 @@
 #     users - the backend as uid 65532, Postgres as 999 - so on Linux a 600 file is one
 #     neither can read. A file named here that cannot be read stops the backend, rather
 #     than starting it with no credential.
-#   * NATS with a password and its stream on a volume (deploy/nats/nats.conf).
 #   * A backup service: a pg_dump into ./backups every BACKUP_HOURS (24), the newest
 #     BACKUP_KEEP (14) kept. With the governance state in Postgres - below - one dump is the
 #     whole engine.
@@ -74,16 +74,6 @@ services:
     secrets:
       - postgres_password
 
-  nats:
-    command: ["-c", "/etc/nats/nats.conf"]
-    ports: !reset []
-    volumes:
-      - ./deploy/nats/nats.conf:/etc/nats/nats.conf:ro
-      # Beside the configuration that includes it: nats-server resolves an include
-      # relative to the including file.
-      - ./secrets/nats_auth.conf:/etc/nats/auth.conf:ro
-      - perspective-natsdata:/data
-
   backend:
     ports: !reset []
     environment:
@@ -92,8 +82,6 @@ services:
       API_TOKENS_FILE: /run/secrets/api_tokens
       STORE_ENCRYPTION_KEY_FILE: /run/secrets/store_encryption_key
       EXPORT_SIGNING_KEY_FILE: /run/secrets/export_signing_key
-      NATS_USER: perspectivegraph
-      NATS_PASSWORD_FILE: /run/secrets/nats_password
       # The environment-borne versions blanked, so a value left in a shell or in .env
       # cannot quietly win over the file.
       POSTGRES_PASSWORD: ""
@@ -101,7 +89,6 @@ services:
       API_TOKENS: ""
       STORE_ENCRYPTION_KEY: ""
       EXPORT_SIGNING_KEY: ""
-      NATS_PASSWORD: ""
       # Refuse to start if the API or ingest credential is missing, rather than serve the
       # attack map to whoever reaches the port.
       PG_ENV: ${PG_ENV:-production}
@@ -124,7 +111,6 @@ services:
       - ingest_hmac_secret
       - api_tokens
       - store_encryption_key
-      - nats_password
       - export_signing_key
 
   frontend:
@@ -168,7 +154,6 @@ services:
     profiles: ["app"]
 
 volumes:
-  perspective-natsdata:
   perspective-caddy-data:
   perspective-caddy-config:
 
@@ -183,5 +168,3 @@ secrets:
     file: ./secrets/store_encryption_key
   export_signing_key:
     file: ./secrets/export_signing_key
-  nats_password:
-    file: ./secrets/nats_password

@@ -24,8 +24,9 @@ make seed           # feed the sample sources; they correlate into attack paths
 open http://localhost:3000
 ```
 
-`make up-full` brings up the whole stack - Postgres+AGE, NATS, the Go backend, and
-the nginx-served dashboard on **:3000** (which proxies `/graphql` to the backend).
+`make up-full` brings up the whole stack - Postgres+AGE, the Go backend with the event
+bus inside it, and the nginx-served dashboard on **:3000** (which proxies `/graphql` to
+the backend).
 Tear it all down with `make down`. All ports bind to `127.0.0.1`; the backend runs
 non-root on a read-only rootfs with every Linux capability dropped (see
 [Container & compose hardening](security.md#container--compose-hardening)). The dashboard ships
@@ -35,10 +36,10 @@ follows the OS preference on first load.
 **Or run the backend/frontend on the host (dev loop):**
 
 ```bash
-# 1. Boot just the infrastructure (Postgres+AGE, NATS)
+# 1. Boot just the infrastructure (Postgres+AGE)
 make up          # or: make up-search to also start the optional OpenSearch index
 
-# 2. Run the backend (Go)
+# 2. Run the backend (Go), the event bus inside it (its stream in .data/nats)
 make run-backend
 
 # 3. Run the frontend (React + Vite)

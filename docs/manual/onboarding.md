@@ -23,7 +23,7 @@ export SLUG=acme/payments-api               # forge "owner/repo" (for PR comment
 
 - The stack is up. Quickest path: **`make up-full`** runs everything in
   containers (infra + backend + dashboard on `:3000`). For the host dev loop use
-  `make up` (just **Postgres+AGE** + **NATS**) then `make run-backend`. OpenSearch
+  `make up` (just **Postgres+AGE**) then `make run-backend`. OpenSearch
   and `THREATINTEL=on` are optional. With `make up-full`, `INGEST_URL` is
   `http://localhost:8081` and `API_URL` is `http://localhost:8080`.
 - Network: the tester's CI/cron can reach `INGEST_URL`. ⚠️ **`make up-full` and `make demo`

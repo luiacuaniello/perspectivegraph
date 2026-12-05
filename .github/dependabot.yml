@@ -169,10 +169,10 @@ updates:
       postgres-images:
         patterns: ["*"]
   # The compose files' third-party images, which nothing else watches: OpenSearch and the
-  # SSO profile's Keycloak. Left out are nats and busybox, whose pins the chart's entry
-  # above moves, and which TestNATSImageIsTheSameEverywhere and the chart's image-list
-  # check hold equal across files - a second, compose-only bump of them could only fail
-  # those checks - and this project's own images, which release-please moves.
+  # SSO profile's Keycloak. Left out are busybox, whose pin the chart's entry above moves,
+  # and which the chart's image-list check holds equal across files - a second,
+  # compose-only bump of it could only fail that check - and this project's own images,
+  # which release-please moves. Compose runs no NATS image: the bus is inside the backend.
   - package-ecosystem: docker-compose
     directory: /
     schedule:
@@ -180,7 +180,6 @@ updates:
     commit-message:
       prefix: "chore(deps)"
     ignore:
-      - dependency-name: nats
       - dependency-name: busybox
       - dependency-name: "ghcr.io/luiacuaniello/*"
       - dependency-name: "perspectivegraph*"

@@ -64,7 +64,7 @@ deploy/helm/perspectivegraph/  Helm chart
 deploy/postgres/         the Postgres+AGE image and its init SQL
 deploy/aws/              the read-only role the AWS connector reads with
                          (CloudFormation and Terraform)
-deploy/caddy/ nats/ backup/  the single-VM recipe's TLS proxy, bus and backups
+deploy/caddy/ backup/    the single-VM recipe's TLS proxy and backups
 deploy/observability/    Prometheus alerts and a Grafana dashboard
 deploy/redteam-lab/      the specification of the exploitation lab (not built)
 docs/                    the manual; site/ builds docs.a3thinker.it from it
@@ -77,8 +77,8 @@ and each opens with a comment saying what it is for (`go doc ./internal/<package
 ## Dev loop
 
 ```bash
-make up              # Postgres+AGE + NATS via docker compose
-make run-backend     # Go backend (falls back to in-memory graph if no Postgres)
+make up              # Postgres+AGE via docker compose
+make run-backend     # Go backend, the bus inside it (falls back to in-memory graph if no Postgres)
 make run-frontend    # Vite dev server on :5173
 make seed            # feed sample data → ranked attack paths appear
 make seed-discovery  # K8s + cloud-network + IAM + SSO topology (auto-discovered)
@@ -87,6 +87,11 @@ make test            # Go tests (CGO disabled for static, portable binaries)
 
 > The backend builds with `CGO_ENABLED=0` (see the Makefile) for static binaries
 > and Go's pure-Go resolver. Keep new dependencies pure-Go so this holds.
+
+> The broker's integration tests need a NATS server, and skip without one: the compose
+> stack runs none, since the bus is inside the backend. Start one for them with
+> `docker run --rm -p 4222:4222 nats -js`, or point `PERSPECTIVE_TEST_NATS_URL` at yours;
+> CI starts its own.
 
 ### Checks CI runs - run them locally before a PR
 

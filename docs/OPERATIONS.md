@@ -97,10 +97,10 @@ Three ready-to-use hardened profiles apply the settings above:
   `oci://…` reference for `deploy/helm/perspectivegraph`.
 
 - **One machine (a VM with Docker and a DNS name):** `make prod-init DOMAIN=<name>` - every
-  credential generated as a file, TLS from Caddy with a certificate it renews, an
-  authenticated bus, the governance state in the database, and a dump every day whose
-  restore CI runs on every change. [Production on one machine](manual/single-vm.md) is the
-  procedure around it. It runs the bundled database, so it is the profile for an estate one
+  credential generated as a file, TLS from Caddy with a certificate it renews, the event
+  bus inside the backend with no port, the governance state in the database, and a dump
+  every day whose restore CI runs on every change.
+  [Production on one machine](manual/single-vm.md) is the procedure around it. It runs the bundled database, so it is the profile for an estate one
   machine can hold, not for one that needs a database you can fail over.
 
 - **Docker Compose, assembled by hand:** `.env.production.example` (copy to `.env`,
@@ -549,8 +549,8 @@ Two single points of failure it does **not** remove, and neither is hidden:
   subjects, retention and age limit, and keeps every other setting you make. What that outage costs is the
   events in flight, not the graph - the graph is derived and the feeds re-ingest it - but
   the analyzer is blind for the duration. The bus can also run inside the backend
-  (`NATS_EMBEDDED_DIR`), which takes the NATS server out of a single-node install; it
-  serves that one process, so it is no answer here.
+  (`NATS_EMBEDDED_DIR`), as it does in the compose stack, which takes the NATS server out
+  of a single-node install; it serves that one process, so it is no answer here.
 
 ### Retention and rotation
 

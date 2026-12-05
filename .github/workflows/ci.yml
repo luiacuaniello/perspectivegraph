@@ -476,9 +476,10 @@ jobs:
   # The single-VM recipe (make prod-init: docker-compose.vm.yml behind Caddy) run the way an
   # operator runs it, and on Linux on purpose: Compose mounts secrets with the host's owners
   # and modes, which decide whether the containers can open them at all - and Docker Desktop
-  # maps ownership away, so a laptop cannot show it. It checks TLS, the API and NATS
-  # credentials, a signed ingest through Caddy, a backup, and a restore of that backup. The
-  # script is the command a contributor runs (make prod-smoke), not a CI-only path.
+  # maps ownership away, so a laptop cannot show it. It checks TLS, the API credentials, a
+  # bus with no port, a signed ingest through Caddy, a backup, a restore of that backup, and
+  # an upgrade over an older install. The script is the command a contributor runs (make
+  # prod-smoke), not a CI-only path.
   prod-smoke:
     name: Single-VM recipe (prod-init, TLS, backup, restore)
     runs-on: ubuntu-latest

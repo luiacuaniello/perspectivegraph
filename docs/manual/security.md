@@ -294,17 +294,18 @@ The images and the compose stack are built to the bar you'd expect in a review:
   (CGO-off, `-trimpath`, stripped) binary on `distroless/static:nonroot` - **~14 MB,
   no shell, no package manager, no root.** The dashboard is a Vite build served by
   nginx on `alpine-slim`, without the optional modules. Every base image (incl.
-  Postgres/AGE, NATS, OpenSearch) is **pinned by SHA-256 digest**, not a floating tag -
-  reproducible and tamper-evident.
+  Postgres/AGE, OpenSearch, and the chart's NATS) is **pinned by SHA-256 digest**, not a
+  floating tag - reproducible and tamper-evident.
 - **Least privilege at runtime.** Every compose service sets
   `no-new-privileges:true`; the backend additionally runs `read_only: true`,
-  `cap_drop: [ALL]`, non-root, with a `tmpfs` `/tmp` - it writes nothing to disk.
+  `cap_drop: [ALL]`, non-root, with a `tmpfs` `/tmp` - it writes only to its volume.
 - **No accidental exposure.** All published ports bind to `127.0.0.1`, so a laptop
-  demo never puts Postgres/NATS/OpenSearch/the API on the LAN. OpenSearch's demo
-  security plugin is explicitly disabled only behind the opt-in `search` profile.
+  demo never puts Postgres/OpenSearch/the API on the LAN. The event bus runs inside the
+  backend and listens on no port at all. OpenSearch's demo security plugin is explicitly
+  disabled only behind the opt-in `search` profile.
 - **Real health gating.** The backend ships a `healthz` subcommand (the distroless
   image has no shell/curl) used as its Docker `HEALTHCHECK`; the dashboard waits on
-  `condition: service_healthy`, which in turn waits on Postgres/NATS being healthy -
+  `condition: service_healthy`, which in turn waits on Postgres being healthy -
   so `make up-full` comes up in the right order, every time.
 - **CI scans the supply chain** - `govulncheck`, `npm audit`, and a Trivy image scan
   gate the build. `npm audit` fails on any high or critical advisory: in the
