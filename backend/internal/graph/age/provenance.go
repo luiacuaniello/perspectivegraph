@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/lib/pq"
@@ -253,6 +254,9 @@ func (s *Store) Sweep(ctx context.Context, source, scope string, taken time.Time
 	if err := s.prepareProvenance(ctx); err != nil {
 		return graph.SweepStats{}, err
 	}
+	if err := s.prepareVersion(ctx); err != nil {
+		return graph.SweepStats{}, err
+	}
 	var stats graph.SweepStats
 	err := s.withAGE(ctx, func(tx *sql.Tx) error {
 		if err := s.lockForWrite(ctx, tx); err != nil {
@@ -298,29 +302,25 @@ func (s *Store) Sweep(ctx context.Context, source, scope string, taken time.Time
 			return fmt.Errorf("sweep: %w", err)
 		}
 
-		gone := map[elemKey]bool{}
-		wtx := newWriteTx(tx)
+		gone := make(map[elemKey]bool, len(edges))
 		for _, k := range edges {
 			gone[k] = true
-			n, err := s.removeEdge(ctx, wtx, k)
-			if err != nil {
-				return err
-			}
-			stats.Edges += n
 		}
-		for _, k := range nodes {
-			removed, err := s.removeNode(ctx, wtx, k.a, gone, &stats)
-			if err != nil {
-				return err
-			}
-			if removed {
-				stats.Nodes++
-			}
+		n, err := s.removeEdges(ctx, tx, edges)
+		if err != nil {
+			return err
 		}
-		if stats.Removed() {
-			return s.bumpRemovals(ctx, tx)
+		stats.Edges += n
+		if err := s.removeNodes(ctx, tx, nodes, gone, &stats); err != nil {
+			return err
 		}
-		return nil
+		if !stats.Removed() {
+			return nil
+		}
+		if err := s.bumpRemovals(ctx, tx); err != nil {
+			return err
+		}
+		return s.bumpVersion(ctx, tx)
 	})
 	if err != nil {
 		return graph.SweepStats{}, err
@@ -328,69 +328,178 @@ func (s *Store) Sweep(ctx context.Context, source, scope string, taken time.Time
 	return stats, nil
 }
 
-// removeEdge deletes one edge, from the graph or from the parked edges, and reports how
-// many copies it removed.
-func (s *Store) removeEdge(ctx context.Context, tx *writeTx, k elemKey) (int, error) {
-	if !ontology.IsValidEdgeType(ontology.EdgeType(k.a)) {
-		return 0, nil // only valid edges are ever written; nothing to remove otherwise
-	}
-	q, err := s.cypherSQL(fmt.Sprintf(`MATCH (x)-[e:%s]->(y) WHERE x.id = $from AND y.id = $to DELETE e RETURN 1`, k.a),
-		`v agtype`, bindings{"from": k.b, "to": k.c})
+// The removals below are SQL, for the reason Prune's are: a Cypher DELETE scans the label
+// table of every row it removes.
+
+// edgeTypes lists the edge types this graph has a table for.
+func (s *Store) edgeTypes(ctx context.Context, tx *sql.Tx) (map[string]bool, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT l.name FROM ag_catalog.ag_label l
+		JOIN ag_catalog.ag_graph g ON l.graph = g.graphid WHERE g.name = $1 AND l.kind = 'e'`, s.graph)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	n := 0
-	removed, err := tx.returnsRow(ctx, q)
-	if err != nil {
-		return 0, fmt.Errorf("sweep edge: %w", err)
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		out[name] = true
 	}
-	if removed {
-		n++
-	}
-	// #nosec G202 -- the table reference is two quoted identifiers built from a validated graph name
-	res, err := tx.ExecContext(ctx, `DELETE FROM `+s.pendingRef()+` WHERE edge_type = $1 AND from_id = $2 AND to_id = $3`,
-		k.a, k.b, k.c)
-	if err != nil {
-		return 0, fmt.Errorf("sweep parked edge: %w", err)
-	}
-	if parked, _ := res.RowsAffected(); parked > 0 {
-		n++
-	}
-	return n, nil
+	return out, rows.Err()
 }
 
-// removeNode deletes one node. Its edges go with it; each one another origin still
-// asserts is parked instead, to land again if the node comes back.
-func (s *Store) removeNode(ctx context.Context, tx *writeTx, id string, gone map[elemKey]bool, stats *graph.SweepStats) (bool, error) {
-	b := bindings{"id": id}
-	var incident []ontology.Edge
-	for _, body := range []string{
-		`MATCH (x)-[e]->(y) WHERE x.id = $id RETURN type(e), x.id, y.id, properties(e)`,
-		`MATCH (y)-[e]->(x) WHERE x.id = $id RETURN type(e), y.id, x.id, properties(e)`,
-	} {
-		q, err := s.cypherSQL(body, `etype agtype, src agtype, dst agtype, props agtype`, b)
-		if err != nil {
-			return false, err
+// removeEdges deletes these edges, from the graph and from the parked edges, and reports
+// how many copies it removed: one for each edge it found in the graph, one for each it
+// found parked.
+func (s *Store) removeEdges(ctx context.Context, tx *sql.Tx, keys []elemKey) (int, error) {
+	var valid []elemKey
+	var ids []string
+	for _, k := range keys {
+		if ontology.IsValidEdgeType(ontology.EdgeType(k.a)) { // only valid edges are ever written
+			valid = append(valid, k)
+			ids = append(ids, k.b, k.c)
 		}
-		rows, err := tx.query(ctx, q)
-		if err != nil {
-			return false, fmt.Errorf("sweep node edges: %w", err)
+	}
+	if len(valid) == 0 {
+		return 0, nil
+	}
+	tables, err := s.edgeTypes(ctx, tx)
+	if err != nil {
+		return 0, fmt.Errorf("sweep edges: %w", err)
+	}
+	ends, err := s.vertexIDs(ctx, tx, ids)
+	if err != nil {
+		return 0, fmt.Errorf("sweep edges: %w", err)
+	}
+	byType := map[string][]int{}
+	var order []string
+	for i, k := range valid {
+		if _, seen := byType[k.a]; !seen {
+			order = append(order, k.a)
 		}
-		for rows.Next() {
-			var typ, from, to, props string
-			if err := rows.Scan(&typ, &from, &to, &props); err != nil {
-				rows.Close()
-				return false, err
+		byType[k.a] = append(byType[k.a], i)
+	}
+	removed := 0
+	for _, typ := range order {
+		if !tables[typ] {
+			continue // no edge of this type was ever written
+		}
+		var from, to []string
+		var which []int // the key each pair is for
+		for _, i := range byType[typ] {
+			for _, a := range ends[valid[i].b] {
+				for _, b := range ends[valid[i].c] {
+					from, to, which = append(from, a), append(to, b), append(which, i)
+				}
 			}
-			p, rest := edgeProps(props)
-			incident = append(incident, ontology.Edge{Type: ontology.EdgeType(agString(typ)),
-				From: agString(from), To: agString(to), ExploitProbability: p, Properties: rest})
+		}
+		if len(from) == 0 {
+			continue
+		}
+		// #nosec G201 G202 -- the table is two quoted identifiers: a validated graph name and an ontology edge type
+		rows, err := tx.QueryContext(ctx, fmt.Sprintf(`DELETE FROM %s t
+			USING unnest($1::text[], $2::text[]) WITH ORDINALITY AS u(s, e, i)
+			WHERE t.start_id = u.s::graphid AND t.end_id = u.e::graphid RETURNING u.i`, s.labelRef(typ)),
+			pq.Array(from), pq.Array(to))
+		if err != nil {
+			return 0, fmt.Errorf("sweep edges: %w", err)
+		}
+		found := map[int]bool{}
+		for rows.Next() {
+			var i int
+			if err := rows.Scan(&i); err != nil {
+				rows.Close()
+				return 0, err
+			}
+			found[which[i-1]] = true
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
-			return false, err
+			return 0, err
+		}
+		removed += len(found)
+	}
+	types, froms, tos := make([]string, len(valid)), make([]string, len(valid)), make([]string, len(valid))
+	for i, k := range valid {
+		types[i], froms[i], tos[i] = k.a, k.b, k.c
+	}
+	// #nosec G202 -- the table reference is two quoted identifiers built from a validated graph name
+	res, err := tx.ExecContext(ctx, `DELETE FROM `+s.pendingRef()+` p
+		USING unnest($1::text[], $2::text[], $3::text[]) AS u(t, f, o)
+		WHERE p.edge_type = u.t AND p.from_id = u.f AND p.to_id = u.o`,
+		pq.Array(types), pq.Array(froms), pq.Array(tos))
+	if err != nil {
+		return 0, fmt.Errorf("sweep parked edges: %w", err)
+	}
+	parked, _ := res.RowsAffected() // one row per edge at most: the table's key
+	return removed + int(parked), nil
+}
+
+// removeNodes deletes these nodes. Their edges go with them; each one another origin
+// still asserts is parked instead, to land again if the node comes back.
+func (s *Store) removeNodes(ctx context.Context, tx *sql.Tx, keys []elemKey, gone map[elemKey]bool, stats *graph.SweepStats) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	ids := make([]string, len(keys))
+	for i, k := range keys {
+		ids[i] = k.a
+	}
+	found, err := s.vertexIDs(ctx, tx, ids)
+	if err != nil {
+		return fmt.Errorf("sweep nodes: %w", err)
+	}
+	var gids []string
+	for _, id := range ids {
+		if g := found[id]; len(g) > 0 {
+			stats.Nodes++
+			gids = append(gids, g...)
 		}
 	}
+	if len(gids) == 0 {
+		return nil
+	}
+	vertices, edges := s.labelRef("_ag_label_vertex"), s.labelRef("_ag_label_edge")
+	touching := `e.start_id = ANY($1::text[]::graphid[]) OR e.end_id = ANY($1::text[]::graphid[])`
+	// #nosec G202 -- the table references are quoted identifiers built from a validated graph name
+	rows, err := tx.QueryContext(ctx, `SELECT l.name::text,
+			agtype_access_operator(x.properties, '"id"'::agtype)::text,
+			agtype_access_operator(y.properties, '"id"'::agtype)::text, e.properties::text
+		FROM `+edges+` e
+		JOIN ag_catalog.ag_label l ON l.relation = e.tableoid::regclass
+		JOIN `+vertices+` x ON x.id = e.start_id
+		JOIN `+vertices+` y ON y.id = e.end_id
+		WHERE `+touching, pq.Array(gids))
+	if err != nil {
+		return fmt.Errorf("sweep node edges: %w", err)
+	}
+	var incident []ontology.Edge
+	for rows.Next() {
+		var typ, from, to, props string
+		if err := rows.Scan(&typ, &from, &to, &props); err != nil {
+			rows.Close()
+			return err
+		}
+		p, rest := edgeProps(props)
+		incident = append(incident, ontology.Edge{Type: ontology.EdgeType(typ),
+			From: agString(from), To: agString(to), ExploitProbability: p, Properties: rest})
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	sort.Slice(incident, func(i, j int) bool {
+		a, b := incident[i], incident[j]
+		if a.Type != b.Type {
+			return a.Type < b.Type
+		}
+		if a.From != b.From {
+			return a.From < b.From
+		}
+		return a.To < b.To
+	})
 	for _, e := range incident {
 		k := edgeKey(e)
 		if gone[k] {
@@ -401,31 +510,24 @@ func (s *Store) removeNode(ctx context.Context, tx *writeTx, id string, gone map
 		// #nosec G202 -- the table reference is two quoted identifiers built from a validated graph name
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM `+s.provRef()+`
 			WHERE kind = 'e' AND a = $1 AND b = $2 AND c = $3)`, k.a, k.b, k.c).Scan(&asserted); err != nil {
-			return false, err
+			return err
 		}
-		if asserted {
-			if err := s.parkEdge(ctx, tx.Tx, e, nil); err != nil {
-				return false, err
-			}
-			stats.Parked++
-		} else {
+		if !asserted {
 			stats.Edges++
+			continue
 		}
+		if err := s.parkEdge(ctx, tx, e, nil); err != nil {
+			return err
+		}
+		stats.Parked++
 	}
-	count, err := s.cypherSQL(`MATCH (n) WHERE n.id = $id RETURN count(n)`, `c agtype`, b)
-	if err != nil {
-		return false, err
+	// #nosec G202 -- as above
+	if _, err := tx.ExecContext(ctx, `DELETE FROM `+edges+` e WHERE `+touching, pq.Array(gids)); err != nil {
+		return fmt.Errorf("sweep node edges: %w", err)
 	}
-	n, err := scanCount(ctx, tx, count)
-	if err != nil || n == 0 {
-		return false, err
+	// #nosec G202 -- as above
+	if _, err := tx.ExecContext(ctx, `DELETE FROM `+vertices+` v WHERE v.id = ANY($1::text[]::graphid[])`, pq.Array(gids)); err != nil {
+		return fmt.Errorf("sweep nodes: %w", err)
 	}
-	del, err := s.cypherSQL(`MATCH (n) WHERE n.id = $id DETACH DELETE n`, `a agtype`, b)
-	if err != nil {
-		return false, err
-	}
-	if err := tx.exec(ctx, del); err != nil {
-		return false, fmt.Errorf("sweep node: %w", err)
-	}
-	return true, nil
+	return nil
 }

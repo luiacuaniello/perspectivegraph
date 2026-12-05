@@ -236,7 +236,7 @@ func serverVerdict(o serverOpts, log io.Writer) (gateVerdict, error) {
 		attr = "commit"
 	}
 	if attr == "diff" {
-		v, err := postImpact(o.client, o.api, o.source, o.slug, o.sha, o.repo, o.cluster, o.account, o.pr, o.token, o.report)
+		v, err := postImpact(o)
 		switch {
 		case errors.Is(err, errNoImpact):
 			// An engine older than 1.22 has no comparison to offer. Falling back keeps the
@@ -247,7 +247,7 @@ func serverVerdict(o serverOpts, log io.Writer) (gateVerdict, error) {
 			return gateVerdict{}, err
 		default:
 			if o.persist {
-				if _, err := postGateReport(o.client, o.ingest, o.source, o.slug, o.sha, o.repo, o.cluster, o.pr, o.token, o.secret, o.report); err != nil {
+				if _, err := postGateReport(o); err != nil {
 					// The verdict stands - it was computed without the report in the graph -
 					// but whoever asked for the write must hear that it did not happen.
 					fmt.Fprintf(log, "gate: the verdict stands, but -persist failed: %v\n", err)
@@ -273,7 +273,7 @@ func serverVerdict(o serverOpts, log io.Writer) (gateVerdict, error) {
 	var floor time.Time
 	if o.report != nil {
 		floor = time.Now().UTC()
-		batch, err := postGateReport(o.client, o.ingest, o.source, o.slug, o.sha, o.repo, o.cluster, o.pr, o.token, o.secret, o.report)
+		batch, err := postGateReport(o)
 		if err != nil {
 			return gateVerdict{}, err
 		}
@@ -312,30 +312,30 @@ var errNoImpact = errors.New("the engine has no /gate/impact")
 // report goes to POST /gate/impact with the same parameters the ingest webhook takes, and
 // the answer is the verdict. The API authenticates it with the bearer token; nothing is
 // written, so it needs no ingest signature.
-func postImpact(client *http.Client, base, source, slug, sha, repo, cluster, account string, pr int, token string, body []byte) (gateVerdict, error) {
-	q := url.Values{"source": {source}, "slug": {slug}, "sha": {sha}}
-	if repo != "" {
-		q.Set("repo", repo)
+func postImpact(o serverOpts) (gateVerdict, error) {
+	q := url.Values{"source": {o.source}, "slug": {o.slug}, "sha": {o.sha}}
+	if o.repo != "" {
+		q.Set("repo", o.repo)
 	}
-	if account != "" {
-		q.Set("account", account)
+	if o.account != "" {
+		q.Set("account", o.account)
 	}
-	if cluster != "" {
-		q.Set("cluster", cluster)
+	if o.cluster != "" {
+		q.Set("cluster", o.cluster)
 	}
-	if pr > 0 {
-		q.Set("pr", strconv.Itoa(pr))
+	if o.pr > 0 {
+		q.Set("pr", strconv.Itoa(o.pr))
 	}
-	endpoint := strings.TrimSuffix(base, "/") + "/gate/impact?" + q.Encode()
-	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
+	endpoint := strings.TrimSuffix(o.api, "/") + "/gate/impact?" + q.Encode()
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(o.report))
 	if err != nil {
 		return gateVerdict{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+	if o.token != "" {
+		req.Header.Set("Authorization", "Bearer "+o.token)
 	}
-	resp, err := client.Do(req)
+	resp, err := o.client.Do(req)
 	if err != nil {
 		return gateVerdict{}, fmt.Errorf("POST /gate/impact: %w", err)
 	}
@@ -411,31 +411,31 @@ func readGateReport(path string, stdin []byte) ([]byte, error) {
 
 // postGateReport sends the report to /ingest/{source} with the pull request's identity in
 // the query string, which is what stamps repo_slug and commit_sha onto the asset node and
-// so makes the commit findable later.
-// postGateReport sends a report to ingest and returns the batch id the engine gave it -
+// so makes the commit findable later. It returns the batch id the engine gave the report -
 // empty from an engine too old to track batches.
-func postGateReport(client *http.Client, base, source, slug, sha, repo, cluster string, pr int, token, secret string, body []byte) (string, error) {
-	q := url.Values{"slug": {slug}, "sha": {sha}}
-	if repo != "" {
-		q.Set("repo", repo)
+func postGateReport(o serverOpts) (string, error) {
+	q := url.Values{"slug": {o.slug}, "sha": {o.sha}}
+	if o.repo != "" {
+		q.Set("repo", o.repo)
 	}
-	if cluster != "" {
-		q.Set("cluster", cluster)
+	if o.cluster != "" {
+		q.Set("cluster", o.cluster)
 	}
-	if pr > 0 {
-		q.Set("pr", strconv.Itoa(pr))
+	if o.pr > 0 {
+		q.Set("pr", strconv.Itoa(o.pr))
 	}
-	endpoint := strings.TrimSuffix(base, "/") + "/ingest/" + url.PathEscape(source) + "?" + q.Encode()
+	path := "/ingest/" + url.PathEscape(o.source)
+	endpoint := strings.TrimSuffix(o.ingest, "/") + path + "?" + q.Encode()
 
-	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(o.report))
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+	if o.token != "" {
+		req.Header.Set("Authorization", "Bearer "+o.token)
 	}
-	if secret != "" {
+	if o.secret != "" {
 		// v2 alone: it covers the timestamp, the path and the commit parameters. A v1
 		// signature beside it - the body alone - used to keep an engine older than 1.20
 		// accepting the report, and left every report carrying what a captured one could be
@@ -443,17 +443,17 @@ func postGateReport(client *http.Client, base, source, slug, sha, repo, cluster 
 		// any time and for any commit.
 		ts := time.Now().Unix()
 		req.Header.Set(auth.TimestampHeader, strconv.FormatInt(ts, 10))
-		req.Header.Set(auth.SignatureV2Header, auth.SignV2(secret, ts, http.MethodPost, "/ingest/"+url.PathEscape(source), q, body))
+		req.Header.Set(auth.SignatureV2Header, auth.SignV2(o.secret, ts, http.MethodPost, path, q, o.report))
 	}
 
-	resp, err := client.Do(req)
+	resp, err := o.client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("POST /ingest/%s: %w", source, err)
+		return "", fmt.Errorf("POST /ingest/%s: %w", o.source, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	rb, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
 	if resp.StatusCode >= 300 {
-		return "", fmt.Errorf("POST /ingest/%s returned %d: %s", source, resp.StatusCode, strings.TrimSpace(string(rb)))
+		return "", fmt.Errorf("POST /ingest/%s returned %d: %s", o.source, resp.StatusCode, strings.TrimSpace(string(rb)))
 	}
 	var accepted struct {
 		Batch string `json:"batch"`

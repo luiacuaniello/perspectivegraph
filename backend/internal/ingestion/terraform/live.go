@@ -3,7 +3,8 @@ package terraform
 import (
 	"encoding/json"
 	"fmt"
-	"sort"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/ingestion"
@@ -597,12 +598,12 @@ func outside(prior, planned bundles, live *liveState) []string {
 
 	var notes []string
 	before, after := admitted(was), admitted(now)
-	for _, id := range sortedKeys(keysOfAdmits(after)) {
+	for _, id := range slices.Sorted(maps.Keys(after)) {
 		gr, old := after[id], before[id]
 		if opened := gr.v4.Minus(old.v4).Union(gr.v6.Minus(old.v6)); opened.Transport() && unseen(id) {
 			notes = append(notes, why(id, "is opened to the internet on "+opened.String()))
 		}
-		for _, src := range sortedKeys(keysOfPorts(gr.from)) {
+		for _, src := range slices.Sorted(maps.Keys(gr.from)) {
 			added := gr.from[src].Minus(old.from[src])
 			if !added.Transport() {
 				continue
@@ -618,12 +619,12 @@ func outside(prior, planned bundles, live *liveState) []string {
 
 	wasTables, wasSubnets := routedToInternet(was)
 	nowTables, nowSubnets := routedToInternet(now)
-	for _, id := range sortedKeys(nowTables) {
+	for _, id := range slices.Sorted(maps.Keys(nowTables)) {
 		if !wasTables[id] && unseen(id) {
 			notes = append(notes, whyAs("route table", id, "is given a route to the internet", "subnets the plan does not describe may use it"))
 		}
 	}
-	for _, id := range sortedKeys(nowSubnets) {
+	for _, id := range slices.Sorted(maps.Keys(nowSubnets)) {
 		if !wasSubnets[id] && unseen(id) {
 			notes = append(notes, whyAs("subnet", id, "is routed to the internet", "instances the plan does not describe may be in it"))
 		}
@@ -779,22 +780,6 @@ func fingerprint(x any) string {
 	return string(b)
 }
 
-func keysOfAdmits(m map[string]admits) map[string]bool {
-	out := make(map[string]bool, len(m))
-	for k := range m {
-		out[k] = true
-	}
-	return out
-}
-
-func keysOfPorts(m map[string]ingestion.PortSet) map[string]bool {
-	out := make(map[string]bool, len(m))
-	for k := range m {
-		out[k] = true
-	}
-	return out
-}
-
 // routedToInternet lists the route tables of a view with a default route through an
 // internet gateway, and the subnets that use one.
 func routedToInternet(b netBundle) (tables, subnets map[string]bool) {
@@ -812,15 +797,6 @@ func routedToInternet(b netBundle) (tables, subnets map[string]bool) {
 		}
 	}
 	return tables, subnets
-}
-
-func sortedKeys(m map[string]bool) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
 }
 
 // changedNodes are the assets whose reachability a view of the network changes: the ones

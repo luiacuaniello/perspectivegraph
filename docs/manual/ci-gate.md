@@ -45,11 +45,17 @@ report too large to land at once, a change made outside any pull request - it co
 the commits already on it, and the status says "since this change arrived" rather than claiming
 the change opened it.
 
-This state is kept in memory on every replica, so a new leader has it. A restart loses it, and
-a commit already in the graph when the engine starts is judged by the per-commit rule. The
-status says so ("in the graph before the engine was watching"), as the gate does for a commit
-the engine already holds. `PR_ATTRIBUTION=commit` (Helm `prAttribution: commit`) keeps the
-rule before 1.22: every route through the commit counts.
+Every replica keeps this state, so a new leader has it. With `GOVERNANCE_BACKEND=postgres` the
+leader also saves it in the database after each pass that changed it, and every replica loads
+it when it starts: a restart, a deploy or a replica added resumes it, each commit keeps the
+estate it arrived against, and a commit that arrives while the engine is down is compared
+with the last pass saved before it stopped. On the file backend it stays in memory. There a
+restart loses it, and a commit already in the graph when the engine starts is judged by the
+per-commit rule, as is every commit in the graph when the saved state cannot be read - which
+never stops the engine from starting. The status says so ("in the graph before the engine was
+watching"), as the gate does for a commit the engine already holds. `PR_ATTRIBUTION=commit`
+(Helm `prAttribution: commit`) keeps the rule before 1.22: every route through the commit
+counts.
 
 **`REPO_ALLOWLIST` is required for any of it to write.** That routing context is a node
 property, and node properties arrive on the ingest path - which every scanner holding

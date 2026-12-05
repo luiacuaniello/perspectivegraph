@@ -22,6 +22,7 @@
 package eks
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -104,7 +105,7 @@ func (c *Collector) Parse(r io.Reader, _ ingestion.Options) ([]ontology.Event, e
 				case policy == "AmazonEKSClusterAdminPolicy":
 					g.edge(ontology.EdgeAssumes, principal, g.clusterAdmin(cl.Name), accessEntryAssumeProb)
 				case writingPolicies[policy]:
-					scope := first(strings.ToLower(p.AccessScope.Type), "cluster")
+					scope := cmp.Or(strings.ToLower(p.AccessScope.Type), "cluster")
 					key := "eks-access-policy/" + policy + "/" + scope
 					access := ingestion.KubeID(ontology.LabelIAMRole, cl.Name, key)
 					g.add(ontology.Node{ID: access, Label: ontology.LabelIAMRole, Name: policy + " (" + scope + ")",
@@ -171,13 +172,4 @@ func (g *graph) slice() []ontology.Node {
 		out = append(out, n)
 	}
 	return out
-}
-
-func first(vals ...string) string {
-	for _, v := range vals {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
 }

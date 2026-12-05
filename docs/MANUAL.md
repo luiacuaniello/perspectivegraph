@@ -26,7 +26,7 @@ source of that site: a change to either is a change to both.
 | [Configuration reference](manual/configuration.md) | Every setting the backend reads: its default, the Helm value that sets it, and which ones production needs. |
 | [Production on one machine](manual/single-vm.md) | A VM with Docker and one command: TLS, generated credentials, daily backups and a tested restore. |
 | [Deploy to Kubernetes](manual/kubernetes.md) | The Helm chart, a local cluster with the SSO demo, and hardening a real deployment. |
-| [Running it: freshness, backup and scaling](manual/running.md) | Keeping the graph fresh, backing it up and restoring it, and scaling the analyzer. |
+| [Running it: freshness, backup and scaling](manual/running.md) | Keeping the graph fresh, backing it up and restoring it, scaling the analyzer, and tracing what it does. |
 | [Onboarding runbook](manual/onboarding.md) | Pointing it at your own environment, source by source, until the first path appears. |
 
 ## Where each section went

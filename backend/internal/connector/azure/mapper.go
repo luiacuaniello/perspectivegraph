@@ -2,6 +2,8 @@ package azure
 
 import (
 	"encoding/json"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 
@@ -190,7 +192,7 @@ func mapNetworkToCloudnet(raw []byte) ([]byte, error) {
 		for _, asg := range vm.ApplicationSecurityGroups {
 			inst.SecurityGroups = append(inst.SecurityGroups, cnSGRef{GroupID: asgGroupID(asg)})
 		}
-		for _, k := range sortedKeys(vm.Tags) {
+		for _, k := range slices.Sorted(maps.Keys(vm.Tags)) {
 			inst.Tags = append(inst.Tags, cnTag{Key: k, Value: vm.Tags[k]})
 		}
 		b.Instances = append(b.Instances, inst)
@@ -247,12 +249,3 @@ func sourceCidrs(r azRule) []string {
 // id space so it can't collide with an NSG that happens to share the name (both
 // become cloudnet "security groups", but they are distinct membership sets).
 func asgGroupID(name string) string { return "asg/" + name }
-
-func sortedKeys(m map[string]string) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
-}

@@ -83,6 +83,26 @@ func assertAGuessNeverReplacesAFact(t *testing.T, s graph.Store) {
 		t.Errorf("a fact did not replace a guess: p=%.2f props=%v", e.ExploitProbability, e.Properties)
 	}
 
+	// Within one batch the copies of an edge apply in order, as two writes would: a guess
+	// then a fact leaves the fact, guess labels gone; a fact then a guess leaves the fact.
+	batch := func(prefix string, first, second ontology.Edge) ontology.Edge {
+		t.Helper()
+		if err := graph.ApplyEvent(ctx, s, ontology.Event{Source: "test", ObservedAt: t0, Nodes: pair(prefix),
+			Edges: []ontology.Edge{first, second}}); err != nil {
+			t.Fatalf("batch %s: %v", prefix, err)
+		}
+		return edge(ontology.EdgeAssumes, prefix+"-vm", prefix+"-role")
+	}
+	guessed := ontology.Edge{Type: ontology.EdgeAssumes, From: "gfb-vm", To: "gfb-role", ExploitProbability: 0.45, Properties: guessProps()}
+	stated := ontology.Edge{Type: ontology.EdgeAssumes, From: "gfb-vm", To: "gfb-role", ExploitProbability: 0.9}
+	if e := batch("gfb", guessed, stated); e.ExploitProbability < 0.89 || graph.Inferred(e) || e.Properties[ontology.PropResolutionConfidence] != nil {
+		t.Errorf("in one batch, a fact did not replace the guess before it: p=%.2f props=%v", e.ExploitProbability, e.Properties)
+	}
+	guessed.From, guessed.To, stated.From, stated.To = "fgb-vm", "fgb-role", "fgb-vm", "fgb-role"
+	if e := batch("fgb", stated, guessed); e.ExploitProbability < 0.89 || graph.Inferred(e) {
+		t.Errorf("in one batch, a guess replaced the fact before it: p=%.2f props=%v", e.ExploitProbability, e.Properties)
+	}
+
 	// Between two facts, or two guesses, the newer observation still wins.
 	write(t0.Add(2*time.Hour), nil, ontology.Edge{Type: ontology.EdgeAssumes, From: "gf-vm", To: "gf-role", ExploitProbability: 0.6})
 	if e := edge(ontology.EdgeAssumes, "gf-vm", "gf-role"); e.ExploitProbability > 0.61 {

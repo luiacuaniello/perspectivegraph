@@ -122,7 +122,7 @@ func assertSweepContract(t *testing.T, s graph.Store) {
 
 	// The estate's edge was not the scan's to retract: it waits for its CVE, and lands
 	// again when a scan lists the CVE once more.
-	if p, ok := graph.AsEdgeParker(s); ok {
+	if p, ok := graph.As[graph.EdgeParker](s); ok {
 		waiting, _, err := p.PendingEdges(ctx, -1)
 		must(err, "pending edges")
 		found := false

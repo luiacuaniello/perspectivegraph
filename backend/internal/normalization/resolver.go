@@ -22,6 +22,7 @@ import (
 	"github.com/luiacuaniello/perspectivegraph/internal/scrub"
 	"github.com/luiacuaniello/perspectivegraph/internal/search"
 	"github.com/luiacuaniello/perspectivegraph/internal/threatintel"
+	"github.com/luiacuaniello/perspectivegraph/internal/tracing"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
 
@@ -96,7 +97,15 @@ func (n *Normalizer) Handle(ctx context.Context, ev ontology.Event) error {
 	// An edge still waiting for its endpoint does not stop the rest of the event, so the
 	// nodes are in the graph even when the event comes back for a redelivery - and they
 	// belong in the search index too.
-	applyErr := graph.ApplyEvent(ctx, store, ev)
+	actx, span := tracing.Start(ctx, "graph.apply", tracing.String("perspectivegraph.tenant", tenant),
+		tracing.Int("perspectivegraph.nodes", len(ev.Nodes)), tracing.Int("perspectivegraph.edges", len(ev.Edges)))
+	applyErr := graph.ApplyEvent(actx, store, ev)
+	if errors.Is(applyErr, graph.ErrEndpointsMissing) {
+		span.SetAttributes(tracing.Bool("perspectivegraph.edges_waiting", true))
+	} else {
+		span.RecordError(applyErr)
+	}
+	span.End()
 	if applyErr != nil && !errors.Is(applyErr, graph.ErrEndpointsMissing) {
 		return applyErr
 	}

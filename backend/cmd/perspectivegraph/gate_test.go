@@ -133,7 +133,8 @@ func TestGatePostsPRContextAndSignsTheBody(t *testing.T) {
 	})))
 	defer srv.Close()
 
-	_, err := postGateReport(srv.Client(), srv.URL, "trivy", "acme/payments", "abc123", "acme/payments", "", 42, "", secret, body)
+	_, err := postGateReport(serverOpts{client: srv.Client(), ingest: srv.URL, source: "trivy", slug: "acme/payments", sha: "abc123",
+		repo: "acme/payments", pr: 42, secret: secret, report: body})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +169,7 @@ func TestGateSendsNoSignatureWithoutASecret(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	if _, err := postGateReport(srv.Client(), srv.URL, "trivy", "s", "c", "", "", 0, "", "", []byte("{}")); err != nil {
+	if _, err := postGateReport(serverOpts{client: srv.Client(), ingest: srv.URL, source: "trivy", slug: "s", sha: "c", report: []byte("{}")}); err != nil {
 		t.Fatal(err)
 	}
 	if present {
@@ -186,7 +187,7 @@ func TestGateFailsWhenIngestIsRejected(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	_, err := postGateReport(srv.Client(), srv.URL, "trivy", "s", "c", "", "", 0, "", "x", []byte("{}"))
+	_, err := postGateReport(serverOpts{client: srv.Client(), ingest: srv.URL, source: "trivy", slug: "s", sha: "c", secret: "x", report: []byte("{}")})
 	if err == nil {
 		t.Fatal("a rejected ingest was reported as success")
 	}
@@ -240,7 +241,7 @@ func TestGateSendsTheClusterWithTheReport(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	if _, err := postGateReport(srv.Client(), srv.URL, "k8s", "s", "c", "", "prod-eu", 0, "", "", []byte("[]")); err != nil {
+	if _, err := postGateReport(serverOpts{client: srv.Client(), ingest: srv.URL, source: "k8s", slug: "s", sha: "c", cluster: "prod-eu", report: []byte("[]")}); err != nil {
 		t.Fatal(err)
 	}
 	if got != "prod-eu" {

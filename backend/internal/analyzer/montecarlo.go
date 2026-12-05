@@ -227,7 +227,7 @@ func compileGraph(snap graph.Snapshot) *mcGraph {
 		eid := int32(len(g.to)) // #nosec G115 -- edge count is far below 2^31
 		g.to = append(g.to, to)
 		g.key = append(g.key, k)
-		g.p = append(g.p, clampProb(e.ExploitProbability))
+		g.p = append(g.p, graph.ClampProbability(e.ExploitProbability))
 		g.conf = append(g.conf, conf)
 		g.basis = append(g.basis, basis)
 		g.evid = append(g.evid, evid)

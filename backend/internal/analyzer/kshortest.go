@@ -36,7 +36,7 @@ type wgraph struct {
 func newWGraph(snap graph.Snapshot) *wgraph {
 	g := &wgraph{adj: map[string]map[string]outEdge{}, nodes: snap.NodeByID()}
 	for _, e := range snap.Edges {
-		p := clampProb(e.ExploitProbability)
+		p := graph.ClampProbability(e.ExploitProbability)
 		method, conf := resolutionOf(e.Properties)
 		basis, basisConf, evid := weightBasisOf(e, g.nodes[e.From], g.nodes[e.To])
 		oe := outEdge{to: e.To, typ: e.Type, weight: -math.Log(p), prob: p, resMethod: method, resConf: conf,

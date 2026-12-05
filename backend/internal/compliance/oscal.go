@@ -13,6 +13,8 @@ package compliance
 import (
 	"crypto/sha256"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -175,7 +177,7 @@ func Build(tenant string, paths []analyzer.AttackPath, now time.Time) Document {
 	for i, p := range paths {
 		obsUUID[i] = detUUID("obs", tenant, p.ID)
 		riskUUID[i] = detUUID("risk", tenant, p.ID)
-		route := pathRoute(p)
+		route := p.Route()
 
 		res.Observations = append(res.Observations, Observation{
 			UUID:  obsUUID[i],
@@ -203,7 +205,7 @@ func Build(tenant string, paths []analyzer.AttackPath, now time.Time) Document {
 		}
 	}
 
-	for _, cid := range sortedKeys(controlPaths) {
+	for _, cid := range slices.Sorted(maps.Keys(controlPaths)) {
 		idxs := controlPaths[cid]
 		relObs := make([]RelatedObservation, 0, len(idxs))
 		relRisk := make([]RelatedRisk, 0, len(idxs))
@@ -238,14 +240,6 @@ func Build(tenant string, paths []analyzer.AttackPath, now time.Time) Document {
 
 // ── helpers ─────────────────────────────────────────────────────────
 
-func pathRoute(p analyzer.AttackPath) string {
-	names := make([]string, 0, len(p.Nodes))
-	for _, n := range p.Nodes {
-		names = append(names, n.Name)
-	}
-	return strings.Join(names, " → ")
-}
-
 func likelihood(score float64) string {
 	switch {
 	case score >= 0.5:
@@ -262,15 +256,6 @@ func runtimeNote(p analyzer.AttackPath) string {
 		return ", runtime-confirmed"
 	}
 	return ""
-}
-
-func sortedKeys(m map[string][]int) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
 }
 
 // detUUID derives a stable RFC-4122 v4-formatted UUID from its parts, so an

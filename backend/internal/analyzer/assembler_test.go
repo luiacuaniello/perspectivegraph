@@ -55,11 +55,11 @@ func TestBothBuildersAgree(t *testing.T) {
 	}
 }
 
-func TestClampProb(t *testing.T) {
+func TestClampProbability(t *testing.T) {
 	cases := map[float64]float64{0: 0.01, -1: 0.01, 0.5: 0.5, 1: 1, 1.5: 1}
 	for in, want := range cases {
-		if got := clampProb(in); got != want {
-			t.Errorf("clampProb(%v) = %v, want %v", in, got, want)
+		if got := graph.ClampProbability(in); got != want {
+			t.Errorf("graph.ClampProbability(%v) = %v, want %v", in, got, want)
 		}
 	}
 }

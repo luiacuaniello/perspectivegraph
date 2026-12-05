@@ -110,48 +110,51 @@ func TestNewStoreRejectsBadGraphName(t *testing.T) {
 	}
 }
 
-// No value reaches the Cypher text. Whatever an id, a name or a property holds - a quote,
-// a backslash, a dollar-quote, a Cypher clause - the statement refers to it by name, and
-// it travels in the parameter map exactly as it was written.
-func TestNoValueIsWrittenIntoTheCypher(t *testing.T) {
-	s := &Store{graph: "g"}
+// No value reaches the SQL text. The write's statements are fixed but for the table they
+// name - two quoted, validated identifiers - and every id and property travels in a bound
+// array as agtype text. What has to hold is that each text says exactly what it was given:
+// a quote, a backslash, a dollar-quote or a Cypher clause stays inside its string, in a key
+// as in a value.
+func TestEveryValueTravelsAsAgtypeText(t *testing.T) {
 	hostile := []string{
 		`x' }) DETACH DELETE n //`,
 		`name $$ RETURN 1 $$`,
 		`$pg0123456789abcdef01$`,
 		`back\slash "double" 'single'`,
-		"tick ` }) //\nnewline",
+		"tick ` }) //\nnewline ☃ <&>",
 	}
-	ns, err := s.nodeSQL(ontology.Node{ID: hostile[0], Label: ontology.LabelContainer, Name: hostile[1],
-		Properties: map[string]any{"a": hostile[2], "b": hostile[3], "c": hostile[4]}})
+	props := map[string]any{"a": hostile[2], "b": hostile[3], hostile[4]: hostile[0], "n": int64(7)}
+	labels, err := prepareVertices([]ontology.Node{{ID: hostile[0], Label: ontology.LabelContainer, Name: hostile[1], Properties: props}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	// An inferred edge, so the statement that keeps a stated one is built too.
-	es, err := s.edgeSQL(ontology.Edge{Type: ontology.EdgeConnectsTo, From: hostile[3], To: hostile[4], ExploitProbability: 0.5,
-		Properties: map[string]any{"a": hostile[0], ontology.PropResolutionMethod: hostile[1], ontology.PropLastSeen: int64(1_700_000_000)}})
+	v := labels[0].vertices[0]
+	var id string
+	if err := json.Unmarshal([]byte(jsonString(v.id)), &id); err != nil || id != hostile[0] {
+		t.Fatalf("the id travels as %s, which reads back as %q (%v)", jsonString(v.id), id, err)
+	}
+	var back map[string]any
+	if err := json.Unmarshal([]byte(v.props.mapText()), &back); err != nil {
+		t.Fatalf("the properties are not one agtype map: %v\n%s", err, v.props.mapText())
+	}
+	want := map[string]any{"a": hostile[2], "b": hostile[3], hostile[4]: hostile[0], "n": 7.0, "name": hostile[1]}
+	if len(back) != len(want) {
+		t.Fatalf("the map holds %v, want %v", back, want)
+	}
+	for k, w := range want {
+		if back[k] != w {
+			t.Errorf("%q reads back as %#v, want %#v", k, back[k], w)
+		}
+	}
+	h, err := prepareEdge(ontology.Edge{Type: ontology.EdgeConnectsTo, From: hostile[3], To: hostile[4], ExploitProbability: 0.5,
+		Properties: map[string]any{"a": hostile[0], ontology.PropResolutionMethod: hostile[1]}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, q := range map[string]cypherStmt{"node update": ns.update, "node create": ns.create, "edge keep": es.keep, "edge upsert": es.upsert} {
-		var params map[string]any
-		if err := json.Unmarshal([]byte(q.params), &params); err != nil {
-			t.Fatalf("%s: parameters are not a JSON map: %v\n%s", name, err, q.params)
-		}
-		bound := map[string]bool{}
-		for _, v := range params {
-			if s, ok := v.(string); ok {
-				bound[s] = true
-			}
-		}
-		for _, v := range hostile {
-			if strings.Contains(q.sql, v) {
-				t.Errorf("%s: the value %q is written into the statement:\n%s", name, v, q.sql)
-			}
-		}
-		if !bound[hostile[3]] {
-			t.Errorf("%s: %q is not among the bound values %v", name, hostile[3], params)
-		}
+	back = nil
+	if err := json.Unmarshal([]byte(h.props.mapText()), &back); err != nil || back["a"] != hostile[0] ||
+		back[ontology.PropResolutionMethod] != hostile[1] || back["p"] != 0.5 {
+		t.Errorf("the edge's properties read back as %v (%v)", back, err)
 	}
 }
 
@@ -183,15 +186,6 @@ func TestAgtypeValueKeepsTheTypeTheLiteralHad(t *testing.T) {
 		if got, err := agtypeValue(bad); err == nil {
 			t.Errorf("agtypeValue(%#v) = %q, want an error", bad, got)
 		}
-	}
-}
-
-// A property name is the one thing from the data still written into the Cypher - AGE
-// takes a map only as a literal - so a backtick in it is doubled, which is how Cypher
-// escapes one inside a quoted name.
-func TestCypherKeyEscapesABacktick(t *testing.T) {
-	if got := cypherKey("a`b c"); got != "`a``b c`" {
-		t.Errorf("cypherKey = %s", got)
 	}
 }
 

@@ -30,6 +30,7 @@ stringData:
   HF_TOKEN: {{ .Values.ai.hf.token | quote }}
   STORE_ENCRYPTION_KEY: {{ include "perspectivegraph.generated" (list . "STORE_ENCRYPTION_KEY" .Values.crypto.storeEncryptionKey "hex") | quote }}
   EXPORT_SIGNING_KEY: {{ include "perspectivegraph.generated" (list . "EXPORT_SIGNING_KEY" .Values.crypto.exportSigningKey "hex") | quote }}
+  OTEL_EXPORTER_OTLP_HEADERS: {{ .Values.tracing.headers | quote }}
 ---
 {{- end }}
 apiVersion: v1
@@ -99,6 +100,15 @@ data:
   KEV_HOLDOUT_WINDOW: {{ .Values.kevHoldout.window | default "" | quote }}
   ALERT_WEBHOOK_URL: {{ .Values.alert.webhookUrl | default "" | quote }}
   ALERT_WEBHOOK_FORMAT: {{ .Values.alert.webhookFormat | default "" | quote }}
+  # OpenTelemetry tracing, off while both endpoints are empty. The export headers can
+  # carry a backend's API key, so they are in the Secret.
+  OTEL_EXPORTER_OTLP_ENDPOINT: {{ .Values.tracing.endpoint | default "" | quote }}
+  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: {{ .Values.tracing.tracesEndpoint | default "" | quote }}
+  OTEL_EXPORTER_OTLP_PROTOCOL: {{ .Values.tracing.protocol | default "" | quote }}
+  OTEL_SERVICE_NAME: {{ .Values.tracing.serviceName | default "" | quote }}
+  OTEL_TRACES_SAMPLER: {{ .Values.tracing.sampler | default "" | quote }}
+  OTEL_TRACES_SAMPLER_ARG: {{ .Values.tracing.samplerArg | default "" | quote }}
+  OTEL_RESOURCE_ATTRIBUTES: {{ .Values.tracing.resourceAttributes | default "" | quote }}
   PG_ENV: {{ .Values.backend.env | quote }}
   STORE_SEAL_EXISTING: {{ .Values.crypto.sealExisting | quote }}
   API_RATE_RPS: {{ .Values.auth.apiRateRps | quote }}

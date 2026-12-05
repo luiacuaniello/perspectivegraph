@@ -43,6 +43,70 @@ alone, and the risk simulation an analyzer pass also runs is nine tenths of the 
 10k-node pass is about ten seconds of CPU, which 250m stretched past the 30 s interval on
 a busy node. To keep the old request, set `backend.resources.requests.cpu=250m`.
 
+### The bus has a second consumer, for the reports a merge gate waits on
+
+**Affects you if** you run more than one backend replica, manage the JetStream stream or
+its consumers yourself, or watch consumer lag.
+
+An ingest that names a commit (`?sha=`) - the scan a CI job's merge gate is waiting on -
+is now published on its own lane, `<base>.gate.<source>`, and drained by a second durable
+consumer, `normalizer-gate`. The `normalizer` consumer narrows from `<base>.>` to
+`<base>.*`, which is every subject an earlier release published to. Both are set up on
+start, on the stream that is already there; nothing to configure. Before, a gate's scan
+waited behind whatever was queued ahead of it - a connector resyncing a large account is
+thousands of messages - and the gate could give up and answer UNKNOWN.
+
+- Add `normalizer-gate` wherever you watch `normalizer`'s pending and redelivered counts.
+- During a rolling upgrade, a replica of the earlier release that restarts puts
+  `normalizer` back on `<base>.>`, and a gate's report is then handled by both consumers.
+  That writes it twice and changes nothing - a write is an upsert, and the batch
+  bookkeeping records each message once - and the next upgraded replica to start narrows
+  it again.
+- **Rolling back:** the earlier release puts `normalizer` back on the whole stream and
+  never reads the gate lane. Let `nats consumer info <NATS_STREAM> normalizer-gate` show
+  nothing pending, then delete it with `nats consumer rm <NATS_STREAM> normalizer-gate`,
+  or a gate report left on it is kept until `NATS_MAX_AGE` and never written. Under
+  `GOVERNANCE_BACKEND=postgres`, a rollback also needs the database backup taken before
+  the upgrade (next section).
+
+### The merge gate's impact ledger is kept in the database
+
+**Affects you if** `GOVERNANCE_BACKEND=postgres`.
+
+What each commit found when it arrived - the ledger the commit status and the merge gate
+read to tell the routes a change opened from those already there - is now saved by the
+leader after each pass that changed it, in a new table, `impact_ledger`, and loaded by
+every replica when it starts. A restart or a deploy used to lose it, and every commit
+already in the graph was then judged by the per-commit rule, which counts every route
+through it. The table is created on the first start, as the other stores' are; the first
+start has nothing saved, so that start is the last one judged that way. With the file
+backend the ledger stays in memory, as before.
+
+The schema migration makes the database newer than earlier releases understand, so they
+refuse to start against it: to roll back, restore the backup taken before the upgrade.
+
+### Apache AGE is written without Cypher's SET
+
+**Affects you if** the backend's database role does not own the graph's tables, or you
+read AGE's tables or the `last_seen` property yourself.
+
+Writes go into AGE's label tables with set-based SQL now, every row found through an
+index, and an element written again unchanged is not rewritten
+([SCALE.md](SCALE.md#as-the-graph-grows) has the numbers: the cost per edge no longer grows
+with the graph). Three things follow:
+
+- **A label table or index the backend cannot create fails the write.** It used to log a
+  warning and write by scanning the table; the event is now retried and then dead-lettered,
+  as any failed write is. A role that created its graph, or was handed it with its tables as
+  [OPERATIONS §3](OPERATIONS.md#what-the-engine-needs-of-it) says, can always create them.
+- **`last_seen` moves less often.** An element observed again unchanged keeps its stored
+  `last_seen` until that is a quarter of `GRAPH_TTL` old, an hour at most (an hour with no
+  TTL). Pruning is unaffected - a TTL removes what has not been seen for the whole TTL -
+  but a query of your own that reads `last_seen` sees it up to that much behind.
+- **Each graph gets a one-row table, `_pg_version`**, created on the first write: the
+  graph's version, which every replica reads to tell whether to analyse again. The API's
+  new `status { fingerprint }` is that version.
+
 ---
 
 ## 1.39.4

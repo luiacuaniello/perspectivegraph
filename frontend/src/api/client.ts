@@ -607,17 +607,16 @@ export const verifyFix = (title: string, app?: string) => {
 
 // The graph around some nodes - a route's, for the dashboard: those nodes and the nodes one
 // hop from them, in the application scope if one is given. The server sends only that, so
-// the answer stays small however large the estate is.
+// the answer stays small however large the estate is. An engine older than `around` and
+// `total` sends the whole graph instead, which the route view cuts down itself.
+const GRAPH_ELEMENTS = `nodes { ${NODE_FIELDS} } edges { type from to probability attack { id tactic } }`;
+const GRAPH_AROUND = `query Graph($app: String, $around: [String!]) { graph(app: $app, around: $around) { ${GRAPH_ELEMENTS} total } }`;
+const GRAPH_WHOLE = `query Graph($app: String) { graph(app: $app) { ${GRAPH_ELEMENTS} } }`;
 export const fetchGraph = (app: string | undefined, around: string[]) =>
-  gql<{ graph: GraphData }>(
-    `query Graph($app: String, $around: [String!]) {
-       graph(app: $app, around: $around) {
-         nodes { ${NODE_FIELDS} }
-         edges { type from to probability attack { id tactic } }
-         total
-       }
-     }`,
-    { app: app ?? null, around },
+  orOlderEngine(
+    ["around", "total"],
+    () => gql<{ graph: GraphData }>(GRAPH_AROUND, { app: app ?? null, around }),
+    () => gql<{ graph: GraphData }>(GRAPH_WHOLE, { app: app ?? null }),
   ).then((d) => d.graph);
 
 // Auth credential. A runtime token set via the login gate (stored in
@@ -761,6 +760,17 @@ async function gql<T>(query: string, variables?: Record<string, unknown>): Promi
   return body.data as T;
 }
 
+// orOlderEngine asks, and when the engine refuses one of names - a field or an argument it is
+// too old to know - asks the older way instead. GraphQL refuses the whole query over one
+// unknown name, and a dashboard is rolled out beside its engine, so for a while it can reach
+// one that is not upgraded yet.
+function orOlderEngine<T>(names: string[], ask: () => Promise<T>, older: () => Promise<T>): Promise<T> {
+  return ask().catch((e: unknown) => {
+    if (e instanceof Error && names.some((name) => e.message.includes(`"${name}"`))) return older();
+    throw e;
+  });
+}
+
 // humanDuration renders a seconds count as a compact, human "5m" / "3h" / "4.2d".
 export function humanDuration(seconds: number): string {
   if (seconds < 60) return `${Math.round(seconds)}s`;
@@ -801,6 +811,9 @@ export const fetchLabRuns = () =>
 export interface Status {
   version: string;
   passes: number;
+  // Moves when the served pass changes, and is the same on every replica serving it.
+  // Empty before the first pass; absent from an engine older than the field.
+  fingerprint?: string | null;
   paths: number;
   analyzedAt: string;
   // Staleness pruning (zero / null when GRAPH_TTL pruning is off).
@@ -812,10 +825,22 @@ export interface Status {
 // A cheap fingerprint of the analysis state. The dashboard polls this and only
 // refetches the (heavy) full dashboard when it changes - instead of re-pulling
 // the whole graph every few seconds.
+//
+// An engine older than the fingerprint is asked without it, and the poll compares
+// version:passes for that answer.
+const STATUS_FIELDS = "version passes paths analyzedAt prunedNodes prunedEdges lastPrunedAt";
 export const fetchStatus = () =>
-  gql<{ status: Status }>(
-    `query Status { status { version passes paths analyzedAt prunedNodes prunedEdges lastPrunedAt } }`,
+  orOlderEngine(
+    ["fingerprint"],
+    () => gql<{ status: Status }>(`query Status { status { fingerprint ${STATUS_FIELDS} } }`),
+    () => gql<{ status: Status }>(`query Status { status { ${STATUS_FIELDS} } }`),
   ).then((d) => d.status);
+
+// statusFingerprint is what the poll compares. The engine's fingerprint is the graph
+// version the served pass read, the same on every replica; "version:passes" counts one
+// replica's writes and passes, so behind a load balancer it moved on almost every poll.
+// It stays the fallback for the first pass and an engine without the field.
+export const statusFingerprint = (s: Status) => s.fingerprint || `${s.version}:${s.passes}`;
 
 // A route as the "other routes" list draws it: where it starts, how long it is, how likely,
 // and whether someone took it off the board.

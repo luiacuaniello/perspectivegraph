@@ -101,6 +101,8 @@ func TestAGEStoreContract(t *testing.T) {
 	assertSweepContract(t, store)
 	assertValuesComeBackAsWritten(t, store)
 	assertEveryShapeOfNodeLands(t, store)
+	assertAParkedEdgeLandsWithoutItsTable(t, store, conn, testGraph)
+	assertAGEWritesKeepTheVersion(t, store)
 
 	// A parked edge older than the TTL is dropped by the next write, not landed later.
 	ctx2 := context.Background()
@@ -576,7 +578,7 @@ func runStoreContract(t *testing.T, s graph.Store) {
 	// The waiting edge is not lost and not an error: it is parked, and it lands in the
 	// write that brings its endpoint - from any event, feed or replica. It used to be
 	// redelivered with the whole event eight times over four minutes and then dropped.
-	parker, ok := graph.AsEdgeParker(s)
+	parker, ok := graph.As[graph.EdgeParker](s)
 	if !ok {
 		t.Fatal("store does not park edges waiting for an endpoint")
 	}
@@ -653,7 +655,7 @@ func runStoreContract(t *testing.T, s graph.Store) {
 	// Both backends must agree: prune removes elements stale by last_seen (and
 	// edges orphaned by a pruned node), keeps fresh ones, and never touches
 	// elements that have no last_seen stamp (grandfathered).
-	pruner, ok := graph.AsPruner(s)
+	pruner, ok := graph.As[graph.Pruner](s)
 	if !ok {
 		t.Fatal("store does not implement Pruner")
 	}

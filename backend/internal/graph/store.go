@@ -153,6 +153,17 @@ type RemovalEpocher interface {
 	RemovalEpoch(ctx context.Context) (int64, error)
 }
 
+// SharedVersioner is an OPTIONAL Store capability: a write version kept in the store
+// itself, so every replica reads the same one, and whichever replica wrote. It moves when a
+// write, a prune or a sweep changes what an analysis reads - and, unlike VersionedStore's,
+// not when a write puts back what was already there or only refreshes last_seen.
+//
+// A consumer that skips work while the graph is unchanged watches it rather than its own
+// process's write count, which another replica's writes never move.
+type SharedVersioner interface {
+	GraphVersion(ctx context.Context) (int64, error)
+}
+
 // PathStore is an OPTIONAL Store capability: compute internet-exposed →
 // crown-jewel routes inside the database (e.g. AGE's Cypher variable-length
 // match over native node properties) instead of pulling the whole graph and
@@ -217,6 +228,21 @@ type Store interface {
 	Ping(ctx context.Context) error
 	// Close releases resources.
 	Close() error
+}
+
+// ClampProbability keeps an edge probability in the (0,1] the scoring assumes: a missing
+// or non-positive weight stays traversable but costly rather than making -ln(p)
+// infinite, and anything above 1 is a bad input, not a certainty. The analyzer reads
+// every probability through it, and a store that keeps the clamped value (AGE's `p`)
+// clamps with it too, so either store gives the analyzer the same weights.
+func ClampProbability(p float64) float64 {
+	if p <= 0 {
+		return 0.01
+	}
+	if p > 1 {
+		return 1
+	}
+	return p
 }
 
 // Inferred reports whether an edge is a join a source guessed rather than one a tool
@@ -345,79 +371,20 @@ func (v *VersionedStore) Sweep(ctx context.Context, source, scope string, taken 
 	return stats, err
 }
 
-// AsRemovalEpocher reports whether s (unwrapping a VersionedStore) keeps a removal
-// epoch, returning it if so.
-func AsRemovalEpocher(s Store) (RemovalEpocher, bool) {
+// As reports whether s has the optional capability C - Pruner, DeltaStore, EdgeParker,
+// PathStore, RemovalEpocher, SharedVersioner - and returns it if so. Capabilities are not
+// promoted through the VersionedStore wrapper, so As looks through it to the store it
+// wraps; one the wrapper implements itself (Pruner: its Prune moves the write version)
+// is returned from the wrapper.
+func As[C any](s Store) (C, bool) {
 	for {
-		if r, ok := s.(RemovalEpocher); ok {
-			return r, true
+		if c, ok := s.(C); ok {
+			return c, true
 		}
 		vs, ok := s.(*VersionedStore)
 		if !ok {
-			return nil, false
-		}
-		s = vs.Store
-	}
-}
-
-// AsPathStore reports whether s (unwrapping a VersionedStore) can compute paths
-// in the database, returning the PathStore if so. Optional capabilities aren't
-// promoted through the VersionedStore wrapper, so callers go through this.
-func AsPathStore(s Store) (PathStore, bool) {
-	for {
-		if pf, ok := s.(PathStore); ok {
-			return pf, true
-		}
-		vs, ok := s.(*VersionedStore)
-		if !ok {
-			return nil, false
-		}
-		s = vs.Store
-	}
-}
-
-// AsDeltaStore reports whether s (unwrapping a VersionedStore) can return
-// incremental deltas, returning the DeltaStore if so. Like the other optional
-// capabilities it isn't promoted through the wrapper, so callers go through this.
-func AsDeltaStore(s Store) (DeltaStore, bool) {
-	for {
-		if ds, ok := s.(DeltaStore); ok {
-			return ds, true
-		}
-		vs, ok := s.(*VersionedStore)
-		if !ok {
-			return nil, false
-		}
-		s = vs.Store
-	}
-}
-
-// AsEdgeParker reports whether s (unwrapping a VersionedStore) parks edges waiting for
-// an endpoint, returning the EdgeParker if so.
-func AsEdgeParker(s Store) (EdgeParker, bool) {
-	for {
-		if p, ok := s.(EdgeParker); ok {
-			return p, true
-		}
-		vs, ok := s.(*VersionedStore)
-		if !ok {
-			return nil, false
-		}
-		s = vs.Store
-	}
-}
-
-// AsPruner reports whether s can prune stale elements. A *VersionedStore is
-// preferred (its Prune bumps the write version), so callers pass the versioned
-// store they already hold and get version-aware pruning for free.
-func AsPruner(s Store) (Pruner, bool) {
-	for {
-		if p, ok := s.(Pruner); ok {
-			return p, true
-		}
-		vs, ok := s.(*VersionedStore)
-		if !ok {
-			return nil, false
+			var none C
+			return none, false
 		}
 		s = vs.Store
 	}

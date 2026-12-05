@@ -79,11 +79,11 @@ func Attempt(ctx context.Context, o Oracle, p analyzer.AttackPath, tenant string
 		Scope:          validation.ScopePath,
 		Source:         Source,
 		Evidence:       evidence,
-		Route:          routeOf(p),
+		Route:          p.Route(),
 		PredictedScore: p.Score,
 		Hops:           len(p.Steps),
 		CorrelatedHops: p.CorrelatedHops,
-		WeightBasis:    weakestBasis(p),
+		WeightBasis:    p.WeakestBasis(),
 		TestedAt:       now,
 	}, nil
 }
@@ -117,27 +117,4 @@ func aggregate(total, testable, allowed int, anyDenied bool) validation.Outcome 
 	default:
 		return validation.Partial
 	}
-}
-
-// weakestBasis is the basis of the path's least-evidenced hop, the provenance class
-// calibration recalibrates the path under (a path is only as trustworthy as its
-// weakest hop). Mirrors the server-side capture so oracle verdicts segment the same
-// way human ones do.
-func weakestBasis(p analyzer.AttackPath) string {
-	basis, best := "", 2.0
-	for _, st := range p.Steps {
-		if st.WeightBasis != "" && st.WeightConfidence < best {
-			basis, best = st.WeightBasis, st.WeightConfidence
-		}
-	}
-	return basis
-}
-
-// routeOf renders the path as a human "a → b → c" trail for the verdict evidence.
-func routeOf(p analyzer.AttackPath) string {
-	names := make([]string, 0, len(p.Nodes))
-	for _, n := range p.Nodes {
-		names = append(names, n.Name)
-	}
-	return strings.Join(names, " → ")
 }

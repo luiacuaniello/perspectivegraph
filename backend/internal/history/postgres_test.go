@@ -3,6 +3,7 @@ package history
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -169,5 +170,33 @@ func TestCalibrationTrendIsRecorded(t *testing.T) {
 	}
 	if pts[0].Samples != 14 || pts[0].Brier != 0.21 {
 		t.Errorf("point = %+v", pts[0])
+	}
+}
+
+// A pass is recorded in one statement, however many paths it has, and a path listed
+// twice is one row with its last copy's score. Upserted one path at a time, a pass of a
+// few thousand paths ran past the write timeout against a database a few milliseconds
+// away, and went unrecorded without a word.
+func TestALargePassIsRecordedInOneGo(t *testing.T) {
+	s := pgStore(t)
+	const n = 3000
+	open := make([]Observation, 0, n+1)
+	for i := 0; i < n; i++ {
+		open = append(open, Observation{ID: fmt.Sprintf("p-%04d", i), Route: "a→b", Score: float64(i) / n})
+	}
+	open = append(open, Observation{ID: "p-0007", Route: "a→c", Score: 0.99})
+	start := time.Now()
+	if err := s.observe(context.Background(), "big", open, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > writeTimeout/2 {
+		t.Errorf("recording %d paths took %v, near the %v write timeout", n, took, writeTimeout)
+	}
+	if st := s.Stats("big"); st.OpenPaths != n {
+		t.Errorf("%d paths open, want %d", st.OpenPaths, n)
+	}
+	rec, ok := s.Get("big", "p-0007")
+	if !ok || rec.Score != 0.99 || rec.Route != "a→c" {
+		t.Errorf("the path listed twice was recorded as %+v, want its last copy", rec)
 	}
 }

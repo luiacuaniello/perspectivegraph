@@ -2,11 +2,14 @@ package analyzer
 
 import (
 	"context"
+	"reflect"
 	"testing"
 	"time"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/graph"
 	"github.com/luiacuaniello/perspectivegraph/internal/graph/memory"
+	"github.com/luiacuaniello/perspectivegraph/internal/tracing"
+	"github.com/luiacuaniello/perspectivegraph/internal/tracing/tracingtest"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
 
@@ -110,6 +113,108 @@ func TestObserverSeesEveryPassOnEveryReplica(t *testing.T) {
 	}
 	if sink.calls != 0 {
 		t.Errorf("a follower's sink fired %d times", sink.calls)
+	}
+}
+
+// recordingRecorder is an observer whose state outlives the process, logging what happens
+// to it in order.
+type recordingRecorder struct {
+	recordingObserver
+	log *[]string
+}
+
+func (r *recordingRecorder) ObservePass(tenant string, snap graph.Snapshot, paths []AttackPath) {
+	r.recordingObserver.ObservePass(tenant, snap, paths)
+	*r.log = append(*r.log, "observe "+tenant)
+}
+
+func (r *recordingRecorder) RecordPass(_ context.Context, tenant string) error {
+	*r.log = append(*r.log, "record "+tenant)
+	return nil
+}
+
+type loggingSink struct{ log *[]string }
+
+func (s loggingSink) OnCriticalPaths(_ context.Context, tenant string, _ []AttackPath) {
+	*s.log = append(*s.log, "sink "+tenant)
+}
+
+// The observer's state is recorded by the leader alone - one writer - once the pass is
+// observed and before the sink acts on it, so the state a replica starts from holds every
+// pass the leader posted feedback for. A follower observes and records nothing.
+func TestTheLeaderRecordsTheObserversStateBeforeTheSinkActs(t *testing.T) {
+	ctx := context.Background()
+	mgr, err := graph.NewManager(ctx, func(context.Context, string) (graph.Store, error) { return memory.New(), nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := mgr.For(ctx, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedOnePath(t, store)
+
+	for _, c := range []struct {
+		leader bool
+		want   []string
+	}{
+		{false, []string{"observe acme"}},
+		{true, []string{"observe acme", "record acme", "sink acme"}},
+	} {
+		var log []string
+		NewService(mgr, time.Minute, loggingSink{&log}).WithLeader(fakeLeader{leader: c.leader}).
+			WithPassObserver(&recordingRecorder{log: &log}).runTenant(ctx, "acme")
+		if !reflect.DeepEqual(log, c.want) {
+			t.Errorf("leader=%v: %v, want %v", c.leader, log, c.want)
+		}
+	}
+}
+
+// A pass is one trace: the pass, and under it the graph read, the pathfinding and the
+// simulation, each with what it handled. A pass that finds the graph unchanged is not
+// traced - it did nothing.
+func TestAPassIsOneTrace(t *testing.T) {
+	ctx := context.Background()
+	mgr, err := graph.NewManager(ctx, func(context.Context, string) (graph.Store, error) { return memory.New(), nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := mgr.For(ctx, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedOnePath(t, store)
+	col := tracingtest.Install(t, tracing.Config{})
+
+	svc := NewService(mgr, time.Minute, &recordingSink{}).WithLeader(fakeLeader{leader: true})
+	svc.runTenant(ctx, "acme")
+	svc.runTenant(ctx, "acme") // nothing changed: skipped
+	spans := col.Flush(t)
+	passes := col.Named("analyzer.pass")
+	if len(passes) != 1 {
+		t.Fatalf("%d pass spans for one pass and one skip", len(passes))
+	}
+	pass := passes[0]
+	if pass.ParentID != "" || pass.Attrs["perspectivegraph.tenant"] != "acme" || pass.Attrs["perspectivegraph.paths"] != int64(1) ||
+		pass.Attrs["perspectivegraph.leader"] != true {
+		t.Errorf("the pass span: parent %q, attributes %v", pass.ParentID, pass.Attrs)
+	}
+	want := map[string]string{"graph.snapshot": "perspectivegraph.nodes", "analyzer.pathfind": "perspectivegraph.paths", "analyzer.simulate": "perspectivegraph.iterations"}
+	for _, s := range spans {
+		attr, child := want[s.Name]
+		if !child {
+			continue
+		}
+		delete(want, s.Name)
+		if s.TraceID != pass.TraceID || s.ParentID != pass.SpanID {
+			t.Errorf("%s is not the pass's child", s.Name)
+		}
+		if _, ok := s.Attrs[attr]; !ok {
+			t.Errorf("%s has no %s: %v", s.Name, attr, s.Attrs)
+		}
+	}
+	if len(want) != 0 {
+		t.Errorf("no span for %v", want)
 	}
 }
 

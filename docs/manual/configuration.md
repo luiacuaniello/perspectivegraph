@@ -111,6 +111,25 @@ mode is `verify-full`, and libpq's own `PGSSLROOTCERT` points the driver at the 
 | `LOG_LEVEL`<br>Default: `info`<br>Helm: `backend.logLevel` | `debug`, `info`, `warn` or `error`. |
 | `LOG_FORMAT`<br>Default: `text`<br>Helm: `backend.logFormat` | `json` for a log pipeline. |
 
+## Tracing
+
+Off until an endpoint is set. The backend then sends spans over OTLP/HTTP to a collector -
+the OpenTelemetry Collector, Jaeger, Tempo or a hosted backend. These are the OpenTelemetry
+SDK's own variables, so a platform that sets them for every workload configures this one
+too. A value the backend cannot honour stops it at startup, rather than leaving it to drop
+spans nobody sees. [Running it](running.md#tracing) says what a trace holds.
+
+| Setting | What it does |
+|---|---|
+| `OTEL_EXPORTER_OTLP_ENDPOINT`<br>Default: none<br>Helm: `tracing.endpoint` | The collector's base URL, `http://otel-collector:4318` say: spans go to its `/v1/traces`. |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`<br>Default: none<br>Helm: `tracing.tracesEndpoint` | The traces URL in full, used as given. It wins over the base URL. |
+| `OTEL_EXPORTER_OTLP_HEADERS`<br>Default: none<br>Helm: `tracing.headers` | *Secret.* Headers sent with every export: `key=value` pairs separated by commas, the values percent-encoded. A hosted backend takes its API key here. A URL that carries credentials is refused, since every log of it would show them. |
+| `OTEL_EXPORTER_OTLP_PROTOCOL`<br>Default: `http/protobuf`<br>Helm: `tracing.protocol` | The only protocol spoken. `grpc` stops the backend at startup: point it at the collector's OTLP/HTTP port, 4318 by default. |
+| `OTEL_SERVICE_NAME`<br>Default: `perspectivegraph`<br>Helm: `tracing.serviceName` | The name a trace viewer lists the spans under. When it is empty, a `service.name` in `OTEL_RESOURCE_ATTRIBUTES` comes first. |
+| `OTEL_TRACES_SAMPLER`<br>Default: `parentbased_always_on`<br>Helm: `tracing.sampler` | Which traces are recorded. The default follows the decision of a trace that arrives with the request, and records every trace that starts here. Also `always_on`, `always_off`, `traceidratio`, `parentbased_always_off` and `parentbased_traceidratio`. A trace that is not recorded still passes its context on, decision included. |
+| `OTEL_TRACES_SAMPLER_ARG`<br>Default: `1`<br>Helm: `tracing.samplerArg` | The share of traces a `traceidratio` sampler records, from 0 to 1. It decides from the trace id, as the OpenTelemetry Go SDK does. |
+| `OTEL_RESOURCE_ATTRIBUTES`<br>Default: none<br>Helm: `tracing.resourceAttributes` | `key=value` pairs describing the process, `deployment.environment.name=production` say. |
+
 ## Authentication and access
 
 | Setting | What it does |
@@ -161,7 +180,7 @@ Suppressions, tickets, red-team verdicts and posture history. Each lives in memo
 
 | Setting | What it does |
 |---|---|
-| `GOVERNANCE_BACKEND`<br>Default: `file`<br>Helm: `governanceBackend` | `postgres` keeps all of them in the database, shared by every replica, and ignores the paths below. `file` keeps each in its path: one writer, one replica. |
+| `GOVERNANCE_BACKEND`<br>Default: `file`<br>Helm: `governanceBackend` | `postgres` keeps all of them in the database, shared by every replica, and ignores the paths below. It keeps the merge gate's [impact ledger](ci-gate.md#the-wedge-attack-paths-in-your-pull-request) there too, which `file` cannot: what each commit found when it arrived. `file` keeps each in its path: one writer, one replica. |
 | `SUPPRESSIONS_PATH`<br>Default: none<br>Helm: `persistence.enabled` | Paths taken off the board, with owner and expiry. |
 | `TICKETS_PATH`<br>Default: none<br>Helm: `persistence.enabled` | Remediation tickets, one open per path. |
 | `VALIDATIONS_PATH`<br>Default: none<br>Helm: `persistence.enabled` | Red-team and BAS verdicts, the evidence behind the precision and recall the dashboard reports. |

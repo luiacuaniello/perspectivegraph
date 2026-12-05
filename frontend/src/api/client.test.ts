@@ -6,9 +6,11 @@ import {
   exportUrl,
   fetchGraph,
   fetchMe,
+  fetchStatus,
   hasRuntimeToken,
   humanDuration,
   setAuthToken,
+  statusFingerprint,
 } from "./client";
 
 // client.ts is the contract layer between the dashboard and the API. Its pure
@@ -128,5 +130,82 @@ describe("fetchGraph", () => {
     expect(body.query).toContain("graph(app: $app, around: $around)");
     expect(body.query).toContain("total");
     expect(body.variables).toEqual({ app: "payments-api", around: ["lb", 'svc") { x }'] });
+  });
+
+  it("asks an engine older than around for the whole graph, which the route view cuts itself", async () => {
+    const graph = { nodes: [{ id: "svc" }, { id: "db" }], edges: [] };
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ errors: [{ message: 'Cannot query field "total" on type "Graph".' }] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ data: { graph } }), { status: 200, headers: { "Content-Type": "application/json" } }),
+      );
+    vi.stubGlobal("fetch", fetch);
+
+    expect(await fetchGraph("payments-api", ["svc"])).toEqual(graph);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    const body = JSON.parse(fetch.mock.calls[1][1].body);
+    expect(body.query).not.toContain("around");
+    expect(body.query).not.toContain("total");
+    expect(body.variables).toEqual({ app: "payments-api" });
+  });
+});
+
+describe("statusFingerprint", () => {
+  const status = { version: "7", passes: 3, paths: 1, analyzedAt: "", prunedNodes: 0, prunedEdges: 0 };
+
+  it("takes the engine's fingerprint, the same on every replica", () => {
+    // Two replicas that analysed graph version 7 have run different numbers of passes.
+    expect(statusFingerprint({ ...status, fingerprint: "7" })).toBe("7");
+    expect(statusFingerprint({ ...status, passes: 40, fingerprint: "7" })).toBe("7");
+  });
+
+  it("falls back to version:passes before the first pass and on an older engine", () => {
+    expect(statusFingerprint({ ...status, fingerprint: "" })).toBe("7:3");
+    expect(statusFingerprint(status)).toBe("7:3");
+  });
+});
+
+// The dashboard and its engine roll out side by side, so for a while a new dashboard can ask an
+// engine older than the fingerprint - which refuses the whole query, not the field. The poll
+// must not turn that into an error banner on every tick.
+describe("fetchStatus", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const json = (body: unknown) =>
+    new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+  const status = { version: "7", passes: 3, paths: 1, analyzedAt: "", prunedNodes: 0, prunedEdges: 0 };
+
+  it("asks for the fingerprint", async () => {
+    const fetch = vi.fn().mockResolvedValue(json({ data: { status: { ...status, fingerprint: "7" } } }));
+    vi.stubGlobal("fetch", fetch);
+
+    expect(statusFingerprint(await fetchStatus())).toBe("7");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(fetch.mock.calls[0][1].body).query).toContain("fingerprint");
+  });
+
+  it("asks again without it when the engine does not know the field", async () => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(json({ errors: [{ message: 'Cannot query field "fingerprint" on type "Status".' }] }))
+      .mockResolvedValueOnce(json({ data: { status } }));
+    vi.stubGlobal("fetch", fetch);
+
+    expect(statusFingerprint(await fetchStatus())).toBe("7:3");
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(fetch.mock.calls[1][1].body).query).not.toContain("fingerprint");
+  });
+
+  it("does not hide any other error", async () => {
+    const fetch = vi.fn().mockResolvedValue(json({ errors: [{ message: "unauthorized" }] }));
+    vi.stubGlobal("fetch", fetch);
+
+    await expect(fetchStatus()).rejects.toThrow("unauthorized");
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 });

@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
-import { fetchDashboard, fetchGraph, fetchHistory, fetchStatus, type Dashboard, type GraphData, type History } from "./api/client";
+import { fetchDashboard, fetchGraph, fetchHistory, fetchStatus, statusFingerprint, type Dashboard, type GraphData, type History } from "./api/client";
 import { BottomBar, TopBar, type View } from "./components/Navigation";
 import ExportMenu from "./components/ExportMenu";
 import AttackPathList from "./components/AttackPathList";
@@ -169,7 +169,7 @@ export default function App() {
           if (!alive) return;
           if (s.analyzedAt) setAnalyzedAt(s.analyzedAt);
           setPruned({ nodes: s.prunedNodes ?? 0, edges: s.prunedEdges ?? 0 });
-          const fp = `${s.version}:${s.passes}`;
+          const fp = statusFingerprint(s);
           if (fp !== lastFp) {
             lastFp = fp;
             return refreshFull();
@@ -181,7 +181,7 @@ export default function App() {
     refreshFull().then(() =>
       fetchStatus()
         .then((s) => {
-          lastFp = `${s.version}:${s.passes}`;
+          lastFp = statusFingerprint(s);
           if (!alive) return;
           if (s.analyzedAt) setAnalyzedAt(s.analyzedAt);
           setPruned({ nodes: s.prunedNodes ?? 0, edges: s.prunedEdges ?? 0 });

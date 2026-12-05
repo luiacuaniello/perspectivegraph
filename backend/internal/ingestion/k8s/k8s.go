@@ -33,6 +33,7 @@
 package k8s
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -188,7 +189,7 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 		}
 
 		// Pod assumes its ServiceAccount.
-		saName := first(spec.ServiceAccountName, spec.ServiceAccount, "default")
+		saName := cmp.Or(spec.ServiceAccountName, spec.ServiceAccount, "default")
 		saID := g.stub(ontology.LabelServiceAccount, ns+"/"+saName)
 		g.edge(ontology.EdgeAssumes, id, saID, 0.8)
 	}
@@ -820,15 +821,6 @@ func nsOrDefault(ns string) string {
 	return ns
 }
 
-func first(vals ...string) string {
-	for _, v := range vals {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
-}
-
 // irsaAnnotation is how a ServiceAccount names the IAM role its pods assume (IRSA).
 const irsaAnnotation = "eks.amazonaws.com/role-arn"
 
@@ -888,7 +880,7 @@ func mapAWSAuth(g *builder, cm item, groupRoles, userRoles map[string][]string) 
 		entries = append(entries, part...)
 	}
 	for _, e := range entries {
-		arn := first(e.RoleARN, e.UserARN)
+		arn := cmp.Or(e.RoleARN, e.UserARN)
 		if arn == "" {
 			continue
 		}

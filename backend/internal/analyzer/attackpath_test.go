@@ -160,3 +160,26 @@ func TestNoPathWhenUnreachable(t *testing.T) {
 		t.Fatalf("expected 0 paths, got %d", len(paths))
 	}
 }
+
+// Route is how history, the red-team oracle and the OSCAL export name a path, and the
+// weakest basis is what calibration files a verdict under: the least-evidenced hop's,
+// whatever its place on the path, and only among the hops that carry one.
+func TestRouteAndWeakestBasis(t *testing.T) {
+	p := AttackPath{
+		Nodes: []ontology.Node{{Name: "lb"}, {Name: "vm"}, {Name: "db"}},
+		Steps: []Step{
+			{WeightBasis: "heuristic", WeightConfidence: 0.4},
+			{WeightConfidence: 0.1}, // no basis: not a candidate, however weak
+			{WeightBasis: "kev", WeightConfidence: 0.9},
+		},
+	}
+	if got := p.Route(); got != "lb → vm → db" {
+		t.Errorf("Route() = %q, want %q", got, "lb → vm → db")
+	}
+	if got := p.WeakestBasis(); got != "heuristic" {
+		t.Errorf("WeakestBasis() = %q, want the least-evidenced hop's, heuristic", got)
+	}
+	if got := (AttackPath{Steps: []Step{{WeightConfidence: 0.2}}}).WeakestBasis(); got != "" {
+		t.Errorf("no hop carries a basis: WeakestBasis() = %q, want empty", got)
+	}
+}
