@@ -41,5 +41,7 @@ not tied to a specific data-source UID).
 The dashboard and alerts track the four signals that matter operationally: the **analyzer**
 keeping the attack-path view current (every tenant checked, p95 pass time), **ingestion** health
 (rates, normalize errors, dead-lettering), **connector** health (runs by result), and the
-**API** (request rate by code, 401/403 and 5xx). For load/scale characterization of the
-analyzer, see [../../docs/SCALE.md](../../docs/SCALE.md).
+**API** (request rate by code, 401/403 and 5xx). One alert has no panel: audit records that
+were not written whole (`perspectivegraph_audit_write_failures_total`), an action the trail
+does not hold - it is critical, and fires on the first one. For load/scale characterization of
+the analyzer, see [../../docs/SCALE.md](../../docs/SCALE.md).

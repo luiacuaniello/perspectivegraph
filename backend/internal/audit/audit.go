@@ -16,8 +16,12 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
+	"math"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +29,7 @@ import (
 	"github.com/luiacuaniello/perspectivegraph/internal/reqid"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/cryptostore"
+	"github.com/luiacuaniello/perspectivegraph/internal/metrics"
 )
 
 // Record is one audit entry. Hash is sha256 over the canonical encoding of all
@@ -55,11 +60,30 @@ func (Nop) Record(context.Context, string, string, string, string, map[string]an
 // Log is a file-backed, hash-chained Recorder.
 type Log struct {
 	mu       sync.Mutex
-	f        *os.File
-	w        *bufio.Writer
+	f        logFile
 	seq      int64
 	prevHash string
 	sealer   cryptostore.Sealer
+	// size is how much of the file holds whole, synced records: where a write that failed
+	// part way is cut back to, so the next record starts on a line of its own.
+	size int64
+	// torn is set while the file may still hold part of a record whose write failed - it
+	// could not be cut back - and nothing is appended until it is.
+	torn bool
+	// lost counts the records not written since the last one that was, and lostSince is
+	// when the first of them was recorded. The next record written is preceded by one that
+	// says so (audit.gap), so the gap is in the chain, where an auditor reads, and not only
+	// in a log line.
+	lost      int
+	lostSince time.Time
+}
+
+// logFile is what the log needs of its file: an *os.File, or in a test one whose disk fills.
+type logFile interface {
+	Write([]byte) (int, error)
+	Sync() error
+	Truncate(size int64) error
+	Close() error
 }
 
 // Option configures a Log (or Verify).
@@ -97,7 +121,12 @@ func Open(path string, opts ...Option) (*Log, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open audit log: %w", err)
 	}
-	return &Log{f: f, w: bufio.NewWriter(f), seq: seq, prevHash: prev, sealer: sealer}, nil
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("open audit log: %w", err)
+	}
+	return &Log{f: f, seq: seq, prevHash: prev, sealer: sealer, size: st.Size()}, nil
 }
 
 // encodeLine renders a record line for the file: plaintext JSON when the sealer
@@ -150,9 +179,52 @@ func (l *Log) Record(ctx context.Context, action, subject, role, tenant string, 
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	now := time.Now().UTC()
+	// A failure is logged and counted, never returned, as the database log does: an audit
+	// write must not fail the request it records, or making the log unwritable would
+	// suppress the trail of whoever did it. It used to be returned from in silence - and
+	// the buffered writer kept its first error, so one full disk stopped the log until a
+	// restart, while the chain, never advanced past what was written, verified whole.
+	if l.lost > 0 {
+		// The log writes again: first, what it could not write meanwhile.
+		gap := l.chained(now, "audit.gap", "", "", "", map[string]any{
+			"records_lost":  l.lost,
+			"first_lost_at": l.lostSince.Format(time.RFC3339Nano),
+		})
+		if err := l.append(gap); err != nil {
+			l.drop(now, action, subject, tenant, err)
+			return
+		}
+		slog.Warn("audit: the log writes again; a record in the chain names the records it lost",
+			"records_lost", l.lost, "first_lost_at", l.lostSince)
+		l.lost = 0
+	}
+	err := l.append(l.chained(now, action, subject, role, tenant, fields))
+	if errors.Is(err, errUnencodable) {
+		// The record, not the file: a tombstone takes its place, as in the database log, so
+		// the who and what survive and an auditor sees an acknowledged gap.
+		tomb := l.chained(now, action, subject, role, tenant,
+			map[string]any{"audit_error": "the detail of this event could not be stored"})
+		if terr := l.append(tomb); terr != nil {
+			err = terr
+		} else {
+			metrics.AuditWriteFailures.WithLabelValues("file", "tombstoned").Inc()
+			slog.Error("audit: record detail could not be stored, a tombstone was chained in its place",
+				"action", action, "subject", subject, "tenant", tenant, "err", err)
+			return
+		}
+	}
+	if err != nil {
+		l.drop(now, action, subject, tenant, err)
+	}
+}
+
+// chained is rec as the next link of the chain: the sequence and back-link after the last
+// record written, and the hash over both.
+func (l *Log) chained(at time.Time, action, subject, role, tenant string, fields map[string]any) Record {
 	rec := Record{
 		Seq:      l.seq + 1,
-		Time:     time.Now().UTC(),
+		Time:     at,
 		Action:   action,
 		Subject:  stripNUL(subject),
 		Role:     role,
@@ -161,31 +233,69 @@ func (l *Log) Record(ctx context.Context, action, subject, role, tenant string, 
 		PrevHash: l.prevHash,
 	}
 	rec.Hash = hashRecord(rec)
+	return rec
+}
 
+// errUnencodable is a record that cannot be written as it is - its fields will not encode -
+// whatever the state of the file.
+var errUnencodable = errors.New("the record cannot be encoded")
+
+// append writes rec at the end of the file, syncs it, and only then makes it the end of
+// the chain. A record is in the file whole or not at all: a write or sync that fails is
+// cut back to the last whole record, since the next record appended after a torn line
+// would leave every record after it unreadable to Verify and to the next Open.
+func (l *Log) append(rec Record) error {
 	line, err := json.Marshal(rec)
 	if err != nil {
-		return
+		return fmt.Errorf("%w: %v", errUnencodable, err)
 	}
 	out, err := encodeLine(line, l.sealer)
 	if err != nil {
-		return
+		return fmt.Errorf("seal: %w", err)
 	}
-	if _, err := l.w.Write(append(out, '\n')); err != nil {
-		return
+	if l.torn {
+		if err := l.f.Truncate(l.size); err != nil {
+			return fmt.Errorf("the file still ends in part of a record that failed, and could not be cut back: %w", err)
+		}
+		l.torn = false
 	}
-	if err := l.w.Flush(); err != nil {
-		return
+	out = append(out, '\n')
+	_, err = l.f.Write(out)
+	if err == nil {
+		// Durability: an audit entry that isn't on disk didn't happen - and one whose sync
+		// failed may not be on disk, so it is cut back like a failed write.
+		err = l.f.Sync()
 	}
-	_ = l.f.Sync() // durability: an audit entry that isn't on disk didn't happen
+	if err != nil {
+		if terr := l.f.Truncate(l.size); terr != nil {
+			l.torn = true
+		}
+		return err
+	}
+	l.size += int64(len(out))
+	l.seq, l.prevHash = rec.Seq, rec.Hash
+	return nil
+}
 
-	l.seq = rec.Seq
-	l.prevHash = rec.Hash
+// drop counts a record that was not written; the next record written is preceded by one
+// naming how many were lost and since when.
+func (l *Log) drop(at time.Time, action, subject, tenant string, err error) {
+	if l.lost == 0 {
+		l.lostSince = at
+	}
+	l.lost++
+	metrics.AuditWriteFailures.WithLabelValues("file", "lost").Inc()
+	slog.Error("audit: record NOT written - the chain names the gap once the log writes again",
+		"action", action, "subject", subject, "tenant", tenant, "records_lost", l.lost, "err", err)
 }
 
 func (l *Log) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	_ = l.w.Flush()
+	if l.lost > 0 {
+		slog.Error("audit: closing with records that were never written; this chain does not say so",
+			"records_lost", l.lost, "first_lost_at", l.lostSince)
+	}
 	return l.f.Close()
 }
 
@@ -219,6 +329,17 @@ func storable(v any) any {
 			out[i] = storable(val)
 		}
 		return out
+	case float64:
+		// JSON has no NaN or infinity, and encoding one fails: the record would be lost
+		// (the database log tombstones it, and the file log dropped it). Written as text,
+		// it is kept, and the same text in both backends.
+		if math.IsNaN(t) || math.IsInf(t, 0) {
+			return strconv.FormatFloat(t, 'g', -1, 64)
+		}
+	case float32:
+		if f := float64(t); math.IsNaN(f) || math.IsInf(f, 0) {
+			return strconv.FormatFloat(f, 'g', -1, 32)
+		}
 	}
 	return v
 }

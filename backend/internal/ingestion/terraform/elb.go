@@ -143,6 +143,8 @@ func (p *Plan) loadBalancers(v View, b *netBundle) []string {
 		typed[t.TargetGroupArn] = true
 		if s, _ := r.Values["target_type"].(string); s != "" {
 			t.TargetType = s
+		} else if p.unsettled(r, "target_type") {
+			notes = append(notes, r.Address+": the type of its targets is known only after apply")
 		}
 		t.Protocol, _ = r.Values["protocol"].(string)
 		if port, ok := toInt(r.Values["port"]); ok {
@@ -157,6 +159,9 @@ func (p *Plan) loadBalancers(v View, b *netBundle) []string {
 		if group == "" || id == "" {
 			notes = append(notes, r.Address+": the target it registers, or where, is known only after apply")
 			continue
+		}
+		if a := p.mayName(v, "aws_lambda_function", "function_name", lambdaNameIn(id)); a != "" {
+			notes = append(notes, r.Address+": the target it registers may be "+a+", whose name is known only after apply")
 		}
 		t := tg(group)
 		if !typed[group] {
@@ -201,6 +206,9 @@ func (p *Plan) forwardTargets(v View, r *Resource, block string) (out []string, 
 		settled = settled && ok
 	}
 	actions, _ := r.Values[block].([]any)
+	if len(actions) == 0 && p.unsettled(r, block) {
+		settled = false // its actions are known only after apply: any of them may forward
+	}
 	for i := range actions {
 		if t := p.Str(v, r, block, i, "type"); t != "" && t != "forward" {
 			continue
@@ -238,6 +246,9 @@ func (p *Plan) ecsServices(v View, b *netBundle) []string {
 			continue
 		}
 		if _, ok := dig(r.Values, "network_configuration", 0); !ok {
+			if p.unsettled(r, "network_configuration") {
+				notes = append(notes, r.Address+": its network configuration is known only after apply")
+			}
 			continue // bridge or host networking: no security groups of its own
 		}
 		cluster := p.Str(v, r, "cluster")
@@ -249,6 +260,8 @@ func (p *Plan) ecsServices(v View, b *netBundle) []string {
 			Subnets:        p.Strs(v, r, "network_configuration", 0, "subnets"), AssignPublicIP: "DISABLED"}
 		if pub, _ := dig(r.Values, "network_configuration", 0, "assign_public_ip"); pub == true {
 			svc.AssignPublicIP = "ENABLED"
+		} else if p.unsettled(r, "network_configuration", 0, "assign_public_ip") {
+			notes = append(notes, r.Address+": whether its tasks get a public address is known only after apply")
 		}
 		if !p.Whole(v, r, "network_configuration", 0, "security_groups") {
 			notes = append(notes, r.Address+": its security groups are known only after apply")
@@ -257,6 +270,9 @@ func (p *Plan) ecsServices(v View, b *netBundle) []string {
 			notes = append(notes, r.Address+": the subnets it is in are known only after apply")
 		}
 		lbBlocks, _ := r.Values["load_balancer"].([]any)
+		if len(lbBlocks) == 0 && p.unsettled(r, "load_balancer") {
+			notes = append(notes, r.Address+": the target groups it registers in are known only after apply")
+		}
 		for i := range lbBlocks {
 			g, settled := p.Single(v, r, "load_balancer", i, "target_group_arn")
 			if g != "" {

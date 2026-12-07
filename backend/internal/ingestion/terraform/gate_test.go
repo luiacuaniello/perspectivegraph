@@ -614,3 +614,57 @@ func TestTheMainRouteTableDecidesAnUnassociatedSubnet(t *testing.T) {
 		t.Errorf("the adopted main table routes to the internet gateway: %v", got)
 	}
 }
+
+// A role holds the inline policies the plan holds it to, whether the configuration shows
+// them or not: written as they are, in a dynamic block - which the plan's configuration
+// leaves out - or put on the role otherwise and reflected in the attribute. An empty block
+// holds none, and a policy whose text is known only after apply is noted.
+func TestARoleHoldsTheInlinePoliciesThePlanHolds(t *testing.T) {
+	const route = "introduced: web-1 -> web -> account-admin (effective)"
+	role := func(inline ...any) map[string]any {
+		return map[string]any{"name": "web", "path": "/", "arn": "arn:aws:iam::" + account + ":role/web",
+			"assume_role_policy": ec2Trust, "inline_policy": inline}
+	}
+	admin := map[string]any{"name": "admin", "policy": adminDoc}
+	prior := webTier([]any{ingress(22, "0.0.0.0/0")}, "igw-0a1", false)
+	added := planOf(t, prior, changed(prior, "aws_iam_role.web", role(admin)))
+
+	shown := newWorld(t, parsePlan(t, added))
+	shown.config("aws_iam_role.web")["expressions"].(map[string]any)["inline_policy"] = []any{map[string]any{
+		"name": map[string]any{"constant_value": "admin"}, "policy": map[string]any{"constant_value": adminDoc}}}
+	for what, plan := range map[string]string{"written as it is": shown.plan(), "in a dynamic block": added} {
+		if r := verdict(t, plan); !has(routes(r), route) || r.Incomplete != "" {
+			t.Errorf("an admin inline policy added %s: routes %v, incomplete %q - want %q", what, routes(r), r.Incomplete, route)
+		}
+	}
+
+	// Put on the role by hand, before: the plan opens the instance to it.
+	closed := webTier([]any{ingress(22, "10.0.0.0/8")}, "igw-0a1", false)
+	for i := range closed {
+		if closed[i].addr == "aws_iam_role.web" {
+			closed[i].values = role(admin)
+		}
+	}
+	opened := changed(closed, "aws_security_group.web", map[string]any{"id": "sg-0a1", "name": "web", "ingress": []any{ingress(22, "0.0.0.0/0")}})
+	if r := verdict(t, planOf(t, closed, opened)); !has(routes(r), route) {
+		t.Errorf("an admin inline policy put on the role by hand: routes %v - want %q", routes(r), route)
+	}
+
+	// inline_policy {}: none, and nothing to note.
+	empty := map[string]any{"name": "", "policy": ""}
+	if r := verdict(t, planOf(t, prior, changed(prior, "aws_iam_role.web", role(empty)))); len(r.Blocking) != 0 || strings.Contains(r.Incomplete, "inline") {
+		t.Errorf("an empty inline policy block: routes %v, incomplete %q - want none, and no note", routes(r), r.Incomplete)
+	}
+
+	// In a dynamic block, its text known only after apply.
+	later := changed(prior, "aws_iam_role.web", role(map[string]any{"name": "admin"}))
+	for i := range later {
+		if later[i].addr == "aws_iam_role.web" {
+			later[i].unknown = map[string]any{"inline_policy": []any{map[string]any{"policy": true}}}
+		}
+	}
+	r := verdict(t, planOf(t, prior, later))
+	if !strings.Contains(r.Incomplete, "aws_iam_role.web: an inline policy is known only after apply") || (r.Analysed && len(r.Blocking) == 0 && r.Incomplete == "") {
+		t.Errorf("an inline policy of a dynamic block, its text known only after apply: routes %v, incomplete %q - want it noted", routes(r), r.Incomplete)
+	}
+}

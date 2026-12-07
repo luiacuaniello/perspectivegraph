@@ -66,7 +66,7 @@ func TestGoVersionIsConsistentEverywhereItIsNamed(t *testing.T) {
 		// library is patched when the backend's is.
 		{[]string{"deploy", "caddy", "Dockerfile"}, `golang:(\d+\.\d+\.\d+)-alpine`, 1},
 		{[]string{"deploy", "caddy", "go.mod"}, `(?m)^toolchain go(\d+\.\d+\.\d+)$`, 1},
-		{[]string{".github", "workflows", "ci.yml"}, `go-version: "(\d+\.\d+\.\d+)"`, 5},
+		{[]string{".github", "workflows", "ci.yml"}, `go-version: "(\d+\.\d+\.\d+)"`, 6},
 		{[]string{".github", "workflows", "codeql.yml"}, `go-version: "(\d+\.\d+\.\d+)"`, 1},
 		{[]string{".github", "workflows", "fuzz.yml"}, `go-version: "(\d+\.\d+\.\d+)"`, 1},
 		{[]string{".github", "workflows", "publish-images.yml"}, `go-version: "(\d+\.\d+\.\d+)"`, 1},

@@ -229,7 +229,14 @@ for more than it will hold, where an ACL that keeps something out, or a policy t
 could close a route that stays open; or a list of members - the groups of an instance, the
 groups or subnets of a load balancer or a service, the groups a rule lets in, and the lists that
 restrict as well - with a reference the reader cannot follow to what it will hold, so that the
-list can hold members the reader does not see. A route through such a value can be neither found nor
+list can hold members the reader does not see; or any other value the reader needs that the
+configuration writes from references - a route table's routes, an ECS service's network
+configuration, a listener's actions, a target group's target type, a bucket's canned ACL, an API
+Gateway method, integration or stage - or writes in a `dynamic` block, which the plan's
+configuration leaves out with what it is written from: a field of one, or, whole, a listener's
+actions and an ECS service's network or load balancers; or a name written as a literal - an instance profile, a
+role, a function - that matches none of the plan's resources while one of that type has its name
+known only after apply, and may then be it. A route through such a value can be neither found nor
 ruled out, so a run that finds no route is `unknown`, and says which values were missing; plan
 again once the resource exists, or set `allow-unknown`. What the plan records is followed: its
 variables, and what a module is called with, defaults to or returns where it is a constant; a
@@ -238,7 +245,13 @@ apply. Where the plan creates one instance, the
 reference names it, and is read as the attribute the field holds, which Terraform drops as well:
 a function's role as the role's ARN, a route added through a VPC as going into its main route
 table. A group an instance names by its `name` is found by the name it will have, written or
-generated from `name_prefix`. The plan alone also has limits worth knowing. An AWS
+generated from `name_prefix`, and a role's inline policies are read as the plan holds them,
+whether its configuration writes them - as they are, or in a `dynamic` block - or they were put
+on it otherwise. The plan alone also has limits worth knowing. A route table's routes, a
+security group's or network ACL's rules, or a role's inline policies, written in a `dynamic`
+block whose `for_each` is known only after apply, look in the plan like the ones AWS fills in
+otherwise - from rule resources, or as none - and are read as none: write them as resources of
+their own, or from a `for_each` the plan knows. An AWS
 managed policy's text is not in the plan: AdministratorAccess, PowerUserAccess and IAMFullAccess
 are read from a copy built into the engine, any other as granting nothing. An instance in a
 subnet the configuration does not describe is judged by its security groups alone, erring toward

@@ -78,11 +78,21 @@ func (b *Broker) maybeSweep(ctx context.Context, h nats.Header) {
 		return
 	}
 	ctx = context.WithoutCancel(ctx)
-	if complete, err := b.batchComplete(ctx, kv, id); err != nil || !complete {
+	complete, err := b.batchComplete(ctx, kv, id)
+	if err != nil {
+		slog.Warn("could not tell whether a snapshot batch is complete; it retracts nothing, and the next snapshot of its scopes will",
+			"batch", id, "err", err)
+		return
+	}
+	if !complete {
 		return
 	}
 	if _, err := kv.Create(ctx, "swept."+id, []byte("1")); err != nil {
-		return // another replica is sweeping it - or the bucket is unreachable, and keeping is the safe side
+		if !errors.Is(err, jetstream.ErrKeyExists) { // that one is another replica sweeping it
+			slog.Warn("could not claim a snapshot batch's sweep; it retracts nothing, and the next snapshot of its scopes will",
+				"batch", id, "err", err)
+		}
+		return // keeping is the safe side
 	}
 	lister, err := kv.ListKeysFiltered(ctx, "snap."+id+".*")
 	if err != nil {
@@ -90,12 +100,19 @@ func (b *Broker) maybeSweep(ctx context.Context, h nats.Header) {
 		return
 	}
 	for key := range lister.Keys() {
+		// A record that cannot be read retracts nothing - keeping is the safe side - but
+		// it says so: those omissions stay in the graph until the next snapshot of the
+		// scope, and the operator should know why.
 		e, err := kv.Get(ctx, key)
 		if err != nil {
+			slog.Warn("could not read a complete snapshot's record; nothing it omits is retracted until the next snapshot of its scope",
+				"batch", id, "key", key, "err", err)
 			continue
 		}
 		var rec snapshotRecord
 		if err := json.Unmarshal(e.Value(), &rec); err != nil || rec.Scope == "" {
+			slog.Warn("a complete snapshot's record is unreadable; nothing it omits is retracted until the next snapshot of its scope",
+				"batch", id, "key", key, "err", err)
 			continue
 		}
 		if err := b.sweeper(ctx, rec.Tenant, rec.Source, rec.Scope, rec.Taken); err != nil {

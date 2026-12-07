@@ -2,6 +2,7 @@ package azure
 
 import (
 	"encoding/json"
+	"log/slog"
 	"maps"
 	"slices"
 	"sort"
@@ -143,10 +144,14 @@ func mapNetworkToCloudnet(raw []byte) ([]byte, error) {
 		// the Allow rules used to be read, so a Deny never closed anything.
 		rules := append([]azRule(nil), nsg.SecurityRules...)
 		sort.SliceStable(rules, func(i, j int) bool { return rules[i].Priority < rules[j].Priority })
+		ports := make([]ingestion.PortSet, len(rules))
+		for i, r := range rules {
+			ports[i] = rulePorts(nsg.Name, r)
+		}
 		var internet []ingestion.FirewallRule
-		for _, r := range rules {
+		for i, r := range rules {
 			if strings.EqualFold(r.Direction, "Inbound") && fromInternet(r) {
-				internet = append(internet, ingestion.FirewallRule{Ports: rulePorts(r), Allow: strings.EqualFold(r.Access, "Allow")})
+				internet = append(internet, ingestion.FirewallRule{Ports: ports[i], Allow: strings.EqualFold(r.Access, "Allow")})
 			}
 		}
 		for _, pr := range ingestion.FirstMatch(ingestion.AllPorts(), internet).Rules() {
@@ -154,7 +159,7 @@ func mapNetworkToCloudnet(raw []byte) ([]byte, error) {
 			sg.IpPermissions = append(sg.IpPermissions, cnIpPermission{IpProtocol: pr.Proto, FromPort: &from, ToPort: &to,
 				IpRanges: []cnIpRange{{CidrIp: "0.0.0.0/0"}}})
 		}
-		for _, r := range rules {
+		for i, r := range rules {
 			if !strings.EqualFold(r.Direction, "Inbound") || !strings.EqualFold(r.Access, "Allow") {
 				continue
 			}
@@ -175,7 +180,7 @@ func mapNetworkToCloudnet(raw []byte) ([]byte, error) {
 			if len(ranges) == 0 && len(pairs) == 0 {
 				continue
 			}
-			for _, pr := range rulePorts(r).Rules() {
+			for _, pr := range ports[i].Rules() {
 				from, to := pr.From, pr.To
 				sg.IpPermissions = append(sg.IpPermissions, cnIpPermission{IpProtocol: pr.Proto, FromPort: &from, ToPort: &to,
 					IpRanges: ranges, UserIdGroupPairs: pairs})
@@ -217,13 +222,29 @@ func fromInternet(r azRule) bool {
 	return false
 }
 
-// rulePorts is the set of ports a rule covers.
-func rulePorts(r azRule) ingestion.PortSet {
+// rulePorts is the set of ports a rule covers. A port range it cannot read is taken the
+// way that does not hide exposure, and named in a warning: in an Allow, as every port of
+// the rule's protocol - the rule may open any of them - and in a Deny, as no port, so it
+// closes nothing it may not close. Such a range used to be dropped without a word, which
+// in an Allow closed ports the rule opens.
+func rulePorts(nsg string, r azRule) ingestion.PortSet {
 	specs := append([]string(nil), r.DestinationPortRanges...)
 	if r.DestinationPortRange != "" {
 		specs = append(specs, r.DestinationPortRange)
 	}
-	return ingestion.RulePortSpecs(r.Protocol, specs)
+	set, unreadable := ingestion.RulePortSpecs(r.Protocol, specs)
+	if len(unreadable) == 0 {
+		return set
+	}
+	readAs := "no port: a Deny closes only what it is known to close"
+	if strings.EqualFold(r.Access, "Allow") {
+		all, _ := ingestion.RulePortSpecs(r.Protocol, []string{"*"})
+		set = set.Union(all)
+		readAs = "every port of its protocol: an Allow may open any of them"
+	}
+	slog.Warn("azure: a security rule's port range could not be read",
+		"nsg", nsg, "rule", r.Name, "ranges", unreadable, "read_as", readAs)
+	return set
 }
 
 // sourceCidrs normalizes an inbound rule's source(s) to CIDRs, mapping Azure's

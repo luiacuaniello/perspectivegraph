@@ -58,15 +58,15 @@ annotations:
   artifacthub.io/containsSecurityUpdates: "true"
   artifacthub.io/changes: |
     - kind: security
-      description: A Terraform plan posted to the merge gate no longer crashes the engine or ties it up for minutes
+      description: A GraphQL query sent in the URL of a POST, as application/graphql or as a form is now held to the guard's depth, cost and introspection limits
       links:
-        - name: GHSA-5q5q-p93v-5m7w
-          url: https://github.com/luiacuaniello/perspectivegraph/security/advisories/GHSA-5q5q-p93v-5m7w
+        - name: GHSA-87fv-fm57-qmf6
+          url: https://github.com/luiacuaniello/perspectivegraph/security/advisories/GHSA-87fv-fm57-qmf6
     - kind: security
-      description: A Terraform plan referring to new instances by count.index or each.key no longer passes the merge gate with a route it opened
+      description: A Terraform plan whose route runs through a value known only after apply or a dynamic block no longer passes the merge gate
       links:
-        - name: GHSA-46vw-8763-hm7h
-          url: https://github.com/luiacuaniello/perspectivegraph/security/advisories/GHSA-46vw-8763-hm7h
+        - name: GHSA-9xqr-gm5w-4pqw
+          url: https://github.com/luiacuaniello/perspectivegraph/security/advisories/GHSA-9xqr-gm5w-4pqw
   artifacthub.io/images: |
     - name: backend
       image: ghcr.io/luiacuaniello/perspectivegraph:v1.43.1 # x-release-please-version

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"github.com/luiacuaniello/perspectivegraph/internal/atomicfile"
 	"github.com/luiacuaniello/perspectivegraph/internal/graph"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -199,7 +200,7 @@ func (s *Store) ObservePass(tenant string, open []Observation, riskPct float64) 
 	s.mu.Unlock()
 
 	// Lifecycle changed, so always flush.
-	_ = s.persist() // history is best-effort observability; never fail a pass over it
+	s.flush()
 }
 
 // SampleTrend records a posture point only (no path lifecycle), so the exposure
@@ -216,7 +217,7 @@ func (s *Store) SampleTrend(tenant string, criticalPaths int, riskPct float64) {
 	appended := s.appendPosture(th, PosturePoint{At: now, CriticalPaths: criticalPaths, RiskPct: riskPct})
 	s.mu.Unlock()
 	if appended {
-		_ = s.persist()
+		s.flush()
 	}
 }
 
@@ -263,7 +264,7 @@ func (s *Store) SampleCalibration(tenant string, brier, ece float64, samples int
 	}
 	s.mu.Unlock()
 	if appended {
-		_ = s.persist()
+		s.flush()
 	}
 }
 
@@ -476,6 +477,18 @@ func (s *Store) load() error {
 		th.calibration = append(th.calibration, row.CalibrationSample)
 	}
 	return nil
+}
+
+// flush saves the history file. A failure is logged and not returned: history is
+// best-effort observability and never fails a pass. It used to say nothing either, so a full
+// disk or a sealer error lost every change since the last save at the next restart, with
+// no line to tell why; the database store warns on each failed write, and so does this.
+// persist rewrites the whole file, so the next save that succeeds catches up.
+func (s *Store) flush() {
+	if err := s.persist(); err != nil {
+		slog.Warn("history: saving the history file failed; it is kept in memory and saved whole at the next write that succeeds",
+			"path", s.path, "err", err)
+	}
 }
 
 func (s *Store) persist() error {

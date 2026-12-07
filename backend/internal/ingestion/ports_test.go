@@ -1,6 +1,9 @@
 package ingestion
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func ptr(i int) *int { return &i }
 
@@ -17,8 +20,8 @@ func TestPortSetReadsAndRendersRules(t *testing.T) {
 		{"AWS icmp, type/code in the port fields", RulePorts("icmp", ptr(8), ptr(-1)), "icmp"},
 		{"no protocol means all, as before ports were read", RulePorts("", nil, nil), "tcp/all, udp/all, icmp, icmpv6"},
 		{"ESP carries no service", RulePorts("50", nil, nil), ""},
-		{"Azure single and range", RulePortSpecs("Tcp", []string{"22", "8000-8080"}), "tcp/22, tcp/8000-8080"},
-		{"Azure star", RulePortSpecs("*", []string{"*"}), "tcp/all, udp/all, icmp, icmpv6"},
+		{"Azure single and range", specs("Tcp", "22", "8000-8080"), "tcp/22, tcp/8000-8080"},
+		{"Azure star", specs("*", "*"), "tcp/all, udp/all, icmp, icmpv6"},
 		{"adjacent ranges join", RulePorts("tcp", ptr(80), ptr(80)).Union(RulePorts("tcp", ptr(81), ptr(90))), "tcp/80-90"},
 	} {
 		if got := c.set.String(); got != c.want {
@@ -66,5 +69,27 @@ func TestFirstMatch(t *testing.T) {
 	// What no rule decides is denied.
 	if got := FirstMatch(offered, nil); !got.Empty() {
 		t.Errorf("no rules let through %q", got)
+	}
+}
+
+// specs is RulePortSpecs's set, for a test that expects every spec to be read.
+func specs(protocol string, ss ...string) PortSet {
+	set, _ := RulePortSpecs(protocol, ss)
+	return set
+}
+
+// A spec RulePortSpecs cannot read is left out of the set and handed back, so the caller
+// can say so and take the side that does not hide exposure. It used to vanish: "80-x"
+// became port 80 alone, "x" nothing, "70000" a port no rule can match.
+func TestUnreadablePortSpecsAreHandedBack(t *testing.T) {
+	set, unreadable := RulePortSpecs("Tcp", []string{"22", "ssh", "80-x", "70000", "100-70000", " 443 ", "-1"})
+	if got := set.String(); got != "tcp/22, tcp/443" {
+		t.Errorf("read %q, want only the specs that are ports", got)
+	}
+	if got, want := strings.Join(unreadable, ","), "ssh,80-x,70000,100-70000,-1"; got != want {
+		t.Errorf("handed back %q, want %q", got, want)
+	}
+	if _, unreadable := RulePortSpecs("Udp", []string{"*", "", "1000-2000", "2000-1000"}); len(unreadable) != 0 {
+		t.Errorf("handed back %v from specs that are all readable", unreadable)
 	}
 }

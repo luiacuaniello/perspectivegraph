@@ -161,6 +161,9 @@ func (p *Plan) apis(v View) (apiBundle, []string) {
 			// Read at the API's root, where it may stand in for another method.
 			notes = append(notes, r.Address+": the resource it is on is known only after apply")
 		}
+		if k.method == "" && p.unsettled(r, "http_method") {
+			notes = append(notes, r.Address+": the HTTP method it answers is known only after apply")
+		}
 		m := &restMethod{Path: pathOf(k.resource, 0), HTTPMethod: k.method, AuthorizationType: strings.ToUpper(p.Str(v, r, "authorization"))}
 		if m.AuthorizationType == "" {
 			m.AuthorizationType = "NONE"
@@ -174,15 +177,21 @@ func (p *Plan) apis(v View) (apiBundle, []string) {
 			continue
 		}
 		k := key{p.Str(v, r, "rest_api_id"), p.Str(v, r, "resource_id"), strings.ToUpper(p.Str(v, r, "http_method"))}
-		if k.api == "" || k.resource == "" {
+		if k.api == "" || k.resource == "" || (k.method == "" && p.unsettled(r, "http_method")) {
 			notes = append(notes, r.Address+": the method it integrates is known only after apply")
 		}
 		if m, ok := methods[k]; ok {
 			m.IntegrationType = strings.ToUpper(p.Str(v, r, "type"))
+			if m.IntegrationType == "" && p.unsettled(r, "type") {
+				notes = append(notes, r.Address+": its integration type is known only after apply")
+			}
 			uri, settled := p.Single(v, r, "uri")
 			m.IntegrationURI = uri
 			if !settled && reachesIn(m.IntegrationType, "") {
 				notes = append(notes, r.Address+": what it calls is known only after apply")
+			}
+			if a := p.mayName(v, "aws_lambda_function", "function_name", lambdaNameIn(uri)); a != "" {
+				notes = append(notes, r.Address+": what it calls may be "+a+", whose name is known only after apply")
 			}
 		}
 	}
@@ -198,6 +207,9 @@ func (p *Plan) apis(v View) (apiBundle, []string) {
 		if id == "" {
 			notes = append(notes, r.Address+": the API it deploys is known only after apply")
 			continue
+		}
+		if stage == "" && p.unsettled(r, "stage_name") {
+			notes = append(notes, r.Address+": the stage it deploys is known only after apply")
 		}
 		if stage != "" && !staged[[2]string{id, stage}] {
 			staged[[2]string{id, stage}] = true
@@ -232,6 +244,9 @@ func (p *Plan) apis(v View) (apiBundle, []string) {
 		if !settled {
 			notes = append(notes, r.Address+": what its default route calls is known only after apply")
 		}
+		if a := p.mayName(v, "aws_lambda_function", "function_name", lambdaNameIn(t)); a != "" {
+			notes = append(notes, r.Address+": what its default route calls may be "+a+", whose name is known only after apply")
+		}
 		if t != "" {
 			typ := "HTTP_PROXY"
 			if strings.Contains(t, ":lambda:") {
@@ -261,6 +276,12 @@ func (p *Plan) apis(v View) (apiBundle, []string) {
 			IntegrationURI: uri, ConnectionType: strings.ToUpper(p.Str(v, r, "connection_type"))}
 		if !settled && reachesIn(in.IntegrationType, in.ConnectionType) {
 			notes = append(notes, r.Address+": what it calls is known only after apply")
+		}
+		if in.IntegrationType == "" && p.unsettled(r, "integration_type") {
+			notes = append(notes, r.Address+": its integration type is known only after apply")
+		}
+		if a := p.mayName(v, "aws_lambda_function", "function_name", lambdaNameIn(uri)); a != "" {
+			notes = append(notes, r.Address+": what it calls may be "+a+", whose name is known only after apply")
 		}
 		a := httpAPI(id)
 		a.Integrations = append(a.Integrations, in)
@@ -294,6 +315,9 @@ func (p *Plan) apis(v View) (apiBundle, []string) {
 		if id == "" {
 			notes = append(notes, r.Address+": the API it deploys is known only after apply")
 			continue
+		}
+		if name == "" && p.unsettled(r, "name") {
+			notes = append(notes, r.Address+": the stage it deploys is known only after apply")
 		}
 		if name != "" && !staged[[2]string{id, name}] {
 			staged[[2]string{id, name}] = true

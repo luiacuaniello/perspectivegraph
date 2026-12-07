@@ -337,6 +337,9 @@ func (p *Plan) network(v View) (netBundle, []string) {
 		}
 		t := table(id)
 		blocks, _ := r.Values["route"].([]any)
+		if len(blocks) == 0 && p.unsettled(r, "route") {
+			notes = append(notes, r.Address+": its routes are known only after apply")
+		}
 		for i := range blocks {
 			rr, settled := p.routeOf(v, r, "route", i)
 			t.Routes = append(t.Routes, rr)
@@ -416,11 +419,14 @@ func (p *Plan) network(v View) (netBundle, []string) {
 	}
 
 	publicOnLaunch := map[string]bool{}
+	launchUnsettled := map[string]bool{} // subnets whether that hand out public addresses is known only after apply
 	subnetKnown := map[string]bool{}
 	for _, r := range p.Resources(v, "aws_subnet", "aws_default_subnet") {
 		id := p.id(v, r)
 		subnetKnown[id] = true
-		publicOnLaunch[id], _ = r.Values["map_public_ip_on_launch"].(bool)
+		var known bool
+		publicOnLaunch[id], known = r.Values["map_public_ip_on_launch"].(bool)
+		launchUnsettled[id] = !known && p.unsettled(r, "map_public_ip_on_launch")
 		if !r.Managed() {
 			continue
 		}
@@ -455,6 +461,9 @@ func (p *Plan) network(v View) (netBundle, []string) {
 				notes = append(notes, r.Address+": the role it holds is known only after apply")
 			}
 			continue
+		}
+		if a := p.mayName(v, "aws_iam_role", "name", roleName(role)); a != "" {
+			notes = append(notes, r.Address+": the role it holds may be "+a+", whose name is known only after apply")
 		}
 		rec := profileRecord{Arn: arn}
 		rec.Roles = append(rec.Roles, struct {
@@ -522,6 +531,9 @@ func (p *Plan) network(v View) (netBundle, []string) {
 		if prof != "" {
 			arn := profileARN[prof]
 			if arn == "" {
+				if a := p.mayName(v, "aws_iam_instance_profile", "name", prof); a != "" {
+					notes = append(notes, r.Address+": the instance profile it names may be "+a+", whose name is known only after apply")
+				}
 				arn = "arn:aws:iam::" + p.accountOr() + ":instance-profile/" + prof
 			}
 			rec.IamInstanceProfile = &arnRef{arn}
@@ -533,8 +545,9 @@ func (p *Plan) network(v View) (netBundle, []string) {
 		}
 		// Addresses: what the instance has, when AWS already gave it; otherwise what it
 		// will get - a public address when it asks for one, when an Elastic IP is bound
-		// to it, or when its subnet hands them out. When none of that can be told, no
-		// address is recorded and the security groups alone decide.
+		// to it, or when its subnet hands them out. When none of that can be told - as when
+		// whether it asks, or whether its subnet hands them out, is known only after apply
+		// - no address is recorded and the security groups alone decide.
 		pub, pubKnown := r.Values["public_ip"].(string)
 		pubKnown = pubKnown && !unknownAt(r.Unknown, "public_ip")
 		assoc, assocKnown := r.Values["associate_public_ip_address"].(bool)
@@ -544,10 +557,14 @@ func (p *Plan) network(v View) (netBundle, []string) {
 			pub = placeholderAddress
 		case pubKnown:
 			// AWS already said: an address, or none.
+		case !assocKnown && p.unsettled(r, "associate_public_ip_address"):
+			addressed = false
 		case assocKnown && !assoc:
 			pub = ""
 		case subnetKnown[rec.SubnetID] && publicOnLaunch[rec.SubnetID]:
 			pub = placeholderAddress
+		case subnetKnown[rec.SubnetID] && launchUnsettled[rec.SubnetID]:
+			addressed = false
 		case subnetKnown[rec.SubnetID]:
 			pub = "" // its subnet hands out none
 		default:
@@ -613,7 +630,11 @@ func (p *Plan) unknownBlocks(v View, r *Resource, block, what string, fields ...
 		return nil
 	}
 	if _, inline := cfg.Expressions[block]; !inline {
-		return nil
+		// Not written into the resource itself, the attribute is computed from the rule
+		// resources, whole: a field of it known only after apply is a dynamic block's.
+		if whole, _ := r.Unknown[block].(bool); whole {
+			return nil
+		}
 	}
 	blocks, isList := r.Values[block].([]any)
 	if whole, _ := r.Unknown[block].(bool); whole || !isList {

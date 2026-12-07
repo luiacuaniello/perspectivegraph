@@ -13,6 +13,7 @@ import (
 
 	_ "github.com/lib/pq"
 
+	"github.com/luiacuaniello/perspectivegraph/internal/metrics"
 	"github.com/luiacuaniello/perspectivegraph/internal/reqid"
 )
 
@@ -177,11 +178,13 @@ func (l *PGLog) drain() {
 		}
 		if terr := l.append(tomb); terr != nil {
 			// Both failed - the store is unreachable, not the record malformed.
+			metrics.AuditWriteFailures.WithLabelValues("postgres", "lost").Inc()
 			slog.Error("audit: record NOT written and NOT tombstoned - the trail has a silent gap",
 				"action", rec.Action, "subject", rec.Subject, "tenant", rec.Tenant,
 				"fields", fmt.Sprint(rec.Fields), "err", err, "tombstone_err", terr)
 			return
 		}
+		metrics.AuditWriteFailures.WithLabelValues("postgres", "tombstoned").Inc()
 		slog.Error("audit: record detail could not be stored, a tombstone was chained in its place",
 			"action", rec.Action, "subject", rec.Subject, "tenant", rec.Tenant,
 			"fields", fmt.Sprint(rec.Fields), "err", err)
@@ -237,11 +240,13 @@ func (l *PGLog) Record(ctx context.Context, action, subject, role, tenant string
 	}
 	select {
 	case <-l.closed:
+		metrics.AuditWriteFailures.WithLabelValues("postgres", "lost").Inc()
 		slog.Error("audit: record NOT written, the log is closed", "action", action, "subject", subject)
 	case l.queue <- rec:
 	default:
 		// The queue is full: the database is not keeping up. Refusing loudly beats
 		// blocking the request path, and beats dropping in silence.
+		metrics.AuditWriteFailures.WithLabelValues("postgres", "lost").Inc()
 		slog.Error("audit: queue full, record DROPPED - the audit trail is incomplete",
 			"action", action, "subject", subject, "depth", queueDepth)
 	}

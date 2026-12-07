@@ -87,6 +87,9 @@ func (p *Plan) lambda(v View) (lambdaBundle, []string) {
 			notes = append(notes, r.Address+": the function it opens is known only after apply")
 			continue
 		}
+		if a := p.mayName(v, "aws_lambda_function", "function_name", name); a != "" {
+			notes = append(notes, r.Address+": the function it opens may be "+a+", whose name is known only after apply")
+		}
 		f := function(name)
 		u := &functionURL{AuthType: p.Str(v, r, "authorization_type"), FunctionURL: p.Str(v, r, "function_url")}
 		if u.FunctionURL == "" {
@@ -112,6 +115,9 @@ func (p *Plan) lambda(v View) (lambdaBundle, []string) {
 		if name == "" {
 			notes = append(notes, r.Address+": the function it opens is known only after apply")
 			continue
+		}
+		if a := p.mayName(v, "aws_lambda_function", "function_name", name); a != "" {
+			notes = append(notes, r.Address+": the function it opens may be "+a+", whose name is known only after apply")
 		}
 		f := function(name)
 		principal := p.Str(v, r, "principal")

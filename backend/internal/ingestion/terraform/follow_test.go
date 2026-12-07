@@ -131,7 +131,9 @@ func TestAPlanWhoseReferencesCostTheSquareIsRefused(t *testing.T) {
 			if !errors.Is(err, errTooCostly) {
 				t.Fatalf("a plan whose references lead to a million values was read: %v", err)
 			}
-			if refusing := float64(after.TotalAlloc - before.TotalAlloc); refusing > 2*reading {
+			// Under the race detector the two readings allocate in proportions of its own;
+			// the refusal is still checked, the allocations are not.
+			if refusing := float64(after.TotalAlloc - before.TotalAlloc); !raceEnabled && refusing > 2*reading {
 				t.Errorf("refusing a %d KiB plan allocated %.0f MiB, reading a %d KiB one %.0f MiB: the reading went on past its budget",
 					len(c.plan)/1024, refusing/(1<<20), len(dense)/1024, reading/(1<<20))
 			}

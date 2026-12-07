@@ -52,8 +52,14 @@ func RulePorts(protocol string, from, to *int) PortSet {
 }
 
 // RulePortSpecs is RulePorts for Azure's port syntax: "*", "22", "80-443", or a list.
-func RulePortSpecs(protocol string, specs []string) PortSet {
+// It also returns the specs it could not read - not a number, or outside 0-65535 - which
+// it leaves out of the set. Whether that is the safe side depends on the rule: leaving
+// ports out of a Deny keeps them open, but leaving them out of an Allow closes ports the
+// rule may open. The caller knows which rule it is, so it decides; they used to be
+// dropped here without a word.
+func RulePortSpecs(protocol string, specs []string) (PortSet, []string) {
 	out := PortSet{}
+	var unreadable []string
 	if len(specs) == 0 {
 		specs = []string{"*"}
 	}
@@ -62,20 +68,36 @@ func RulePortSpecs(protocol string, specs []string) PortSet {
 		lo, hi := 0, maxPort
 		if spec != "*" && spec != "" {
 			a, b, isRange := strings.Cut(spec, "-")
-			x, err := strconv.Atoi(strings.TrimSpace(a))
+			x, err := portNumber(a)
 			if err != nil {
+				unreadable = append(unreadable, spec)
 				continue
 			}
 			lo, hi = x, x
 			if isRange {
-				if y, err := strconv.Atoi(strings.TrimSpace(b)); err == nil {
-					hi = y
+				y, err := portNumber(b)
+				if err != nil {
+					unreadable = append(unreadable, spec)
+					continue
 				}
+				hi = y
 			}
 		}
 		out = out.Union(protoPorts(protocol, lo, hi))
 	}
-	return out
+	return out, unreadable
+}
+
+// portNumber reads one port of a spec.
+func portNumber(s string) (int, error) {
+	n, err := strconv.Atoi(strings.TrimSpace(s))
+	if err != nil {
+		return 0, err
+	}
+	if n < 0 || n > maxPort {
+		return 0, fmt.Errorf("port %d is outside 0-%d", n, maxPort)
+	}
+	return n, nil
 }
 
 func protoPorts(protocol string, lo, hi int) PortSet {

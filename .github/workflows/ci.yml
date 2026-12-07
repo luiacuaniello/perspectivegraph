@@ -81,6 +81,30 @@ jobs:
             && go build -o staticcheck honnef.co/go/tools/cmd/staticcheck)
           "$tools/staticcheck" ./...
 
+  # The race detector, on every test that runs without a database. The engine is
+  # concurrent where it matters most - parallel pathfinding, the bus's lanes, the audit
+  # chain's writers, the compute pool - and nothing ran it with -race: the tests passed
+  # on whatever interleaving the scheduler happened to pick. A job of its own, beside the
+  # Backend job rather than in it: the detector slows the tests several times over. It is
+  # cgo, so this is the one job that builds with it; nothing it builds ships. The stores
+  # that need Postgres run under it in the AGE job.
+  race:
+    name: Backend (race detector)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      CGO_ENABLED: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.4"
+          cache-dependency-path: backend/go.sum
+      - run: go test -race ./...
+
   secrets:
     name: Secret scan (gitleaks)
     runs-on: ubuntu-latest
@@ -198,8 +222,12 @@ jobs:
           grep -q -- '--- PASS: TestStoreFactoryOnPlainPostgreSQL' plain.log
       # Leader election's mutual-exclusion / failover needs a real Postgres
       # advisory lock; run it against the same service DB.
+      # Under the race detector, like the governance stores below: both are concurrency
+      # code, and their tests are where two goroutines meet on a real database.
       - name: Run leader-election integration test
-        run: go test -run TestAdvisoryLockMutualExclusion -v ./internal/leader/...
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -run TestAdvisoryLockMutualExclusion -v ./internal/leader/...
       # The coverage gate lives HERE, not in the Backend job, because it needs this
       # job's Postgres service: internal/graph/age is only exercised when the contract
       # test can reach a real AGE database, and measuring without it understates the
@@ -221,10 +249,13 @@ jobs:
       # concurrency ones - two replicas forking the audit hash chain, a re-seal moving a
       # KEV grading date, a migration racing another replica's - so an in-memory stand-in
       # would assert nothing that matters. Run explicitly rather than left to the coverage
-      # step so a failure here names the store that broke.
+      # step so a failure here names the store that broke - and under the race detector,
+      # which is what tells two goroutines meeting on one of them from luck.
       - name: Run governance store integration tests
+        env:
+          CGO_ENABLED: "1"
         run: |
-          go test -count=1 ./internal/pgmigrate/... ./internal/audit/... ./internal/suppress/... \
+          go test -race -count=1 ./internal/pgmigrate/... ./internal/audit/... ./internal/suppress/... \
             ./internal/ticket/... ./internal/history/... ./internal/validation/... ./internal/kevholdout/... \
             ./internal/impact/...
 

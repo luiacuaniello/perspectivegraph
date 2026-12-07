@@ -172,6 +172,9 @@ type Plan struct {
 	actions map[string][]string
 	// roles is each view's roles by name, built on first use (roleARN).
 	roles map[View]map[string]string
+	// nameIndexes is, by view, type and attribute, the names the plan gives and one it
+	// leaves unsettled, built on first use (mayName).
+	nameIndexes map[namedKey]*nameIndex
 	// walked is how many resources Resources has handed out: what the parts of the reader
 	// have cost in walking the plan, counted so that a test can tell, without a clock, that
 	// it grows with the plan and not with its square (TestReadingAPlanGrowsWithItsSize).
@@ -231,28 +234,29 @@ func Read(r io.Reader, account, region string) (*Plan, error) {
 		return nil, fmt.Errorf("not a terraform plan: no planned_values or resource_changes (expected the output of `terraform show -json <planfile>`)")
 	}
 	p := &Plan{
-		views:      map[View][]*Resource{},
-		byAddr:     map[View]map[string]*Resource{Prior: {}, Planned: {}},
-		byType:     map[View]map[string][]*Resource{Prior: {}, Planned: {}},
-		byRef:      map[View]map[string][]*Resource{Prior: {}, Planned: {}},
-		byKey:      map[View]map[string][]*Resource{Prior: {}, Planned: {}},
-		roles:      map[View]map[string]string{},
-		config:     map[string]*configModule{},
-		calls:      map[string]*moduleCall{},
-		actions:    map[string][]string{},
-		declared:   map[declKey]*configResource{},
-		instances:  map[View]map[string][]string{},
-		blocks:     map[exprKey]blockList{},
-		specifics:  map[exprKey]parsedRefs{},
-		targets:    map[*configResource][]string{},
-		referents:  map[string]referent{},
-		followed:   map[followKey][]any{},
-		resolved:   map[resolvedKey][]any{},
-		vars:       map[string]any{},
-		constants:  map[exprKey]constVal{},
-		wholes:     map[wholeKey]bool{},
-		wholeExprs: map[resolvedKey]wholeExpr{},
-		budget:     followBudget(dec.InputOffset()),
+		views:       map[View][]*Resource{},
+		byAddr:      map[View]map[string]*Resource{Prior: {}, Planned: {}},
+		byType:      map[View]map[string][]*Resource{Prior: {}, Planned: {}},
+		byRef:       map[View]map[string][]*Resource{Prior: {}, Planned: {}},
+		byKey:       map[View]map[string][]*Resource{Prior: {}, Planned: {}},
+		roles:       map[View]map[string]string{},
+		nameIndexes: map[namedKey]*nameIndex{},
+		config:      map[string]*configModule{},
+		calls:       map[string]*moduleCall{},
+		actions:     map[string][]string{},
+		declared:    map[declKey]*configResource{},
+		instances:   map[View]map[string][]string{},
+		blocks:      map[exprKey]blockList{},
+		specifics:   map[exprKey]parsedRefs{},
+		targets:     map[*configResource][]string{},
+		referents:   map[string]referent{},
+		followed:    map[followKey][]any{},
+		resolved:    map[resolvedKey][]any{},
+		vars:        map[string]any{},
+		constants:   map[exprKey]constVal{},
+		wholes:      map[wholeKey]bool{},
+		wholeExprs:  map[resolvedKey]wholeExpr{},
+		budget:      followBudget(dec.InputOffset()),
 	}
 	for name, v := range raw.Variables {
 		p.vars[name] = v.Value
@@ -892,7 +896,7 @@ func (p *Plan) Members(v View, r *Resource, path ...any) ([]string, bool) {
 	}
 	refs, ok := p.refsOf(cfg, cfg.Expressions, path...)
 	if !ok {
-		return l, true // not written: the provider's to fill
+		return l, !p.unshown(r, cfg, path...) // not written: the provider's to fill
 	}
 	attr, _ := path[len(path)-1].(string)
 	return l, p.named(v, r.Module, mostSpecific(refs), attr)
@@ -943,14 +947,143 @@ func (p *Plan) named(v View, module string, refs []string, attr string) bool {
 }
 
 // written reports whether the configuration builds the attribute at path from references,
-// or may: a resource whose configuration the plan does not hold may write anything.
+// or may: a resource whose configuration the plan does not hold may write anything, and
+// so may a dynamic block, which the plan's configuration does not show (unshown).
 func (p *Plan) written(r *Resource, path ...any) bool {
 	cfg := p.configOf(r)
 	if cfg == nil {
 		return true
 	}
-	_, ok := p.refsOf(cfg, cfg.Expressions, path...)
-	return ok
+	if _, ok := p.refsOf(cfg, cfg.Expressions, path...); ok {
+		return true
+	}
+	return p.unshown(r, cfg, path...)
+}
+
+// unshown reports whether the configuration writes the value at path, known only after
+// apply, where the plan's configuration does not show it: in a dynamic block, which it
+// leaves out. So it is in a block no provider fills (configuredBlocks) that the
+// configuration does not show, and in an element of a list of blocks that it does not
+// show, beside the blocks it does or in their place: a provider fills a list of blocks
+// whole - all of it known, or none of it - so an element the plan holds with a value known
+// only after apply in it was written by the configuration, from references the plan
+// leaves out with the block. In a block written as it is, the same holds of the blocks in
+// it. A list written as one attribute shows its references, or is a constant, known.
+func (p *Plan) unshown(r *Resource, cfg *configResource, path ...any) bool {
+	if name, _ := path[0].(string); configuredBlocks[r.Type][name] {
+		if _, shown := cfg.Expressions[name]; !shown {
+			return true
+		}
+	}
+	values, exprs, top := any(r.Values), cfg.Expressions, true
+	for len(path) >= 3 {
+		name, isName := path[0].(string)
+		i, isIndex := path[1].(int)
+		element, held := dig(values, name, i)
+		if _, isBlock := element.(map[string]any); !isName || !isIndex || !held || !isBlock {
+			return false
+		}
+		raw, shown := exprs[name]
+		if !shown {
+			return true
+		}
+		var l blockList
+		if top {
+			k := exprKey{cfg, pathKey(path[:1])}
+			var done bool
+			if l, done = p.blocks[k]; !done {
+				l = parseBlocks(raw)
+				p.blocks[k] = l
+			}
+		} else {
+			l = parseBlocks(raw)
+		}
+		if i >= len(l.blocks) {
+			return true // past the blocks written as they are
+		}
+		values, exprs, path, top = element, l.blocks[i], path[2:], false
+	}
+	return false
+}
+
+// configuredBlocks are blocks no provider fills: a listener's actions, an ECS service's
+// network and load balancers. Known only after apply, they come from the configuration -
+// from a dynamic block whose for_each is known only after apply, which the plan's
+// configuration leaves out - and so does what is in them. Blocks the provider fills when
+// the configuration leaves them out, a route table's routes or a security group's rules,
+// are not among them: the plan cannot tell those from a dynamic block.
+var configuredBlocks = map[string]map[string]bool{
+	"aws_lb_listener":       {"default_action": true},
+	"aws_alb_listener":      {"default_action": true},
+	"aws_lb_listener_rule":  {"action": true},
+	"aws_alb_listener_rule": {"action": true},
+	"aws_ecs_service":       {"network_configuration": true, "load_balancer": true},
+}
+
+// namedKey is a view, a type and the attribute its resources are named by.
+type namedKey struct {
+	v         View
+	typ, attr string
+}
+
+// nameIndex is, for a namedKey, the names the plan's resources give there, and one whose
+// name there is unsettled.
+type nameIndex struct {
+	known     map[string]bool
+	unsettled string
+}
+
+// mayName is, for a name a literal gives a resource of type typ - the instance profile an
+// instance names, the function a URL opens - that none of the plan's resources has, one
+// of them whose name (at attr) is unsettled: once applied, the literal may name it. Read
+// as a resource the plan does not hold, the literal loses the route through the one it may
+// be, so a reader notes it. "" when the name is one the plan gives, or none is unsettled.
+// Worked out once per view, type and attribute: every lookup that misses asks.
+func (p *Plan) mayName(v View, typ, attr, name string) string {
+	if name == "" {
+		return ""
+	}
+	k := namedKey{v, typ, attr}
+	ix, done := p.nameIndexes[k]
+	if !done {
+		ix = &nameIndex{known: map[string]bool{}}
+		for _, r := range p.Resources(v, typ) {
+			if s, _ := r.Values[attr].(string); s != "" {
+				ix.known[s] = true
+			} else if ix.unsettled == "" && r.Managed() && p.unsettled(r, attr) {
+				ix.unsettled = r.Address
+			}
+		}
+		p.nameIndexes[k] = ix
+	}
+	if ix.unsettled == "" || ix.known[name] {
+		return ""
+	}
+	return ix.unsettled
+}
+
+// lambdaNameIn is the name of the Lambda function an ARN or a URI names - a target's ARN,
+// an integration's URI - or "" when it names none.
+func lambdaNameIn(s string) string {
+	_, name, ok := strings.Cut(s, ":function:")
+	if !ok {
+		return ""
+	}
+	if i := strings.IndexAny(name, "/:"); i >= 0 {
+		name = name[:i]
+	}
+	return name
+}
+
+// unsettled reports whether the value at path is known only after apply and the
+// configuration writes it from references (written): what it will hold is the
+// configuration's, not the provider's to fill. A reader that reads such a value as absent
+// - a route table with no routes, a service with no network of its own, a listener with no
+// action - and goes on notes it, since what it will hold can open a route; dropped without
+// a note, a plan whose route runs through it passes. TestAValueMadeUnknownNeverPasses
+// finds the readers that do.
+func (p *Plan) unsettled(r *Resource, path ...any) bool {
+	return unknownAt(r.Unknown, path...) && p.written(r, path...)
 }
 
 // Whole reports whether a list a reader reads members from is all there in this view:
@@ -965,8 +1098,10 @@ func (p *Plan) Whole(v View, r *Resource, path ...any) bool {
 	if !unknownAt(r.Unknown, path...) {
 		return true
 	}
-	w := p.wholeAt(v, r, 0, path...)
-	return w.whole || !w.written
+	if w := p.wholeAt(v, r, 0, path...); w.written {
+		return w.whole
+	}
+	return !p.written(r, path...) // the provider's to fill, or written where the plan does not show it
 }
 
 // wholeExpr is, for an attribute known only after apply, whether the configuration writes
