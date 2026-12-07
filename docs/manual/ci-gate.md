@@ -230,7 +230,13 @@ as it was. And a plan whose resources
 are all new names no account: a live read supplies it, and otherwise `account` (`-account`)
 does, so its instances meet the estate's. A plan is never written into the live graph - the
 ingest webhook does not take one, and `persist` is refused - because it describes what does not
-exist yet.
+exist yet. Nor is a plan ever read in part: one whose references would take the reader more than
+a step for every two of its bytes is refused with an error that says so (a 400 in server mode).
+A plan Terraform writes comes near that only when it creates thousands of resources and refers
+to them by `count.index` or `each.key` - about 1,800 IAM roles each attached to the policy of its
+key: Terraform lists such a reference as the whole resource, and the reader follows it to every
+instance. Create the resources referred to in an earlier plan, or fewer at a time: once they
+exist, their identifiers are known and nothing is followed.
 
 `make terraform-lab-aws` checks all of this on a real account, with AWS as the referee: it applies
 each plan after the gate has judged it and asks whether the internet then reaches the instance

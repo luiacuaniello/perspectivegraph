@@ -75,11 +75,20 @@ func (c *Collector) ParseChange(r io.Reader, opts ingestion.Options) (ingestion.
 	if err != nil {
 		return ingestion.Change{}, err
 	}
+	return p.change(opts)
+}
+
+// change is the rest of ParseChange, from the plan once read: a step of its own so that a
+// test can read off the plan what reading it cost (walked).
+func (p *Plan) change(opts ingestion.Options) (ingestion.Change, error) {
 	live, err := readLive(opts.LiveFeeds)
 	if err != nil {
 		return ingestion.Change{}, err
 	}
 	prior, planned := p.bundles(Prior), p.bundles(Planned)
+	if p.overBudget() { // before building feeds from a state the plan does not describe
+		return ingestion.Change{}, errTooCostly
+	}
 	beyond := outside(prior, planned, live)
 	// What the estate decides better than the plan. An instance whose exposure the plan
 	// does not touch - same subnet and routes, same groups and rules, same addresses - is
@@ -110,6 +119,9 @@ func (c *Collector) ParseChange(r io.Reader, opts ingestion.Options) (ingestion.
 	changed := changedNodes(was, now)
 	before := p.finish(was, prior, ingestion.Options{}, settled, nil)
 	after := p.finish(now, planned, opts, settled, changed)
+	if p.overBudget() { // laid over the live feeds, the plan is read again
+		return ingestion.Change{}, errTooCostly
+	}
 	return ingestion.Change{Before: before, After: after, Unknown: planned.notes, Outside: beyond}, nil
 }
 

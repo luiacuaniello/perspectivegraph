@@ -42,15 +42,21 @@ func IsPlaceholder(id string) bool { return strings.Contains(id, plannedMark) }
 // can be said now: the deterministic ones (an IAM role's ARN, a bucket's name) built the
 // way AWS builds them, the rest a stand-in. Empty when there is nothing to stand for.
 func (p *Plan) placeholder(v View, r *Resource, attr string) string {
+	return p.placeholderAt(v, r, attr, 0)
+}
+
+// placeholderAt is placeholder for an attribute reached depth steps into following
+// references, which is where what it is built from is followed from (arnAt).
+func (p *Plan) placeholderAt(v View, r *Resource, attr string, depth int) string {
 	switch attr {
 	case "arn":
-		return p.arnOf(v, r)
+		return p.arnAt(v, r, depth)
 	case "id":
 		switch r.Type {
 		case "aws_iam_role", "aws_iam_user", "aws_iam_group", "aws_iam_instance_profile":
 			return p.nameOf(v, r)
 		case "aws_iam_policy":
-			return p.arnOf(v, r)
+			return p.arnAt(v, r, depth)
 		case "aws_s3_bucket":
 			return p.nameOf(v, r)
 		case "aws_lambda_function", "aws_eks_cluster":
@@ -61,7 +67,7 @@ func (p *Plan) placeholder(v View, r *Resource, attr string) string {
 		case "aws_lb", "aws_alb", "aws_lb_listener", "aws_alb_listener", "aws_lb_target_group", "aws_alb_target_group",
 			"aws_ecs_cluster", "aws_ecs_service":
 			// Their id is their ARN.
-			return p.arnOf(v, r)
+			return p.arnAt(v, r, depth)
 		}
 		if pre, ok := idPrefix[r.Type]; ok {
 			return pre + plannedMark + r.Address
@@ -72,7 +78,7 @@ func (p *Plan) placeholder(v View, r *Resource, attr string) string {
 	case "invoke_arn":
 		// What API Gateway calls a function by: its ARN in the invocation path.
 		if r.Type == "aws_lambda_function" {
-			return "arn:aws:apigateway:" + p.regionOf(r) + ":lambda:path/2015-03-31/functions/" + p.arnOf(v, r) + "/invocations"
+			return "arn:aws:apigateway:" + p.regionOf(r) + ":lambda:path/2015-03-31/functions/" + p.arnAt(v, r, depth) + "/invocations"
 		}
 	case "root_resource_id":
 		if r.Type == "aws_api_gateway_rest_api" {
@@ -102,7 +108,14 @@ func (p *Plan) nameOf(v View, r *Resource) string {
 // arnOf is a resource's ARN, built the way AWS builds it for the types where it is
 // determined by name, account and Region. The account, when no ARN in the plan names it
 // and the caller did not, is a stand-in too.
-func (p *Plan) arnOf(v View, r *Resource) string {
+func (p *Plan) arnOf(v View, r *Resource) string { return p.arnAt(v, r, 0) }
+
+// arnAt is arnOf reached depth steps into following references. A listener's ARN is
+// built from its load balancer's, a service's from its cluster's, and those are read from
+// there, not from the start: a hand-written plan can build the load balancer's ARN from
+// the listener's, and reading it from the start each time went round until the stack ran
+// out, which ends the whole process.
+func (p *Plan) arnAt(v View, r *Resource, depth int) string {
 	if s, _ := r.Values["arn"].(string); s != "" {
 		return s
 	}
@@ -139,7 +152,7 @@ func (p *Plan) arnOf(v View, r *Resource) string {
 	case "aws_lb_target_group", "aws_alb_target_group":
 		return "arn:aws:elasticloadbalancing:" + region + ":" + account + ":targetgroup/" + name + "/" + strings.TrimSuffix(plannedMark, ":")
 	case "aws_lb_listener", "aws_alb_listener":
-		lb := p.Str(v, r, "load_balancer_arn")
+		lb := p.str(v, r, depth, "load_balancer_arn")
 		if !strings.Contains(lb, ":loadbalancer/") {
 			return ""
 		}
@@ -147,7 +160,7 @@ func (p *Plan) arnOf(v View, r *Resource) string {
 	case "aws_ecs_cluster":
 		return "arn:aws:ecs:" + region + ":" + account + ":cluster/" + name
 	case "aws_ecs_service":
-		cluster := p.Str(v, r, "cluster")
+		cluster := p.str(v, r, depth, "cluster")
 		return "arn:aws:ecs:" + region + ":" + account + ":service/" + cluster[strings.LastIndex(cluster, "/")+1:] + "/" + name
 	case "aws_ecs_task_definition":
 		family, _ := r.Values["family"].(string)

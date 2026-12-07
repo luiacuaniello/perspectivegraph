@@ -288,20 +288,30 @@ func (p *Plan) routeTarget(v View, r *Resource) string {
 	if cfg == nil {
 		return ""
 	}
-	refs, ok := exprRefs(cfg.Expressions, "target")
-	if !ok {
-		return ""
-	}
-	var integrations []string
-	for _, ref := range refs {
-		if strings.HasPrefix(ref, "aws_apigatewayv2_integration.") {
-			integrations = append(integrations, ref)
-		}
-	}
-	for _, x := range p.resolve(v, r.Module, integrations, 0) {
+	for _, x := range p.resolveAll(v, r.Module, p.targetRefs(cfg), 0) {
 		if id, _ := x.(string); id != "" {
 			return "integrations/" + id
 		}
 	}
 	return ""
+}
+
+// targetRefs are the integrations a route block's target is written with, the most
+// specific (mostSpecific), worked out once for the block however many routes it declares:
+// worked out for each route, they cost the routes times the references, and in full
+// before the budget could stop anything.
+func (p *Plan) targetRefs(cfg *configResource) []string {
+	integrations, done := p.targets[cfg]
+	if !done {
+		refs, _ := p.refsOf(cfg, cfg.Expressions, "target")
+		p.stepRefs(refs)
+		for _, ref := range refs {
+			if strings.HasPrefix(ref, "aws_apigatewayv2_integration.") {
+				integrations = append(integrations, ref)
+			}
+		}
+		integrations = mostSpecific(integrations)
+		p.targets[cfg] = integrations
+	}
+	return integrations
 }

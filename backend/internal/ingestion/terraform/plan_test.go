@@ -195,40 +195,64 @@ func TestReferencesThatLoopBackEnd(t *testing.T) {
 // all the roles, and each instance's groups among all the groups, once took 3.8 s for a 7 MiB
 // plan and would have taken a minute and a half at the limit.
 //
-// Two sizes are compared rather than one timed against a deadline. A deadline measures the
-// machine as much as the code: the 5 s one this replaces failed correct code under load, at
-// 5.3 s, and on a fast machine passed either lookup put back the way it was, at 3.9 s and
-// 4.6 s. Four times the resources take about four times as long to read when reading is
-// linear, and about sixteen when it is quadratic, and a loaded machine slows both sizes
-// alike. Each size is read three times, interleaved, and its fastest read counts, so a burst
-// of load during one read does not decide it either. Measured so, correct code reads about 4
-// to 6 times as long - idle, with every core busy twice over, and emulated on linux/amd64 -
-// and either lookup put back about 13 to 14: 8 fails the regression and nothing else.
+// What reading costs is counted, not timed: a clock measures the machine as much as the
+// code. A 5 s deadline failed correct code under load and passed either lookup put back on a
+// fast machine; the ratio of two sizes' fastest reads that replaced it failed correct code
+// at 8.4, against a bound of 8, inside the full coverage run, where the load slowed the
+// large read three times and the small one 1.6.
+//
+// Two counts take the clock's place, and the load moves neither. One is the resources the
+// parts of the reader are handed (walked): exact, and multiplied by a lookup that walks all
+// of a type again for each name it resolves - the roles, once. The other is the heap bytes
+// reading allocates: steady to a few percent whatever the garbage collector does, and
+// multiplied by an index built again for each resource - all the groups, once, for each
+// instance. Four times the resources make four times either count when reading is linear,
+// and sixteen when it is quadratic. Correct code counts exactly 4 times the resources and
+// 4.0 to 4.4 times the bytes - on macOS and linux/amd64, idle, with every core busy twice
+// over and alongside the whole suite - and the lookups put back count 15.9 times the
+// resources (the roles) and 13.9 times the bytes (the groups): 8 fails the regression and
+// nothing else.
+//
+// A walk that bypasses Resources and allocates nothing is seen by neither count; the two
+// tried, a scan of the roles and a walk of the groups' map for each instance, stayed under
+// the clock's bound as well, at 6 and 7 times. Outside plan.go, the reader gets its
+// resources from Resources. The bytes are the whole process's, so the test does not run in
+// parallel.
 func TestReadingAPlanGrowsWithItsSize(t *testing.T) {
 	small, large := hostilePlan(t, 750), hostilePlan(t, 3000)
-	read := func(raw []byte) time.Duration {
-		runtime.GC() // the previous read's garbage is not this one's cost
-		start := time.Now()
-		if _, err := New().ParseChange(bytes.NewReader(raw), ingestion.Options{EstateKnown: true}); err != nil {
+	read := func(raw []byte) (walked, allocated float64) {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		// ParseChange, in its two steps, so that the plan's count can be read after.
+		p, err := Read(bytes.NewReader(raw), "", "")
+		if err != nil {
 			t.Fatal(err)
 		}
-		return time.Since(start)
-	}
-	var fastSmall, fastLarge time.Duration
-	for i := 0; i < 3; i++ {
-		if d := read(small); fastSmall == 0 || d < fastSmall {
-			fastSmall = d
+		if _, err := p.change(ingestion.Options{EstateKnown: true}); err != nil {
+			t.Fatal(err)
 		}
-		if d := read(large); fastLarge == 0 || d < fastLarge {
-			fastLarge = d
+		runtime.ReadMemStats(&after)
+		return float64(p.walked), float64(after.TotalAlloc - before.TotalAlloc)
+	}
+	walkedSmall, bytesSmall := read(small)
+	walkedLarge, bytesLarge := read(large)
+	for _, c := range []struct {
+		count        string
+		small, large float64
+	}{
+		{"resources walked", walkedSmall, walkedLarge},
+		{"bytes allocated", bytesSmall, bytesLarge},
+	} {
+		if c.small == 0 {
+			t.Fatalf("no %s counted: the count no longer measures reading", c.count)
 		}
+		ratio := c.large / c.small
+		if ratio > 8 {
+			t.Errorf("a plan four times the size made %.1f times the %s (%.0f against %.0f, %d KiB against %d KiB): "+
+				"reading grows faster than the plan", ratio, c.count, c.large, c.small, len(large)/1024, len(small)/1024)
+		}
+		t.Logf("%s: %.0f reading %d KiB, %.0f reading %d KiB: %.1f times", c.count, c.small, len(small)/1024, c.large, len(large)/1024, ratio)
 	}
-	ratio := float64(fastLarge) / float64(fastSmall)
-	if ratio > 8 {
-		t.Errorf("a plan four times the size took %.1f times as long to read (%v against %v, %d KiB against %d KiB): "+
-			"reading grows faster than the plan", ratio, fastLarge, fastSmall, len(large)/1024, len(small)/1024)
-	}
-	t.Logf("read %d KiB in %v and %d KiB in %v: %.1f times", len(small)/1024, fastSmall, len(large)/1024, fastLarge, ratio)
 }
 
 // hostilePlan is a plan with n of each resource, every one naming others the reader has to
