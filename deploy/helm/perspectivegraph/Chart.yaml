@@ -55,6 +55,18 @@ maintainers:
 annotations:
   artifacthub.io/category: security
   artifacthub.io/license: Apache-2.0
+  artifacthub.io/containsSecurityUpdates: "true"
+  artifacthub.io/changes: |
+    - kind: security
+      description: A Terraform plan posted to the merge gate no longer crashes the engine or ties it up for minutes
+      links:
+        - name: GHSA-5q5q-p93v-5m7w
+          url: https://github.com/luiacuaniello/perspectivegraph/security/advisories/GHSA-5q5q-p93v-5m7w
+    - kind: security
+      description: A Terraform plan referring to new instances by count.index or each.key no longer passes the merge gate with a route it opened
+      links:
+        - name: GHSA-46vw-8763-hm7h
+          url: https://github.com/luiacuaniello/perspectivegraph/security/advisories/GHSA-46vw-8763-hm7h
   artifacthub.io/images: |
     - name: backend
       image: ghcr.io/luiacuaniello/perspectivegraph:v1.43.0 # x-release-please-version
