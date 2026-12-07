@@ -37,8 +37,10 @@ const Later Change = "later"
 // A commit that was already in the graph when the ledger started watching - the tenant is
 // new to it, or the engine restarted with nowhere to keep the ledger - has no "before",
 // and every route through it counts, as the gate counts a commit the engine already holds
-// (Recorded). With a store (WithStore) the leader saves the ledger after each pass and a
-// replica that starts resumes from it, so a restart or a deploy keeps every "before".
+// (Recorded). With a store (WithStore) the replica holding a tenant saves its ledger after
+// each pass, and every other replica - one that starts, one that serves the passes it
+// publishes, one that takes the tenant over - loads it from there, so a restart, a deploy
+// or a tenant changing hands keeps every "before".
 type Ledger struct {
 	mu      sync.Mutex
 	tenants map[string]*ledgerTenant
@@ -74,9 +76,8 @@ func NewLedger() *Ledger {
 }
 
 // ObservePass records one analysis pass of a tenant's graph: which commits it carries
-// and which critical paths it has. The analyzer calls it on every pass it computes, on
-// every replica, before any feedback is posted - a change of leader must not start the
-// ledger from nothing.
+// and which critical paths it has. The analyzer calls it on every pass it computes,
+// before any feedback is posted.
 func (l *Ledger) ObservePass(tenant string, snap graph.Snapshot, paths []analyzer.AttackPath) {
 	present := map[commitRef]bool{}
 	for _, n := range snap.Nodes {

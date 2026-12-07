@@ -155,20 +155,30 @@ Every door is open by default for zero-config local dev - and the backend
   (`export.oscal` / `export.ndjson` - the moment the whole map leaves the tool) is
   appended to a **hash-chained** JSONL file (each record links to the previous via
   SHA-256, so tampering is detectable). It answers "who saw - or exfiltrated -
-  which attack paths". Verify the chain any time:
+  which attack paths". A read made again within `AUDIT_READS_WINDOW` (a minute by
+  default) is counted rather than written again: the first is recorded as it happens,
+  and the window ends with one record saying how many times it was repeated, and when -
+  so a polling dashboard does not write a record every five seconds. Verify the chain
+  any time:
 
   ```bash
   perspectivegraph verify-audit /var/log/perspectivegraph/audit.log
   # → audit chain OK: N records verified
 
-  # Under GOVERNANCE_BACKEND=postgres the chain lives in the database instead (which is
-  # what lets replicas exceed 1). Same check, addressed through POSTGRES_DSN / POSTGRES_*
-  # rather than an argument, so the password stays out of the process list:
+  # Under GOVERNANCE_BACKEND=postgres the log lives in the database instead (which is
+  # what lets replicas exceed 1), as a chain per tenant and one for the system. Same
+  # check, addressed through POSTGRES_DSN / POSTGRES_* rather than an argument, so the
+  # password stays out of the process list; -tenant checks one tenant's chain:
   perspectivegraph verify-audit -postgres
+  perspectivegraph verify-audit -postgres -tenant acme
   ```
 
+  In the database, the leader also records every hour, in the system chain, where every
+  other chain ends - so a chain cut short or deleted whole fails the check, which the
+  links of a chain alone cannot show.
+
   **Retention.** Left alone the chain grows forever. `AUDIT_RETENTION=2160h` (90 days)
-  prunes the database-backed chain, oldest records first, leaving a checkpoint so the
+  prunes the database-backed chains, oldest records first, leaving a checkpoint so the
   survivors still verify against the hash of the last record removed - deleting from the
   middle stays impossible to do invisibly, which is the point of a chain. The file-backed
   chain is rotated instead. Both are in the
@@ -284,17 +294,18 @@ The images and the compose stack are built to the bar you'd expect in a review:
   (CGO-off, `-trimpath`, stripped) binary on `distroless/static:nonroot` - **~14 MB,
   no shell, no package manager, no root.** The dashboard is a Vite build served by
   nginx on `alpine-slim`, without the optional modules. Every base image (incl.
-  Postgres/AGE, NATS, OpenSearch) is **pinned by SHA-256 digest**, not a floating tag -
-  reproducible and tamper-evident.
+  Postgres/AGE, OpenSearch, and the chart's NATS) is **pinned by SHA-256 digest**, not a
+  floating tag - reproducible and tamper-evident.
 - **Least privilege at runtime.** Every compose service sets
   `no-new-privileges:true`; the backend additionally runs `read_only: true`,
-  `cap_drop: [ALL]`, non-root, with a `tmpfs` `/tmp` - it writes nothing to disk.
+  `cap_drop: [ALL]`, non-root, with a `tmpfs` `/tmp` - it writes only to its volume.
 - **No accidental exposure.** All published ports bind to `127.0.0.1`, so a laptop
-  demo never puts Postgres/NATS/OpenSearch/the API on the LAN. OpenSearch's demo
-  security plugin is explicitly disabled only behind the opt-in `search` profile.
+  demo never puts Postgres/OpenSearch/the API on the LAN. The event bus runs inside the
+  backend and listens on no port at all. OpenSearch's demo security plugin is explicitly
+  disabled only behind the opt-in `search` profile.
 - **Real health gating.** The backend ships a `healthz` subcommand (the distroless
   image has no shell/curl) used as its Docker `HEALTHCHECK`; the dashboard waits on
-  `condition: service_healthy`, which in turn waits on Postgres/NATS being healthy -
+  `condition: service_healthy`, which in turn waits on Postgres being healthy -
   so `make up-full` comes up in the right order, every time.
 - **CI scans the supply chain** - `govulncheck`, `npm audit`, and a Trivy image scan
   gate the build. `npm audit` fails on any high or critical advisory: in the
@@ -400,11 +411,12 @@ Beyond the container surface, the backend itself is built defensively:
   weighted shortest-path it *enumerates* paths (unbounded worst-case), so it's
   safe-railed with a `statement_timeout` + `LIMIT` and falls back to Dijkstra on a
   runaway query. Legacy JSON-blob data is still read, so upgrades don't lose paths.
-- **Replica-safe side-effects.** Run more than one backend replica and each still
-  computes attack paths locally (warm API reads), but **at-most-once** external
-  actions - drift webhooks and PR/MR comments - fire only from the **leader**,
-  elected via a Postgres advisory lock with automatic failover. No duplicate
-  notifications, no external coordinator.
+- **Replica-safe side-effects.** Run more than one backend replica and each tenant is
+  analysed by one of them, the holder of its lease (a Postgres advisory lock with
+  automatic failover); the others serve the passes it publishes. **At-most-once**
+  external actions - drift webhooks and PR/MR comments - fire only from that replica,
+  and the connectors only from the elected **leader**. No duplicate notifications, no
+  external coordinator.
 
 > Hardening is layered, not absolute: the default Postgres password and open
 > auth are deliberate **local-dev** defaults (the backend logs a loud warning).

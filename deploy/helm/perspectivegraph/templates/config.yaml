@@ -115,6 +115,7 @@ data:
   INGEST_HMAC_ACCEPT_V1: {{ .Values.ingest.hmacAcceptV1 | quote }}
   INGEST_RATE_RPS: {{ .Values.auth.ingestRateRps | quote }}
   GRAPH_TTL: {{ .Values.graph.ttl | quote }}
+  GRAPH_STORE: {{ .Values.graph.store | default "auto" | quote }}
   GRAPH_SWEEP: {{ .Values.graph.sweep | quote }}
   OIDC_ISSUER: {{ .Values.auth.oidc.issuer | quote }}
   OIDC_AUDIENCE: {{ .Values.auth.oidc.audience | quote }}
@@ -168,8 +169,8 @@ data:
   HF_MODEL: {{ .Values.ai.hf.model | quote }}
   HF_BASE_URL: {{ .Values.ai.hf.baseUrl | quote }}
   # Where triage decisions live. "postgres" shares them across replicas and takes the
-  # audit chain with them (serialised on an advisory lock, so replicas append to ONE
-  # chain); "file" keeps both on the PVC below, one writer. The *_PATH values below are
+  # audit log with them (a chain per tenant, an append serialised on its chain's advisory
+  # lock); "file" keeps both on the PVC below, one writer. The *_PATH values below are
   # ignored under "postgres" - the backend branches on the database handle, not on them.
   GOVERNANCE_BACKEND: {{ .Values.governanceBackend | quote }}
 {{- if .Values.persistence.enabled }}
@@ -184,6 +185,10 @@ data:
   # How long audit records are kept. Prunes only under governanceBackend "postgres",
   # where a prefix can be removed and checkpointed; the file-backed chain is rotated.
   AUDIT_RETENTION: {{ .Values.auditRetention | quote }}
+{{- end }}
+{{- if .Values.auditReadsWindow }}
+  # A read repeated within this window is one audit record; "0" records every read.
+  AUDIT_READS_WINDOW: {{ .Values.auditReadsWindow | quote }}
 {{- end }}
 {{- if include "perspectivegraph.bundledPostgres" . }}
 ---

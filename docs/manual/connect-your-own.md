@@ -33,7 +33,7 @@ For your own account, today, with nothing deployed: Docker, a clone of the repos
 release, and an AWS profile.
 
 ```bash
-git clone --branch v1.42.1 https://github.com/luiacuaniello/perspectivegraph.git # x-release-please-version
+git clone --branch v1.43.0 https://github.com/luiacuaniello/perspectivegraph.git # x-release-please-version
 cd perspectivegraph
 AWS_PROFILE=<profile> AWS_REGION=eu-west-1 make up-aws
 ```
@@ -66,8 +66,8 @@ holds your account's attack paths, so keep it there, and erase it when you are d
 ## On one machine
 
 `make prod-init DOMAIN=<name>` on a VM with Docker sets up the rest: TLS that renews itself,
-every credential generated into files, the backend refusing to start without them, NATS with
-a password, a daily backup and a restore tested in CI on every change. [Production on one
+every credential generated into files, the backend refusing to start without them, an event
+bus with no port, a daily backup and a restore tested in CI on every change. [Production on one
 machine](single-vm.md) is the whole procedure. Then connect the estate:
 
 **AWS, from an EC2 instance.** The backend reads the account with the instance's own role: add
@@ -144,7 +144,7 @@ IRSA works too: let the role trust the cluster's OIDC provider instead, and put 
 
 ```bash
 helm pull oci://ghcr.io/luiacuaniello/charts/perspectivegraph --untar \
-  --version 1.42.1 # x-release-please-version
+  --version 1.43.0 # x-release-please-version
 helm install perspective oci://ghcr.io/luiacuaniello/charts/perspectivegraph \
   --namespace perspectivegraph --create-namespace \
   -f perspectivegraph/values-production.yaml \
@@ -159,7 +159,7 @@ helm install perspective oci://ghcr.io/luiacuaniello/charts/perspectivegraph \
   --set ingress.tls.enabled=true \
   --set-string 'ingress.annotations.cert-manager\.io/cluster-issuer=letsencrypt-prod' \
   --set backend.trustedProxyCidrs=10.0.0.0/16 \
-  --version 1.42.1 # x-release-please-version
+  --version 1.43.0 # x-release-please-version
 ```
 
 What each line does:
@@ -199,7 +199,7 @@ the AWS connector, not as an empty board.
 
 GKE, AKS, a cluster of your own: the same chart. The Kubernetes connector reads any cluster,
 and CloudNativePG runs on any of them - leave out the AWS lines, and keep the operator for the
-database: Apache AGE is a managed offering on Azure alone
+database, or point the chart at a managed PostgreSQL, where the graph goes into plain tables
 ([the database matrix](../OPERATIONS.md#3-the-database-postgresql--apache-age)). Of the clouds
 themselves, only AWS is read live today: the Azure connector reads exported files, and there is
 no GCP connector.

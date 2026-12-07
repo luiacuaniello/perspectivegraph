@@ -12,7 +12,7 @@ helm install perspective oci://ghcr.io/luiacuaniello/charts/perspectivegraph \
   --set secrets.generate=true \
   --set github.token=$GITHUB_TOKEN \
   --set opensearch.url="" \
-  --version 1.42.1 # x-release-please-version
+  --version 1.43.0 # x-release-please-version
 ```
 
 A default install runs the production profile: the API and ingest are authenticated, and
@@ -31,7 +31,7 @@ unverified one is a larger hole than an unverified image:
 cosign verify \
   --certificate-identity-regexp 'https://github.com/luiacuaniello/perspectivegraph/.*' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  ghcr.io/luiacuaniello/charts/perspectivegraph:1.42.1 # x-release-please-version
+  ghcr.io/luiacuaniello/charts/perspectivegraph:1.43.0 # x-release-please-version
 ```
 
 The chart declares `kubeVersion: >= 1.21.0-0` (the floor is `policy/v1`
@@ -48,8 +48,9 @@ helm install perspective deploy/helm/perspectivegraph \
 Bring your own Postgres/NATS by disabling the bundled ones and pointing the chart at
 the external endpoints. Read
 [the database matrix](../OPERATIONS.md#3-the-database-postgresql--apache-age) before you
-pick one: Apache AGE is a managed offering on Azure only, so on AWS and GCP "external"
-means an instance you run - or one the chart hands to CloudNativePG, the
+pick one: any managed PostgreSQL holds the graph in plain tables, which `graph.store: auto`
+picks wherever Apache AGE is not installed; AGE is a managed offering on Azure only, so on
+AWS and GCP it means an instance you run - or one the chart hands to CloudNativePG, the
 [next section](#a-production-database-cloudnativepg).
 
 ```bash

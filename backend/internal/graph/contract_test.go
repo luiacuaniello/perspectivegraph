@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -26,6 +27,7 @@ import (
 
 func TestMemoryStoreContract(t *testing.T) {
 	runStoreContract(t, memory.New())
+	assertDeltaHoldsWhatWasSeenSince(t, memory.New())
 	assertSweepContract(t, memory.New())
 	assertAGuessNeverReplacesAFact(t, memory.New())
 	assertValuesComeBackAsWritten(t, memory.New())
@@ -96,32 +98,63 @@ func TestAGEStoreContract(t *testing.T) {
 	assertElementsBeforeProvenanceAreNeverSwept(t, store)
 	assertAGuessNeverReplacesAFact(t, store) // early: it needs an edge type the graph has never seen
 	runStoreContract(t, store)
+	assertDeltaHoldsWhatWasSeenSince(t, store)
 	assertPathfinderEquivalence(t, store)
 	assertConcurrentWritersDoNotDuplicate(t, store)
 	assertSweepContract(t, store)
 	assertValuesComeBackAsWritten(t, store)
 	assertEveryShapeOfNodeLands(t, store)
 	assertAParkedEdgeLandsWithoutItsTable(t, store, conn, testGraph)
-	assertAGEWritesKeepTheVersion(t, store)
+	assertWritesKeepTheVersion(t, store)
 
-	// A parked edge older than the TTL is dropped by the next write, not landed later.
-	ctx2 := context.Background()
+	assertAnExpiredParkedEdgeIsDropped(t, store, func(ctx context.Context) error {
+		_, err := conn.ExecContext(ctx, fmt.Sprintf(
+			`UPDATE %q._pg_pending_edges SET parked_at = now() - interval '8 days' WHERE to_id = 'ttl-ghost'`, testGraph))
+		return err
+	})
+	assertNoEdgeRowOutlivesItsEnds(t, conn, fmt.Sprintf(`SELECT count(*) FROM %[1]q._ag_label_edge e
+		WHERE NOT EXISTS (SELECT 1 FROM %[1]q._ag_label_vertex v WHERE v.id = e.start_id)
+			OR NOT EXISTS (SELECT 1 FROM %[1]q._ag_label_vertex v WHERE v.id = e.end_id)`, testGraph))
+}
+
+// Neither store on PostgreSQL ties an edge's row to its ends with a foreign key - AGE has
+// none to offer, and on the relational store they halve the edge write rate - so every
+// removal must take the edges of a node it removes. A row left behind is never read
+// back, as a read joins an edge to its ends, and stays on disk for good. It runs last, on
+// whatever every assertion before it removed.
+func assertNoEdgeRowOutlivesItsEnds(t *testing.T, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, dangling string) {
+	t.Helper()
+	var n int
+	if err := db.QueryRowContext(context.Background(), dangling).Scan(&n); err != nil {
+		t.Fatalf("count the edge rows without their ends: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("%d edge row(s) outlived a node they join", n)
+	}
+}
+
+// A parked edge older than the TTL is dropped by the next write, not landed later. expire
+// makes the edge parked for ttl-ghost older than the TTL, as a week of waiting would.
+func assertAnExpiredParkedEdgeIsDropped(t *testing.T, store graph.Store, expire func(context.Context) error) {
+	t.Helper()
+	ctx := context.Background()
 	must := func(err error) {
 		t.Helper()
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	must(graph.ApplyEvent(ctx2, store, ontology.Event{ObservedAt: time.Now(),
+	must(graph.ApplyEvent(ctx, store, ontology.Event{ObservedAt: time.Now(),
 		Nodes: []ontology.Node{{ID: "ttl-src", Label: ontology.LabelContainer}},
 		Edges: []ontology.Edge{{Type: ontology.EdgeConnectsTo, From: "ttl-src", To: "ttl-ghost", ExploitProbability: 0.5}}}))
-	if _, err := conn.ExecContext(ctx2, fmt.Sprintf(
-		`UPDATE %q._pg_pending_edges SET parked_at = now() - interval '8 days' WHERE to_id = 'ttl-ghost'`, testGraph)); err != nil {
+	if err := expire(ctx); err != nil {
 		t.Fatalf("age the parked edge: %v", err)
 	}
-	must(graph.ApplyEvent(ctx2, store, ontology.Event{ObservedAt: time.Now(),
+	must(graph.ApplyEvent(ctx, store, ontology.Event{ObservedAt: time.Now(),
 		Nodes: []ontology.Node{{ID: "ttl-ghost", Label: ontology.LabelContainer}}}))
-	snap, err := store.Snapshot(ctx2)
+	snap, err := store.Snapshot(ctx)
 	must(err)
 	for _, e := range snap.Edges {
 		if e.To == "ttl-ghost" {
@@ -413,6 +446,57 @@ func assertPathfinderEquivalence(t *testing.T, store graph.Store) {
 	}
 }
 
+// A delta holds what was seen at or after its watermark: written then, or written again
+// then. What was seen before is not in it, nor what was never stamped - written before
+// staleness tracking, it is in the consumer's full snapshot already. The analyzer's
+// incremental passes (ANALYZER_INCREMENTAL) patch their snapshot with nothing else.
+func assertDeltaHoldsWhatWasSeenSince(t *testing.T, s graph.Store) {
+	t.Helper()
+	ctx := context.Background()
+	ds, ok := graph.As[graph.DeltaStore](s)
+	if !ok {
+		t.Fatal("store reads no deltas")
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := ontology.Edge{Type: ontology.EdgeConnectsTo, From: "delta-a", To: "delta-b", ExploitProbability: 0.5}
+	must(graph.ApplyEvent(ctx, s, ontology.Event{ObservedAt: time.Now().Add(-time.Hour),
+		Nodes: []ontology.Node{{ID: "delta-a", Label: ontology.LabelContainer}, {ID: "delta-b", Label: ontology.LabelContainer}},
+		Edges: []ontology.Edge{link}}))
+	must(s.UpsertNode(ctx, ontology.Node{ID: "delta-unstamped", Label: ontology.LabelContainer}))
+	mark := time.Now().Add(-time.Minute).Unix()
+	seen := func() []string {
+		t.Helper()
+		d, err := ds.SnapshotSince(ctx, mark)
+		must(err)
+		var out []string
+		for _, n := range d.Nodes {
+			if strings.HasPrefix(n.ID, "delta-") {
+				out = append(out, n.ID)
+			}
+		}
+		for _, e := range d.Edges {
+			if strings.HasPrefix(e.From, "delta-") {
+				out = append(out, e.From+"->"+e.To)
+			}
+		}
+		sort.Strings(out)
+		return out
+	}
+	if got := seen(); len(got) != 0 {
+		t.Errorf("a delta since a minute ago holds %v, all seen an hour ago or never stamped", got)
+	}
+	must(graph.ApplyEvent(ctx, s, ontology.Event{ObservedAt: time.Now(),
+		Nodes: []ontology.Node{{ID: "delta-b", Label: ontology.LabelContainer}}, Edges: []ontology.Edge{link}}))
+	if got, want := seen(), []string{"delta-a->delta-b", "delta-b"}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("after delta-b and its edge were seen again, the delta holds %v, want %v", got, want)
+	}
+}
+
 // ApplyEvent must stamp every node and edge with the event's observation time so
 // the pruner can later distinguish present from departed assets.
 func TestApplyEventStampsLastSeen(t *testing.T) {
@@ -611,6 +695,38 @@ func runStoreContract(t *testing.T, s graph.Store) {
 		t.Errorf("after landing, %d edge(s) still parked (err %v)", n, err)
 	}
 
+	// An edge sent again while it waits replaces its parked copy, and the copy that lands
+	// is the newest - when the copies meet in the parking lot, and when they meet in the
+	// write that brings the missing end.
+	copyOf := func(p float64, nodes ...string) ontology.Event {
+		evt := ontology.Event{Source: "k8s", ObservedAt: time.Now(),
+			Edges: []ontology.Edge{{Type: ontology.EdgeConnectsTo, From: "copy-src", To: "copy-dst", ExploitProbability: p}}}
+		for _, id := range nodes {
+			evt.Nodes = append(evt.Nodes, ontology.Node{ID: id, Label: ontology.LabelContainer, Name: id})
+		}
+		return evt
+	}
+	must(graph.ApplyEvent(ctx, s, copyOf(0.3, "copy-src")), "an edge parked")
+	must(graph.ApplyEvent(ctx, s, copyOf(0.6, "copy-src")), "the edge again, still waiting")
+	if waiting, n, err := parker.PendingEdges(ctx, 10); err != nil || n != 1 || waiting[0].ExploitProbability != 0.6 {
+		t.Errorf("parked after a second copy: %v (%d, %v), want the one edge with the second copy's 0.6", waiting, n, err)
+	}
+	must(graph.ApplyEvent(ctx, s, copyOf(0.9, "copy-dst")), "the edge again, with its missing end")
+	snap, err = s.Snapshot(ctx)
+	must(err, "snapshot after the copies")
+	copied := false
+	for _, e := range snap.Edges {
+		if e.From == "copy-src" {
+			copied = true
+			if e.ExploitProbability != 0.9 {
+				t.Errorf("the edge landed with %v, want the newest copy's 0.9", e.ExploitProbability)
+			}
+		}
+	}
+	if !copied {
+		t.Error("the edge did not land when its missing end arrived")
+	}
+
 	// Parking and arriving race: one writer sends the edge, another its missing endpoint,
 	// at the same time. Whatever the interleaving, the edge must end in the graph and not
 	// in the parking lot - which is what taking both under one lock guarantees.
@@ -652,9 +768,9 @@ func runStoreContract(t *testing.T, s graph.Store) {
 	}
 
 	// ── Staleness pruning ───────────────────────────────────────────────
-	// Both backends must agree: prune removes elements stale by last_seen (and
-	// edges orphaned by a pruned node), keeps fresh ones, and never touches
-	// elements that have no last_seen stamp (grandfathered).
+	// Every backend must agree: prune removes elements stale by last_seen (and
+	// edges orphaned by a pruned node, however fresh), keeps fresh ones, and never
+	// touches elements that have no last_seen stamp (grandfathered).
 	pruner, ok := graph.As[graph.Pruner](s)
 	if !ok {
 		t.Fatal("store does not implement Pruner")
@@ -668,6 +784,8 @@ func runStoreContract(t *testing.T, s graph.Store) {
 		Properties: map[string]any{ontology.PropLastSeen: freshTS}}), "fresh node upsert")
 	must(s.UpsertEdge(ctx, ontology.Edge{Type: ontology.EdgeConnectsTo, From: "prune-stale", To: "prune-fresh",
 		ExploitProbability: 0.5, Properties: map[string]any{ontology.PropLastSeen: staleTS}}), "stale edge upsert")
+	must(s.UpsertEdge(ctx, ontology.Edge{Type: ontology.EdgeConnectsTo, From: "prune-fresh", To: "prune-stale",
+		ExploitProbability: 0.5, Properties: map[string]any{ontology.PropLastSeen: freshTS}}), "fresh edge to the stale node")
 
 	stats, err := pruner.Prune(ctx, now.Add(-24*time.Hour))
 	must(err, "prune")

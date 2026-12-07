@@ -11,14 +11,22 @@ import (
 )
 
 type Config struct {
-	// Graph core (Postgres + Apache AGE)
+	// Graph core: PostgreSQL, the graph kept in Apache AGE or in plain tables. GraphStore is
+	// GRAPH_STORE: "auto" (AGE where the extension is installed, plain tables where it is
+	// not), "age" or "tables" (docs/adr/0001-graph-storage.md). AGEGraph names the graph,
+	// and every tenant's is named after it, in either store.
 	PostgresDSN string
+	GraphStore  string
 	AGEGraph    string
 
-	// Event bus (NATS JetStream)
-	NATSURL     string
-	NATSStream  string
-	NATSSubject string
+	// Event bus (NATS JetStream): a NATS server of its own at NATSURL, or, with
+	// NATSEmbeddedDir set, one inside this process keeping its store in that directory - for
+	// a deployment of one process. NATSURL's default applies only when the bus is not
+	// embedded, so the two both set is the operator's doing, and startup refuses it.
+	NATSURL         string
+	NATSEmbeddedDir string
+	NATSStream      string
+	NATSSubject     string
 	// NATS transport security (file paths, off by default). NATSTLSCAFile trusts a
 	// private CA for server-auth TLS (use with a tls:// NATS_URL); NATSTLSCertFile +
 	// NATSTLSKeyFile add a client cert for mutual TLS. Service-mesh users can leave
@@ -227,6 +235,13 @@ type Config struct {
 	// chain is rotated by whatever rotates your other log files (see OPERATIONS.md).
 	AuditRetention time.Duration
 
+	// AuditReadsWindow folds identical reads into the audit log: the first read of the
+	// attack map, the graph or the API by a principal is recorded at once, and the same
+	// read repeated within the window becomes one record counting the repeats, written at
+	// the window's end. A polling dashboard otherwise wrote a record every few seconds per
+	// user. Zero records every read as it happens.
+	AuditReadsWindow time.Duration
+
 	// Triage/suppression store (optional; file-backed). When set, analyst
 	// decisions to suppress a specific attack path (accept-risk / false-positive
 	// / mitigating-control / duplicate, with owner + optional expiry) persist
@@ -264,7 +279,7 @@ type Config struct {
 	// of APIRateRPS: every call there is a paid request to the model provider.
 	AIRatePerMin float64
 
-	// Graph core: when true, refuse to start if Apache AGE is unreachable
+	// Graph core: when true, refuse to start if the graph store is unreachable
 	// instead of silently falling back to the in-memory store.
 	GraphStrict bool
 
@@ -400,9 +415,11 @@ func Load() Config {
 	sec := &secretReader{}
 	cfg := Config{
 		PostgresDSN: sec.get("POSTGRES_DSN", buildPostgresDSN(sec)),
+		GraphStore:  strings.ToLower(strings.TrimSpace(getenv("GRAPH_STORE", "auto"))),
 		AGEGraph:    getenv("AGE_GRAPH_NAME", "perspective"),
 
-		NATSURL:         getenv("NATS_URL", "nats://localhost:4222"),
+		NATSURL:         getenv("NATS_URL", ""),
+		NATSEmbeddedDir: getenv("NATS_EMBEDDED_DIR", ""),
 		NATSStream:      getenv("NATS_STREAM", "PERSPECTIVE"),
 		NATSSubject:     getenv("NATS_SUBJECT", "perspective.events.*"),
 		NATSTLSCAFile:   getenv("NATS_TLS_CA", ""),
@@ -498,6 +515,7 @@ func Load() Config {
 
 		AuditLogPath:      getenv("AUDIT_LOG_PATH", ""),
 		AuditRetention:    getdur("AUDIT_RETENTION", 0),
+		AuditReadsWindow:  getdurOrOff("AUDIT_READS_WINDOW", time.Minute),
 		SuppressionsPath:  getenv("SUPPRESSIONS_PATH", ""),
 		GovernanceBackend: getenv("GOVERNANCE_BACKEND", "file"),
 		HistoryPath:       getenv("HISTORY_PATH", ""),
@@ -546,6 +564,9 @@ func Load() Config {
 
 		LogLevel:  getenv("LOG_LEVEL", "info"),
 		LogFormat: getenv("LOG_FORMAT", "text"),
+	}
+	if cfg.NATSURL == "" && cfg.NATSEmbeddedDir == "" {
+		cfg.NATSURL = "nats://localhost:4222"
 	}
 	cfg.SecretErrors = sec.errs
 	return cfg
@@ -674,6 +695,17 @@ func getfloat(key string, def float64) float64 {
 func getdur(key string, def time.Duration) time.Duration {
 	if v, ok := os.LookupEnv(key); ok && v != "" {
 		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			return d
+		}
+	}
+	return def
+}
+
+// getdurOrOff is getdur for a setting that zero turns off: "0" is zero, and a negative or
+// malformed value falls back to the default.
+func getdurOrOff(key string, def time.Duration) time.Duration {
+	if v, ok := os.LookupEnv(key); ok && v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d >= 0 {
 			return d
 		}
 	}

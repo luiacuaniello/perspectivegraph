@@ -778,6 +778,9 @@
     "auditRetention": {
       "type": "string"
     },
+    "auditReadsWindow": {
+      "type": "string"
+    },
     "disruptionBudget": {
       "type": "object",
       "additionalProperties": false,
@@ -815,6 +818,14 @@
         },
         "sweep": {
           "type": "boolean"
+        },
+        "store": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "age",
+            "tables"
+          ]
         }
       }
     },

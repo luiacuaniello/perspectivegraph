@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help chart-install up up-full up-demo up-aws prod-init prod-restore prod-smoke demo demo-needs demo-build demo-run up-search down logs run-backend build-backend test bench bench-age bench-cloudgoat kubehound-lab mcp reachability-lab-aws redteam-aws boundary-lab-aws entrypoints-lab-aws public-access-lab-aws terraform-lab-aws tidy run-frontend install-frontend lockfile sync-pins docs-site seed seed-discovery seed-load clean
+.PHONY: help chart-install up up-full up-demo up-aws prod-init prod-restore prod-smoke demo demo-needs demo-build demo-run up-search down logs run-backend build-backend test bench bench-age bench-storage bench-cloudgoat kubehound-lab mcp reachability-lab-aws redteam-aws boundary-lab-aws entrypoints-lab-aws public-access-lab-aws terraform-lab-aws tidy run-frontend install-frontend lockfile sync-pins docs-site seed seed-discovery seed-load clean
 
 # CGO is disabled so the Go binaries link statically (Go's pure-Go DNS resolver
 # instead of the system one). This also sidesteps a macOS system-linker bug on
@@ -10,9 +10,9 @@ GO := CGO_ENABLED=0 go
 help:
 	@grep -E '^## ' $(MAKEFILE_LIST) | sed 's/## //' | awk -F': ' '{printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
 
-## up: start infra (Postgres+AGE, NATS) via docker compose
+## up: start infra (Postgres+AGE) via docker compose - the event bus runs inside the backend
 up:
-	docker compose up -d postgres nats
+	docker compose up -d postgres
 
 ## up-full: BUILD + run the whole stack in containers (infra + backend + dashboard on :3000)
 up-full:
@@ -74,7 +74,7 @@ demo-run:
 up-aws:
 	@bash scripts/up-aws.sh
 
-## prod-init: production on ONE machine - secrets, .env, Caddy TLS, NATS auth, daily backups, started (DOMAIN=<name>)
+## prod-init: production on ONE machine - secrets, .env, Caddy TLS, daily backups, started (DOMAIN=<name>)
 prod-init:
 	@bash scripts/prod-init.sh $(DOMAIN)
 
@@ -90,9 +90,9 @@ prod-smoke:
 up-search:
 	docker compose --profile search up -d
 
-## down: stop and remove the WHOLE stack (infra + app + optional search/sso profiles)
+## down: stop and remove the WHOLE stack (infra + app + optional search/sso profiles, and the NATS container an older checkout ran)
 down:
-	docker compose --profile app --profile search --profile sso down
+	docker compose --profile app --profile search --profile sso down --remove-orphans
 
 ## logs: tail infra logs
 logs:
@@ -106,9 +106,9 @@ tidy:
 build-backend:
 	cd backend && $(GO) build -o bin/perspectivegraph ./cmd/perspectivegraph
 
-## run-backend: run the backend (all layers) locally
+## run-backend: run the backend (all layers) locally, the event bus inside it with its stream in .data/nats (for a NATS of your own: NATS_URL=<url> NATS_EMBEDDED_DIR= make run-backend)
 run-backend:
-	cd backend && $(GO) run ./cmd/perspectivegraph
+	cd backend && NATS_EMBEDDED_DIR="$${NATS_EMBEDDED_DIR-$(CURDIR)/.data/nats}" $(GO) run ./cmd/perspectivegraph
 
 ## test: run Go tests
 test:
@@ -118,9 +118,13 @@ test:
 bench:
 	cd backend && $(GO) test ./internal/analyzer -run '^$$' -bench 'BenchmarkFindCriticalPaths|BenchmarkPathfindWorkers|BenchmarkRiskSimulation|BenchmarkPassGrowth' -benchmem -timeout 30m
 
-## bench-age: measure Apache AGE as the graph grows - an event's writes, whose cost per edge must stay level as edges accumulate, an unchanged resync, and the analyzer's reads. Writes graphs of its own and drops them; under a minute. Needs Postgres+AGE (`make up`, or PERSPECTIVE_TEST_POSTGRES_DSN)
+## bench-age: measure Apache AGE as the graph grows - an event's writes, whose cost per edge must stay level as edges accumulate, an unchanged resync, and the analyzer's reads. Writes graphs of its own and drops them; about a minute. Needs Postgres+AGE (`make up`, or PERSPECTIVE_TEST_POSTGRES_DSN)
 bench-age:
 	cd backend && $(GO) test ./internal/graph/age -run '^$$' -bench BenchmarkAGEWrite -benchtime 1x -timeout 60m
+
+## bench-storage: the graph-storage decision's benchmark (docs/adr/0001-graph-storage.md) - the same writes and reads against Apache AGE and against plain PostgreSQL tables, one store after the other (-p 1: side by side they would share the database). Writes graphs of its own and drops them; about two minutes. Needs Postgres+AGE (`make up`, or PERSPECTIVE_TEST_POSTGRES_DSN)
+bench-storage:
+	cd backend && $(GO) test -p 1 ./internal/graph/age ./internal/graph/relational -run '^$$' -bench 'Benchmark(AGE|Relational)Write' -benchtime 1x -timeout 60m
 
 ## mcp: serve the engine as MCP tools on stdio, so an AI agent can query it (point an MCP client at this command). Needs the stack up.
 mcp:

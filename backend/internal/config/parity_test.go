@@ -22,12 +22,18 @@ import (
 // restriction, and nothing anywhere said so. Eighteen keys were missing from Compose and
 // sixteen from Helm.
 
-var keyRe = regexp.MustCompile(`(?:getenv|sec\.get|getbool|getint|getfloat|getdur|getlist)\("([A-Z0-9_]+)"`)
+var keyRe = regexp.MustCompile(`(?:getenv|sec\.get|getbool|getint|getfloat|getdur|getdurOrOff|getlist)\("([A-Z0-9_]+)"`)
 
 // exempt lists keys that legitimately do not need to appear on every surface, with the
-// reason. Anything not listed here must be reachable from all three.
+// reason. Anything not listed here, or in notOnHelm, must be reachable from all three.
 var exempt = map[string]string{
 	"HUGGINGFACE_API_KEY": "accepted only as an alias for HF_TOKEN, which is exposed",
+}
+
+// notOnHelm lists keys the chart leaves out on purpose, with the reason. They must still
+// be reachable from .env.example and Compose.
+var notOnHelm = map[string]string{
+	"NATS_EMBEDDED_DIR": "the chart runs NATS as a StatefulSet every replica shares; a bus inside one process serves that process alone",
 }
 
 func repoRoot(t *testing.T) string {
@@ -99,6 +105,9 @@ func TestDeploySurfacesExposeEveryConfigKey(t *testing.T) {
 		content = stripComments(content)
 		var missing []string
 		for _, k := range keys {
+			if _, ok := notOnHelm[k]; ok && name == "deploy/helm" {
+				continue
+			}
 			// The key must appear as a DECLARATION - `KEY=`, `KEY:` or `name: KEY` -
 			// not merely be mentioned. A first version of this test used a substring
 			// match and was satisfied by the key appearing in a comment, which meant
@@ -112,6 +121,13 @@ func TestDeploySurfacesExposeEveryConfigKey(t *testing.T) {
 		if len(missing) > 0 {
 			t.Errorf("%s does not expose %d key(s) the backend reads, so setting them there does nothing:\n  %s",
 				name, len(missing), strings.Join(missing, "\n  "))
+		}
+	}
+	// An exemption outlives its reason silently: a key the chart came to expose would stay
+	// listed as one it leaves out.
+	for k := range notOnHelm {
+		if regexp.MustCompile(`(?m)^\s*` + regexp.QuoteMeta(k) + `\s*:`).MatchString(stripComments(helm)) {
+			t.Errorf("the chart sets %s now: drop it from notOnHelm", k)
 		}
 	}
 }

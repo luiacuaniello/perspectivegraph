@@ -45,10 +45,11 @@ report too large to land at once, a change made outside any pull request - it co
 the commits already on it, and the status says "since this change arrived" rather than claiming
 the change opened it.
 
-Every replica keeps this state, so a new leader has it. With `GOVERNANCE_BACKEND=postgres` the
-leader also saves it in the database after each pass that changed it, and every replica loads
-it when it starts: a restart, a deploy or a replica added resumes it, each commit keeps the
-estate it arrived against, and a commit that arrives while the engine is down is compared
+With `GOVERNANCE_BACKEND=postgres` the replica that analyses the tenant saves this state in
+the database after each pass that changed it, before it publishes the pass, and every other
+replica loads it - when it starts, with each pass it serves, and before its first pass of a
+tenant it takes over. A restart, a deploy or a replica added resumes it, each commit keeps
+the estate it arrived against, and a commit that arrives while the engine is down is compared
 with the last pass saved before it stopped. On the file backend it stays in memory. There a
 restart loses it, and a commit already in the graph when the engine starts is judged by the
 per-commit rule, as is every commit in the graph when the saved state cannot be read - which

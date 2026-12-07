@@ -502,6 +502,13 @@ persistence:
 # rotated instead (stop, move aside, start - see docs/OPERATIONS.md).
 auditRetention: ""
 
+# Repeated reads in the audit log. The first read of the attack map, the graph or the
+# API by a principal is recorded at once; the same read made again within the window is
+# counted, and the window ends with one record saying how many times and when - so a
+# dashboard polling every few seconds writes one record a minute, not a dozen. Empty
+# keeps the engine's default, "1m"; "0" records every read.
+auditReadsWindow: ""
+
 # Voluntary-disruption budget for the backend (and the frontend when it too runs more
 # than one replica). Off by default: on a single replica a budget can only either do
 # nothing or block node drains forever, so the chart refuses that combination rather
@@ -519,9 +526,10 @@ disruptionBudget:
 #
 #   file     - on the persistence PVC. One writer, so backend.replicas must stay 1 while
 #              persistence is on; the chart refuses to render otherwise.
-#   postgres - in POSTGRES_DSN, shared by every replica, and the audit chain moves there
-#              with them (appends serialise on an advisory lock, so replicas share one
-#              chain instead of forking it). The schema is created and upgraded on
+#   postgres - in POSTGRES_DSN, shared by every replica, and the audit log moves there
+#              with them, a chain per tenant (an append serialises on its chain's
+#              advisory lock, so replicas extend the same chains instead of forking
+#              them). The schema is created and upgraded on
 #              startup, under an advisory lock so several replicas starting together
 #              cannot collide. This is what lifts the single-replica ceiling - set
 #              persistence.enabled: false alongside it, since the PVC then holds nothing
@@ -557,6 +565,12 @@ graph:
   # no longer lists, and an element nobody asserts any more leaves the graph. false
   # keeps everything until ttl, as before 1.23.
   sweep: true
+  # Where the graph is kept (GRAPH_STORE). auto keeps it in Apache AGE where the extension
+  # is installed - the chart's own Postgres, CloudNativePG - and in plain tables where it
+  # is not, as on RDS, Aurora, Cloud SQL or AlloyDB; age or tables names one. A graph moves
+  # from AGE to plain tables with `perspectivegraph copy-graph -all`, with the backend
+  # scaled to 0 (docs/UPGRADING.md).
+  store: auto
 
 # NetworkPolicy: the bundled Postgres and NATS accept connections from the backend only.
 # On by default. It does nothing on a CNI that does not enforce it - which is why NATS
@@ -606,7 +620,8 @@ threatIntel:
   kevFeedUrl: ""
   epssApiUrl: ""
 
-# KEV holdout calibration. Needs threatIntel and a path that survives restarts.
+# KEV holdout calibration. Needs threatIntel, and a path that survives restarts unless
+# governanceBackend is postgres (the forecasts then wait in the database).
 kevHoldout:
   enabled: ""
   path: ""

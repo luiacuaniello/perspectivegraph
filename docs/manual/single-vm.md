@@ -1,7 +1,7 @@
 # Production on one machine
 
 *Part of the [PerspectiveGraph manual](../MANUAL.md).* A VM with Docker, a DNS name and one
-command: TLS, generated credentials, an authenticated bus, daily backups and a tested restore.
+command: TLS, generated credentials, a bus with no port, daily backups and a tested restore.
 
 This is the deployment for a team that wants the engine running for real without a Kubernetes
 cluster. It is the compose stack from the [quick start](quick-start.md) - the same published,
@@ -29,7 +29,7 @@ replicated database with continuous backups.
 ## Install
 
 ```bash
-git clone --branch v1.42.1 https://github.com/luiacuaniello/perspectivegraph.git # x-release-please-version
+git clone --branch v1.43.0 https://github.com/luiacuaniello/perspectivegraph.git # x-release-please-version
 cd perspectivegraph
 make prod-init DOMAIN=perspectivegraph.example.com
 ```
@@ -37,13 +37,14 @@ make prod-init DOMAIN=perspectivegraph.example.com
 `make prod-init` (it runs [`scripts/prod-init.sh`](../../scripts/prod-init.sh)):
 
 1. **Generates every credential** into `./secrets`: the database password, the ingest HMAC
-   secret, an admin API token, the at-rest encryption key, the export signing key and the
-   NATS password. Each is 256 random bits, and none is ever replaced - a new database password
-   would lock the backend out of the data the old one protects.
+   secret, an admin API token, the at-rest encryption key and the export signing key. Each
+   is 256 random bits, and none is ever replaced - a new database password would lock the
+   backend out of the data the old one protects.
 2. **Writes `.env`**, the instance: its name, the compose files the stack is made of
-   (`docker-compose.yml`, the published images, the secrets overlay and
-   [`docker-compose.vm.yml`](../../docker-compose.vm.yml)), and who owns the backups. From
-   then on `docker compose` in this directory needs no `-f` flags.
+   (`docker-compose.yml`, the published images and
+   [`docker-compose.vm.yml`](../../docker-compose.vm.yml), which mounts the credentials),
+   and who owns the backups. From then on `docker compose` in this directory needs no `-f`
+   flags.
 3. **Starts it** and waits until the dashboard answers through Caddy. The first time, it
    also compiles Caddy - about a minute, with Go's toolchain image pulled once - and the
    first certificate takes a few seconds once the name resolves to the machine.
@@ -62,10 +63,14 @@ It prints where everything is. Run it again whenever you like: it keeps what exi
 |---|---|---|
 | `caddy` | built here from [`deploy/caddy`](../../deploy/caddy/Dockerfile): Caddy's release compiled with this project's Go, on distroless, non-root | **80, 443** - the only published ports |
 | `frontend` | the release's dashboard | inside the stack |
-| `backend` | the release's engine, `PG_ENV=production` | inside: the API (8080) and the ingest endpoint (8081) |
+| `backend` | the release's engine, `PG_ENV=production`, with the event bus inside it | inside: the API (8080) and the ingest endpoint (8081); the bus has no port |
 | `postgres` | the release's PostgreSQL + AGE | inside |
-| `nats` | NATS JetStream, its stream on a volume | inside, password required |
 | `backup` | the release's PostgreSQL image, for `pg_dump` | - |
+
+The event bus is NATS JetStream running inside the backend. Its stream - the events not yet
+applied to the graph - is on the backend's volume, so a restart or an upgrade does not lose
+it, and only the backend's user can read it. Nothing on the machine or the network can
+connect to it, so there is no bus credential to generate.
 
 Caddy serves the dashboard and its API, and passes `POST /ingest/*` - the signed write path -
 to the backend. The ingest server's other routes (its health and the connectors' status) are
@@ -193,8 +198,9 @@ git fetch --tags && git checkout vX.Y.Z       # the release you are moving to
 make prod-init
 ```
 
-`make prod-init` keeps the credentials and `.env`, pulls the release's images, rebuilds Caddy's
-and restarts what changed. It never uses `docker compose up --build`: that would rebuild the
+`make prod-init` keeps the credentials and `.env`, pulls the release's images, rebuilds Caddy's,
+restarts what changed and removes the containers of services the release no longer has. It
+never uses `docker compose up --build`: that would rebuild the
 backend, the dashboard and the database from source on this machine and tag each build with
 the release's own name, so an unsigned local image would run under the name of the signed one.
 
@@ -214,10 +220,13 @@ copy with `DOMAIN=localhost`, on Linux in CI on every change, and fails unless:
 - only Caddy publishes a port;
 - the dashboard answers over TLS that verifies against Caddy's certificate authority, with HSTS;
 - the API refuses a request without the generated token, and accepts the token as admin;
-- NATS refuses a client without the password;
+- the bus runs inside the backend: no NATS container, nothing answers on the NATS ports
+  (4222, 8222), and its stream is on the backend's volume, readable by the backend's user
+  alone;
 - an unsigned report is refused at `/ingest/`, and a signed one is applied, through Caddy;
 - the backup service writes a dump as the operator, mode 600;
 - restoring that dump, after more was ingested, brings back the graph as it was when dumped;
-- running `prod-init` again changes no credential.
+- running `prod-init` again changes no credential, brings the `COMPOSE_FILE` of an `.env`
+  an older release wrote up to date, and removes the NATS container an older release ran.
 
 Run it yourself with `make prod-smoke` (it needs ports 80 and 443 free, and Go).

@@ -8,16 +8,24 @@
 # checking out a newer release, `make prod-init` again (it keeps what exists) to upgrade.
 # The whole procedure, with the restore, is in docs/manual/single-vm.md.
 #
-# The stack is the published, signed images (docker-compose.demo.yml) with the credentials
-# in mounted files (docker-compose.secrets.yml), and this file on top. What it adds:
+# The stack is the published, signed images (docker-compose.demo.yml) and this file on top.
+# What it adds:
 #
 #   * Caddy, the only container that publishes a port: 80, for the ACME challenge and the
 #     redirect, and 443. It obtains and renews the certificate for DOMAIN, serves the
 #     dashboard and its API, and passes POST /ingest/* to the backend's ingest server - the
 #     signed write path. Every port docker-compose.yml binds to 127.0.0.1 is withdrawn, so
-#     on this machine nothing else listens either: the database, the broker and the backend
-#     are reached through `docker compose exec`, or not at all.
-#   * NATS with a password and its stream on a volume (deploy/nats/nats.conf).
+#     on this machine nothing else listens either: the database and the backend are
+#     reached through `docker compose exec`, or not at all. The event bus runs inside the
+#     backend (docker-compose.yml), its stream on the backend's volume: it has no port.
+#   * Every credential in a file under ./secrets, mounted at /run/secrets and read through
+#     <KEY>_FILE, never in the environment: anything that can read /proc/<pid>/environ sees
+#     the environment, `docker inspect` prints it to anyone in the docker group, and every
+#     child process inherits it. The files are 644 in a 700 directory, not 600: Compose
+#     mounts them with the host's owner and mode, and the containers open them as their own
+#     users - the backend as uid 65532, Postgres as 999 - so on Linux a 600 file is one
+#     neither can read. A file named here that cannot be read stops the backend, rather
+#     than starting it with no credential.
 #   * A backup service: a pg_dump into ./backups every BACKUP_HOURS (24), the newest
 #     BACKUP_KEEP (14) kept. With the governance state in Postgres - below - one dump is the
 #     whole engine.
@@ -60,25 +68,30 @@ services:
 
   postgres:
     ports: !reset []
-
-  nats:
-    command: ["-c", "/etc/nats/nats.conf"]
-    ports: !reset []
-    volumes:
-      - ./deploy/nats/nats.conf:/etc/nats/nats.conf:ro
-      # Beside the configuration that includes it: nats-server resolves an include
-      # relative to the including file.
-      - ./secrets/nats_auth.conf:/etc/nats/auth.conf:ro
-      - perspective-natsdata:/data
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      POSTGRES_PASSWORD: ""
+    secrets:
+      - postgres_password
 
   backend:
     ports: !reset []
     environment:
-      NATS_USER: perspectivegraph
-      NATS_PASSWORD_FILE: /run/secrets/nats_password
-      NATS_PASSWORD: ""
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      INGEST_HMAC_SECRET_FILE: /run/secrets/ingest_hmac_secret
+      API_TOKENS_FILE: /run/secrets/api_tokens
+      STORE_ENCRYPTION_KEY_FILE: /run/secrets/store_encryption_key
       EXPORT_SIGNING_KEY_FILE: /run/secrets/export_signing_key
+      # The environment-borne versions blanked, so a value left in a shell or in .env
+      # cannot quietly win over the file.
+      POSTGRES_PASSWORD: ""
+      INGEST_HMAC_SECRET: ""
+      API_TOKENS: ""
+      STORE_ENCRYPTION_KEY: ""
       EXPORT_SIGNING_KEY: ""
+      # Refuse to start if the API or ingest credential is missing, rather than serve the
+      # attack map to whoever reaches the port.
+      PG_ENV: ${PG_ENV:-production}
       # Triage, tickets, verdicts, lockouts and the audit chain in Postgres: durable, and in
       # the same dump as the graph.
       GOVERNANCE_BACKEND: ${GOVERNANCE_BACKEND:-postgres}
@@ -94,7 +107,10 @@ services:
       # bridge networks; docker-compose.public.yml explains the choice.
       TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-172.16.0.0/12}
     secrets:
-      - nats_password
+      - postgres_password
+      - ingest_hmac_secret
+      - api_tokens
+      - store_encryption_key
       - export_signing_key
 
   frontend:
@@ -102,7 +118,7 @@ services:
 
   backup:
     # The database's own image, for a pg_dump of the same major version as the server.
-    image: ghcr.io/luiacuaniello/perspectivegraph-postgres:v1.42.1 # x-release-please-version
+    image: ghcr.io/luiacuaniello/perspectivegraph-postgres:v1.43.0 # x-release-please-version
     container_name: perspective-backup
     security_opt:
       - no-new-privileges:true
@@ -138,12 +154,17 @@ services:
     profiles: ["app"]
 
 volumes:
-  perspective-natsdata:
   perspective-caddy-data:
   perspective-caddy-config:
 
 secrets:
-  nats_password:
-    file: ./secrets/nats_password
+  postgres_password:
+    file: ./secrets/postgres_password
+  ingest_hmac_secret:
+    file: ./secrets/ingest_hmac_secret
+  api_tokens:
+    file: ./secrets/api_tokens
+  store_encryption_key:
+    file: ./secrets/store_encryption_key
   export_signing_key:
     file: ./secrets/export_signing_key

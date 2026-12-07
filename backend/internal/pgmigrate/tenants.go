@@ -17,8 +17,8 @@ import (
 // normal form, and holds the migrations' advisory lock, so replicas starting together do it
 // once. A path suppressed under two spellings of one tenant keeps the later decision.
 //
-// The history, the KEV holdout and the impact ledger are not here: the analyzer has always
-// written them under the normalized tenant. The audit log is not either: it records what was, and its chain
+// The history, the KEV holdout, the impact ledger and the shared analysis passes are not
+// here: the analyzer has always written them under the normalized tenant. The audit log is not either: it records what was, and its chain
 // covers the tenant as it was written.
 func NormalizeTenants(ctx context.Context, db *sql.DB) (moved int64, err error) {
 	tx, err := db.BeginTx(ctx, nil)

@@ -127,6 +127,28 @@
         { "refId": "A", "legendFormat": "nodes", "expr": "sum(rate(perspectivegraph_graph_pruned_nodes_total[10m]))" },
         { "refId": "B", "legendFormat": "edges", "expr": "sum(rate(perspectivegraph_graph_pruned_edges_total[10m]))" }
       ]
+    },
+    {
+      "id": 11,
+      "title": "Tenants analysed, per replica",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 28, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0 }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "legendFormat": "{{instance}}", "expr": "sum(perspectivegraph_analyzer_tenants) by (instance)" }
+      ]
+    },
+    {
+      "id": 12,
+      "title": "Checks / min by tenant (a pass, or the graph found unchanged)",
+      "type": "timeseries",
+      "gridPos": { "x": 12, "y": 28, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "legendFormat": "{{tenant}}", "expr": "sum(rate(perspectivegraph_analyzer_checks_total[15m])) by (tenant) * 60" }
+      ]
     }
   ]
 }

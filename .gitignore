@@ -26,9 +26,11 @@ node_modules/
 
 # Env & secrets
 .env
-# Docker secret files (docker-compose.secrets.yml mounts these). Real credentials
+# Docker secret files (docker-compose.vm.yml mounts these). Real credentials
 # live here; nothing under it may ever be committed.
 /secrets/
+# An operator's own mounts and overrides, which Compose reads beside docker-compose.yml.
+/docker-compose.override.yml
 *.pem
 *.key
 *.crt

@@ -18,9 +18,12 @@ next section lists what changes when real findings go into the graph.
 **Secrets.** A setting marked *secret* below also accepts `<KEY>_FILE`: the path of a file
 holding the value, so it never enters the process environment, where `docker inspect`,
 `/proc/<pid>/environ` and crash dumps can read it. Under Compose,
-[`docker-compose.secrets.yml`](../../docker-compose.secrets.yml) mounts them; under Helm,
-`secrets.existingSecret` names a Secret you manage. A `_FILE` that is set but unreadable stops
-the backend at startup rather than leaving it without the credential.
+[`docker-compose.vm.yml`](../../docker-compose.vm.yml) mounts the credentials
+`make prod-init` generates that way, and
+[OPERATIONS](../OPERATIONS.md#keeping-secrets-out-of-the-environment) shows how to mount one,
+in a stack of your own too; under Helm, `secrets.existingSecret` names a Secret you manage. A
+`_FILE` that is set but unreadable stops the backend at startup rather than leaving it
+without the credential.
 
 **Compose recipes.** A few variables are read by the compose files themselves rather than by
 the backend:
@@ -44,7 +47,7 @@ setting. The rest are not enforced, and the
 |---|---|---|
 | API authentication | `API_TOKENS`, or `OIDC_JWKS_URL` + `OIDC_ISSUER` + `OIDC_AUDIENCE` | required |
 | Ingest authentication | `INGEST_HMAC_SECRET` or `INGEST_HMAC_SECRETS` | required |
-| A database it can reach | `POSTGRES_*` or `POSTGRES_DSN`, with Apache AGE | required: no fallback to an in-memory graph |
+| A database it can reach | `POSTGRES_*` or `POSTGRES_DSN` | required: no fallback to an in-memory graph |
 | Encryption in transit | `TLS_CERT_FILE` + `TLS_KEY_FILE` (or TLS at the proxy), `POSTGRES_SSLMODE=verify-full`, `NATS_TLS_*` | recommended |
 | NATS credentials | `NATS_USER` + `NATS_PASSWORD` for a NATS you run yourself (the chart's has them) | recommended |
 | State that survives a restart | `GOVERNANCE_BACKEND=postgres`, or the `*_PATH` settings on a volume; `AUDIT_LOG_PATH`, `AUDIT_RETENTION` | recommended |
@@ -63,7 +66,7 @@ the chart value that sets it.
 
 ## Database: PostgreSQL + Apache AGE
 
-The graph lives in PostgreSQL with the Apache AGE extension. [Operations](../OPERATIONS.md#3-the-database-postgresql--apache-age) says where you can get one; most managed services do not offer AGE.
+The graph lives in PostgreSQL: in the Apache AGE extension, or in plain tables, which any PostgreSQL can hold - RDS, Aurora, Cloud SQL and AlloyDB included, none of which offers AGE. [Operations](../OPERATIONS.md#3-the-database-postgresql--apache-age) has the matrix, and [Upgrading](../UPGRADING.md) how a graph moves from AGE to plain tables.
 
 With `postgres.cloudnativepg.enabled`, the chart sets these itself: the host is the
 operator's `-rw` Service, the password comes from the Secret the operator generates, the
@@ -79,14 +82,16 @@ mode is `verify-full`, and libpq's own `PGSSLROOTCERT` points the driver at the 
 | `POSTGRES_DB`<br>Default: `perspectivegraph`<br>Helm: `postgres.auth.database` | The database name. |
 | `POSTGRES_SSLMODE`<br>Default: `disable`<br>Helm: `postgres.sslMode` | libpq `sslmode`. The bundled Postgres has no TLS; for an external one use `require`, or `verify-full` to check the server's certificate too. |
 | `POSTGRES_DSN`<br>Default: built from the keys above<br>Helm: `postgres.dsn` | *Secret.* A full libpq connection string. When set, the six keys above are ignored; use it for what they cannot say, such as `sslrootcert`. |
-| `AGE_GRAPH_NAME`<br>Default: `perspective`<br>Helm: `postgres.graph` | The AGE graph, created on startup. |
-| `GRAPH_STRICT`<br>Default: `false`<br>Helm: `backend.graphStrict` | Refuse to start when AGE is unreachable, instead of falling back to an in-memory graph that a restart loses. `PG_ENV=production` does the same. |
+| `GRAPH_STORE`<br>Default: `auto`<br>Helm: `graph.store` | Where the graph is kept: `age`, `tables`, or `auto` - Apache AGE where the extension is installed, plain tables where it is not. The backend refuses to open a tenant's graph in one store while the other holds it: copy it over first, with `perspectivegraph copy-graph`. Under `auto` it refuses a graph both stores hold, too, and asks which one is meant. |
+| `AGE_GRAPH_NAME`<br>Default: `perspective`<br>Helm: `postgres.graph` | The graph's name: the AGE graph, created on startup, or the schema `tables_<name>` for plain tables. Another tenant's graph is `<name>_<tenant>`. |
+| `GRAPH_STRICT`<br>Default: `false`<br>Helm: `backend.graphStrict` | Refuse to start when the graph store cannot be opened, instead of falling back to an in-memory graph that a restart loses. `PG_ENV=production` does the same. |
 
 ## Event bus: NATS JetStream
 
 | Setting | What it does |
 |---|---|
-| `NATS_URL`<br>Default: `nats://localhost:4222`<br>Helm: `nats.externalUrl` | The chart uses its own NATS unless `nats.enabled=false`. Use `tls://` for a NATS that speaks TLS. |
+| `NATS_URL`<br>Default: `nats://localhost:4222`<br>Helm: `nats.externalUrl` | The chart uses its own NATS unless `nats.enabled=false`. Docker Compose runs the bus inside the backend instead (`NATS_EMBEDDED_DIR`); to use a NATS of your own there, set this and an empty `NATS_EMBEDDED_DIR=`. Use `tls://` for a NATS that speaks TLS. |
+| `NATS_EMBEDDED_DIR`<br>Default: none<br>Helm: none, the chart runs NATS | Runs the bus inside the backend instead of connecting to one, keeping its stream, its dead letters and the merge gate's batch records in this directory. The directory must outlive the process: an event accepted before a restart is applied after it only if it is still there. Docker Compose sets `/var/lib/perspectivegraph/nats`, on the backend's volume, and `make run-backend` `.data/nats`. One process only - replicas need a NATS server they share. `NATS_URL` must be unset, or startup refuses both; nothing listens, so the `NATS_USER`, `NATS_PASSWORD` and `NATS_TLS_*` settings have nothing to apply to. |
 | `NATS_STREAM`<br>Default: `PERSPECTIVE`<br>Helm: `nats.stream` | The JetStream stream the events go through. |
 | `NATS_SUBJECT`<br>Default: `perspective.events.*`<br>Helm: `nats.subject` | The subjects the stream carries. |
 | `NATS_MAX_AGE`<br>Default: `168h`<br>Helm: `nats.maxAge` | How long an unprocessed or dead-lettered event is kept. A handled event leaves at once, so this bounds a backlog, not a history. |
@@ -172,6 +177,7 @@ spans nobody sees. [Running it](running.md#tracing) says what a trace holds.
 | `EXPORT_SIGNING_KEY`<br>Default: none<br>Helm: `crypto.exportSigningKey` | *Secret.* Signs the OSCAL and SIEM exports (Ed25519); the public key is at `GET /export/pubkey`. |
 | `AUDIT_LOG_PATH`<br>Default: none<br>Helm: `persistence.enabled` | The tamper-evident audit log: who changed, viewed or exported which attack paths. Empty: kept in memory only. |
 | `AUDIT_RETENTION`<br>Default: kept forever<br>Helm: `auditRetention` | How long audit records are kept, e.g. `2160h` (90 days). Applies with `GOVERNANCE_BACKEND=postgres`; a file-backed log is rotated instead. |
+| `AUDIT_READS_WINDOW`<br>Default: `1m`<br>Helm: `auditReadsWindow` | Repeated reads. The first read of the attack map, the graph or the API by a principal is recorded at once; the same read made again within the window is counted, and the window ends with one record carrying `repeats`, `first` and `last`. Writes, exports and denials are always one record each. `0` records every read. |
 | `EXFIL_ALERT_THRESHOLD`<br>Default: `0` (off)<br>Helm: `backend.exfilAlertThreshold` | Attack-path views or exports by one user within 5 minutes before an exfiltration alert. |
 
 ## Governance state
@@ -195,7 +201,7 @@ Suppressions, tickets, red-team verdicts and posture history. Each lives in memo
 | `ANALYZER_MAX_HOPS`<br>Default: `12`<br>Helm: `backend.analyzerMaxHops` | The longest path searched for. |
 | `ANALYZER_WORKERS`<br>Default: `0` (one per CPU)<br>Helm: `backend.analyzerWorkers` | How many cores a pass spreads over: the path searches and the risk simulation. The result is the same either way; only the time changes. Lower it to leave cores to the API while a pass runs. |
 | `ANALYZER_INCREMENTAL`<br>Default: `false`<br>Helm: `backend.analyzerIncremental` | Keeps the graph in memory and reads only what changed each pass: less database load on a large graph, more memory. |
-| `ANALYZER_DB_PATHS`<br>Default: `false`<br>Helm: `backend.analyzerDbPaths` | Computes paths in the database with Cypher instead of in process. Only for graphs known to be small: it enumerates paths. |
+| `ANALYZER_DB_PATHS`<br>Default: `false`<br>Helm: `backend.analyzerDbPaths` | Computes paths in the database with Cypher instead of in process. Only for graphs known to be small: it enumerates paths. Apache AGE only: with the graph in plain tables the backend refuses to start with it set. |
 | `GRAPH_SWEEP`<br>Default: `true`<br>Helm: `graph.sweep` | A source that describes a scope in full retracts what it no longer lists: a fixed CVE or a terminated instance leaves the graph at the next scan. |
 | `GRAPH_TTL`<br>Default: `0` (off)<br>Helm: `graph.ttl` | Removes what no source has reported within this window, e.g. `168h`. Set it to a few scan cycles. |
 | `COVERAGE_STALE_AFTER`<br>Default: `24h`<br>Helm: `backend.coverageStaleAfter` | How long a source may stay silent before the dashboard reports it as stale, so an empty board is not mistaken for a safe one. |
@@ -232,7 +238,7 @@ Suppressions, tickets, red-team verdicts and posture history. Each lives in memo
 | `KEV_FEED_URL`<br>Default: the CISA feed<br>Helm: `threatIntel.kevFeedUrl` | A mirror, for an installation without internet access. |
 | `EPSS_API_URL`<br>Default: the FIRST API<br>Helm: `threatIntel.epssApiUrl` | Likewise. |
 | `KEV_HOLDOUT`<br>Default: off<br>Helm: `kevHoldout.enabled` | Needs `THREATINTEL`. Records a forecast for each CVE not yet exploited and grades it a window later against KEV: a calibration measure the engine cannot mark itself on. |
-| `KEV_HOLDOUT_PATH`<br>Default: none<br>Helm: `kevHoldout.path` | Where forecasts wait to be graded. Without it they live in memory, and a restart before the window ends loses them. |
+| `KEV_HOLDOUT_PATH`<br>Default: none<br>Helm: `kevHoldout.path` | Where forecasts wait to be graded, on the file backend: under `GOVERNANCE_BACKEND=postgres` they wait in the database. With neither they live in memory, and a restart before the window ends loses them. |
 | `KEV_HOLDOUT_WINDOW`<br>Default: `720h`<br>Helm: `kevHoldout.window` | How long after a forecast it is graded: 30 days by default, the horizon EPSS itself forecasts over. |
 
 ## GitHub and GitLab

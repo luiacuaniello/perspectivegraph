@@ -12,13 +12,15 @@
 #   * only Caddy publishes a port;
 #   * the dashboard answers over TLS that verifies against Caddy's CA, with HSTS;
 #   * the API refuses a request without the generated admin token and accepts one with it;
-#   * NATS refuses a client without the password;
+#   * the bus runs inside the backend: no NATS container, nothing answers on the NATS ports,
+#     and its stream is on the backend's volume, the backend's alone;
 #   * an unsigned report is refused at https://localhost/ingest/, and one signed with the
 #     generated secret is applied, through Caddy, by the release's CLI;
 #   * the backup service writes a dump as the operator, mode 600;
 #   * a restore of that dump brings back the graph as it was when the dump was taken, after
 #     more was ingested;
-#   * running prod-init again changes no credential.
+#   * running prod-init again changes no credential, brings the COMPOSE_FILE of an older
+#     .env up to date, and removes the NATS container an older release ran.
 #
 # Linux is where it matters: a bind mount keeps the host's owners and modes, which Docker
 # Desktop papers over, so CI runs this on Linux.
@@ -92,12 +94,29 @@ role=$(curl -fsS --cacert "$CA" -H "Authorization: Bearer $TOKEN" https://localh
 case "$role" in *'"admin"'*) ;; *) die "/auth/me with the admin token: $role" ;; esac
 ok "the API refuses a request without the generated token and accepts the token as admin"
 
-# ── NATS ────────────────────────────────────────────────────────────────────────────────
-net=$(docker inspect perspective-nats --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}')
-nats=$(docker run --rm --network "$net" busybox:1.37@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028 \
-  sh -c 'printf "CONNECT {\"verbose\":false}\r\nPING\r\n" | nc -w 3 nats 4222' || true)
-case "$nats" in *'Authorization Violation'*) ;; *) die "NATS accepted a client without credentials: $nats" ;; esac
-ok "NATS refuses a client without the password"
+# ── The bus ─────────────────────────────────────────────────────────────────────────────
+# Inside the backend: no container of its own, nothing to connect to, and its stream on the
+# backend's volume - where it outlives the container, and only the backend's user reads it.
+if docker ps -a --format '{{.Names}}' | grep -qx perspective-nats; then
+  die "a NATS container runs beside the backend"
+fi
+net=$(docker inspect perspective-backend --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}')
+reach() {
+  docker run --rm --network "$net" busybox:1.37@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028 \
+    nc -z -w 3 backend "$1"
+}
+# nc fails the same way on a name it cannot resolve: the API's port answering is what makes
+# the silence on the bus's ports mean something.
+reach 8080 || die "the backend's API port does not answer on its network, so the bus's ports cannot be checked"
+for port in 4222 8222; do
+  if reach "$port"; then
+    die "something answers on the backend's port $port: the bus inside it should listen on none"
+  fi
+done
+store=$(docker run --rm --volumes-from perspective-backend busybox:1.37@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028 \
+  stat -c '%a %u' /var/lib/perspectivegraph/nats) || die "the bus keeps no stream on the backend's volume"
+[ "$store" = "700 65532" ] || die "the bus's store is '$store' (mode owner), want '700 65532'"
+ok "the bus runs inside the backend: no NATS container, no port, its stream on the backend's volume"
 
 # ── Ingest through Caddy ────────────────────────────────────────────────────────────────
 code=$(curl -sS --cacert "$CA" -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
@@ -143,10 +162,29 @@ done
 [ "$restored" = "$before" ] || die "after the restore the graph has $restored nodes, want $before (the dump's)"
 ok "the restore brought back the graph as dumped: $after -> $restored nodes"
 
-# ── Idempotence ─────────────────────────────────────────────────────────────────────────
+# ── Idempotence, and the upgrade of an older install ────────────────────────────────────
+# Run again as an upgrade is, on what an older prod-init left: an .env whose COMPOSE_FILE
+# still names docker-compose.secrets.yml, which is part of docker-compose.vm.yml now, and a
+# NATS server beside the backend, which the bus inside the backend replaced - started as
+# Compose started it, a service of this project (a container that only carries the
+# project's labels is not one Compose counts as its own).
+project=$(docker inspect perspective-backend --format '{{index .Config.Labels "com.docker.compose.project"}}')
+printf 'services:\n  nats:\n    image: %s\n    container_name: perspective-nats\n    command: ["sleep", "3600"]\n' \
+  busybox:1.37@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028 >.smoke/older-nats.yml
+docker compose -p "$project" -f .smoke/older-nats.yml up -d >/dev/null 2>&1 ||
+  die "could not start a stand-in for the NATS container an older release ran"
+sed -i.bak 's/^COMPOSE_FILE=.*/COMPOSE_FILE=docker-compose.yml:docker-compose.demo.yml:docker-compose.secrets.yml:docker-compose.vm.yml/' .env
+rm -f .env.bak
 sum=$(cat secrets/* | cksum)
 bash scripts/prod-init.sh >/dev/null
 [ "$(cat secrets/* | cksum)" = "$sum" ] || die "running prod-init again changed a credential"
-ok "running prod-init again kept every credential"
+grep -q '^COMPOSE_FILE=docker-compose.yml:docker-compose.demo.yml:docker-compose.vm.yml$' .env ||
+  die "prod-init left COMPOSE_FILE as $(grep '^COMPOSE_FILE=' .env), want the older .env brought up to date"
+if docker ps -a --format '{{.Names}}' | grep -qx perspective-nats; then
+  die "prod-init left the NATS container an older release ran"
+fi
+code=$(gql -H "Authorization: Bearer $TOKEN")
+[ "$code" = 200 ] || die "after prod-init upgraded the older install, the API answered $code, want 200"
+ok "running prod-init again kept every credential, brought an older .env up to date, and removed the older NATS container"
 
 ok "PASS"
