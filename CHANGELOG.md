@@ -9,6 +9,14 @@ When a release needs you to **do** something - set a new variable, change a requ
 send - that is in [docs/UPGRADING.md](docs/UPGRADING.md). Read it before upgrading; a
 version absent from it needs no action.
 
+## [1.43.1](https://github.com/luiacuaniello/perspectivegraph/compare/v1.43.0...v1.43.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **gate:** bound reference following in the Terraform plan reader ([#478](https://github.com/luiacuaniello/perspectivegraph/issues/478)) ([02aba2c](https://github.com/luiacuaniello/perspectivegraph/commit/02aba2c0ae3e996443bb5aff4758f5330ed18e9a))
+* **gate:** read plans in the compute pool and close false passes ([#480](https://github.com/luiacuaniello/perspectivegraph/issues/480)) ([610128d](https://github.com/luiacuaniello/perspectivegraph/commit/610128d9dd72d1cbcc69e4928cee285dd0b2717d))
+
 ## [1.43.0](https://github.com/luiacuaniello/perspectivegraph/compare/v1.42.1...v1.43.0) (2026-12-05)
 
 
