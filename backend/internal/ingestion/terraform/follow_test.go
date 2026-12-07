@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -27,7 +28,7 @@ import (
 // concatenation under 32 bytes is built on the stack and allocates nothing, and the
 // reference compared with every other, or the module looked for among every resource,
 // would not show. Each shape must also be read, not refused: the densest of them, as many
-// groups for each instance as AWS allows deep in a module, takes a step for every five
+// groups for each instance as AWS allows deep in a module, takes a step for every ten
 // bytes of the plan, under the budget of one for every two (followBudget), and is read
 // large enough, 1.9 MB, for its bytes and not stepFloor to make most of that budget.
 //
@@ -36,6 +37,16 @@ import (
 // that would show it - a block for each instance - is here to say it grows linearly in
 // bytes, no more. What the budget counts is seen even when it allocates nothing: a reading
 // that takes more steps than its budget is refused, and the test fails.
+//
+// The last four are plans Terraform writes. One that creates many resources and refers to
+// them by count.index or each.key lists each such reference as the whole resource - the
+// index is an expression, and the plan does not keep it - so every instance of the block
+// that refers follows it to every instance referred to. Worked out for each instance, a
+// thousand security groups with a rule each between two of them, two thousand IAM policies
+// each attached by its key, or as many instances registered as targets by count.index, cost
+// the square of the plan and were refused (resolvedFor). And a reference that names its
+// instance by key, aws_instance.web[7], looked for it among every instance of the resource:
+// n of them cost n² as well (byKey).
 func TestFollowingReferencesGrowsWithThePlan(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -51,6 +62,10 @@ func TestFollowingReferencesGrowsWithThePlan(t *testing.T) {
 		{"the instances of one block", 500, instancesOfOneBlock},
 		{"the routes of one block", 500, routesOfOneBlock},
 		{"sixteen groups for each instance, in a module", 1000, sixteenGroupsInAModule},
+		{"rules between groups by count.index", 500, rulesBetweenGroupsByIndex},
+		{"policies attached by each.key", 500, attachmentsByKey},
+		{"targets registered by count.index", 500, targetsByIndex},
+		{"targets registered by a literal key", 500, targetsByLiteralKey},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			small, large := c.plan(t, c.n), c.plan(t, 4*c.n)
@@ -91,7 +106,12 @@ func allocatedReading(t *testing.T, raw []byte) float64 {
 // routes, each to the same thousand integrations - 689 KiB, which took the reader nearly
 // three minutes and 418 GiB - as long as what a route's target names is worked out once for
 // the block (targetRefs): worked out for each route, it comes before anything is followed,
-// where the budget can stop nothing.
+// where the budget can stop nothing. And so is a plan written by hand whose one reference
+// collects, from each of a thousand instances, the same list of a thousand values - 704 KiB,
+// which allocated 135 MiB before it was refused, and 2.4 GiB at four times the size - as
+// long as each list collected is paid for as it is (handOn): worked out once for its block
+// (resolvedFor), it is handed on for nothing otherwise, and a million values are collected
+// before the first is paid for.
 func TestAPlanWhoseReferencesCostTheSquareIsRefused(t *testing.T) {
 	dense := sixteenGroupsInAModule(t, 1000)
 	reading := allocatedReading(t, dense)
@@ -101,6 +121,7 @@ func TestAPlanWhoseReferencesCostTheSquareIsRefused(t *testing.T) {
 	}{
 		{"instances each in the same groups", groupsForEveryInstance(t, 1000)},
 		{"routes each to the same integrations", routesToEveryIntegration(t, 1000)},
+		{"one list collected from every instance", aListFollowedFromEveryInstance(t, 1000)},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			var before, after runtime.MemStats
@@ -119,9 +140,14 @@ func TestAPlanWhoseReferencesCostTheSquareIsRefused(t *testing.T) {
 }
 
 // Laid over the account's network, the plan is read again - which network ACL rules it
-// deletes (droppedACLEntries) - and that reading is paid from the same budget: one that
-// goes past it there is refused as well, not answered from the part read before it did.
-func TestAPlanPastItsBudgetLaidOverTheAccountIsRefused(t *testing.T) {
+// deletes (droppedACLEntries) - and what that reading follows was followed reading the plan
+// alone (resolvedFor): it costs not a step more, so a plan read within its budget alone is
+// read within it laid over. Reading it again once cost the steps again, and a plan within
+// its budget alone could go past it laid over; the budget is still checked once the reading
+// laid over is done (change), for a reader that would follow there what the plan's own
+// reading did not: such a reader makes this test fail, and needs one that goes past the
+// budget there to be refused.
+func TestLaidOverTheAccountNothingIsFollowedAgain(t *testing.T) {
 	// A rule moved to a network ACL the plan creates: whether the account still has it
 	// is read again, laid over, following the rule's reference to its new ACL.
 	plan := `{
@@ -157,9 +183,11 @@ func TestAPlanPastItsBudgetLaidOverTheAccountIsRefused(t *testing.T) {
 	}
 	p.budget = alone.cost // what reading the plan alone costs, and not a step more
 	live := map[string][]byte{"cloudnet": []byte(`{"provider": "aws"}`)}
-	if _, err := p.change(ingestion.Options{EstateKnown: true, LiveFeeds: live}); !errors.Is(err, errTooCostly) {
-		t.Fatalf("read past its budget laid over the account, the plan was answered from the part read before: %v (%d steps against a budget of %d)",
-			err, p.cost, p.budget)
+	if _, err := p.change(ingestion.Options{EstateKnown: true, LiveFeeds: live}); err != nil {
+		t.Fatalf("within its budget alone, the plan was not read laid over the account: %v (%d steps against a budget of %d)", err, p.cost, p.budget)
+	}
+	if p.cost != alone.cost {
+		t.Errorf("laid over the account, reading the plan cost %d steps, alone %d: what it read again was followed again", p.cost, alone.cost)
 	}
 }
 
@@ -227,8 +255,12 @@ func (m *planParts) add(module, typ, name string, index any, values, unknown map
 		addr = module + "." + addr
 	}
 	r := map[string]any{"address": addr, "mode": "managed", "type": typ, "name": name, "values": values}
-	if index != nil {
-		r["address"], r["index"] = fmt.Sprintf("%s[%v]", addr, index), index
+	switch k := index.(type) {
+	case nil:
+	case string: // a for_each key, quoted as Terraform writes it: aws_iam_policy.team["a"]
+		r["address"], r["index"] = addr+"["+strconv.Quote(k)+"]", k
+	default:
+		r["address"], r["index"] = fmt.Sprintf("%s[%v]", addr, k), k
 	}
 	m.resources = append(m.resources, r)
 	if unknown != nil {
@@ -385,8 +417,8 @@ func instancesOfOneBlock(t *testing.T, n int) []byte {
 // sixteenGroupsInAModule: n instances of one block, each in the same sixteen groups - as many
 // as AWS allows - all of them in a module called by one called for each region, and nothing
 // else: the plan whose references cost the most for its size of those written for the tests,
-// a step for every five bytes, as every reference and every placeholder carries the long
-// address of the module.
+// a step for every ten bytes, as every placeholder it hands on carries the long address of
+// the module.
 func sixteenGroupsInAModule(t *testing.T, n int) []byte {
 	const outer = `module.regional_network_foundation["eu-west-1"]`
 	const inner = outer + ".module.workload_security_layer"
@@ -464,5 +496,105 @@ func groupsForEveryInstance(t *testing.T, n int) []byte {
 		root.add("", "aws_instance", "web", i, map[string]any{"vpc_security_group_ids": []any{nil}}, map[string]any{"vpc_security_group_ids": []any{true}})
 	}
 	root.declare("aws_instance", "web", map[string]any{"vpc_security_group_ids": map[string]any{"references": refs}})
+	return testPlanJSON(t, root, "", planParts{})
+}
+
+// aListFollowedFromEveryInstance: in a module, n subnets and n subnet groups, each group's
+// subnet_ids written by count.index, so every group holds all n subnets; an output names
+// the groups' subnet_ids with no index - Terraform does not write it, a plan can - and a
+// target group attachment in the root reads it.
+func aListFollowedFromEveryInstance(t *testing.T, n int) []byte {
+	const call = "database_network_foundation"
+	var root, child planParts
+	for i := 0; i < n; i++ {
+		child.add("module."+call, "aws_subnet", "database_tier", i, map[string]any{"cidr_block": "10.0.0.0/24"}, map[string]any{"id": true})
+		child.add("module."+call, "aws_db_subnet_group", "database_tier", i, map[string]any{"name": fmt.Sprintf("database_tier_%06d", i)},
+			map[string]any{"id": true, "subnet_ids": true})
+	}
+	child.declare("aws_subnet", "database_tier", map[string]any{})
+	child.declare("aws_db_subnet_group", "database_tier", map[string]any{"subnet_ids": byIndex("aws_subnet.database_tier", "count.index")})
+	child.outputs = map[string]any{"subnets": map[string]any{"expression": map[string]any{"references": []any{"aws_db_subnet_group.database_tier.subnet_ids"}}}}
+	root.add("", "aws_lb_target_group_attachment", "everything", nil, map[string]any{"target_group_arn": appTargetGroup, "port": 8080},
+		map[string]any{"id": true, "target_id": true})
+	root.declare("aws_lb_target_group_attachment", "everything",
+		map[string]any{"target_id": map[string]any{"references": []any{"module." + call + ".subnets", "module." + call}}})
+	return testPlanJSON(t, root, call, child)
+}
+
+// byIndex is a reference written with count.index or each.key, as Terraform lists it: the
+// whole resource, and the meta-argument.
+func byIndex(resource, meta string) map[string]any {
+	return map[string]any{"references": []any{resource, meta}}
+}
+
+// rulesBetweenGroupsByIndex: n groups of one block, and n rules of another, each between two
+// of the groups: security_group_id = aws_security_group.tier[count.index].id and
+// source_security_group_id = aws_security_group.tier[(count.index + 1) % n].id, which the
+// plan lists alike.
+func rulesBetweenGroupsByIndex(t *testing.T, n int) []byte {
+	var root planParts
+	for i := 0; i < n; i++ {
+		root.add("", "aws_security_group", "application_tier", i, map[string]any{"name": fmt.Sprintf("application_tier_%06d", i), "ingress": []any{}},
+			map[string]any{"id": true})
+		root.add("", "aws_security_group_rule", "between_application_tiers", i,
+			map[string]any{"type": "ingress", "from_port": 8443, "to_port": 8443, "protocol": "tcp"},
+			map[string]any{"id": true, "security_group_id": true, "source_security_group_id": true})
+	}
+	root.declare("aws_security_group", "application_tier", map[string]any{"name": map[string]any{"references": []any{"count.index"}}})
+	tier := byIndex("aws_security_group.application_tier", "count.index")
+	root.declare("aws_security_group_rule", "between_application_tiers", map[string]any{"security_group_id": tier, "source_security_group_id": tier})
+	return testPlanJSON(t, root, "", planParts{})
+}
+
+// attachmentsByKey: n policies of one block, each attached by its key to a role named at plan
+// time: policy_arn = aws_iam_policy.team[each.key].arn.
+func attachmentsByKey(t *testing.T, n int) []byte {
+	var root planParts
+	for i := 0; i < n; i++ {
+		k := fmt.Sprintf("team_%06d", i)
+		root.add("", "aws_iam_policy", "team_permissions", k, map[string]any{"name": "permissions_of_" + k, "path": "/", "policy": `{"Statement":[]}`},
+			map[string]any{"arn": true, "id": true})
+		root.add("", "aws_iam_role_policy_attachment", "team_permissions", k, map[string]any{"role": "role_of_" + k},
+			map[string]any{"id": true, "policy_arn": true})
+	}
+	root.declare("aws_iam_policy", "team_permissions", map[string]any{"name": map[string]any{"references": []any{"each.key"}}})
+	root.declare("aws_iam_role_policy_attachment", "team_permissions", map[string]any{
+		"policy_arn": byIndex("aws_iam_policy.team_permissions", "each.key"), "role": byIndex("aws_iam_role.team", "each.key")})
+	return testPlanJSON(t, root, "", planParts{})
+}
+
+const appTargetGroup = "arn:aws:elasticloadbalancing:eu-north-1:111122223333:targetgroup/application/0123456789abcdef"
+
+// targetsByIndex: n instances of one block, each registered in a target group by an
+// attachment of another: target_id = aws_instance.application_server[count.index].id.
+func targetsByIndex(t *testing.T, n int) []byte {
+	var root planParts
+	for i := 0; i < n; i++ {
+		root.add("", "aws_instance", "application_server", i, map[string]any{"subnet_id": "subnet-0a1", "vpc_security_group_ids": []any{"sg-0a1"}},
+			map[string]any{"id": true})
+		root.add("", "aws_lb_target_group_attachment", "application_server", i, map[string]any{"target_group_arn": appTargetGroup, "port": 8080},
+			map[string]any{"id": true, "target_id": true})
+	}
+	root.declare("aws_instance", "application_server", map[string]any{})
+	root.declare("aws_lb_target_group_attachment", "application_server", map[string]any{
+		"target_id": byIndex("aws_instance.application_server", "count.index")})
+	return testPlanJSON(t, root, "", planParts{})
+}
+
+// targetsByLiteralKey: n instances of one block, each registered by an attachment of its own
+// that names it by key, as a generated configuration writes it:
+// target_id = aws_instance.application_server[7].id.
+func targetsByLiteralKey(t *testing.T, n int) []byte {
+	var root planParts
+	for i := 0; i < n; i++ {
+		root.add("", "aws_instance", "application_server", i, map[string]any{"subnet_id": "subnet-0a1", "vpc_security_group_ids": []any{"sg-0a1"}},
+			map[string]any{"id": true})
+		att := fmt.Sprintf("application_server_%06d", i)
+		root.add("", "aws_lb_target_group_attachment", att, nil, map[string]any{"target_group_arn": appTargetGroup, "port": 8080},
+			map[string]any{"id": true, "target_id": true})
+		s := fmt.Sprintf("aws_instance.application_server[%d]", i)
+		root.declare("aws_lb_target_group_attachment", att, map[string]any{"target_id": map[string]any{"references": []any{s + ".id", s, "aws_instance.application_server"}}})
+	}
+	root.declare("aws_instance", "application_server", map[string]any{})
 	return testPlanJSON(t, root, "", planParts{})
 }

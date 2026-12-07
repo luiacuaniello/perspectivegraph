@@ -3,6 +3,7 @@ package terraform_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"regexp"
 	"strings"
@@ -276,6 +277,73 @@ func TestAPolicyKnownOnlyAfterApplyLeavesTheVerdictIncomplete(t *testing.T) {
 	}
 	if !strings.Contains(r.Incomplete, "acme-exports") {
 		t.Errorf("incomplete = %q, want the bucket's policy named", r.Incomplete)
+	}
+}
+
+// Two policies and two attachments, each a block with count = 2: p[0] reads objects, p[1]
+// is administrator, a[0] attaches one to web - the role of web-1, which the internet
+// reaches - and a[1] the other to batch. Terraform writes the same plan whether a[i]
+// attaches aws_iam_policy.p[count.index] or aws_iam_policy.p[(count.index + 1) % 2]
+// (terraform 1.15.8 writes the whole JSON alike but for its timestamp): the references
+// ["aws_iam_policy.p", "count.index"], and an ARN known only after apply. Read as the
+// instance of its own key, the plan would pass - true of the first, and false of the
+// second, where web gets the administrator policy. A reference by count.index or each.key
+// names no one instance; while what it attaches is unknown, so is the verdict.
+func TestAReferenceByCountIndexNamesNoInstance(t *testing.T) {
+	docs := []string{
+		`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":"*"}]}`,
+		`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}`,
+	}
+	arn := func(i int) string { return fmt.Sprintf("arn:aws:iam::%s:policy/policy-%d", account, i) }
+	prior := append(webTier([]any{ingress(22, "0.0.0.0/0")}, "igw-0a1", false),
+		res{addr: "aws_iam_role.batch", values: map[string]any{"name": "batch", "path": "/", "arn": "arn:aws:iam::" + account + ":role/batch",
+			"assume_role_policy": `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ec2.amazonaws.com"},"Action":"sts:AssumeRole"}]}`}})
+	roles := []string{"web", "batch"}
+
+	// The policies exist already, and what each attachment attaches is known: the plan says
+	// which way it is written.
+	known := func(shift int) string {
+		before := append([]res(nil), prior...)
+		for i := range docs {
+			before = append(before, res{addr: fmt.Sprintf("aws_iam_policy.p[%d]", i),
+				values: map[string]any{"name": fmt.Sprintf("policy-%d", i), "path": "/", "policy": docs[i], "arn": arn(i), "id": arn(i)}})
+		}
+		after := append([]res(nil), before...)
+		for i, role := range roles {
+			after = append(after, res{addr: fmt.Sprintf("aws_iam_role_policy_attachment.a[%d]", i), actions: []string{"create"},
+				values: map[string]any{"role": role, "policy_arn": arn((i + shift) % 2)}, unknown: map[string]any{"id": true}})
+		}
+		return planOf(t, before, after)
+	}
+	if r := verdict(t, known(0)); len(r.Blocking) != 0 || r.Incomplete != "" {
+		t.Errorf("a[i] attaching p[i]: routes %v, incomplete %q", routes(r), r.Incomplete)
+	}
+	exposed := "introduced: web-1 -> web -> account-admin (effective)"
+	if got := routes(verdict(t, known(1))); !has(got, exposed) {
+		t.Errorf("a[i] attaching p[(i + 1) %% 2]: routes %v, want %q", got, exposed)
+	}
+
+	// The policies created by the same plan: either way, the plan Terraform writes.
+	after := append([]res(nil), prior...)
+	for i, doc := range docs {
+		after = append(after, res{addr: fmt.Sprintf("aws_iam_policy.p[%d]", i), actions: []string{"create"},
+			values:  map[string]any{"name": fmt.Sprintf("policy-%d", i), "path": "/", "policy": doc},
+			unknown: map[string]any{"arn": true, "id": true, "policy_id": true, "attachment_count": true},
+			refs:    map[string][]string{"name": {"count.index"}, "policy": {"local.policies", "count.index"}}})
+	}
+	for i, role := range roles {
+		after = append(after, res{addr: fmt.Sprintf("aws_iam_role_policy_attachment.a[%d]", i), actions: []string{"create"},
+			values: map[string]any{"role": role}, unknown: map[string]any{"id": true, "policy_arn": true},
+			refs: map[string][]string{"policy_arn": {"aws_iam_policy.p", "count.index"}, "role": {"var.roles", "count.index"}}})
+	}
+	r := verdict(t, planOf(t, prior, after))
+	if len(r.Blocking) != 0 {
+		t.Errorf("routes %v: what either attachment attaches is unknown", routes(r))
+	}
+	for _, a := range []string{"aws_iam_role_policy_attachment.a[0]", "aws_iam_role_policy_attachment.a[1]"} {
+		if !strings.Contains(r.Incomplete, a+": what it attaches, or to which role, is known only after apply") {
+			t.Errorf("incomplete = %q, want %s named: the verdict cannot be clean", r.Incomplete, a)
+		}
 	}
 }
 

@@ -152,8 +152,10 @@ type Plan struct {
 	views  map[View][]*Resource
 	byAddr map[View]map[string]*Resource
 	byType map[View]map[string][]*Resource
-	// byRef is each view's resources by what a reference names: mode, module, type, name.
+	// byRef is each view's resources by what a reference names: mode, module, type, name;
+	// byKey, by that and the instance key a reference names one of them by, [0] or ["a"].
 	byRef   map[View]map[string][]*Resource
+	byKey   map[View]map[string][]*Resource
 	config  map[string]*configModule // by module path without instance keys
 	calls   map[string]*moduleCall   // the call that instantiates a module path
 	actions map[string][]string
@@ -184,6 +186,10 @@ type Plan struct {
 	// how deep (resolveOne): references that meet again are followed once, not once for
 	// each way of reaching them.
 	followed map[followKey][]any
+	// resolved is what an expression's references, all of them, are followed to from a
+	// module instance at a depth (resolvedFor): the expression is its block's, the same for
+	// every instance of the block that reads it.
+	resolved map[resolvedKey][]any
 	// cost is what following references has cost, in steps (step); past budget, which
 	// grows with the plan's size, the plan is refused (errTooCostly).
 	cost, budget int
@@ -209,6 +215,7 @@ func Read(r io.Reader, account, region string) (*Plan, error) {
 		byAddr:    map[View]map[string]*Resource{Prior: {}, Planned: {}},
 		byType:    map[View]map[string][]*Resource{Prior: {}, Planned: {}},
 		byRef:     map[View]map[string][]*Resource{Prior: {}, Planned: {}},
+		byKey:     map[View]map[string][]*Resource{Prior: {}, Planned: {}},
 		roles:     map[View]map[string]string{},
 		config:    map[string]*configModule{},
 		calls:     map[string]*moduleCall{},
@@ -220,6 +227,7 @@ func Read(r io.Reader, account, region string) (*Plan, error) {
 		targets:   map[*configResource][]string{},
 		referents: map[string]referent{},
 		followed:  map[followKey][]any{},
+		resolved:  map[resolvedKey][]any{},
 		budget:    followBudget(dec.InputOffset()),
 	}
 	if t, err := time.Parse(time.RFC3339, raw.Timestamp); err == nil {
@@ -297,11 +305,19 @@ func (p *Plan) add(v View, r *Resource) {
 	p.byType[v][r.Type] = append(p.byType[v][r.Type], r)
 	k := refKey(r.Mode, r.Module, r.Type, r.Name)
 	p.byRef[v][k] = append(p.byRef[v][k], r)
+	if r.Index != nil {
+		k = instanceRefKey(k, indexKey(r.Index))
+		p.byKey[v][k] = append(p.byKey[v][k], r)
+	}
 }
 
 func refKey(mode, module, typ, name string) string {
 	return mode + "\x00" + module + "\x00" + typ + "\x00" + name
 }
+
+// instanceRefKey is refKey for one instance: the resource's, and the key written as a
+// reference writes it (indexKey).
+func instanceRefKey(resource, key string) string { return resource + "\x00" + key }
 
 // walkValues visits every resource of a module tree with the module instance it lives in.
 func walkValues(m *valuesModule, fn func(module string, r valuesResource)) {
@@ -403,20 +419,23 @@ const maxDepth = 32
 // the plan, and stepFloor more, so that a small plan is not refused for the reader's own
 // constant costs.
 //
-// Each reference is followed once (resolveOne), but what it leads to is handed to every
-// attribute that names it, and a plan can make that the square of its size: a thousand
-// instances, each in the same thousand groups, are a 500 KiB plan and a million values,
-// which took the reader nearly four minutes and 195 GiB of allocations. The plans
-// Terraform wrote for the tests take a step for every 600 bytes or more; the densest
-// written for them by hand - instances in sixteen groups each, the most AWS allows, deep
-// in a module, and nothing else - one for every five. Terraform writes the square too,
-// when one plan creates resources and refers to them by count.index or each.key: it
-// lists such a reference as the whole resource, and each is followed to every instance.
-// About 1,100 security groups with a rule each between two of them reach the budget, or
-// 1,800 IAM roles each attached to the policy of its key, which took the reader nearly
-// two minutes and four before; created by an earlier plan, what they refer to is known
-// and nothing is followed. A plan that takes more than the budget is refused
-// (errTooCostly), not read in part, which would answer for a state it does not describe.
+// Each reference is followed once (resolveOne), and each expression once for its block
+// (resolvedFor), but what they lead to is handed to every attribute that reads it (handOn),
+// and a plan can make that the square of its size: a thousand instances, each in the same
+// thousand groups, are a 500 KiB plan and a million values, which took the reader nearly
+// four minutes and 195 GiB of allocations. The plans Terraform wrote for the tests take a
+// step for every 600 bytes or more; the densest written for them by hand - instances in
+// sixteen groups each, the most AWS allows, deep in a module, and nothing else - one for
+// every ten. Terraform writes the square too, when one plan creates resources and lists
+// them by count.index or each.key: it writes such a reference as the whole resource, so
+// vpc_security_group_ids = [aws_security_group.g[count.index].id] puts each instance in
+// every group of the block. About 2,500 instances so written, each with its group, reach
+// the budget - a 12 MiB plan, read with 5 GiB of allocations - and created by an earlier
+// plan, the groups are known and nothing is followed. A single value so written, the
+// policy an attachment attaches or the group a rule opens, is worked out once for its
+// block and read as unknown: it names no one instance. A plan that takes more than the
+// budget is refused (errTooCostly), not read in part, which would answer for a state it
+// does not describe.
 const (
 	stepBytes = 2
 	stepFloor = 1 << 16
@@ -454,9 +473,9 @@ func (p *Plan) stepRefs(refs []string) {
 
 // errTooCostly is the reading of a plan whose references lead further than its size
 // allows: refused, never read in part. Terraform writes one only when a plan creates
-// thousands of resources referred to by count.index or each.key, and the error says how
+// thousands of resources and lists them by count.index or each.key, and the error says how
 // to read it.
-var errTooCostly = fmt.Errorf("terraform plan refused: following its references takes more steps than a plan of its size may, one for every %d bytes; a reference by count.index or each.key to resources the same plan creates is followed to all of them, so create those in an earlier plan, or fewer at a time", stepBytes)
+var errTooCostly = fmt.Errorf("terraform plan refused: following its references takes more steps than a plan of its size may, one for every %d bytes; a list that names resources the same plan creates by count.index or each.key, such as [aws_security_group.g[count.index].id], is read as all of them for every instance, so create those in an earlier plan, or fewer at a time", stepBytes)
 
 // refusal is why a plan whose reading stopped is not answered: what it was read for has
 // ended - the context's error, a deadline passed or a caller gone - or following its
@@ -489,7 +508,8 @@ func (p *Plan) attr(v View, r *Resource, depth int, path ...any) (any, bool) {
 	if cfg == nil {
 		return nil, false
 	}
-	refs, ok := p.specific(cfg, cfg.Expressions, name, path...)
+	expr := exprKey{cfg, pathKey(path)}
+	refs, ok := p.specificAt(expr, cfg.Expressions, name, path...)
 	if !ok || p.overBudget() {
 		return nil, false
 	}
@@ -503,7 +523,7 @@ func (p *Plan) attr(v View, r *Resource, depth int, path ...any) (any, bool) {
 			}
 		}
 	}
-	resolved := p.resolveAll(v, r.Module, refs, depth)
+	resolved := p.resolvedFor(v, r.Module, expr, refs, depth)
 	if len(vals) == 0 {
 		vals = resolved // told apart already
 	} else {
@@ -662,6 +682,9 @@ func (p *Plan) Strs(v View, r *Resource, path ...any) []string {
 			out = append(out, t)
 		}
 	case []any:
+		if unknownAt(r.Unknown, path...) && !p.handOn(t) {
+			return nil
+		}
 		for _, e := range t {
 			if s, ok := e.(string); ok && s != "" {
 				out = append(out, s)
@@ -669,6 +692,21 @@ func (p *Plan) Strs(v View, r *Resource, path ...any) []string {
 		}
 	}
 	return out
+}
+
+// handOn pays for handing on a list built by following references (step), a step for each
+// of its values: the list is worked out once for its block (resolvedFor), and handed on
+// for nothing, it would cost nothing to hand to every reader - a thousand instances, each
+// in the same thousand groups, are a million values handed on, which no index makes fewer.
+// It reports whether that is still within the budget, and stops paying once it is not.
+func (p *Plan) handOn(l []any) bool {
+	for _, e := range l {
+		s, _ := e.(string)
+		if !p.step(len(s)) {
+			return false
+		}
+	}
+	return true
 }
 
 // Known reports whether an attribute is settled in this view: known now, or known to be
@@ -679,6 +717,33 @@ func (p *Plan) Known(v View, r *Resource, path ...any) bool {
 		return true
 	}
 	return !unknownAt(r.Unknown, path...)
+}
+
+// resolvedFor is resolveAll for the references of an expression (specific), worked out once
+// for every instance of its block that reads it from the same module instance at the same
+// depth. A block's instances share its expressions, so what one refers to by count.index
+// or each.key - which Terraform lists as the whole resource, aws_instance.web, whatever
+// the index is - leads each of them to every instance of that resource, the same values
+// for all. Worked out for each instance, a plan that creates n of each and attaches them by
+// key cost the square of n, all of it to hand each instance a list of n that names no
+// single one (Str); a list read whole is handed on, and paid for, by Strs.
+func (p *Plan) resolvedFor(v View, module string, expr exprKey, refs []string, depth int) []any {
+	k := resolvedKey{v, module, expr, depth}
+	vals, done := p.resolved[k]
+	if !done {
+		vals = p.resolveAll(v, module, refs, depth)
+		p.resolved[k] = vals
+	}
+	return vals
+}
+
+// resolvedKey is an expression's references followed: in which view, from which module
+// instance, how deep.
+type resolvedKey struct {
+	v      View
+	module string
+	expr   exprKey
+	depth  int
 }
 
 // resolveAll follows references, written relative to a module instance and already the
@@ -705,13 +770,17 @@ func (p *Plan) resolveAll(v View, module string, refs []string, depth int) []any
 // specific (mostSpecific) of those that can be what attr holds (fitting), or of all of
 // them without attr.
 func (p *Plan) specific(owner any, exprs map[string]json.RawMessage, attr string, path ...any) ([]string, bool) {
-	k := exprKey{owner, pathKey(path)}
+	return p.specificAt(exprKey{owner, pathKey(path)}, exprs, attr, path...)
+}
+
+// specificAt is specific for the expression k names.
+func (p *Plan) specificAt(k exprKey, exprs map[string]json.RawMessage, attr string, path ...any) ([]string, bool) {
 	s, done := p.specifics[k]
 	if !done {
 		if p.overBudget() { // the reading has stopped: no expression is worked out anew
 			return nil, false
 		}
-		refs, ok := p.refsOf(owner, exprs, path...)
+		refs, ok := p.refsOf(k.owner, exprs, path...)
 		if ok {
 			p.stepRefs(refs)
 			if attr != "" {
@@ -900,16 +969,24 @@ func (p *Plan) follow(v View, module string, t referent, depth int) []any {
 	}
 	var out []any
 	// Looked up, not searched: a plan's references are as many as its resources, and
-	// walking every resource for each would cost the square of the plan.
-	for _, r := range p.byRef[v][refKey(t.kind, module, t.typ, t.name)] {
+	// walking every resource for each would cost the square of the plan. So is the instance
+	// a reference names by its key, aws_instance.web[7]: n references, each looking for its
+	// instance among the n of the resource, cost n².
+	instances := p.byRef[v][refKey(t.kind, module, t.typ, t.name)]
+	if t.key != "" {
+		instances = p.byKey[v][instanceRefKey(refKey(t.kind, module, t.typ, t.name), t.key)]
+	}
+	for _, r := range instances {
 		if !p.step(0) {
 			break
 		}
-		if t.key != "" && indexKey(r.Index) != t.key {
-			continue
-		}
 		if val, ok := p.attr(v, r, depth+1, t.attr); ok {
 			out = append(out, val)
+			// A list each instance builds from the same references is one list, handed to
+			// each: n instances of n values, n² to collect, paid for as they are.
+			if l, isList := val.([]any); isList && unknownAt(r.Unknown, t.attr) {
+				p.handOn(l)
+			}
 			continue
 		}
 		if ph := p.placeholderAt(v, r, t.attr, depth+1); ph != "" {

@@ -233,11 +233,14 @@ does, so its instances meet the estate's. A plan is never written into the live 
 ingest webhook does not take one, and `persist` is refused - because it describes what does not
 exist yet. Nor is a plan ever read in part: one whose references would take the reader more than
 a step for every two of its bytes is refused with an error that says so (a 400 in server mode).
-A plan Terraform writes comes near that only when it creates thousands of resources and refers
-to them by `count.index` or `each.key` - about 1,800 IAM roles each attached to the policy of its
-key: Terraform lists such a reference as the whole resource, and the reader follows it to every
-instance. Create the resources referred to in an earlier plan, or fewer at a time: once they
-exist, their identifiers are known and nothing is followed.
+A plan Terraform writes comes near that only when it creates thousands of resources and lists
+them by `count.index` or `each.key` - about 2,500 instances, each written in its own security
+group, `vpc_security_group_ids = [aws_security_group.g[count.index].id]`: Terraform lists such a
+reference as the whole resource, so the reader puts each instance in every group of the block.
+Create the resources referred to in an earlier plan, or fewer at a time: once they exist, their
+identifiers are known and nothing is followed. A single value written that way - the policy an
+attachment attaches, the group a rule opens - never comes near it, however many there are: it is
+known only after apply, as above, since the plan does not say which instance it names.
 
 In server mode the engine reads a plan in its compute pool, as it runs the comparison: no more
 reports are read at once than the pool has slots - half of `GOMAXPROCS`, the CPUs the engine may
