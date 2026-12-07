@@ -94,6 +94,7 @@ func (p *Plan) s3(v View) (custodianBundle, []string) {
 		}
 		name := p.Str(v, r, "bucket")
 		if name == "" {
+			notes = append(notes, r.Address+": the bucket it applies to is known only after apply")
 			continue
 		}
 		var grants []any

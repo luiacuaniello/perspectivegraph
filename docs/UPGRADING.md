@@ -17,6 +17,51 @@ digest, take the backup, stage it.
 
 ---
 
+## 1.43.1
+
+### The merge gate: a reference to one of several new instances is unknown, not clean
+
+**Affects you if** the gate reads Terraform plans that create several instances of a resource
+and refer to them by `count.index` or `each.key` - a rule that lets in
+`aws_security_group.app[count.index].id`, a route table association of
+`aws_subnet.public[count.index].id`, as a configuration that creates a subnet per zone usually
+writes it.
+
+Terraform writes such a reference as the whole resource, without the index, so the plan reader
+can tell it names one of the instances but not which. It used to drop what it could not narrow
+to one - the group a rule lets in, the subnet an association covers, the integration a route
+calls, among about thirty such values - and a route through it went unseen: a plan that opened
+the way to an administrator role could pass. Each such value is now listed in `incomplete`, and
+a run that finds no route through the rest of the plan is `unknown` (exit 2) instead of `pass`.
+A run that finds a route blocks as before.
+
+The same goes for a list that restricts, when it is known only after apply: the subnets a
+network ACL covers, the managed policies of a role, the roles or users an
+`aws_iam_policy_attachment` attaches to. Unless the configuration names its members one at a
+time - `[aws_subnet.a.id, aws_subnet.b.id]` - its references can stand for more members than
+it will hold, and the reader applied the ACL or the policy to all of them. Where that can close
+a route - an ACL that does not let the whole internet in on every port, a policy with a `Deny` -
+the list is now listed in `incomplete` too.
+
+What to do: nothing, if `unknown` failing the build is what you want. A plan that now comes
+back `unknown` names the resources it could not settle: create the instances referred to in an
+earlier plan, so that their identifiers are known, or set `allow-unknown` to let it through.
+
+### The merge gate: a reference to the only new instance reads what the field holds
+
+**Affects you if** the gate reads Terraform plans that create one instance of a resource with
+`count` or `for_each` and refer to it by `count.index` or `each.key` - a function's `role` of
+`aws_iam_role.app[count.index].arn`, an API Gateway integration's `uri` of a function's
+`invoke_arn`.
+
+Terraform writes such a reference without its attribute, and the reader took the resource's
+`id`. That is not what some fields hold: a function's role is the role's ARN, an integration's
+`uri` the function's invoke ARN, a route added through a VPC goes into its main route table. The
+value then named nothing in the plan, and a route through it went unseen. The reader now takes
+the attribute the field holds, and finds the route: a plan that passed can now block.
+
+What to do: nothing. A plan that now blocks names the route it opens.
+
 ## 1.43.0
 
 ### GraphQL: the graph view returns 10,000 nodes at most unless asked for a page

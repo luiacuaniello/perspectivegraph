@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -651,6 +652,79 @@ func fitting(refs []string, attr string) []string {
 	return out
 }
 
+// heldAttr is the attribute of the resource an identifier attribute points at that it
+// holds, where that is not the resource's id: by the attribute - or by the attribute of one
+// type, aws_lambda_function.role - and the type it points at. A function's role is the
+// role's ARN, where a profile's is its name; the route table a route is added to, named
+// through its VPC, is the VPC's main table, not the VPC.
+var heldAttr = map[string]map[string]string{
+	"uri":                          {"aws_lambda_function": "invoke_arn"},
+	"integration_uri":              {"aws_lambda_function": "invoke_arn"},
+	"target":                       {"aws_lambda_function": "arn"},
+	"target_id":                    {"aws_lambda_function": "arn"},
+	"task_role_arn":                {"aws_iam_role": "arn"},
+	"role_arn":                     {"aws_iam_role": "arn"},
+	"principal_arn":                {"aws_iam_role": "arn", "aws_iam_user": "arn"},
+	"aws_lambda_function.role":     {"aws_iam_role": "arn"},
+	"resource_id":                  {"aws_api_gateway_rest_api": "root_resource_id"},
+	"parent_id":                    {"aws_api_gateway_rest_api": "root_resource_id"},
+	"route_table_id":               {"aws_vpc": "main_route_table_id"},
+	"default_route_table_id":       {"aws_vpc": "default_route_table_id"},
+	"network_acl_id":               {"aws_vpc": "default_network_acl_id"},
+	"default_network_acl_id":       {"aws_vpc": "default_network_acl_id"},
+	"security_groups":              {"aws_vpc": "default_security_group_id"},
+	"vpc_security_group_ids":       {"aws_vpc": "default_security_group_id"},
+	"security_group_id":            {"aws_vpc": "default_security_group_id"},
+	"source_security_group_id":     {"aws_vpc": "default_security_group_id"},
+	"referenced_security_group_id": {"aws_vpc": "default_security_group_id"},
+}
+
+// held names, in the references a resource of type typ builds attr from, the attribute of
+// what they point at that attr holds. Terraform writes aws_iam_role.r[count.index].arn - an
+// index that is an expression - as the resource alone, aws_iam_role.r, and so it writes a
+// splat or a for expression over it: the attribute is gone. Followed as written, such a
+// reference reads the resource's id, which is what most identifier attributes hold, and is
+// another value for the rest: a role's name where a function holds its ARN, which names
+// no role the graph has. A reference no other one extends (mostSpecific) and that names
+// no attribute is one of those, and is read as the attribute attr holds (heldAttr): the
+// one the configuration can have written there without AWS refusing it, or one naming the
+// same thing - an invoke ARN and a function ARN name the same function.
+func held(refs []string, typ, attr string) []string {
+	byType := heldAttr[typ+"."+attr]
+	if byType == nil {
+		byType = heldAttr[attr]
+	}
+	if byType == nil {
+		return refs
+	}
+	var out []string // a copy, made at the first reference completed: refs is remembered
+	for i, ref := range refs {
+		a := ""
+		steps := refStep.FindAllString(ref, -1)
+		t := 0
+		if len(steps) > 0 && steps[0] == "data" {
+			t = 1
+		}
+		// The resource alone, or one instance of it: type, name and perhaps a key.
+		if n := len(steps) - t; n == 2 || (n == 3 && strings.HasPrefix(steps[t+2], "[")) {
+			a = byType[steps[t]]
+		}
+		switch {
+		case a != "":
+			if out == nil {
+				out = append([]string(nil), refs[:i]...)
+			}
+			out = append(out, ref+"."+a)
+		case out != nil:
+			out = append(out, ref)
+		}
+	}
+	if out == nil {
+		return refs
+	}
+	return out
+}
+
 // Str is Attr for a single string.
 func (p *Plan) Str(v View, r *Resource, path ...any) string {
 	return p.str(v, r, 0, path...)
@@ -746,6 +820,106 @@ type resolvedKey struct {
 	depth  int
 }
 
+// Single is Str for a value a reader stands on one of - the group a rule lets in, the
+// subnet an association covers - and whether the plan settles it. It does not when the
+// value is known only after apply and the configuration builds it from references that
+// name none of the plan's resources, or more than one: a reference by count.index or
+// each.key, which the plan records as the whole resource, names every instance. A reader
+// notes what it then drops, so that a run finding no route through it says it cannot
+// tell rather than that there is none. A value the configuration does not write is the
+// provider's to fill, and AWS leaves these empty - an instance's profile, the source
+// group of a rule that admits addresses - however the plan marks them.
+func (p *Plan) Single(v View, r *Resource, path ...any) (string, bool) {
+	s := p.Str(v, r, path...)
+	if s != "" || !unknownAt(r.Unknown, path...) {
+		return s, true
+	}
+	return "", !p.written(r, path...)
+}
+
+// Members is Strs for a list a reader applies a restriction to - the subnets a network ACL
+// covers, the policies attached to a role, the roles a policy is attached to - and whether
+// the plan settles what it holds. Known only after apply, it does when each reference the
+// configuration builds it from names one member by its identifier (named):
+// [aws_subnet.a.id, aws_subnet.b.id]. Other references name what the list may hold, not
+// what it holds: a slice of a splat, slice(aws_subnet.s[*].id, 0, 1), is written as the
+// whole resource, as the splat is; a reference by count.index names every instance; a
+// variable, a local value or a module output can be a list cut short, and a condition
+// picks one list of several. Read through them, the list may hold more than it will. More
+// of what only lets in errs toward reporting a route; more of what restricts can close one
+// that stays open, so a reader notes what it then applies.
+func (p *Plan) Members(v View, r *Resource, path ...any) ([]string, bool) {
+	l := p.Strs(v, r, path...)
+	if !unknownAt(r.Unknown, path...) {
+		return l, true
+	}
+	cfg := p.configOf(r)
+	if cfg == nil {
+		return l, false
+	}
+	refs, ok := p.refsOf(cfg, cfg.Expressions, path...)
+	if !ok {
+		return l, true // not written: the provider's to fill
+	}
+	attr, _ := path[len(path)-1].(string)
+	return l, p.named(v, r.Module, mostSpecific(refs), attr)
+}
+
+// memberRefs are, for a list a reader applies a restriction to, the resources a member is
+// one of and the attributes that name one.
+var memberRefs = map[string]struct{ types, attrs []string }{
+	"subnet_ids":          {[]string{"aws_subnet", "aws_default_subnet"}, []string{"id"}},
+	"managed_policy_arns": {[]string{"aws_iam_policy"}, []string{"arn", "id"}},
+	"roles":               {[]string{"aws_iam_role"}, []string{"name", "id"}},
+	"users":               {[]string{"aws_iam_user"}, []string{"name", "id"}},
+}
+
+// named reports whether each of an expression's references, written relative to a module
+// instance, names one member of the list at attr: an attribute that names a resource the
+// list holds (memberRefs), of one instance the view has - aws_subnet.a.id, or
+// aws_subnet.a[0].id where the subnets are counted.
+func (p *Plan) named(v View, module string, refs []string, attr string) bool {
+	m, ok := memberRefs[attr]
+	if !ok {
+		return false
+	}
+	for _, ref := range refs {
+		steps := refStep.FindAllString(ref, -1)
+		if len(steps) > 0 && steps[0] == "data" {
+			steps = steps[1:]
+		}
+		key := ""
+		if len(steps) == 4 && strings.HasPrefix(steps[2], "[") {
+			key, steps = steps[2], []string{steps[0], steps[1], steps[3]}
+		}
+		if len(steps) != 3 || !slices.Contains(m.types, steps[0]) || !slices.Contains(m.attrs, steps[2]) {
+			return false
+		}
+		t, _ := parseRef(ref)
+		n := 0
+		for _, res := range p.byRef[v][refKey(t.kind, module, t.typ, t.name)] {
+			if key == "" || indexKey(res.Index) == key {
+				n++
+			}
+		}
+		if n != 1 {
+			return false
+		}
+	}
+	return true
+}
+
+// written reports whether the configuration builds the attribute at path from references,
+// or may: a resource whose configuration the plan does not hold may write anything.
+func (p *Plan) written(r *Resource, path ...any) bool {
+	cfg := p.configOf(r)
+	if cfg == nil {
+		return true
+	}
+	_, ok := p.refsOf(cfg, cfg.Expressions, path...)
+	return ok
+}
+
 // resolveAll follows references, written relative to a module instance and already the
 // most specific (mostSpecific), to the values they stand for.
 func (p *Plan) resolveAll(v View, module string, refs []string, depth int) []any {
@@ -787,6 +961,9 @@ func (p *Plan) specificAt(k exprKey, exprs map[string]json.RawMessage, attr stri
 				refs = fitting(refs, attr)
 			}
 			refs = mostSpecific(refs)
+			if res, isRes := k.owner.(*configResource); isRes && attr != "" {
+				refs = held(refs, res.Type, attr)
+			}
 		}
 		s = parsedRefs{refs, ok}
 		p.specifics[k] = s

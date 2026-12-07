@@ -257,8 +257,12 @@ func (p *Plan) network(v View) (netBundle, []string) {
 		for _, c := range p.Strs(v, r, "ipv6_cidr_blocks") {
 			perm.Ipv6Ranges = append(perm.Ipv6Ranges, cidrV6{c})
 		}
-		if src := p.Str(v, r, "source_security_group_id"); src != "" {
+		src, settled := p.Single(v, r, "source_security_group_id")
+		if src != "" {
 			perm.UserIdGroupPairs = append(perm.UserIdGroupPairs, groupPair{src})
+		}
+		if !settled {
+			notes = append(notes, r.Address+": the group it lets in is known only after apply")
 		}
 		if self, _ := r.Values["self"].(bool); self {
 			perm.UserIdGroupPairs = append(perm.UserIdGroupPairs, groupPair{sg})
@@ -286,8 +290,17 @@ func (p *Plan) network(v View) (netBundle, []string) {
 		if c := p.Str(v, r, "cidr_ipv6"); c != "" {
 			perm.Ipv6Ranges = append(perm.Ipv6Ranges, cidrV6{c})
 		}
-		if src := p.Str(v, r, "referenced_security_group_id"); src != "" {
+		src, settled := p.Single(v, r, "referenced_security_group_id")
+		if src != "" {
 			perm.UserIdGroupPairs = append(perm.UserIdGroupPairs, groupPair{src})
+		}
+		if !settled {
+			notes = append(notes, r.Address+": the group it lets in is known only after apply")
+		}
+		_, v4 := p.Single(v, r, "cidr_ipv4")
+		_, v6 := p.Single(v, r, "cidr_ipv6")
+		if !v4 || !v6 {
+			notes = append(notes, r.Address+": the addresses it admits are known only after apply")
 		}
 		g := group(sg)
 		g.IpPermissions = append(g.IpPermissions, perm)
@@ -318,12 +331,18 @@ func (p *Plan) network(v View) (netBundle, []string) {
 		if r.Type == "aws_default_route_table" {
 			if main := p.Str(v, r, "default_route_table_id"); main != "" {
 				id = main
+			} else {
+				notes = append(notes, r.Address+": the route table it adopts is known only after apply")
 			}
 		}
 		t := table(id)
 		blocks, _ := r.Values["route"].([]any)
 		for i := range blocks {
-			t.Routes = append(t.Routes, p.routeOf(v, r, "route", i))
+			rr, settled := p.routeOf(v, r, "route", i)
+			t.Routes = append(t.Routes, rr)
+			if !settled {
+				notes = append(notes, r.Address+": where a route of it leads is known only after apply")
+			}
 		}
 	}
 	for _, r := range p.Resources(v, "aws_route") {
@@ -332,16 +351,12 @@ func (p *Plan) network(v View) (netBundle, []string) {
 		}
 		rt := p.Str(v, r, "route_table_id")
 		if rt == "" {
+			notes = append(notes, r.Address+": the route table it adds to is known only after apply")
 			continue
 		}
-		rr := route{
-			DestinationCidrBlock:     p.Str(v, r, "destination_cidr_block"),
-			DestinationIpv6CidrBlock: p.Str(v, r, "destination_ipv6_cidr_block"),
-			GatewayID:                p.Str(v, r, "gateway_id"),
-			NatGatewayID:             p.Str(v, r, "nat_gateway_id"),
-			TransitGatewayID:         p.Str(v, r, "transit_gateway_id"),
-			VpcPeeringConnID:         p.Str(v, r, "vpc_peering_connection_id"),
-			EgressOnlyIGWID:          p.Str(v, r, "egress_only_gateway_id"),
+		rr, settled := p.routeOf(v, r)
+		if !settled {
+			notes = append(notes, r.Address+": where it leads is known only after apply")
 		}
 		t := table(rt)
 		t.Routes = append(t.Routes, rr)
@@ -355,8 +370,13 @@ func (p *Plan) network(v View) (netBundle, []string) {
 		if !r.Managed() {
 			continue
 		}
-		if sn, rt := p.Str(v, r, "subnet_id"), p.Str(v, r, "route_table_id"); sn != "" && rt != "" {
+		sn, settled := p.Single(v, r, "subnet_id")
+		rt := p.Str(v, r, "route_table_id")
+		if sn != "" && rt != "" {
 			subnetTable[sn] = rt
+		}
+		if !settled || rt == "" {
+			notes = append(notes, r.Address+": the subnet it associates, or with which route table, is known only after apply")
 		}
 	}
 	// A subnet with no association of its own uses its VPC's main route table. The
@@ -380,9 +400,15 @@ func (p *Plan) network(v View) (netBundle, []string) {
 		}
 	}
 	for _, r := range p.Resources(v, "aws_main_route_table_association") {
-		if vpc, rt := p.Str(v, r, "vpc_id"), p.Str(v, r, "route_table_id"); vpc != "" && rt != "" && r.Managed() {
-			mainTable[vpc] = rt
+		if !r.Managed() {
+			continue
 		}
+		vpc, rt := p.Str(v, r, "vpc_id"), p.Str(v, r, "route_table_id")
+		if vpc == "" || rt == "" {
+			notes = append(notes, r.Address+": the VPC, or the route table it makes main, is known only after apply")
+			continue
+		}
+		mainTable[vpc] = rt
 	}
 	b.RouteTables = b.RouteTables[:0]
 	for _, id := range rtOrder {
@@ -423,8 +449,11 @@ func (p *Plan) network(v View) (netBundle, []string) {
 		if !r.Managed() {
 			continue
 		}
-		role := p.Str(v, r, "role")
+		role, settled := p.Single(v, r, "role")
 		if role == "" {
+			if !settled {
+				notes = append(notes, r.Address+": the role it holds is known only after apply")
+			}
 			continue
 		}
 		rec := profileRecord{Arn: arn}
@@ -437,14 +466,15 @@ func (p *Plan) network(v View) (netBundle, []string) {
 
 	// Elastic IPs give an instance a public address whatever its subnet does.
 	eip := map[string]bool{}
-	for _, r := range p.Resources(v, "aws_eip") {
-		if inst := p.Str(v, r, "instance"); inst != "" {
-			eip[inst] = true
-		}
-	}
-	for _, r := range p.Resources(v, "aws_eip_association") {
-		if inst := p.Str(v, r, "instance_id"); inst != "" {
-			eip[inst] = true
+	for _, attr := range [][2]string{{"aws_eip", "instance"}, {"aws_eip_association", "instance_id"}} {
+		for _, r := range p.Resources(v, attr[0]) {
+			inst, settled := p.Single(v, r, attr[1])
+			if inst != "" {
+				eip[inst] = true
+			}
+			if !settled && r.Managed() {
+				notes = append(notes, r.Address+": the instance it addresses is known only after apply")
+			}
 		}
 	}
 	// Groups named, as an instance outside a VPC names them, by name.
@@ -478,7 +508,11 @@ func (p *Plan) network(v View) (netBundle, []string) {
 		if tags, ok := r.Values["tags"].(map[string]any); ok {
 			rec.Tags = tagList(tags)
 		}
-		if prof := p.Str(v, r, "iam_instance_profile"); prof != "" {
+		prof, settled := p.Single(v, r, "iam_instance_profile")
+		if !settled {
+			notes = append(notes, r.Address+": its instance profile is known only after apply")
+		}
+		if prof != "" {
 			arn := profileARN[prof]
 			if arn == "" {
 				arn = "arn:aws:iam::" + p.accountOr() + ":instance-profile/" + prof
@@ -613,21 +647,29 @@ func (p *Plan) ingressBlock(v View, r *Resource, i int) (ipPermission, bool) {
 	return perm, true
 }
 
-func (p *Plan) routeOf(v View, r *Resource, block string, i int) route {
-	s := func(attr string) string {
-		x, _ := p.Attr(v, r, block, i, attr)
-		str, _ := x.(string)
-		return str
+// routeOf is a route: an aws_route, or the route block at path in a route table, which
+// names its destination without the prefix. It is settled when the plan says what the
+// route matches and where it leads.
+func (p *Plan) routeOf(v View, r *Resource, path ...any) (route, bool) {
+	settled, dest := true, "destination_"
+	if len(path) > 0 {
+		dest = ""
 	}
-	return route{
-		DestinationCidrBlock:     s("cidr_block"),
-		DestinationIpv6CidrBlock: s("ipv6_cidr_block"),
+	s := func(attr string) string {
+		x, ok := p.Single(v, r, append(path[:len(path):len(path)], attr)...)
+		settled = settled && ok
+		return x
+	}
+	rr := route{
+		DestinationCidrBlock:     s(dest + "cidr_block"),
+		DestinationIpv6CidrBlock: s(dest + "ipv6_cidr_block"),
 		GatewayID:                s("gateway_id"),
 		NatGatewayID:             s("nat_gateway_id"),
 		TransitGatewayID:         s("transit_gateway_id"),
 		VpcPeeringConnID:         s("vpc_peering_connection_id"),
 		EgressOnlyIGWID:          s("egress_only_gateway_id"),
 	}
+	return rr, settled
 }
 
 // protocol turns Terraform's spelling of a protocol into EC2's: "-1" and "all" are every

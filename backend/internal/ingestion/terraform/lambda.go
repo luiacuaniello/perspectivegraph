@@ -84,6 +84,7 @@ func (p *Plan) lambda(v View) (lambdaBundle, []string) {
 		}
 		name := nameOf(p.Str(v, r, "function_name"))
 		if name == "" {
+			notes = append(notes, r.Address+": the function it opens is known only after apply")
 			continue
 		}
 		f := function(name)

@@ -219,9 +219,19 @@ as from a live account, a load balancer the internet reaches on any port reaches
 forwards to.
 
 Some of a plan is known only after apply: a bucket policy that names its own bucket's ARN, when
-the plan creates the bucket. A route through it can be neither found nor ruled out, so a run
-that finds no route is `unknown`, and says which values were missing; plan again once the
-resource exists, or set `allow-unknown`. The plan alone also has limits worth knowing. An AWS
+the plan creates the bucket; or a reference by `count.index` or `each.key` to a resource the
+same plan creates several of - a rule that lets in `aws_security_group.app[count.index].id`, a
+route table association of `aws_subnet.public[count.index].id` - which Terraform writes as the
+whole resource, so that the reader can tell it is one of them but not which; or a list that
+restricts - the subnets a network ACL covers, a role's managed policies, the roles a policy is
+attached to - built from references that do not name its members one at a time, and can stand
+for more than it will hold, where an ACL that keeps something out, or a policy that denies,
+could close a route that stays open. A route through such a value can be neither found nor
+ruled out, so a run that finds no route is `unknown`, and says which values were missing; plan
+again once the resource exists, or set `allow-unknown`. Where the plan creates one instance, the
+reference names it, and is read as the attribute the field holds, which Terraform drops as well:
+a function's role as the role's ARN, a route added through a VPC as going into its main route
+table. The plan alone also has limits worth knowing. An AWS
 managed policy's text is not in the plan: AdministratorAccess, PowerUserAccess and IAMFullAccess
 are read from a copy built into the engine, any other as granting nothing. An instance in a
 subnet the configuration does not describe is judged by its security groups alone, erring toward
