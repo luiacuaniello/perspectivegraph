@@ -170,8 +170,14 @@ func (p *Plan) iam(v View) (iamBundle, []string) {
 				for _, arn := range arns {
 					rr.AttachedManagedPolicies = append(rr.AttachedManagedPolicies, attached{PolicyName: arn[strings.LastIndex(arn, "/")+1:], PolicyArn: arn})
 				}
-				if !settled {
-					loose = append(loose, looseAttachment{r.Address + ": its managed policies are known only after apply", arns})
+				// Read short of what it will hold, the list can be missing what grants
+				// anything; read past it, only what denies takes away (loose).
+				note := r.Address + ": its managed policies are known only after apply"
+				switch {
+				case !p.Whole(v, r, "managed_policy_arns"):
+					notes = append(notes, note)
+				case !settled:
+					loose = append(loose, looseAttachment{note, arns})
 				}
 			}
 		}
@@ -226,8 +232,12 @@ func (p *Plan) iam(v View) (iamBundle, []string) {
 		for _, u := range us {
 			userAttachments = append(userAttachments, userAttachment{u, pol})
 		}
-		if (!rolesSettled && len(targets) > 0) || (!usersSettled && len(us) > 0) {
-			loose = append(loose, looseAttachment{r.Address + ": the roles or users it attaches to are known only after apply", []string{pol}})
+		note := r.Address + ": the roles or users it attaches to are known only after apply"
+		switch {
+		case !p.Whole(v, r, "roles") || !p.Whole(v, r, "users"):
+			notes = append(notes, note)
+		case (!rolesSettled && len(targets) > 0) || (!usersSettled && len(us) > 0):
+			loose = append(loose, looseAttachment{note, []string{pol}})
 		}
 	}
 

@@ -477,12 +477,11 @@ func (p *Plan) network(v View) (netBundle, []string) {
 			}
 		}
 	}
-	// Groups named, as an instance outside a VPC names them, by name.
+	// Groups named, as an instance outside a VPC names them, by name: the one configured,
+	// or the stand-in for one AWS generates (nameOf), which a reference to it reads.
 	groupByName := map[string]string{}
 	for _, r := range p.Resources(v, "aws_security_group") {
-		if name, _ := r.Values["name"].(string); name != "" {
-			groupByName[name] = p.id(v, r)
-		}
+		groupByName[p.nameOf(v, r)] = p.id(v, r)
 	}
 
 	for _, r := range p.Resources(v, "aws_instance") {
@@ -493,17 +492,25 @@ func (p *Plan) network(v View) (netBundle, []string) {
 		b.address[id] = r.Address
 		rec := instRecord{InstanceID: id, SubnetID: p.Str(v, r, "subnet_id")}
 		groupIDs := p.Strs(v, r, "vpc_security_group_ids")
+		whole := p.Whole(v, r, "vpc_security_group_ids")
 		if len(groupIDs) == 0 {
+			whole = whole && p.Whole(v, r, "security_groups")
 			for _, name := range p.Strs(v, r, "security_groups") {
-				if id := groupByName[name]; id != "" {
+				switch id := groupByName[name]; {
+				case id != "":
 					groupIDs = append(groupIDs, id)
-				} else if strings.HasPrefix(name, "sg-") {
+				case strings.HasPrefix(name, "sg-"):
 					groupIDs = append(groupIDs, name)
+				case unknownAt(r.Unknown, "security_groups"):
+					whole = false // followed to a name no group of the plan has
 				}
 			}
 		}
 		for _, sg := range groupIDs {
 			rec.SecurityGroups = append(rec.SecurityGroups, groupPair{sg})
+		}
+		if !whole {
+			notes = append(notes, r.Address+": its security groups are known only after apply")
 		}
 		if tags, ok := r.Values["tags"].(map[string]any); ok {
 			rec.Tags = tagList(tags)
@@ -599,7 +606,7 @@ func (p *Plan) roleARN(v View, nameOrARN string) string {
 // unknownBlocks notes what of the blocks a resource writes inline is known only after
 // apply: the whole list, or a field of a block that no reference of the configuration
 // names - a group created by the same plan is named, a range computed from something
-// unknown is not.
+// unknown is not - or names only in part (Whole).
 func (p *Plan) unknownBlocks(v View, r *Resource, block, what string, fields ...string) []string {
 	cfg := p.configOf(r)
 	if cfg == nil || !unknownAt(r.Unknown, block) {
@@ -614,7 +621,7 @@ func (p *Plan) unknownBlocks(v View, r *Resource, block, what string, fields ...
 	}
 	for i := range blocks {
 		for _, f := range fields {
-			if unknownAt(r.Unknown, block, i, f) && !p.Known(v, r, block, i, f) {
+			if unknownAt(r.Unknown, block, i, f) && (!p.Known(v, r, block, i, f) || !p.Whole(v, r, block, i, f)) {
 				return []string{r.Address + ": " + what + " are known only after apply"}
 			}
 		}

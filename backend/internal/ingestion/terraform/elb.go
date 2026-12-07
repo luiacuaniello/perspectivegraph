@@ -54,7 +54,10 @@ func (p *Plan) loadBalancers(v View, b *netBundle) []string {
 		for _, sn := range dedupe(subnets) {
 			rec.AvailabilityZones = append(rec.AvailabilityZones, lbZone{SubnetID: sn})
 		}
-		if unknownAt(r.Unknown, "security_groups") && len(rec.SecurityGroups) == 0 {
+		if !p.Whole(v, r, "subnets") {
+			notes = append(notes, r.Address+": the subnets it is in are known only after apply")
+		}
+		if (unknownAt(r.Unknown, "security_groups") && len(rec.SecurityGroups) == 0) || !p.Whole(v, r, "security_groups") {
 			notes = append(notes, r.Address+": its security groups are known only after apply")
 		}
 		b.described[arn] = true
@@ -246,6 +249,12 @@ func (p *Plan) ecsServices(v View, b *netBundle) []string {
 			Subnets:        p.Strs(v, r, "network_configuration", 0, "subnets"), AssignPublicIP: "DISABLED"}
 		if pub, _ := dig(r.Values, "network_configuration", 0, "assign_public_ip"); pub == true {
 			svc.AssignPublicIP = "ENABLED"
+		}
+		if !p.Whole(v, r, "network_configuration", 0, "security_groups") {
+			notes = append(notes, r.Address+": its security groups are known only after apply")
+		}
+		if !p.Whole(v, r, "network_configuration", 0, "subnets") {
+			notes = append(notes, r.Address+": the subnets it is in are known only after apply")
 		}
 		lbBlocks, _ := r.Values["load_balancer"].([]any)
 		for i := range lbBlocks {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"regexp"
 	"slices"
 	"sort"
@@ -23,6 +24,10 @@ type planJSON struct {
 	ResourceChanges []resourceChange `json:"resource_changes"`
 	Configuration   *configRoot      `json:"configuration"`
 	Timestamp       string           `json:"timestamp"`
+	// Variables are the root module's input variables, with the values planned with.
+	Variables map[string]struct {
+		Value any `json:"value"`
+	} `json:"variables"`
 }
 
 type stateJSON struct {
@@ -75,7 +80,12 @@ type configModule struct {
 	ModuleCalls map[string]moduleCall `json:"module_calls"`
 	Outputs     map[string]struct {
 		Expression json.RawMessage `json:"expression"`
+		Sensitive  bool            `json:"sensitive"`
 	} `json:"outputs"`
+	Variables map[string]struct {
+		Default   any  `json:"default"`
+		Sensitive bool `json:"sensitive"`
+	} `json:"variables"`
 }
 
 type configResource struct {
@@ -191,6 +201,15 @@ type Plan struct {
 	// module instance at a depth (resolvedFor): the expression is its block's, the same for
 	// every instance of the block that reads it.
 	resolved map[resolvedKey][]any
+	// vars are the root module's variables, as the plan holds their values; constants the
+	// expressions written as one, read once (constant).
+	vars      map[string]any
+	constants map[exprKey]constVal
+	// wholes is whether a reference has been followed to all it stands for, by where it was
+	// written and how deep (wholeOne): worked out once for every list that names it; and
+	// wholeExprs, whether an expression's references all are (wholeAt), once for its block.
+	wholes     map[wholeKey]bool
+	wholeExprs map[resolvedKey]wholeExpr
 	// cost is what following references has cost, in steps (step); past budget, which
 	// grows with the plan's size, the plan is refused (errTooCostly).
 	cost, budget int
@@ -212,24 +231,31 @@ func Read(r io.Reader, account, region string) (*Plan, error) {
 		return nil, fmt.Errorf("not a terraform plan: no planned_values or resource_changes (expected the output of `terraform show -json <planfile>`)")
 	}
 	p := &Plan{
-		views:     map[View][]*Resource{},
-		byAddr:    map[View]map[string]*Resource{Prior: {}, Planned: {}},
-		byType:    map[View]map[string][]*Resource{Prior: {}, Planned: {}},
-		byRef:     map[View]map[string][]*Resource{Prior: {}, Planned: {}},
-		byKey:     map[View]map[string][]*Resource{Prior: {}, Planned: {}},
-		roles:     map[View]map[string]string{},
-		config:    map[string]*configModule{},
-		calls:     map[string]*moduleCall{},
-		actions:   map[string][]string{},
-		declared:  map[declKey]*configResource{},
-		instances: map[View]map[string][]string{},
-		blocks:    map[exprKey]blockList{},
-		specifics: map[exprKey]parsedRefs{},
-		targets:   map[*configResource][]string{},
-		referents: map[string]referent{},
-		followed:  map[followKey][]any{},
-		resolved:  map[resolvedKey][]any{},
-		budget:    followBudget(dec.InputOffset()),
+		views:      map[View][]*Resource{},
+		byAddr:     map[View]map[string]*Resource{Prior: {}, Planned: {}},
+		byType:     map[View]map[string][]*Resource{Prior: {}, Planned: {}},
+		byRef:      map[View]map[string][]*Resource{Prior: {}, Planned: {}},
+		byKey:      map[View]map[string][]*Resource{Prior: {}, Planned: {}},
+		roles:      map[View]map[string]string{},
+		config:     map[string]*configModule{},
+		calls:      map[string]*moduleCall{},
+		actions:    map[string][]string{},
+		declared:   map[declKey]*configResource{},
+		instances:  map[View]map[string][]string{},
+		blocks:     map[exprKey]blockList{},
+		specifics:  map[exprKey]parsedRefs{},
+		targets:    map[*configResource][]string{},
+		referents:  map[string]referent{},
+		followed:   map[followKey][]any{},
+		resolved:   map[resolvedKey][]any{},
+		vars:       map[string]any{},
+		constants:  map[exprKey]constVal{},
+		wholes:     map[wholeKey]bool{},
+		wholeExprs: map[resolvedKey]wholeExpr{},
+		budget:     followBudget(dec.InputOffset()),
+	}
+	for name, v := range raw.Variables {
+		p.vars[name] = v.Value
 	}
 	if t, err := time.Parse(time.RFC3339, raw.Timestamp); err == nil {
 		p.Timestamp = t.UTC()
@@ -270,6 +296,13 @@ func Read(r io.Reader, account, region string) (*Plan, error) {
 	}
 	if raw.Configuration != nil {
 		p.indexConfig("", &raw.Configuration.RootModule)
+		// What a variable the configuration marks sensitive holds is not read: it is no
+		// member to name anywhere, and a list built from it is noted instead (Whole).
+		for name, v := range raw.Configuration.RootModule.Variables {
+			if v.Sensitive {
+				delete(p.vars, name)
+			}
+		}
 		if pc, ok := raw.Configuration.ProviderConfig["aws"]; ok {
 			if e, ok := pc.Expressions["region"]; ok {
 				var x expression
@@ -920,6 +953,289 @@ func (p *Plan) written(r *Resource, path ...any) bool {
 	return ok
 }
 
+// Whole reports whether a list a reader reads members from is all there in this view:
+// known now, not written by the configuration (the provider's to fill), or built from
+// references each followed to all it stands for (wholeOne). What the reader cannot follow
+// - a local value, each.value, a module's output picked by an expression, a data source
+// read only at apply, a resource of a type the list does not hold - stands for members
+// missing from what it reads. A list that lets in, an instance's security groups or a load
+// balancer's subnets, read without them can hide a route; so can one that restricts,
+// missing what it will hold. A reader notes either.
+func (p *Plan) Whole(v View, r *Resource, path ...any) bool {
+	if !unknownAt(r.Unknown, path...) {
+		return true
+	}
+	w := p.wholeAt(v, r, 0, path...)
+	return w.whole || !w.written
+}
+
+// wholeExpr is, for an attribute known only after apply, whether the configuration writes
+// it from references, or may - one whose configuration the plan does not hold may write
+// anything - and if so whether each is followed to all it stands for.
+type wholeExpr struct{ whole, written bool }
+
+// wholeAt is wholeExpr for the attribute at path, worked out once for every instance of its
+// block that reads it from the same module instance at the same depth, as resolvedFor
+// works out what its references lead to: a block's instances share its expressions.
+func (p *Plan) wholeAt(v View, r *Resource, depth int, path ...any) wholeExpr {
+	cfg := p.configOf(r)
+	if cfg == nil || depth > maxDepth || p.overBudget() {
+		return wholeExpr{false, true}
+	}
+	k := resolvedKey{v, r.Module, exprKey{cfg, pathKey(path)}, depth}
+	w, done := p.wholeExprs[k]
+	if !done {
+		w = wholeExpr{true, false}
+		if refs, ok := p.refsOf(cfg, cfg.Expressions, path...); ok {
+			p.stepRefs(refs)
+			w.written = true
+			attr, _ := path[len(path)-1].(string)
+			types := attrTypes[attr]
+			if len(path) > 1 && p.blocks[exprKey{cfg, pathKey(path[:1])}].asAttr {
+				types = nil // blocks written as one attribute share its references
+			}
+			for _, ref := range mostSpecific(refs) {
+				if !ofTypes(ref, types) || !p.wholeOne(v, r.Module, ref, depth+1) {
+					w.whole = false
+					break
+				}
+			}
+		}
+		p.wholeExprs[k] = w
+	}
+	return w
+}
+
+// ofTypes reports whether a reference can hold members of a list of the given types: a
+// resource or data source of one of them, or what is not a resource at all. With no types,
+// any.
+func ofTypes(ref string, types []string) bool {
+	steps := refStep.FindAllString(ref, -1)
+	if len(types) == 0 || len(steps) < 2 {
+		return true
+	}
+	typ := steps[0]
+	switch typ {
+	case "var", "module", "local", "each", "count", "path", "self", "terraform":
+		return true
+	case "data":
+		typ = steps[1]
+	}
+	return slices.Contains(types, typ)
+}
+
+// wholeKey is a reference asked about (wholeOne): in which view, from which module
+// instance, how deep.
+type wholeKey struct {
+	v      View
+	module string
+	ref    string
+	depth  int
+}
+
+// wholeOne reports whether a reference, written relative to a module instance, is
+// followed to all it stands for, once for each place it is written and depth, as
+// resolveOne follows it.
+func (p *Plan) wholeOne(v View, module, ref string, depth int) bool {
+	if depth > maxDepth || !p.step(len(module)+len(ref)) {
+		return false
+	}
+	k := wholeKey{v, module, ref, depth}
+	w, done := p.wholes[k]
+	if !done {
+		w = p.wholeRef(v, module, ref, depth)
+		p.wholes[k] = w
+	}
+	return w
+}
+
+func (p *Plan) wholeRef(v View, module, ref string, depth int) bool {
+	steps := refStep.FindAllString(ref, -1)
+	if len(steps) == 0 {
+		return true
+	}
+	switch steps[0] {
+	case "count", "path", "terraform", "self":
+		return true // an index, a path or a name: what picks members, read as such
+	case "each":
+		return len(steps) > 1 && steps[1] == "key"
+	}
+	t, parsed := p.referents[ref]
+	if !parsed {
+		t, _ = parseRef(ref)
+		p.referents[ref] = t
+	}
+	switch t.kind {
+	case "":
+		return false // a local value, or a module's instance picked by an expression
+	case "var":
+		if module == "" {
+			_, ok := p.vars[t.name]
+			return ok
+		}
+		call := p.calls[keyless(module)]
+		if call == nil {
+			return false
+		}
+		refs, ok := p.specific(call, call.Expressions, "", t.name)
+		if !ok {
+			_, ok := p.passed(call, t.name) // a constant or the variable's default
+			return ok
+		}
+		for _, r := range refs {
+			if !p.wholeOne(v, parentModule(module), r, depth+1) {
+				return false
+			}
+		}
+		return true
+	case "module":
+		childBase := "module." + t.name
+		if module != "" {
+			childBase = module + "." + childBase
+		}
+		m := p.config[keyless(childBase)]
+		if m == nil {
+			return false
+		}
+		out, ok := m.Outputs[t.attr]
+		if !ok {
+			return false
+		}
+		exprs := map[string]json.RawMessage{t.attr: out.Expression}
+		refs, ok := p.specific(m, exprs, "", t.attr)
+		if !ok {
+			_, ok := p.constant(m, exprs, t.attr)
+			return ok && !out.Sensitive
+		}
+		for _, inst := range p.moduleInstances(v, childBase, t.key) {
+			for _, r := range refs {
+				if !p.wholeOne(v, inst, r, depth+1) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	instances := p.byRef[v][refKey(t.kind, module, t.typ, t.name)]
+	if t.key != "" {
+		instances = p.byKey[v][instanceRefKey(refKey(t.kind, module, t.typ, t.name), t.key)]
+	}
+	if len(instances) == 0 {
+		// None in the view: a resource counted to none holds nothing, but a data source
+		// not read while planning is read at apply, and what it holds is not in the plan.
+		return t.kind != "data"
+	}
+	for _, inst := range instances {
+		if !p.step(0) {
+			return false
+		}
+		if !unknownAt(inst.Unknown, t.attr) {
+			continue
+		}
+		if identifierAttr[t.attr] {
+			if w := p.wholeAt(v, inst, depth+1, t.attr); w.written {
+				if !w.whole {
+					return false
+				}
+				continue
+			}
+		}
+		if p.placeholderAt(v, inst, t.attr, depth+1) == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// constVal is an expression written as a constant (constant).
+type constVal struct {
+	val any
+	ok  bool
+}
+
+// constant is the value of the expression at name when the configuration writes it as a
+// constant - security_group_ids = ["sg-0a1"] passed to a module, or null - read once.
+// An expression of functions alone is written as neither a constant nor references.
+func (p *Plan) constant(owner any, exprs map[string]json.RawMessage, name string) (any, bool) {
+	k := exprKey{owner, pathKey([]any{name})}
+	c, done := p.constants[k]
+	if !done {
+		var e struct {
+			References    []string        `json:"references"`
+			ConstantValue json.RawMessage `json:"constant_value"`
+		}
+		if raw, set := exprs[name]; set && json.Unmarshal(raw, &e) == nil && len(e.References) == 0 && len(e.ConstantValue) > 0 {
+			c.ok = json.Unmarshal(e.ConstantValue, &c.val) == nil
+		}
+		p.constants[k] = c
+	}
+	return c.val, c.ok
+}
+
+// passed is what a module call gives a variable it does not build from references, and
+// whether the plan holds it: the constant the call writes, or, when it writes none, the
+// variable's default.
+func (p *Plan) passed(call *moduleCall, name string) (any, bool) {
+	if call.Module.Variables[name].Sensitive {
+		return nil, false // not read, as a root module's is not (Read)
+	}
+	if _, set := call.Expressions[name]; set {
+		return p.constant(call, call.Expressions, name)
+	}
+	return call.Module.Variables[name].Default, true
+}
+
+// valueAt is what a reference to a value reads of it: what is at the steps it goes into
+// it - var.network.groups, var.groups["web"] - and of that, every string and other scalar
+// through its lists and the values of its maps, in order of their keys. A step taken by an
+// expression is not written in the reference, which names the whole value: what is read
+// is all it can pick from.
+func (p *Plan) valueAt(x any, steps string) []any {
+	for _, step := range refStep.FindAllString(steps, -1) {
+		key := step
+		if strings.HasPrefix(step, "[") {
+			key = step[1 : len(step)-1]
+			if k, err := strconv.Unquote(key); err == nil {
+				key = k
+			}
+		}
+		switch t := x.(type) {
+		case map[string]any:
+			x = t[key]
+		case []any:
+			i, err := strconv.Atoi(key)
+			if err != nil || i < 0 || i >= len(t) {
+				return nil
+			}
+			x = t[i]
+		default:
+			return nil
+		}
+	}
+	return p.scalars(x, nil)
+}
+
+// scalars appends the scalars of a value to out (valueAt), a step each.
+func (p *Plan) scalars(x any, out []any) []any {
+	switch t := x.(type) {
+	case nil:
+	case []any:
+		for _, e := range t {
+			out = p.scalars(e, out)
+		}
+	case map[string]any:
+		for _, k := range slices.Sorted(maps.Keys(t)) {
+			out = p.scalars(t[k], out)
+		}
+	default:
+		s, _ := x.(string)
+		if p.step(len(s)) {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
 // resolveAll follows references, written relative to a module instance and already the
 // most specific (mostSpecific), to the values they stand for.
 func (p *Plan) resolveAll(v View, module string, refs []string, depth int) []any {
@@ -1007,7 +1323,7 @@ type referent struct {
 	typ  string // a resource's type
 	name string // the variable's, the module call's or the resource's name
 	key  string // the instance key, [0] or ["a"], when it names one instance
-	attr string // the resource's attribute, or the module's output
+	attr string // the resource's attribute, the module's output, or the steps into a variable
 }
 
 func parseRef(ref string) (referent, bool) {
@@ -1020,7 +1336,7 @@ func parseRef(ref string) (referent, bool) {
 		if len(steps) < 2 {
 			return referent{}, false
 		}
-		return referent{kind: "var", name: steps[1]}, true
+		return referent{kind: "var", name: steps[1], attr: strings.Join(steps[2:], ".")}, true
 	case "module":
 		if len(steps) < 3 {
 			return referent{}, false
@@ -1098,7 +1414,7 @@ func (p *Plan) follow(v View, module string, t referent, depth int) []any {
 	switch t.kind {
 	case "var":
 		if module == "" {
-			return nil
+			return p.valueAt(p.vars[t.name], t.attr) // the root module's: the plan holds its value
 		}
 		call := p.calls[keyless(module)]
 		if call == nil {
@@ -1106,7 +1422,8 @@ func (p *Plan) follow(v View, module string, t referent, depth int) []any {
 		}
 		refs, ok := p.specific(call, call.Expressions, "", t.name)
 		if !ok {
-			return nil
+			val, _ := p.passed(call, t.name)
+			return p.valueAt(val, t.attr)
 		}
 		var out []any
 		for _, r := range refs {
@@ -1129,9 +1446,14 @@ func (p *Plan) follow(v View, module string, t referent, depth int) []any {
 		if !ok {
 			return nil
 		}
-		refs, ok := p.specific(m, map[string]json.RawMessage{t.attr: out.Expression}, "", t.attr)
+		exprs := map[string]json.RawMessage{t.attr: out.Expression}
+		refs, ok := p.specific(m, exprs, "", t.attr)
 		if !ok {
-			return nil
+			if out.Sensitive {
+				return nil // not read, as a sensitive variable is not (passed)
+			}
+			val, _ := p.constant(m, exprs, t.attr)
+			return p.valueAt(val, "")
 		}
 		var vals []any
 		for _, inst := range p.moduleInstances(v, childBase, t.key) {

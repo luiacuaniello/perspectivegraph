@@ -226,12 +226,19 @@ whole resource, so that the reader can tell it is one of them but not which; or 
 restricts - the subnets a network ACL covers, a role's managed policies, the roles a policy is
 attached to - built from references that do not name its members one at a time, and can stand
 for more than it will hold, where an ACL that keeps something out, or a policy that denies,
-could close a route that stays open. A route through such a value can be neither found nor
+could close a route that stays open; or a list of members - the groups of an instance, the
+groups or subnets of a load balancer or a service, the groups a rule lets in, and the lists that
+restrict as well - with a reference the reader cannot follow to what it will hold, so that the
+list can hold members the reader does not see. A route through such a value can be neither found nor
 ruled out, so a run that finds no route is `unknown`, and says which values were missing; plan
-again once the resource exists, or set `allow-unknown`. Where the plan creates one instance, the
+again once the resource exists, or set `allow-unknown`. What the plan records is followed: its
+variables, and what a module is called with, defaults to or returns where it is a constant; a
+sensitive variable or output is never read, and a list built from one is known only after
+apply. Where the plan creates one instance, the
 reference names it, and is read as the attribute the field holds, which Terraform drops as well:
 a function's role as the role's ARN, a route added through a VPC as going into its main route
-table. The plan alone also has limits worth knowing. An AWS
+table. A group an instance names by its `name` is found by the name it will have, written or
+generated from `name_prefix`. The plan alone also has limits worth knowing. An AWS
 managed policy's text is not in the plan: AdministratorAccess, PowerUserAccess and IAMFullAccess
 are read from a copy built into the engine, any other as granting nothing. An instance in a
 subnet the configuration does not describe is judged by its security groups alone, erring toward

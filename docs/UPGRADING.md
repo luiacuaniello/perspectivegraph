@@ -62,6 +62,40 @@ the attribute the field holds, and finds the route: a plan that passed can now b
 
 What to do: nothing. A plan that now blocks names the route it opens.
 
+### The merge gate: a list read only in part is unknown, not clean
+
+**Affects you if** the gate reads Terraform plans in which a list known only after apply - the
+security groups of an instance, the groups or subnets of a load balancer or an ECS service, the
+groups a rule lets in - is built in part from a reference the reader cannot follow to what it
+will hold.
+
+The reader follows each reference in such a list to the members it stands for. Where one could
+not be followed, it kept the members it had found and read the list as complete: a member it
+did not see, and a route through it, went unseen. Such a list is now listed in `incomplete`, and
+a run that finds no route through the rest of the plan is `unknown` (exit 2) instead of `pass`.
+The lists that restrict - the subnets a network ACL covers, a role's managed policies, the roles
+or users a policy attachment attaches to - are listed when they can hold more than the reader
+found, too: they can take in a subnet the ACL opens, a policy that grants, or a role the policy
+is attached to. So is a list built from a sensitive variable or output: the reader never reads
+one, so that its value goes neither into the graph nor into a note.
+
+What to do: nothing, if `unknown` failing the build is what you want. A plan that now comes
+back `unknown` names the resources whose lists it could not settle: create what they refer to
+in an earlier plan, so that the list is known when the plan is made, or set `allow-unknown`.
+
+### The merge gate: a list's members are read from variables and module constants
+
+**Affects you if** the gate reads Terraform plans in which a list known only after apply also
+takes members from a variable, or from a constant a module is called with or returns; or in
+which an instance names its security groups by a `name` generated from `name_prefix`.
+
+The reader did not read members from those: the list came out short, and a route through such a
+member went unseen. It now reads the plan's variables, as Terraform records them, and what a
+module is called with, defaults to or returns where it is a constant, and finds a group named by
+`name` by the name it will have, written or generated. A plan that passed can now block.
+
+What to do: nothing. A plan that now blocks names the route it opens.
+
 ## 1.43.0
 
 ### GraphQL: the graph view returns 10,000 nodes at most unless asked for a page
