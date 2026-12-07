@@ -383,6 +383,10 @@ Pin to a signed, digest-referenced image and verify it before rollout (see
   and `perspectivegraph_graph_swept_total{kind}` what they removed (`node`, `edge`) or set
   waiting (`parked`); a jump in removals for one source is the thing to look at when an
   asset disappears unexpectedly - the log line names the scope.
+  `perspectivegraph_audit_write_failures_total{backend,outcome}` counts audit records not
+  written as they were: `tombstoned` (a stand-in kept who did what in the chain) or `lost`
+  (nothing was written - a full disk, a database down or not keeping up). Any increase is
+  an action that went unaudited, and the shipped rules alert on the first one.
 - Suggested SLOs to alert on: ingest error rate, every tenant checked
   (`perspectivegraph_analyzer_checks_total`, summed over the replicas), analyzer pass
   duration vs `ANALYZER_INTERVAL`, connector `last_error`, and `auth.deny` spikes (possible
@@ -586,6 +590,28 @@ nothing, rather than pretending to.
 Whichever you use, decide the window on purpose. It is the number a data-protection review
 asks for, and the erasure/tamper-evidence tension in the threat model is the reason it
 cannot simply be "delete that one record".
+
+### When the log cannot write
+
+An audit write never fails the request it records - otherwise making the log unwritable would
+suppress the trail of whoever did it - so a record that cannot be written is logged
+(`audit: record NOT written`) and counted (`perspectivegraph_audit_write_failures_total`,
+§6), and the shipped alert fires on it. What happens to the chain:
+
+- **File backend.** A write or a sync that fails - a full disk, an I/O error - is cut back
+  to the last whole record, so the file never ends in half a line that would stop the next
+  start. The log writes again as soon as the disk does, and the first record it writes then
+  is `audit.gap`, naming how many records were lost and since when: the gap is in the chain
+  `verify-audit` walks, not only in the application log. A record whose detail cannot be
+  encoded is replaced by a tombstone that keeps who did what. Until 1.43.2 the file log
+  stopped at its first failed write, silently, until the process restarted, and the chain
+  still verified whole.
+- **Postgres backend.** A record the database refuses is replaced by a tombstone; one that
+  cannot be written at all - the database unreachable, the queue in front of it full - is
+  logged and counted as lost.
+
+A gap names records that went unaudited; it does not name what they were. Treat the alert as
+an incident: the actions taken while it fired are the ones the trail cannot answer for.
 
 ### Verifying the chain
 

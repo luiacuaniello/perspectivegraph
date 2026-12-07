@@ -3,7 +3,6 @@ package api
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"io"
 	"net/http"
 	"sync"
@@ -263,25 +262,18 @@ func (a *API) introspectionAllowed() bool {
 
 func withQueryGuard(allowIntrospection bool, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// GET (GraphiQL UI, or ?query=) and POST (the standard transport).
-		var query string
+		var body []byte
 		if r.Method == http.MethodPost {
 			r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
-			body, err := io.ReadAll(r.Body)
-			if err != nil {
+			var err error
+			if body, err = io.ReadAll(r.Body); err != nil {
 				http.Error(w, `{"errors":[{"message":"request body too large"}]}`, http.StatusRequestEntityTooLarge)
 				return
 			}
 			// Restore the body for the downstream handler.
 			r.Body = io.NopCloser(bytes.NewReader(body))
-			var params struct {
-				Query string `json:"query"`
-			}
-			_ = json.Unmarshal(body, &params) // non-JSON bodies fall through to the handler's own error
-			query = params.Query
-		} else {
-			query = r.URL.Query().Get("query")
 		}
+		query := executedQuery(r, body)
 
 		if query != "" {
 			if !allowIntrospection && usesIntrospection(query) {
@@ -311,6 +303,22 @@ func withQueryGuard(allowIntrospection bool, next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// executedQuery is the document the GraphQL handler will run for r, read by the function
+// the handler reads it with (handler.NewRequestOptions), on a copy of the request whose
+// body is the one already buffered - so reading it here leaves the handler its own.
+//
+// The guard used to read a POST's document from a JSON body alone, while the handler takes
+// it from the URL's `query` first, for any method, and from a body sent as
+// application/graphql or as a form. Those three reached the executor without a check:
+// depth, field count and introspection went unmeasured, and a 209 KiB request of 9,000
+// aliases of attackPaths allocated 242 MiB for each path of the estate. Read by the same
+// function, the document measured is the document run, whatever the transport.
+func executedQuery(r *http.Request, body []byte) string {
+	probe := r.Clone(r.Context())
+	probe.Body = io.NopCloser(bytes.NewReader(body))
+	return handler.NewRequestOptions(probe).Query
 }
 
 // cost is what one selection set asks the server to do: how deep it nests, and how many

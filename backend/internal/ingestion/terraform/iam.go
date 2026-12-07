@@ -144,27 +144,39 @@ func (p *Plan) iam(v View) (iamBundle, []string) {
 		if tags, ok := r.Values["tags"].(map[string]any); ok {
 			rr.Tags = tagList(tags)
 		}
-		// Inline policies written in the role itself are authoritative when configured;
-		// unconfigured, the attribute only reflects what other resources attach.
-		if cfg := p.configOf(r); cfg != nil {
-			if _, configured := cfg.Expressions["inline_policy"]; configured {
-				blocks, _ := r.Values["inline_policy"].([]any)
-				for i := range blocks {
-					name, _ := dig(r.Values, "inline_policy", i, "name")
-					text, _ := dig(r.Values, "inline_policy", i, "policy")
-					s, _ := text.(string)
-					var d any
-					if s == "" || json.Unmarshal([]byte(s), &d) != nil {
-						notes = append(notes, r.Address+": an inline policy is known only after apply")
-						continue
-					}
-					n, _ := name.(string)
-					rr.RolePolicyList = append(rr.RolePolicyList, inline{PolicyName: n, PolicyDocument: d})
-				}
-				if unknownAt(r.Unknown, "inline_policy") {
-					notes = append(notes, r.Address+": its inline policies are known only after apply")
-				}
+		// The inline policies the plan holds the role to: written in the role - as they are, or
+		// in a dynamic block, which the plan's configuration does not show - or, where it
+		// writes none, the ones put on the role otherwise, by aws_iam_role_policy or by hand,
+		// which the attribute reflects as the role has them before the plan. The role holds
+		// them either way. An empty block, inline_policy {}, holds none.
+		cfg := p.configOf(r)
+		shown := false
+		if cfg != nil {
+			_, shown = cfg.Expressions["inline_policy"]
+		}
+		blocks, _ := r.Values["inline_policy"].([]any)
+		for i := range blocks {
+			name, _ := dig(r.Values, "inline_policy", i, "name")
+			text, _ := dig(r.Values, "inline_policy", i, "policy")
+			n, _ := name.(string)
+			s, _ := text.(string)
+			if s == "" && !unknownAt(r.Unknown, "inline_policy", i) {
+				continue // inline_policy {}
 			}
+			var d any
+			if s == "" || json.Unmarshal([]byte(s), &d) != nil {
+				notes = append(notes, r.Address+": an inline policy is known only after apply")
+				continue
+			}
+			rr.RolePolicyList = append(rr.RolePolicyList, inline{PolicyName: n, PolicyDocument: d})
+		}
+		// Not shown and known only after apply, the attribute is the provider's to fill, as
+		// where the plan creates a role that writes none - or a dynamic block's whose for_each
+		// is known only after apply: the plan does not tell them apart.
+		if shown && unknownAt(r.Unknown, "inline_policy") {
+			notes = append(notes, r.Address+": its inline policies are known only after apply")
+		}
+		if cfg != nil {
 			if _, configured := cfg.Expressions["managed_policy_arns"]; configured {
 				arns, settled := p.Members(v, r, "managed_policy_arns")
 				for _, arn := range arns {
@@ -191,6 +203,9 @@ func (p *Plan) iam(v View) (iamBundle, []string) {
 			notes = append(notes, r.Address+": the role it is written on is known only after apply")
 			continue
 		}
+		if a := p.mayName(v, "aws_iam_role", "name", roleName(target)); a != "" {
+			notes = append(notes, r.Address+": the role it is written on may be "+a+", whose name is known only after apply")
+		}
 		rr := role(p.roleARN(v, target), roleName(target))
 		if d, ok := doc(r, "policy", "its policy"); ok {
 			name, _ := r.Values["name"].(string)
@@ -205,6 +220,9 @@ func (p *Plan) iam(v View) (iamBundle, []string) {
 		if target == "" || pol == "" {
 			notes = append(notes, r.Address+": what it attaches, or to which role, is known only after apply")
 			continue
+		}
+		if a := p.mayName(v, "aws_iam_role", "name", roleName(target)); a != "" {
+			notes = append(notes, r.Address+": the role it attaches to may be "+a+", whose name is known only after apply")
 		}
 		rr := role(p.roleARN(v, target), roleName(target))
 		rr.AttachedManagedPolicies = append(rr.AttachedManagedPolicies, attached{PolicyName: pol[strings.LastIndex(pol, "/")+1:], PolicyArn: pol})
@@ -225,6 +243,9 @@ func (p *Plan) iam(v View) (iamBundle, []string) {
 		}
 		targets, rolesSettled := p.Members(v, r, "roles")
 		for _, target := range targets {
+			if a := p.mayName(v, "aws_iam_role", "name", roleName(target)); a != "" {
+				notes = append(notes, r.Address+": a role it attaches to may be "+a+", whose name is known only after apply")
+			}
 			rr := role(p.roleARN(v, target), roleName(target))
 			rr.AttachedManagedPolicies = append(rr.AttachedManagedPolicies, attached{PolicyName: pol[strings.LastIndex(pol, "/")+1:], PolicyArn: pol})
 		}
@@ -332,7 +353,7 @@ func (p *Plan) iam(v View) (iamBundle, []string) {
 			continue
 		}
 		var d any
-		_ = json.Unmarshal([]byte(text), &d)
+		_ = json.Unmarshal([]byte(text), &d) // the table is fixed, and a test holds every entry to parse
 		b.Policies = append(b.Policies, iamPolicy{PolicyName: name, Arn: arn, DefaultVersionID: "v1",
 			PolicyVersionList: []policyVersion{{Document: d, VersionID: "v1", IsDefaultVersion: true}}})
 	}

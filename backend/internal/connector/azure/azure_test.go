@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"os"
 	"strings"
 	"testing"
@@ -195,5 +196,54 @@ func TestNSGPriorityDenyAndPorts(t *testing.T) {
 	}
 	if byName["vm-closed"].Bool(ontology.PropInternetExposed) {
 		t.Error("vm-closed: the Deny-all at priority 100 comes before the Allow on 443")
+	}
+}
+
+// A port range the mapper cannot read is taken the way that does not hide exposure, and
+// named in a warning: an Allow as every port of its protocol, a Deny as no port. It used
+// to be dropped, so an internet Allow on "22-x" opened nothing, and the VM behind it was
+// reported closed.
+func TestAnUnreadablePortRangeDoesNotHideExposure(t *testing.T) {
+	raw := []byte(`{
+	  "networkSecurityGroups": [
+	    { "name": "typo-allow", "securityRules": [
+	        { "name": "ssh-ish", "direction": "Inbound", "access": "Allow", "priority": 100, "protocol": "Tcp", "destinationPortRange": "22-x", "sourceAddressPrefix": "Internet" } ] },
+	    { "name": "typo-deny", "securityRules": [
+	        { "name": "block-ish", "direction": "Inbound", "access": "Deny", "priority": 100, "protocol": "Tcp", "destinationPortRanges": ["22", "ssh"], "sourceAddressPrefix": "Internet" },
+	        { "name": "web", "direction": "Inbound", "access": "Allow", "priority": 200, "protocol": "Tcp", "destinationPortRange": "*", "sourceAddressPrefix": "Internet" } ] }
+	  ],
+	  "virtualMachines": [
+	    { "name": "vm-typo-allow", "networkSecurityGroups": ["typo-allow"] },
+	    { "name": "vm-typo-deny", "networkSecurityGroups": ["typo-deny"] }
+	  ]
+	}`)
+	var logged bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	bundle, err := mapNetworkToCloudnet(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events, err := cloudnet.New().Parse(bytes.NewReader(bundle), ingestion.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]ontology.Node{}
+	for _, n := range events[0].Nodes {
+		byName[n.Name] = n
+	}
+	if ports, _ := byName["vm-typo-allow"].Properties["exposed_ports"].(string); ports != "tcp/all" {
+		t.Errorf("vm-typo-allow exposed on %q, want every TCP port: the Allow may open any of them", ports)
+	}
+	// The Deny is read for the 22 it names, and closes nothing for the range it does not.
+	if ports, _ := byName["vm-typo-deny"].Properties["exposed_ports"].(string); ports != "tcp/0-21, tcp/23-65535" {
+		t.Errorf("vm-typo-deny exposed on %q, want every TCP port but 22", ports)
+	}
+	for _, want := range []string{"rule=ssh-ish", "rule=block-ish", "ranges=[22-x]", "ranges=[ssh]"} {
+		if !strings.Contains(logged.String(), want) {
+			t.Errorf("the warning does not name %s; logged:\n%s", want, logged.String())
+		}
 	}
 }

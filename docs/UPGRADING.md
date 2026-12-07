@@ -17,6 +17,103 @@ digest, take the backup, stage it.
 
 ---
 
+## 1.43.2
+
+### GraphQL: every way of sending a query is held to the same budget
+
+**Affects you if** a client sends GraphQL queries other than as a JSON body in a POST: in the
+URL's `query` (a GET, or any method), as an `application/graphql` body, or as a form.
+
+The GraphQL handler runs a query sent any of those ways, but the guard that refuses one too
+deep, too costly or asking for the schema read the JSON body alone. A query sent the other ways
+ran unmeasured, whatever its cost, and with `GRAPHQL_INTROSPECTION` off the schema could still
+be read. The guard now measures the query the handler runs, read the way the handler reads it:
+such a query is refused with a 400 as a JSON one always was.
+
+What to do: nothing, unless a client of yours sends one of these queries and was relying on
+the guard not seeing it. The dashboard, the CLI and the MCP server send JSON.
+
+### The audit log on file names the records it could not write
+
+**Affects you if** the audit log is a file (`AUDIT_LOG_PATH`) - not the database.
+
+A write that failed - a full disk, an I/O error - lost its record without a word, and could
+leave half a line behind it: the chain then ended there, every later record was refused, and
+the log stayed broken until it was repaired by hand. A record whose detail could not be stored
+was lost too. Now a failed write is cut back from the file, so the chain stays whole; the next
+record that is written is preceded by one of action `audit.gap`, with `records_lost` and
+`first_lost_at`, so that the chain itself says what it is missing; and a record whose detail
+cannot be stored keeps its place with the detail replaced. Each lost or replaced record counts
+in `perspectivegraph_audit_write_failures_total{backend,outcome}`, for the file and the
+database alike, and `deploy/observability/prometheus-alerts.yaml` has an alert on it.
+
+What to do: if you load the alerts from `deploy/observability/`, load them again to get
+`PerspectiveGraphAuditWriteFailures`, and treat it as an incident:
+[OPERATIONS.md](OPERATIONS.md#when-the-log-cannot-write).
+
+### The merge gate: more values known only after apply are unknown, not clean
+
+**Affects you if** the gate reads Terraform plans in which a value it needs is known only
+after apply and written from references - a route table's `route`, an ECS service's
+`network_configuration`, `load_balancer` or `assign_public_ip`, a listener's `default_action`,
+a target group's `target_type`, an S3 bucket's canned `acl`, an API Gateway method's or
+integration's `http_method`, an integration's type or a stage's name - or in which a name
+written as a literal - the instance profile of an instance, the role of a profile or an
+attachment, the function a URL, a permission, an integration or a target names - matches none
+of the plan's resources while one of that type has its name known only after apply.
+
+The reader took each such value as absent - a route table with no routes, a service with no
+network of its own, a listener with no action - or the literal as naming a resource outside the
+plan, and a route through it went unseen: a plan that opened one could pass. A test now makes
+each value of the gate's test plans unknown in turn, and found these. Each is now listed in
+`incomplete`, and a run that finds no route through the rest of the plan is `unknown` (exit 2)
+instead of `pass`. An instance whose `associate_public_ip_address`, or whose subnet's
+`map_public_ip_on_launch`, is known only after apply is judged by its security groups alone, as
+one in a subnet the plan does not describe: a plan that passed can now block.
+
+The same held of what a `dynamic` block writes, which the plan's configuration leaves out with
+what it is written from. A field of one known only after apply - the gateway of a route, the
+addresses of a security group's ingress rule or of a network ACL's entry, the security groups
+and subnets of an ECS service, the target groups a listener weighs - was taken for one the
+provider leaves empty; a listener's actions, or an ECS service's network or load balancers,
+known only after apply whole, for none. Each is now listed in `incomplete` too. What the plan
+cannot tell apart stays as it was: a route table's routes, a security group's or network ACL's
+rules, or a role's inline policies, written in a `dynamic` block whose `for_each` is known only
+after apply, look in the plan like the ones AWS fills in otherwise, and are read as none.
+
+What to do: nothing, if `unknown` failing the build is what you want. A plan that now comes back
+`unknown` names the values it could not settle: create what they refer to in an earlier plan,
+or set `allow-unknown`.
+
+### The merge gate: a role's inline policies are read wherever they come from
+
+**Affects you if** the gate reads plans with IAM roles whose `inline_policy` is written in a
+`dynamic` block, or that hold inline policies their configuration does not write.
+
+The reader read a role's inline policies only where the plan's configuration showed the
+`inline_policy` block, and the plan leaves a `dynamic` block out: a role given an administrator
+policy that way was read as holding none, and a plan that opened a route through it could pass.
+The inline policies a role holds without its configuration writing them - put on it by
+`aws_iam_role_policy` or by hand, which the attribute reflects - went unread as well. Every
+inline policy the plan holds a role to is now read; an empty block, `inline_policy {}`, holds
+none.
+
+What to do: nothing. A plan that passed can now block, on a route through such a role.
+
+### `ATTACKER_PROFILE_PRIORS`: what is not used is said
+
+**Affects you if** you set `ATTACKER_PROFILE_PRIORS`.
+
+An entry the engine could not use - `apt=0.3`, an unknown profile, a negative prior - was
+dropped without a word, so a typo left the defaults in force. A prior of `NaN` or `Inf` was not
+dropped at all: it made every prior, and every path's mixture score, `NaN`. Each entry not used
+is now named in a warning at startup, `NaN` and `Inf` among them, and the priors in force are
+logged.
+
+What to do: look for `ATTACKER_PROFILE_PRIORS: entry ignored` in the log after the upgrade.
+
+---
+
 ## 1.43.1
 
 ### The merge gate: a reference to one of several new instances is unknown, not clean

@@ -98,7 +98,11 @@ func (p *Plan) s3(v View) (custodianBundle, []string) {
 			continue
 		}
 		var grants []any
-		switch p.Str(v, r, "acl") {
+		acl := p.Str(v, r, "acl")
+		if acl == "" && p.unsettled(r, "acl") {
+			notes = append(notes, r.Address+": the canned ACL it sets is known only after apply")
+		}
+		switch acl {
 		case "public-read":
 			grants = append(grants, grant("READ"))
 		case "public-read-write":

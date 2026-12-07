@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help chart-install up up-full up-demo up-aws prod-init prod-restore prod-smoke demo demo-needs demo-build demo-run up-search down logs run-backend build-backend test bench bench-age bench-storage bench-cloudgoat kubehound-lab mcp reachability-lab-aws redteam-aws boundary-lab-aws entrypoints-lab-aws public-access-lab-aws terraform-lab-aws tidy run-frontend install-frontend lockfile sync-pins docs-site seed seed-discovery seed-load clean
+.PHONY: help chart-install up up-full up-demo up-aws prod-init prod-restore prod-smoke demo demo-needs demo-build demo-run up-search down logs run-backend build-backend test test-race bench bench-age bench-storage bench-cloudgoat kubehound-lab mcp reachability-lab-aws redteam-aws boundary-lab-aws entrypoints-lab-aws public-access-lab-aws terraform-lab-aws tidy run-frontend install-frontend lockfile sync-pins docs-site seed seed-discovery seed-load clean
 
 # CGO is disabled so the Go binaries link statically (Go's pure-Go DNS resolver
 # instead of the system one). This also sidesteps a macOS system-linker bug on
@@ -113,6 +113,10 @@ run-backend:
 ## test: run Go tests
 test:
 	cd backend && $(GO) test ./...
+
+## test-race: run Go tests under the race detector, as CI does - slower, and it needs a C compiler (the detector is cgo; nothing it builds ships)
+test-race:
+	cd backend && CGO_ENABLED=1 go test -race ./...
 
 ## bench: run the analyzer scaling benchmarks - pathfinding and the risk simulation, their cost as the graph grows from 10k to 100k nodes and their parallel speedup (about a minute and a half; docs/SCALE.md)
 bench:

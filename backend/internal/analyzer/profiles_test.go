@@ -2,6 +2,7 @@ package analyzer
 
 import (
 	"math"
+	"strings"
 	"testing"
 )
 
@@ -178,5 +179,40 @@ func TestTheMixtureSitsBetweenTheProductAndTheWeakestHop(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// An entry of ATTACKER_PROFILE_PRIORS that cannot be used is named, with the reason, and
+// left out; the others still apply. They used to be dropped without a word, so a typo left
+// the defaults in force unannounced - and a prior of NaN or infinity was not dropped at all:
+// it parses as a number, and once the priors were normalized every one of them, and every
+// mixture score, was NaN.
+func TestPriorsItCannotUseAreNamed(t *testing.T) {
+	t.Cleanup(func() { SetAttackerProfilePriors("") })
+
+	ps, ignored := parsePriors("commodity:2, apt=0.3, nation-state:0.3, criminal:-1, apt:NaN, criminal:Inf")
+	var entries []string
+	for _, ig := range ignored {
+		entries = append(entries, ig.entry)
+		if ig.reason == "" {
+			t.Errorf("%q was ignored without a reason", ig.entry)
+		}
+	}
+	if want := "apt=0.3,nation-state:0.3,criminal:-1,apt:NaN,criminal:Inf"; strings.Join(entries, ",") != want {
+		t.Errorf("ignored %v, want %s", entries, want)
+	}
+	// commodity:2 applies; criminal and apt keep their defaults (0.35, 0.15): 2 of 2.5.
+	if got := profByNameP(ps, "commodity").Prior; math.Abs(got-0.8) > 1e-9 {
+		t.Errorf("commodity prior = %.4f, want 0.8", got)
+	}
+
+	SetAttackerProfilePriors("apt:NaN")
+	for _, p := range currentProfiles() {
+		if math.IsNaN(p.Prior) || math.IsInf(p.Prior, 0) {
+			t.Fatalf("a NaN prior reached the model: %+v", currentProfiles())
+		}
+	}
+	if _, ignored := parsePriors("commodity:0,criminal:0,apt:0"); len(ignored) != 1 {
+		t.Errorf("an all-zero spec should be named as kept at the defaults, got %v", ignored)
 	}
 }

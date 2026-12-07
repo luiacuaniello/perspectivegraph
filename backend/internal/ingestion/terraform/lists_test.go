@@ -275,6 +275,30 @@ func adminFor(roles []string) func(t *testing.T) string {
 }
 
 func TestAListFollowedOnlyInPartLeavesTheVerdictUnknown(t *testing.T) {
+	for _, c := range listCases() {
+		t.Run(c.name, func(t *testing.T) {
+			judge := func(plan string) impact.Result {
+				if c.live != nil {
+					return verdictLive(t, plan, c.live(t))
+				}
+				return verdict(t, plan)
+			}
+			// Followed whole, nothing is known only after apply; a rule between groups is
+			// still noted for what outside the plan may use them.
+			if r := judge(c.known(t)); !has(routes(r), c.route) || strings.Contains(r.Incomplete, "known only after apply") {
+				t.Errorf("followed whole: routes = %v, incomplete %q; want %q, nothing known only after apply", routes(r), r.Incomplete, c.route)
+			}
+			if r := judge(c.ambiguous(t)); len(r.Blocking) != 0 || !strings.Contains(r.Incomplete, c.note) {
+				t.Errorf("followed in part: routes = %v, incomplete %q; want no route and %q", routes(r), r.Incomplete, c.note)
+			}
+		})
+	}
+}
+
+// listCases are the lists a reader reads members from: each a plan that follows them whole,
+// which has a route, and one that follows them in part. TestAValueMadeUnknownNeverPasses
+// starts from the whole ones.
+func listCases() []settledCase {
 	const web = "introduced: web-1 -> web -> account-admin (effective)"
 	const groupsNote = "aws_instance.web: its security groups are known only after apply"
 	ssh := refTo("aws_security_group.ssh", "id")
@@ -282,10 +306,7 @@ func TestAListFollowedOnlyInPartLeavesTheVerdictUnknown(t *testing.T) {
 	inPart := func(c groupsCase) func(t *testing.T) string {
 		return func(t *testing.T) string { return webGroups(t, c) }
 	}
-	for _, c := range []struct {
-		ambiguity
-		route, note string
-	}{
+	return []settledCase{
 		{ambiguity{name: "aws_instance: vpc_security_group_ids, a local value", known: followed,
 			ambiguous: inPart(groupsCase{more: []string{"local.groups"}})}, web, groupsNote},
 		{ambiguity{name: "aws_instance: vpc_security_group_ids, a module's instance picked by an expression", known: followed,
@@ -346,23 +367,6 @@ func TestAListFollowedOnlyInPartLeavesTheVerdictUnknown(t *testing.T) {
 			ambiguous: adminFor(append(refTo("aws_iam_role.batch", "name"), "local.admin_roles"))},
 			"introduced: web-1 -> planned:aws_iam_role.ops -> account-admin (effective)",
 			"aws_iam_policy_attachment.admin: the roles or users it attaches to are known only after apply"},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			judge := func(plan string) impact.Result {
-				if c.live != nil {
-					return verdictLive(t, plan, c.live(t))
-				}
-				return verdict(t, plan)
-			}
-			// Followed whole, nothing is known only after apply; a rule between groups is
-			// still noted for what outside the plan may use them.
-			if r := judge(c.known(t)); !has(routes(r), c.route) || strings.Contains(r.Incomplete, "known only after apply") {
-				t.Errorf("followed whole: routes = %v, incomplete %q; want %q, nothing known only after apply", routes(r), r.Incomplete, c.route)
-			}
-			if r := judge(c.ambiguous(t)); len(r.Blocking) != 0 || !strings.Contains(r.Incomplete, c.note) {
-				t.Errorf("followed in part: routes = %v, incomplete %q; want no route and %q", routes(r), r.Incomplete, c.note)
-			}
-		})
 	}
 }
 

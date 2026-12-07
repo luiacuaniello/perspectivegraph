@@ -83,6 +83,7 @@ make run-frontend    # Vite dev server on :5173
 make seed            # feed sample data → ranked attack paths appear
 make seed-discovery  # K8s + cloud-network + IAM + SSO topology (auto-discovered)
 make test            # Go tests (CGO disabled for static, portable binaries)
+make test-race       # the same tests under the race detector, as CI runs them (needs a C compiler)
 ```
 
 > The backend builds with `CGO_ENABLED=0` (see the Makefile) for static binaries
@@ -99,6 +100,7 @@ make test            # Go tests (CGO disabled for static, portable binaries)
 # Backend (go1.27): build, vet, tests, dependency vulns, and SAST
 cd backend
 GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0 go build ./... && go vet ./... && go test ./...
+GOTOOLCHAIN=go1.27.4 CGO_ENABLED=1 go test -race ./...   # the detector is cgo; slower
 go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 go run github.com/securego/gosec/v2/cmd/gosec@latest -quiet -exclude=G104 ./...
 
@@ -110,7 +112,8 @@ cd ../frontend && npx tsc --noEmit && npm run build && npm test
 ```
 
 CI also runs **gitleaks** (secret scan), `npm audit`, a Trivy image scan, and an
-AGE-store + leader-election integration job against a real Postgres.
+AGE-store + leader-election integration job against a real Postgres, where the
+governance stores and leader election run under the race detector too.
 
 ## Adding a new collector
 

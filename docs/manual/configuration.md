@@ -206,7 +206,7 @@ Suppressions, tickets, red-team verdicts and posture history. Each lives in memo
 | `GRAPH_TTL`<br>Default: `0` (off)<br>Helm: `graph.ttl` | Removes what no source has reported within this window, e.g. `168h`. Set it to a few scan cycles. |
 | `COVERAGE_STALE_AFTER`<br>Default: `24h`<br>Helm: `backend.coverageStaleAfter` | How long a source may stay silent before the dashboard reports it as stale, so an empty board is not mistaken for a safe one. |
 | `SEED_IAM_USERS`<br>Default: `false`<br>Helm: `backend.seedIamUsers` | Also starts paths from IAM users, as if their keys had leaked, beside the paths from the internet. |
-| `ATTACKER_PROFILE_PRIORS`<br>Default: `0.5` / `0.35` / `0.15`<br>Helm: `backend.attackerProfilePriors` | The weights of the commodity, criminal and APT attacker profiles that each path's score is averaged over ([scoring](scoring.md)). |
+| `ATTACKER_PROFILE_PRIORS`<br>Default: `0.5` / `0.35` / `0.15`<br>Helm: `backend.attackerProfilePriors` | The weights of the commodity, criminal and APT attacker profiles that each path's score is averaged over ([scoring](scoring.md)), as `commodity:0.5,criminal:0.35,apt:0.15`. An entry that cannot be used - an unknown name, a value that is not a finite number of zero or more - is named in a warning at startup and left out. |
 | `EPSS_TRAVERSAL_GAMMA`<br>Default: `1.0`<br>Helm: `backend.epssTraversalGamma` | Maps EPSS to the probability of crossing a hop as EPSS to this power; below 1 raises it. |
 
 ## Connectors: reading your cloud accounts

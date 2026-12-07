@@ -101,6 +101,13 @@ type ambiguity struct {
 	seedUsers        bool
 }
 
+// settledCase is an ambiguity, the route its settled plan has, and the note its ambiguous
+// one leaves.
+type settledCase struct {
+	ambiguity
+	route, note string
+}
+
 func pair(n int, f func(i int) res) []res {
 	var out []res
 	for i := 0; i < n; i++ {
@@ -1456,11 +1463,34 @@ func routeTargets() ambiguity {
 // they name settled the route is found, and named by count.index or a slice the plan is not
 // called clean.
 func TestAReferenceToOneOfSeveralInstancesLeavesTheVerdictUnknown(t *testing.T) {
+	for _, c := range referenceCases() {
+		t.Run(c.name, func(t *testing.T) {
+			if c.seedUsers {
+				iam.SetSeedIAMUsers(true)
+				t.Cleanup(func() { iam.SetSeedIAMUsers(false) })
+			}
+			judge := func(plan string) impact.Result {
+				if c.live != nil {
+					return verdictLive(t, plan, c.live(t))
+				}
+				return verdict(t, plan)
+			}
+			if r := judge(c.known(t)); !has(routes(r), c.route) {
+				t.Errorf("settled: routes = %v, incomplete %q; want %q", routes(r), r.Incomplete, c.route)
+			}
+			if r := judge(c.ambiguous(t)); len(r.Blocking) != 0 || !strings.Contains(r.Incomplete, c.note) {
+				t.Errorf("by count.index: routes = %v, incomplete %q; want no route and %q", routes(r), r.Incomplete, c.note)
+			}
+		})
+	}
+}
+
+// referenceCases are the readers that need one resource and the lists they restrict with:
+// each a plan whose references settle what they name, which has a route, and one whose
+// references do not. TestAValueMadeUnknownNeverPasses starts from the settled ones.
+func referenceCases() []settledCase {
 	const web = "introduced: web-1 -> web -> account-admin (effective)"
-	for _, c := range []struct {
-		ambiguity
-		route, note string
-	}{
+	return []settledCase{
 		{groupSource("aws_security_group_rule"), "introduced: web-1 -> app-1 -> app -> account-admin (effective)",
 			"aws_security_group_rule.r[0]: the group it lets in is known only after apply"},
 		{groupSource("aws_vpc_security_group_ingress_rule"), "introduced: web-1 -> app-1 -> app -> account-admin (effective)",
@@ -1513,25 +1543,6 @@ func TestAReferenceToOneOfSeveralInstancesLeavesTheVerdictUnknown(t *testing.T) 
 		{policyAttachmentRoles(), "introduced: web-1 -> planned:aws_iam_role.r[1] -> account-admin (effective)",
 			"aws_iam_policy_attachment.deny: the roles or users it attaches to are known only after apply"},
 		{bucketACL(), "introduced: acme-0", "aws_s3_bucket_acl.a[0]: the bucket it applies to is known only after apply"},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			if c.seedUsers {
-				iam.SetSeedIAMUsers(true)
-				t.Cleanup(func() { iam.SetSeedIAMUsers(false) })
-			}
-			judge := func(plan string) impact.Result {
-				if c.live != nil {
-					return verdictLive(t, plan, c.live(t))
-				}
-				return verdict(t, plan)
-			}
-			if r := judge(c.known(t)); !has(routes(r), c.route) {
-				t.Errorf("settled: routes = %v, incomplete %q; want %q", routes(r), r.Incomplete, c.route)
-			}
-			if r := judge(c.ambiguous(t)); len(r.Blocking) != 0 || !strings.Contains(r.Incomplete, c.note) {
-				t.Errorf("by count.index: routes = %v, incomplete %q; want no route and %q", routes(r), r.Incomplete, c.note)
-			}
-		})
 	}
 }
 

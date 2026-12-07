@@ -101,3 +101,15 @@ groups:
         annotations:
           summary: Events are being dead-lettered
           description: perspectivegraph_broker_dead_lettered_total is increasing; a source keeps emitting events that never land.
+
+      - alert: PerspectiveGraphAuditWriteFailures
+        # An audit record not written whole is an action the trail does not hold. A tombstone
+        # keeps who did what; a lost record keeps nothing - on file, the chain names the gap
+        # once the log writes again (audit.gap). A full disk under AUDIT_LOG_PATH, or a
+        # governance database that is down or not keeping up.
+        expr: increase(perspectivegraph_audit_write_failures_total[15m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: Audit records are not being written ({{ $labels.backend }}, {{ $labels.outcome }})
+          description: perspectivegraph_audit_write_failures_total is increasing, so actions are going unaudited. Check the disk under AUDIT_LOG_PATH or the governance database, and the backend's "audit:" log lines.

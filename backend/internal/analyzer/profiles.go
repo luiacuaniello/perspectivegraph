@@ -37,6 +37,7 @@ package analyzer
 // untouched as the independent baseline; this is an additional, sharper lens on top.
 
 import (
+	"log/slog"
 	"math"
 	"strconv"
 	"strings"
@@ -86,21 +87,63 @@ func currentProfiles() []AttackerProfile {
 
 // SetAttackerProfilePriors overrides the profile priors from a spec like
 // "commodity:0.5,criminal:0.35,apt:0.15" (names match the defaults; unknown names
-// and malformed entries are ignored). Priors are renormalized to sum to 1; an empty
-// or all-zero spec keeps the defaults. The skills are model internals and stay
-// fixed. Safe to call once at startup.
+// and malformed entries are ignored, each with a warning). Priors are renormalized to
+// sum to 1; an empty or all-zero spec keeps the defaults. The skills are model
+// internals and stay fixed. Safe to call once at startup.
+//
+// An entry it cannot use used to be dropped without a word, so a typo - "apt=0.3", or
+// "nation-state:0.3" - left the defaults in force while the operator believed otherwise.
+// Each one is now named in a warning, and the priors in force are logged whenever a spec
+// is set.
 func SetAttackerProfilePriors(spec string) {
+	base, ignored := parsePriors(spec)
+	for _, ig := range ignored {
+		slog.Warn("ATTACKER_PROFILE_PRIORS: entry ignored", "entry", ig.entry, "reason", ig.reason)
+	}
+	if strings.TrimSpace(spec) != "" {
+		args := make([]any, 0, 2*len(base))
+		for _, p := range base {
+			args = append(args, p.Name, p.Prior)
+		}
+		slog.Info("attacker-profile priors in force", args...)
+	}
+	attackerProfiles.Store(&base)
+}
+
+// ignoredPrior is an entry of ATTACKER_PROFILE_PRIORS that was not used, and why.
+type ignoredPrior struct{ entry, reason string }
+
+// parsePriors is SetAttackerProfilePriors without the logging: the profiles the spec
+// gives, and the entries it could not use.
+func parsePriors(spec string) ([]AttackerProfile, []ignoredPrior) {
 	base := append([]AttackerProfile(nil), defaultAttackerProfiles...)
+	var ignored []ignoredPrior
 	if spec = strings.TrimSpace(spec); spec != "" {
+		known := map[string]bool{}
+		for _, p := range base {
+			known[p.Name] = true
+		}
 		overrides := map[string]float64{}
 		for _, part := range strings.Split(spec, ",") {
-			kv := strings.SplitN(part, ":", 2)
+			entry := strings.TrimSpace(part)
+			if entry == "" {
+				continue // a stray comma names nothing
+			}
+			kv := strings.SplitN(entry, ":", 2)
 			if len(kv) != 2 {
+				ignored = append(ignored, ignoredPrior{entry, "not written as name:prior"})
 				continue
 			}
 			name := strings.ToLower(strings.TrimSpace(kv[0]))
+			if !known[name] {
+				ignored = append(ignored, ignoredPrior{entry, "no such profile; the profiles are commodity, criminal and apt"})
+				continue
+			}
 			f, err := strconv.ParseFloat(strings.TrimSpace(kv[1]), 64)
-			if err != nil || f < 0 {
+			// NaN and infinity parse as numbers, and either one made every prior NaN once
+			// they were normalized, and every mixture score with them.
+			if err != nil || f < 0 || math.IsNaN(f) || math.IsInf(f, 0) {
+				ignored = append(ignored, ignoredPrior{entry, "the prior is not a finite number of zero or more"})
 				continue
 			}
 			overrides[name] = f
@@ -116,13 +159,16 @@ func SetAttackerProfilePriors(spec string) {
 		sum += p.Prior
 	}
 	if sum <= 0 {
+		if spec != "" {
+			ignored = append(ignored, ignoredPrior{spec, "every prior is zero; the defaults are kept"})
+		}
 		base = append([]AttackerProfile(nil), defaultAttackerProfiles...) // all-zero ⇒ keep defaults
 	} else {
 		for i := range base {
 			base[i].Prior /= sum
 		}
 	}
-	attackerProfiles.Store(&base)
+	return base, ignored
 }
 
 // skillSensitivity is how much an edge's success depends on attacker capability,

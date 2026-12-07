@@ -175,6 +175,14 @@ var (
 		Name: "perspectivegraph_audit_pruned_records_total",
 		Help: "Audit records removed by retention (AUDIT_RETENTION), oldest first.",
 	})
+	// AuditWriteFailures counts the audit records not written as they were. Any increase
+	// is an action the log was meant to record and did not record whole: "tombstoned" when
+	// a stand-in kept the who and what in the chain, "lost" when nothing was written - a
+	// full disk, an unreachable database, a queue that overflowed.
+	AuditWriteFailures = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "perspectivegraph_audit_write_failures_total",
+		Help: "Audit records not written as they were, by backend (file|postgres) and outcome: tombstoned (a stand-in record took their place in the chain) or lost (nothing was written).",
+	}, []string{"backend", "outcome"})
 
 	// AuthDenied counts refused credentials where the refusal is decided, by surface
 	// (api|ingest) and a short reason. The HTTP counter below records only status
@@ -245,7 +253,7 @@ func init() {
 		AnalyzerGraphNodes, AnalyzerGraphEdges, AnalyzerPathfindSeconds, AnalyzerRiskSeconds,
 		AnalyzerSnapshotSeconds, AnalyzerSnapshots, AnalyzerTenants, AnalyzerChecks, AnalyzerPassesLoaded,
 		GraphPrunedNodes, GraphPrunedEdges, GraphPendingEdges, GraphSwept, GraphSweeps, AuditPrunedRecords,
-		HTTPRequests, APIHeavyRefused, APISnapshotReads, AuthDenied, IngestSignatures,
+		AuditWriteFailures, HTTPRequests, APIHeavyRefused, APISnapshotReads, AuthDenied, IngestSignatures,
 		ConnectorRuns, ConnectorEvents, TracingSpans,
 	)
 	// Both results exist from the first scrape, so a panel or a ratio reads 0 rather than
@@ -258,6 +266,10 @@ func init() {
 	AnalyzerPassesLoaded.WithLabelValues("complete")
 	for _, outcome := range []string{"exported", "dropped", "failed"} {
 		TracingSpans.WithLabelValues(outcome)
+	}
+	for _, backend := range []string{"file", "postgres"} {
+		AuditWriteFailures.WithLabelValues(backend, "tombstoned")
+		AuditWriteFailures.WithLabelValues(backend, "lost")
 	}
 }
 
