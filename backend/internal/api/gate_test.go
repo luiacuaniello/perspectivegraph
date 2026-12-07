@@ -168,6 +168,10 @@ func (f changeFixture) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Ev
 	return ch.After, err
 }
 
+func (f changeFixture) ParseChangeContext(_ context.Context, r io.Reader, opts ingestion.Options) (ingestion.Change, error) {
+	return f.ParseChange(r, opts)
+}
+
 func (f changeFixture) ParseChange(r io.Reader, opts ingestion.Options) (ingestion.Change, error) {
 	// The engine's graph is an estate: a change report read against it is told so.
 	if !opts.EstateKnown {

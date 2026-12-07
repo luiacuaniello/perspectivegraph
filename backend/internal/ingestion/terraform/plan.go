@@ -1,6 +1,7 @@
 package terraform
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -186,6 +187,11 @@ type Plan struct {
 	// cost is what following references has cost, in steps (step); past budget, which
 	// grows with the plan's size, the plan is refused (errTooCostly).
 	cost, budget int
+	// ctx is what the plan is read for, when that can end before the reading does
+	// (ParseChangeContext): a request to the gate, whose time runs out or whose caller
+	// goes away. Once it has ended nothing more is followed, and stopped says why.
+	ctx     context.Context
+	stopped error
 }
 
 // Read parses a plan. account and region, when given, win over what the plan suggests.
@@ -421,20 +427,28 @@ func followBudget(size int64) int { return stepFloor + int(size)/stepBytes }
 // step adds a step of following references - a reference followed, a resource it names, a
 // value handed back - to what following them has cost: one, and one more for every 64
 // bytes it reads, so that a long value handed on often costs what reading it does. It
-// reports whether that is still within the budget.
+// reports whether that is still within the budget, and whether what the plan is read for
+// is still on: the steps are where reading a plan takes its time, so a request whose time
+// is up stops the reading at the next one, not seconds later at the budget.
 func (p *Plan) step(bytes int) bool {
 	p.cost += 1 + bytes/64
+	if p.ctx != nil && p.stopped == nil {
+		p.stopped = p.ctx.Err()
+	}
 	return !p.overBudget()
 }
 
-// overBudget reports whether following references has cost more than the budget: from
-// then on nothing more is followed, and the plan is refused.
-func (p *Plan) overBudget() bool { return p.cost > p.budget }
+// overBudget reports whether following references has cost more than the budget, or what
+// the plan is read for has ended: from then on nothing more is followed, and the plan is
+// refused (refusal).
+func (p *Plan) overBudget() bool { return p.cost > p.budget || p.stopped != nil }
 
-// stepRefs pays for reading a list of references, a step each.
+// stepRefs pays for reading a list of references, a step each, until a step is refused.
 func (p *Plan) stepRefs(refs []string) {
 	for _, r := range refs {
-		p.step(len(r))
+		if !p.step(len(r)) {
+			return
+		}
 	}
 }
 
@@ -443,6 +457,17 @@ func (p *Plan) stepRefs(refs []string) {
 // thousands of resources referred to by count.index or each.key, and the error says how
 // to read it.
 var errTooCostly = fmt.Errorf("terraform plan refused: following its references takes more steps than a plan of its size may, one for every %d bytes; a reference by count.index or each.key to resources the same plan creates is followed to all of them, so create those in an earlier plan, or fewer at a time", stepBytes)
+
+// refusal is why a plan whose reading stopped is not answered: what it was read for has
+// ended - the context's error, a deadline passed or a caller gone - or following its
+// references took more steps than its size allows (errTooCostly). Either way it was read
+// in part, and the part says nothing of the state the plan describes.
+func (p *Plan) refusal() error {
+	if p.stopped != nil {
+		return p.stopped
+	}
+	return errTooCostly
+}
 
 func (p *Plan) attr(v View, r *Resource, depth int, path ...any) (any, bool) {
 	if len(path) == 0 || depth > maxDepth {
@@ -683,6 +708,9 @@ func (p *Plan) specific(owner any, exprs map[string]json.RawMessage, attr string
 	k := exprKey{owner, pathKey(path)}
 	s, done := p.specifics[k]
 	if !done {
+		if p.overBudget() { // the reading has stopped: no expression is worked out anew
+			return nil, false
+		}
 		refs, ok := p.refsOf(owner, exprs, path...)
 		if ok {
 			p.stepRefs(refs)

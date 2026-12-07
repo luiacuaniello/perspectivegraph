@@ -5,6 +5,7 @@
 package ingestion
 
 import (
+	"context"
 	"io"
 
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
@@ -99,6 +100,10 @@ type Collector interface {
 type ChangeParser interface {
 	Collector
 	ParseChange(r io.Reader, opts Options) (Change, error)
+	// ParseChangeContext is ParseChange for a request that can end before the reading
+	// does: once ctx is done the reading stops and returns ctx's error, never a change read
+	// in part. The gate's server reads a plan this way, under its request's deadline.
+	ParseChangeContext(ctx context.Context, r io.Reader, opts Options) (Change, error)
 }
 
 // Change is a change report, parsed.

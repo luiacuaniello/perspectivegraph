@@ -39,6 +39,7 @@ package terraform
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -59,6 +60,10 @@ const Source = "terraform"
 
 type Collector struct{}
 
+// The gate finds a change report by this interface, at run time: a plan read as a plain
+// report would lose the state it starts from and what it leaves unknown.
+var _ ingestion.ChangeParser = (*Collector)(nil)
+
 func New() *Collector             { return &Collector{} }
 func (*Collector) Source() string { return Source }
 
@@ -71,9 +76,20 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 // ParseChange reads a plan into the state it starts from, the state it leads to, and
 // what it leaves unknown until apply.
 func (c *Collector) ParseChange(r io.Reader, opts ingestion.Options) (ingestion.Change, error) {
+	return c.ParseChangeContext(context.Background(), r, opts)
+}
+
+// ParseChangeContext is ParseChange for a request that can end before the reading does,
+// its deadline passed or its caller gone: following the plan's references stops at the
+// next step (Plan.step), and the plan is not answered from the part read - the error is
+// ctx's. Decoding the document is not stopped; it costs what the document's size does.
+func (c *Collector) ParseChangeContext(ctx context.Context, r io.Reader, opts ingestion.Options) (ingestion.Change, error) {
 	p, err := Read(r, opts.Account, "")
 	if err != nil {
 		return ingestion.Change{}, err
+	}
+	if ctx.Done() != nil { // nil: a context that never ends, nothing to watch
+		p.ctx = ctx
 	}
 	return p.change(opts)
 }
@@ -87,7 +103,7 @@ func (p *Plan) change(opts ingestion.Options) (ingestion.Change, error) {
 	}
 	prior, planned := p.bundles(Prior), p.bundles(Planned)
 	if p.overBudget() { // before building feeds from a state the plan does not describe
-		return ingestion.Change{}, errTooCostly
+		return ingestion.Change{}, p.refusal()
 	}
 	beyond := outside(prior, planned, live)
 	// What the estate decides better than the plan. An instance whose exposure the plan
@@ -120,7 +136,7 @@ func (p *Plan) change(opts ingestion.Options) (ingestion.Change, error) {
 	before := p.finish(was, prior, ingestion.Options{}, settled, nil)
 	after := p.finish(now, planned, opts, settled, changed)
 	if p.overBudget() { // laid over the live feeds, the plan is read again
-		return ingestion.Change{}, errTooCostly
+		return ingestion.Change{}, p.refusal()
 	}
 	return ingestion.Change{Before: before, After: after, Unknown: planned.notes, Outside: beyond}, nil
 }

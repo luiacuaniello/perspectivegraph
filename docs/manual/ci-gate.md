@@ -239,6 +239,15 @@ key: Terraform lists such a reference as the whole resource, and the reader foll
 instance. Create the resources referred to in an earlier plan, or fewer at a time: once they
 exist, their identifiers are known and nothing is followed.
 
+In server mode the engine reads a plan in its compute pool, as it runs the comparison: no more
+reports are read at once than the pool has slots - half of `GOMAXPROCS`, the CPUs the engine may
+use, and at least one, shared with its other heavy analyses - so plans posted together cannot
+take more memory than that many readings. A request that finds no slot free for 20 seconds is
+answered 503, and so is one whose reading and comparison are not done 45 seconds after it
+arrived; a reading also stops when its caller goes away, as the gate does after 30 seconds. It
+stops at its next step, and the plan is not answered from the part read: the gate reports an
+error, which fails the build whatever `allow-unknown` says.
+
 `make terraform-lab-aws` checks all of this on a real account, with AWS as the referee: it applies
 each plan after the gate has judged it and asks whether the internet then reaches the instance
 (see [Accuracy](accuracy.md#terraform-plans-refereed-after-apply)).

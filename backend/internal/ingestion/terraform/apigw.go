@@ -303,6 +303,9 @@ func (p *Plan) routeTarget(v View, r *Resource) string {
 func (p *Plan) targetRefs(cfg *configResource) []string {
 	integrations, done := p.targets[cfg]
 	if !done {
+		if p.overBudget() { // the reading has stopped: no block is worked out anew
+			return nil
+		}
 		refs, _ := p.refsOf(cfg, cfg.Expressions, "target")
 		p.stepRefs(refs)
 		for _, ref := range refs {

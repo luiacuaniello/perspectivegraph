@@ -76,6 +76,7 @@ type API struct {
 	ai               ai.Client          // AI-native layer (nil/Nop → disabled)
 	aiLimiter        *ratelimit.Limiter // per-client cap on /ai/* (nil → none)
 	heavySlots       chan struct{}      // process-wide cap on heavy analyses; see compute.go
+	heavyQueued      func()             // tests: called when a heavy analysis waits for a slot
 	snapFlights      snapshotFlights    // graph reads shared by concurrent requests; see snapflight.go
 	batches          BatchTracker       // ingest batch progress, for the merge gate (nil → none)
 	// The merge gate's POST /gate/impact (gate.go): the collectors that parse a report,
