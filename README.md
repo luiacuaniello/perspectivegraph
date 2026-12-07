@@ -147,8 +147,7 @@ you want to cut and reports what really changes. The server is listed in the
 The engine and its API are complete, documented and tested. The scores are not calibrated yet:
 nobody has run it on a real estate, tested the routes it found and fed the results back. Read a
 score as what the model concludes from the evidence it has. Use it to find and cut routes, and
-don't put its percentage in front of a board. If you try it on yours,
-[tell us how it went](https://github.com/luiacuaniello/perspectivegraph/discussions/286).
+don't put its percentage in front of a board.
 
 What is checked today:
 
