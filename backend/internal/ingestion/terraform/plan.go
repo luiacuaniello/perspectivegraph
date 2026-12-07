@@ -158,26 +158,63 @@ type Plan struct {
 	actions map[string][]string
 	// roles is each view's roles by name, built on first use (roleARN).
 	roles map[View]map[string]string
+	// walked is how many resources Resources has handed out: what the parts of the reader
+	// have cost in walking the plan, counted so that a test can tell, without a clock, that
+	// it grows with the plan and not with its square (TestReadingAPlanGrowsWithItsSize).
+	walked int
+
+	// What following references needs, looked up rather than searched: a plan is its
+	// author's to write, and a search repeated for each reference costs the square of it.
+	//
+	// declared is each configuration block by module path (without instance keys) and
+	// address (configOf); instances each view's module instances by their path without
+	// instance keys, sorted (moduleInstances), built on first use; blocks the
+	// configuration's lists of nested blocks, parsed once (refsOf); specifics and targets
+	// the references of each expression to follow, worked out once for all the instances
+	// of its block (specific, targetRefs).
+	declared  map[declKey]*configResource
+	instances map[View]map[string][]string
+	blocks    map[exprKey]blockList
+	specifics map[exprKey]parsedRefs
+	targets   map[*configResource][]string
+	// referents are the references written, each parsed once (resolveOne).
+	referents map[string]referent
+	// followed is what each reference has been followed to, by where it was written and
+	// how deep (resolveOne): references that meet again are followed once, not once for
+	// each way of reaching them.
+	followed map[followKey][]any
+	// cost is what following references has cost, in steps (step); past budget, which
+	// grows with the plan's size, the plan is refused (errTooCostly).
+	cost, budget int
 }
 
 // Read parses a plan. account and region, when given, win over what the plan suggests.
 func Read(r io.Reader, account, region string) (*Plan, error) {
 	var raw planJSON
-	if err := json.NewDecoder(r).Decode(&raw); err != nil {
+	dec := json.NewDecoder(r)
+	if err := dec.Decode(&raw); err != nil {
 		return nil, fmt.Errorf("decode terraform plan: %w", err)
 	}
 	if raw.PlannedValues == nil && raw.ResourceChanges == nil {
 		return nil, fmt.Errorf("not a terraform plan: no planned_values or resource_changes (expected the output of `terraform show -json <planfile>`)")
 	}
 	p := &Plan{
-		views:   map[View][]*Resource{},
-		byAddr:  map[View]map[string]*Resource{Prior: {}, Planned: {}},
-		byType:  map[View]map[string][]*Resource{Prior: {}, Planned: {}},
-		byRef:   map[View]map[string][]*Resource{Prior: {}, Planned: {}},
-		roles:   map[View]map[string]string{},
-		config:  map[string]*configModule{},
-		calls:   map[string]*moduleCall{},
-		actions: map[string][]string{},
+		views:     map[View][]*Resource{},
+		byAddr:    map[View]map[string]*Resource{Prior: {}, Planned: {}},
+		byType:    map[View]map[string][]*Resource{Prior: {}, Planned: {}},
+		byRef:     map[View]map[string][]*Resource{Prior: {}, Planned: {}},
+		roles:     map[View]map[string]string{},
+		config:    map[string]*configModule{},
+		calls:     map[string]*moduleCall{},
+		actions:   map[string][]string{},
+		declared:  map[declKey]*configResource{},
+		instances: map[View]map[string][]string{},
+		blocks:    map[exprKey]blockList{},
+		specifics: map[exprKey]parsedRefs{},
+		targets:   map[*configResource][]string{},
+		referents: map[string]referent{},
+		followed:  map[followKey][]any{},
+		budget:    followBudget(dec.InputOffset()),
 	}
 	if t, err := time.Parse(time.RFC3339, raw.Timestamp); err == nil {
 		p.Timestamp = t.UTC()
@@ -272,6 +309,12 @@ func walkValues(m *valuesModule, fn func(module string, r valuesResource)) {
 
 func (p *Plan) indexConfig(path string, m *configModule) {
 	p.config[path] = m
+	for i := range m.Resources {
+		// The first of an address, as a search of the module would find it.
+		if k := (declKey{path, m.Resources[i].Address}); p.declared[k] == nil {
+			p.declared[k] = &m.Resources[i]
+		}
+	}
 	for name, call := range m.ModuleCalls {
 		child := "module." + name
 		if path != "" {
@@ -299,6 +342,7 @@ func (p *Plan) Resources(v View, types ...string) []*Resource {
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Address < out[j].Address })
+	p.walked += len(out)
 	return out
 }
 
@@ -322,21 +366,16 @@ func keyless(path string) string { return instanceKey.ReplaceAllString(path, "")
 
 // configOf is the configuration block a resource instance was declared by.
 func (p *Plan) configOf(r *Resource) *configResource {
-	m := p.config[keyless(r.Module)]
-	if m == nil {
-		return nil
-	}
 	want := r.Type + "." + r.Name
 	if r.Mode == "data" {
 		want = "data." + want
 	}
-	for i := range m.Resources {
-		if m.Resources[i].Address == want {
-			return &m.Resources[i]
-		}
-	}
-	return nil
+	return p.declared[declKey{keyless(r.Module), want}]
 }
+
+// declKey is where a configuration block is declared: its module's path, without instance
+// keys, and its address there.
+type declKey struct{ module, address string }
 
 // Attr returns an attribute of a resource in a view: the value when it is known, or, when
 // it is known only after apply, what the configuration says it will be built from -
@@ -353,6 +392,57 @@ func (p *Plan) Attr(v View, r *Resource, path ...any) (any, bool) {
 // cycle, but the plan is input: one written by hand can make two attributes refer to each
 // other, and following them without a bound would never end.
 const maxDepth = 32
+
+// What following references may cost, in steps (step): one for every stepBytes bytes of
+// the plan, and stepFloor more, so that a small plan is not refused for the reader's own
+// constant costs.
+//
+// Each reference is followed once (resolveOne), but what it leads to is handed to every
+// attribute that names it, and a plan can make that the square of its size: a thousand
+// instances, each in the same thousand groups, are a 500 KiB plan and a million values,
+// which took the reader nearly four minutes and 195 GiB of allocations. The plans
+// Terraform wrote for the tests take a step for every 600 bytes or more; the densest
+// written for them by hand - instances in sixteen groups each, the most AWS allows, deep
+// in a module, and nothing else - one for every five. Terraform writes the square too,
+// when one plan creates resources and refers to them by count.index or each.key: it
+// lists such a reference as the whole resource, and each is followed to every instance.
+// About 1,100 security groups with a rule each between two of them reach the budget, or
+// 1,800 IAM roles each attached to the policy of its key, which took the reader nearly
+// two minutes and four before; created by an earlier plan, what they refer to is known
+// and nothing is followed. A plan that takes more than the budget is refused
+// (errTooCostly), not read in part, which would answer for a state it does not describe.
+const (
+	stepBytes = 2
+	stepFloor = 1 << 16
+)
+
+func followBudget(size int64) int { return stepFloor + int(size)/stepBytes }
+
+// step adds a step of following references - a reference followed, a resource it names, a
+// value handed back - to what following them has cost: one, and one more for every 64
+// bytes it reads, so that a long value handed on often costs what reading it does. It
+// reports whether that is still within the budget.
+func (p *Plan) step(bytes int) bool {
+	p.cost += 1 + bytes/64
+	return !p.overBudget()
+}
+
+// overBudget reports whether following references has cost more than the budget: from
+// then on nothing more is followed, and the plan is refused.
+func (p *Plan) overBudget() bool { return p.cost > p.budget }
+
+// stepRefs pays for reading a list of references, a step each.
+func (p *Plan) stepRefs(refs []string) {
+	for _, r := range refs {
+		p.step(len(r))
+	}
+}
+
+// errTooCostly is the reading of a plan whose references lead further than its size
+// allows: refused, never read in part. Terraform writes one only when a plan creates
+// thousands of resources referred to by count.index or each.key, and the error says how
+// to read it.
+var errTooCostly = fmt.Errorf("terraform plan refused: following its references takes more steps than a plan of its size may, one for every %d bytes; a reference by count.index or each.key to resources the same plan creates is followed to all of them, so create those in an earlier plan, or fewer at a time", stepBytes)
 
 func (p *Plan) attr(v View, r *Resource, depth int, path ...any) (any, bool) {
 	if len(path) == 0 || depth > maxDepth {
@@ -374,8 +464,8 @@ func (p *Plan) attr(v View, r *Resource, depth int, path ...any) (any, bool) {
 	if cfg == nil {
 		return nil, false
 	}
-	refs, ok := exprRefs(cfg.Expressions, path...)
-	if !ok {
+	refs, ok := p.specific(cfg, cfg.Expressions, name, path...)
+	if !ok || p.overBudget() {
 		return nil, false
 	}
 	// A list partly known - one group named by its id, one created by the same plan -
@@ -388,9 +478,19 @@ func (p *Plan) attr(v View, r *Resource, depth int, path ...any) (any, bool) {
 			}
 		}
 	}
-	for _, x := range p.resolve(v, r.Module, fitting(refs, name), depth) {
-		if !containsValue(vals, x) {
-			vals = append(vals, x)
+	resolved := p.resolveAll(v, r.Module, refs, depth)
+	if len(vals) == 0 {
+		vals = resolved // told apart already
+	} else {
+		seen := map[string]bool{}
+		for _, e := range vals {
+			seen[p.valueKey(e)] = true
+		}
+		for _, x := range resolved {
+			if k := p.valueKey(x); !seen[k] {
+				seen[k] = true
+				vals = append(vals, x)
+			}
 		}
 	}
 	switch len(vals) {
@@ -508,7 +608,13 @@ func fitting(refs []string, attr string) []string {
 
 // Str is Attr for a single string.
 func (p *Plan) Str(v View, r *Resource, path ...any) string {
-	x, _ := p.Attr(v, r, path...)
+	return p.str(v, r, 0, path...)
+}
+
+// str is Str for an attribute read depth steps into following references, as a
+// placeholder built from another attribute reads it (arnAt).
+func (p *Plan) str(v View, r *Resource, depth int, path ...any) string {
+	x, _ := p.attr(v, r, depth, path...)
 	switch t := x.(type) {
 	case string:
 		return t
@@ -550,15 +656,17 @@ func (p *Plan) Known(v View, r *Resource, path ...any) bool {
 	return !unknownAt(r.Unknown, path...)
 }
 
-// resolve follows references, written relative to a module instance, to the values they
-// stand for.
-func (p *Plan) resolve(v View, module string, refs []string, depth int) []any {
+// resolveAll follows references, written relative to a module instance and already the
+// most specific (mostSpecific), to the values they stand for.
+func (p *Plan) resolveAll(v View, module string, refs []string, depth int) []any {
 	var out []any
 	seen := map[string]bool{}
-	for _, ref := range mostSpecific(refs) {
+	for _, ref := range refs {
+		if p.overBudget() {
+			break
+		}
 		for _, val := range p.resolveOne(v, module, ref, depth+1) {
-			key := fmt.Sprint(val)
-			if !seen[key] {
+			if key := p.valueKey(val); !seen[key] {
 				seen[key] = true
 				out = append(out, val)
 			}
@@ -567,19 +675,47 @@ func (p *Plan) resolve(v View, module string, refs []string, depth int) []any {
 	return out
 }
 
+// specific are the references of an expression to follow, worked out once for each
+// expression however many instances of its block, or references to it, read it: the most
+// specific (mostSpecific) of those that can be what attr holds (fitting), or of all of
+// them without attr.
+func (p *Plan) specific(owner any, exprs map[string]json.RawMessage, attr string, path ...any) ([]string, bool) {
+	k := exprKey{owner, pathKey(path)}
+	s, done := p.specifics[k]
+	if !done {
+		refs, ok := p.refsOf(owner, exprs, path...)
+		if ok {
+			p.stepRefs(refs)
+			if attr != "" {
+				refs = fitting(refs, attr)
+			}
+			refs = mostSpecific(refs)
+		}
+		s = parsedRefs{refs, ok}
+		p.specifics[k] = s
+	}
+	return s.refs, s.ok
+}
+
 // mostSpecific drops a reference another one in the list extends: Terraform lists both
-// aws_subnet.a.id and aws_subnet.a for one use.
+// aws_subnet.a.id and aws_subnet.a for one use. The references are sorted once and those
+// extending each are searched for: comparing each with every other cost the square of
+// their number, which is the expression's author's to choose.
 func mostSpecific(refs []string) []string {
-	var out []string
-	for _, r := range refs {
-		extended := false
-		for _, o := range refs {
-			if o != r && (strings.HasPrefix(o, r+".") || strings.HasPrefix(o, r+"[")) {
-				extended = true
-				break
+	sorted := append([]string(nil), refs...)
+	sort.Strings(sorted)
+	extended := func(r string) bool {
+		for _, prefix := range [...]string{r + ".", r + "["} {
+			// The first reference at or after the prefix starts with it if any does.
+			if i := sort.SearchStrings(sorted, prefix); i < len(sorted) && strings.HasPrefix(sorted[i], prefix) {
+				return true
 			}
 		}
-		if !extended {
+		return false
+	}
+	var out []string
+	for _, r := range refs {
+		if !extended(r) {
 			out = append(out, r)
 		}
 	}
@@ -590,102 +726,165 @@ func mostSpecific(refs []string) []string {
 // aws_instance, web, [0], id.
 var refStep = regexp.MustCompile(`[^.\[\]]+|\[[^\]]*\]`)
 
-func (p *Plan) resolveOne(v View, module, ref string, depth int) []any {
-	if depth > maxDepth {
-		return nil
-	}
+// referent is what a reference names, however it is written: aws_subnet.a and
+// aws_subnet.a.id name the same attribute, and are followed once.
+type referent struct {
+	kind string // var, module, or a resource's mode: managed, data
+	typ  string // a resource's type
+	name string // the variable's, the module call's or the resource's name
+	key  string // the instance key, [0] or ["a"], when it names one instance
+	attr string // the resource's attribute, or the module's output
+}
+
+func parseRef(ref string) (referent, bool) {
 	steps := refStep.FindAllString(ref, -1)
 	if len(steps) == 0 {
-		return nil
+		return referent{}, false
 	}
 	switch steps[0] {
 	case "var":
-		if len(steps) < 2 || module == "" {
+		if len(steps) < 2 {
+			return referent{}, false
+		}
+		return referent{kind: "var", name: steps[1]}, true
+	case "module":
+		if len(steps) < 3 {
+			return referent{}, false
+		}
+		t, rest := referent{kind: "module", name: steps[1]}, steps[2:]
+		if strings.HasPrefix(rest[0], "[") {
+			t.key, rest = rest[0], rest[1:]
+		}
+		if len(rest) == 0 {
+			return referent{}, false
+		}
+		t.attr = rest[0]
+		return t, true
+	case "local", "each", "count", "path", "self", "terraform":
+		return referent{}, false
+	}
+	t, rest := referent{kind: "managed", typ: steps[0]}, steps[1:]
+	if t.typ == "data" {
+		if len(steps) < 3 {
+			return referent{}, false
+		}
+		t.kind, t.typ, rest = "data", steps[1], steps[2:]
+	}
+	if len(rest) == 0 {
+		return referent{}, false
+	}
+	t.name, rest = rest[0], rest[1:]
+	if len(rest) > 0 && strings.HasPrefix(rest[0], "[") {
+		t.key, rest = rest[0], rest[1:]
+	}
+	t.attr = "id"
+	if len(rest) > 0 {
+		t.attr = rest[0]
+	}
+	return t, true
+}
+
+// followKey is a reference followed: in which view, from which module instance, to what,
+// how deep. How deep matters only where maxDepth stops it, and keeps what is remembered
+// exactly what following it again would give.
+type followKey struct {
+	v      View
+	module string
+	t      referent
+	depth  int
+}
+
+// resolveOne follows one reference, once for each thing it names from each module
+// instance at each depth: references that meet again - a module's output read by every
+// resource, layers of resources each built from all of the layer before - are not
+// followed again for each way of reaching them, which would cost the number of ways: a
+// layer's width to the power of the layers.
+func (p *Plan) resolveOne(v View, module, ref string, depth int) []any {
+	if depth > maxDepth || !p.step(len(module)+len(ref)) {
+		return nil
+	}
+	t, parsed := p.referents[ref]
+	if !parsed {
+		t, _ = parseRef(ref) // one that names nothing is the zero referent
+		p.referents[ref] = t
+	}
+	if t.kind == "" {
+		return nil
+	}
+	k := followKey{v, module, t, depth}
+	vals, done := p.followed[k]
+	if !done {
+		vals = p.follow(v, module, t, depth)
+		p.followed[k] = vals
+	}
+	return vals
+}
+
+func (p *Plan) follow(v View, module string, t referent, depth int) []any {
+	switch t.kind {
+	case "var":
+		if module == "" {
 			return nil
 		}
 		call := p.calls[keyless(module)]
 		if call == nil {
 			return nil
 		}
-		refs, ok := exprRefs(call.Expressions, steps[1])
+		refs, ok := p.specific(call, call.Expressions, "", t.name)
 		if !ok {
 			return nil
 		}
 		var out []any
-		for _, r := range mostSpecific(refs) {
+		for _, r := range refs {
+			if p.overBudget() {
+				return nil
+			}
 			out = append(out, p.resolveOne(v, parentModule(module), r, depth+1)...)
 		}
 		return out
 	case "module":
-		if len(steps) < 3 {
-			return nil
-		}
-		childBase := "module." + steps[1]
+		childBase := "module." + t.name
 		if module != "" {
 			childBase = module + "." + childBase
-		}
-		rest := steps[2:]
-		key := ""
-		if strings.HasPrefix(rest[0], "[") {
-			key, rest = rest[0], rest[1:]
-		}
-		if len(rest) == 0 {
-			return nil
 		}
 		m := p.config[keyless(childBase)]
 		if m == nil {
 			return nil
 		}
-		out, ok := m.Outputs[rest[0]]
+		out, ok := m.Outputs[t.attr]
 		if !ok {
 			return nil
 		}
-		refs, ok := exprRefs(map[string]json.RawMessage{"x": out.Expression}, "x")
+		refs, ok := p.specific(m, map[string]json.RawMessage{t.attr: out.Expression}, "", t.attr)
 		if !ok {
 			return nil
 		}
 		var vals []any
-		for _, inst := range p.moduleInstances(v, childBase, key) {
-			for _, r := range mostSpecific(refs) {
+		for _, inst := range p.moduleInstances(v, childBase, t.key) {
+			for _, r := range refs {
+				if p.overBudget() {
+					return nil
+				}
 				vals = append(vals, p.resolveOne(v, inst, r, depth+1)...)
 			}
 		}
 		return vals
-	case "local", "each", "count", "path", "self", "terraform":
-		return nil
-	}
-	mode, typ, name := "managed", steps[0], ""
-	rest := steps[1:]
-	if typ == "data" {
-		if len(steps) < 3 {
-			return nil
-		}
-		mode, typ, rest = "data", steps[1], steps[2:]
-	}
-	if len(rest) == 0 {
-		return nil
-	}
-	name, rest = rest[0], rest[1:]
-	key := ""
-	if len(rest) > 0 && strings.HasPrefix(rest[0], "[") {
-		key, rest = rest[0], rest[1:]
-	}
-	attr := "id"
-	if len(rest) > 0 {
-		attr = rest[0]
 	}
 	var out []any
 	// Looked up, not searched: a plan's references are as many as its resources, and
 	// walking every resource for each would cost the square of the plan.
-	for _, r := range p.byRef[v][refKey(mode, module, typ, name)] {
-		if key != "" && indexKey(r.Index) != key {
+	for _, r := range p.byRef[v][refKey(t.kind, module, t.typ, t.name)] {
+		if !p.step(0) {
+			break
+		}
+		if t.key != "" && indexKey(r.Index) != t.key {
 			continue
 		}
-		if val, ok := p.attr(v, r, depth+1, attr); ok {
+		if val, ok := p.attr(v, r, depth+1, t.attr); ok {
 			out = append(out, val)
 			continue
 		}
-		if ph := p.placeholder(v, r, attr); ph != "" {
+		if ph := p.placeholderAt(v, r, t.attr, depth+1); ph != "" {
 			out = append(out, ph)
 		}
 	}
@@ -693,25 +892,43 @@ func (p *Plan) resolveOne(v View, module, ref string, depth int) []any {
 }
 
 // moduleInstances lists the instances of a module path present in the view: module.app,
-// or module.app[0] and module.app[1] when it is counted.
+// or module.app[0] and module.app[1] when it is counted. They are looked up among the
+// view's instances of the module, sorted once: walking every resource of the view for each
+// module output a reference reads cost the resources times the outputs read.
 func (p *Plan) moduleInstances(v View, base, key string) []string {
 	if key != "" {
 		return []string{base + key}
 	}
-	seen := map[string]bool{}
-	var out []string
-	for _, r := range p.views[v] {
-		if r.Module == base || (strings.HasPrefix(r.Module, base+"[") && keyless(r.Module) == keyless(base)) {
+	byModule, ok := p.instances[v]
+	if !ok {
+		byModule = map[string][]string{}
+		seen := map[string]bool{}
+		for _, r := range p.views[v] {
 			if !seen[r.Module] {
 				seen[r.Module] = true
-				out = append(out, r.Module)
+				k := keyless(r.Module)
+				byModule[k] = append(byModule[k], r.Module)
 			}
 		}
+		for _, l := range byModule {
+			sort.Strings(l)
+		}
+		p.instances[v] = byModule
+	}
+	// Among the module's instances, base itself and those that add a key to it -
+	// module.app["eu"] - each found by a search of the sorted list.
+	all := byModule[keyless(base)]
+	var out []string
+	if i := sort.SearchStrings(all, base); i < len(all) && all[i] == base {
+		out = append(out, base)
+	}
+	keyed := base + "["
+	for i := sort.SearchStrings(all, keyed); i < len(all) && strings.HasPrefix(all[i], keyed); i++ {
+		out = append(out, all[i])
 	}
 	if len(out) == 0 {
 		out = []string{base}
 	}
-	sort.Strings(out)
 	return out
 }
 
@@ -761,28 +978,104 @@ func exprRefs(exprs map[string]json.RawMessage, path ...any) ([]string, bool) {
 		return nil, false
 	}
 	if len(path) == 1 {
-		var e expression
-		if err := json.Unmarshal(raw, &e); err != nil || len(e.References) == 0 {
-			return nil, false
-		}
-		return e.References, true
+		return refsIn(raw)
 	}
-	var blocks []map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &blocks); err != nil {
-		// A block written as an attribute - route = [ ... ] - has one expression for all
-		// of it: its references are what every nested attribute can be built from, and
-		// fitting picks, for each, the ones of the right type.
-		var e expression
-		if json.Unmarshal(raw, &e) != nil || len(e.References) == 0 {
-			return nil, false
-		}
-		return e.References, true
-	}
-	i, ok := path[1].(int)
-	if !ok || i < 0 || i >= len(blocks) {
+	return parseBlocks(raw).at(path[1:]...)
+}
+
+// refsIn are the references of one expression.
+func refsIn(raw json.RawMessage) ([]string, bool) {
+	var e expression
+	if err := json.Unmarshal(raw, &e); err != nil || len(e.References) == 0 {
 		return nil, false
 	}
-	return exprRefs(blocks[i], path[2:]...)
+	return e.References, true
+}
+
+// blockList is an attribute written as nested blocks - route { ... } - parsed: a list
+// of blocks, each with its own expressions.
+type blockList struct {
+	blocks []map[string]json.RawMessage
+	// A block written as an attribute - route = [ ... ] - has one expression for all of
+	// it: its references are what every nested attribute can be built from, and fitting
+	// picks, for each, the ones of the right type.
+	asAttr   bool
+	refs     []string
+	refsSaid bool
+}
+
+func parseBlocks(raw json.RawMessage) blockList {
+	var l blockList
+	if err := json.Unmarshal(raw, &l.blocks); err != nil {
+		l = blockList{asAttr: true}
+		l.refs, l.refsSaid = refsIn(raw)
+	}
+	return l
+}
+
+// at finds the references at a path into the list: a block's index, then the path
+// through that block.
+func (l blockList) at(path ...any) ([]string, bool) {
+	if l.asAttr {
+		return l.refs, l.refsSaid
+	}
+	i, ok := path[0].(int)
+	if !ok || i < 0 || i >= len(l.blocks) {
+		return nil, false
+	}
+	return exprRefs(l.blocks[i], path[1:]...)
+}
+
+// exprKey is an expression of the configuration: what it is written in - a resource's
+// block, a module call, a module's outputs - and the path to it there (pathKey).
+type exprKey struct {
+	owner any
+	path  string
+}
+
+type parsedRefs struct {
+	refs []string
+	ok   bool
+}
+
+// refsOf is exprRefs, with the list of blocks a path goes through parsed once: a
+// resource's routes are read one attribute at a time, and parsing all of them again for
+// each cost the square of the routes. An expression's own references are parsed once by
+// what reads them, which keeps what it makes of them (specific, targetRefs).
+func (p *Plan) refsOf(owner any, exprs map[string]json.RawMessage, path ...any) ([]string, bool) {
+	if len(path) < 2 {
+		return exprRefs(exprs, path...)
+	}
+	name, ok := path[0].(string)
+	raw, set := exprs[name]
+	if !ok || !set {
+		return nil, false
+	}
+	k := exprKey{owner, pathKey(path[:1])}
+	l, done := p.blocks[k]
+	if !done {
+		l = parseBlocks(raw)
+		p.blocks[k] = l
+	}
+	return l.at(path[1:]...)
+}
+
+// pathKey writes a path through nested blocks as a key, names quoted and indexes as
+// numbers; a step that is neither, which no reader writes, with its type.
+func pathKey(path []any) string {
+	var b strings.Builder
+	for _, step := range path {
+		switch s := step.(type) {
+		case string:
+			b.WriteString(strconv.Quote(s))
+		case int:
+			b.WriteString(strconv.Itoa(s))
+		default:
+			fmt.Fprintf(&b, "%T(%#v)", s, s)
+		}
+		b.WriteByte(',')
+	}
+	return b.String()
 }
 
 // dig reads a value at a path of map keys and list indexes.
@@ -848,13 +1141,15 @@ func anyTrue(v any) bool {
 	return false
 }
 
-func containsValue(l []any, x any) bool {
-	for _, e := range l {
-		if fmt.Sprint(e) == fmt.Sprint(x) {
-			return true
-		}
+// valueKey is what tells values apart, as fmt.Sprint writes them, paid for (step): how
+// often a value is handed on is the plan's to say.
+func (p *Plan) valueKey(x any) string {
+	k, ok := x.(string) // as fmt.Sprint writes it, without the copy
+	if !ok {
+		k = fmt.Sprint(x)
 	}
-	return false
+	p.step(len(k))
+	return k
 }
 
 func isList(values map[string]any, path ...any) bool {
