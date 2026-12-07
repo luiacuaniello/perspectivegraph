@@ -47,12 +47,17 @@ func (p *Plan) loadBalancers(v View, b *netBundle) []string {
 		for i := range blocks {
 			if sn := p.Str(v, r, "subnet_mapping", i, "subnet_id"); sn != "" {
 				subnets = append(subnets, sn)
+			} else {
+				notes = append(notes, r.Address+": a subnet it is in is known only after apply")
 			}
 		}
 		for _, sn := range dedupe(subnets) {
 			rec.AvailabilityZones = append(rec.AvailabilityZones, lbZone{SubnetID: sn})
 		}
-		if unknownAt(r.Unknown, "security_groups") && len(rec.SecurityGroups) == 0 {
+		if !p.Whole(v, r, "subnets") {
+			notes = append(notes, r.Address+": the subnets it is in are known only after apply")
+		}
+		if (unknownAt(r.Unknown, "security_groups") && len(rec.SecurityGroups) == 0) || !p.Whole(v, r, "security_groups") {
 			notes = append(notes, r.Address+": its security groups are known only after apply")
 		}
 		b.described[arn] = true
@@ -91,7 +96,11 @@ func (p *Plan) loadBalancers(v View, b *netBundle) []string {
 		}
 		rec.Listeners = append(rec.Listeners, l)
 		listenerLB[p.arnOf(v, r)] = lbArn
-		forward(lbArn, p.forwardTargets(v, r, "default_action")...)
+		groups, settled := p.forwardTargets(v, r, "default_action")
+		forward(lbArn, groups...)
+		if !settled {
+			notes = append(notes, r.Address+": a target group it forwards to is known only after apply")
+		}
 	}
 	for _, r := range p.Resources(v, "aws_lb_listener_rule", "aws_alb_listener_rule") {
 		if !r.Managed() {
@@ -107,7 +116,11 @@ func (p *Plan) loadBalancers(v View, b *netBundle) []string {
 			continue
 		}
 		lb(lbArn)
-		forward(lbArn, p.forwardTargets(v, r, "action")...)
+		groups, settled := p.forwardTargets(v, r, "action")
+		forward(lbArn, groups...)
+		if !settled {
+			notes = append(notes, r.Address+": a target group it forwards to is known only after apply")
+		}
 	}
 
 	tgs := map[string]*tgRecord{}
@@ -176,36 +189,45 @@ func (p *Plan) loadBalancers(v View, b *netBundle) []string {
 }
 
 // forwardTargets are the target groups an action list forwards to: a forward action's
-// target group, or each group of a weighted forward.
-func (p *Plan) forwardTargets(v View, r *Resource, block string) []string {
-	var out []string
+// target group, or each group of a weighted forward. settled is false when the plan
+// cannot say which group one of them is.
+func (p *Plan) forwardTargets(v View, r *Resource, block string) (out []string, settled bool) {
+	settled = true
+	add := func(path ...any) {
+		g, ok := p.Single(v, r, path...)
+		if g != "" {
+			out = append(out, g)
+		}
+		settled = settled && ok
+	}
 	actions, _ := r.Values[block].([]any)
 	for i := range actions {
 		if t := p.Str(v, r, block, i, "type"); t != "" && t != "forward" {
 			continue
 		}
-		if g := p.Str(v, r, block, i, "target_group_arn"); g != "" {
-			out = append(out, g)
-		}
+		add(block, i, "target_group_arn")
 		groups, _ := dig(r.Values, block, i, "forward", 0, "target_group")
 		list, _ := groups.([]any)
 		for j := range list {
-			if g := p.Str(v, r, block, i, "forward", 0, "target_group", j, "arn"); g != "" {
-				out = append(out, g)
-			}
+			add(block, i, "forward", 0, "target_group", j, "arn")
 		}
 	}
-	return out
+	return out, settled
 }
 
 func (p *Plan) ecsServices(v View, b *netBundle) []string {
 	var notes []string
-	roles := map[string]string{} // task definition ARN, and family, -> task role
+	type taskRole struct {
+		arn     string
+		settled bool // false: the plan cannot say which role it is
+	}
+	roles := map[string]taskRole{} // task definition ARN, and family, -> task role
 	for _, r := range p.Resources(v, "aws_ecs_task_definition") {
 		if !r.Managed() {
 			continue
 		}
-		role := p.Str(v, r, "task_role_arn")
+		arn, settled := p.Single(v, r, "task_role_arn")
+		role := taskRole{arn, settled}
 		roles[p.arnOf(v, r)] = role
 		if family, _ := r.Values["family"].(string); family != "" {
 			roles[family] = role
@@ -228,18 +250,34 @@ func (p *Plan) ecsServices(v View, b *netBundle) []string {
 		if pub, _ := dig(r.Values, "network_configuration", 0, "assign_public_ip"); pub == true {
 			svc.AssignPublicIP = "ENABLED"
 		}
+		if !p.Whole(v, r, "network_configuration", 0, "security_groups") {
+			notes = append(notes, r.Address+": its security groups are known only after apply")
+		}
+		if !p.Whole(v, r, "network_configuration", 0, "subnets") {
+			notes = append(notes, r.Address+": the subnets it is in are known only after apply")
+		}
 		lbBlocks, _ := r.Values["load_balancer"].([]any)
 		for i := range lbBlocks {
-			if g := p.Str(v, r, "load_balancer", i, "target_group_arn"); g != "" {
+			g, settled := p.Single(v, r, "load_balancer", i, "target_group_arn")
+			if g != "" {
 				svc.TargetGroups = append(svc.TargetGroups, g)
 			}
+			if !settled {
+				notes = append(notes, r.Address+": a target group it registers in is known only after apply")
+			}
 		}
-		td := p.Str(v, r, "task_definition")
+		td, settled := p.Single(v, r, "task_definition")
+		if !settled {
+			notes = append(notes, r.Address+": its task definition is known only after apply")
+		}
 		role, found := roles[td]
 		if !found {
 			role, found = roles[taskFamily(td)]
 		}
-		svc.TaskRoleArn = role
+		svc.TaskRoleArn = role.arn
+		if found && !role.settled {
+			notes = append(notes, r.Address+": the role its tasks hold is known only after apply")
+		}
 		if !found && td != "" {
 			b.unknownTask = append(b.unknownTask, r.Address+"\x00"+svc.ServiceArn+"\x00"+td)
 		}

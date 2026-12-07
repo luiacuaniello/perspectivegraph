@@ -157,6 +157,10 @@ func (p *Plan) apis(v View) (apiBundle, []string) {
 			notes = append(notes, r.Address+": the API it belongs to is known only after apply")
 			continue
 		}
+		if k.resource == "" {
+			// Read at the API's root, where it may stand in for another method.
+			notes = append(notes, r.Address+": the resource it is on is known only after apply")
+		}
 		m := &restMethod{Path: pathOf(k.resource, 0), HTTPMethod: k.method, AuthorizationType: strings.ToUpper(p.Str(v, r, "authorization"))}
 		if m.AuthorizationType == "" {
 			m.AuthorizationType = "NONE"
@@ -170,9 +174,16 @@ func (p *Plan) apis(v View) (apiBundle, []string) {
 			continue
 		}
 		k := key{p.Str(v, r, "rest_api_id"), p.Str(v, r, "resource_id"), strings.ToUpper(p.Str(v, r, "http_method"))}
+		if k.api == "" || k.resource == "" {
+			notes = append(notes, r.Address+": the method it integrates is known only after apply")
+		}
 		if m, ok := methods[k]; ok {
 			m.IntegrationType = strings.ToUpper(p.Str(v, r, "type"))
-			m.IntegrationURI = p.Str(v, r, "uri")
+			uri, settled := p.Single(v, r, "uri")
+			m.IntegrationURI = uri
+			if !settled && reachesIn(m.IntegrationType, "") {
+				notes = append(notes, r.Address+": what it calls is known only after apply")
+			}
 		}
 	}
 	for _, k := range methodOrder {
@@ -183,7 +194,12 @@ func (p *Plan) apis(v View) (apiBundle, []string) {
 		if !r.Managed() {
 			continue
 		}
-		if id, stage := p.Str(v, r, "rest_api_id"), p.Str(v, r, "stage_name"); id != "" && stage != "" && !staged[[2]string{id, stage}] {
+		id, stage := p.Str(v, r, "rest_api_id"), p.Str(v, r, "stage_name")
+		if id == "" {
+			notes = append(notes, r.Address+": the API it deploys is known only after apply")
+			continue
+		}
+		if stage != "" && !staged[[2]string{id, stage}] {
 			staged[[2]string{id, stage}] = true
 			a := restAPI(id)
 			a.Stages = append(a.Stages, stage)
@@ -212,7 +228,11 @@ func (p *Plan) apis(v View) (apiBundle, []string) {
 		b.described[a.APIID] = true
 		// Quick create: a target on the API itself is a default route, integration and
 		// stage, created with it and asking for nothing.
-		if t := p.Str(v, r, "target"); t != "" {
+		t, settled := p.Single(v, r, "target")
+		if !settled {
+			notes = append(notes, r.Address+": what its default route calls is known only after apply")
+		}
+		if t != "" {
 			typ := "HTTP_PROXY"
 			if strings.Contains(t, ":lambda:") {
 				typ = "AWS_PROXY"
@@ -233,10 +253,15 @@ func (p *Plan) apis(v View) (apiBundle, []string) {
 		}
 		id := p.Str(v, r, "api_id")
 		if id == "" {
+			notes = append(notes, r.Address+": the API it belongs to is known only after apply")
 			continue
 		}
+		uri, settled := p.Single(v, r, "integration_uri")
 		in := httpIntegration{IntegrationID: p.id(v, r), IntegrationType: strings.ToUpper(p.Str(v, r, "integration_type")),
-			IntegrationURI: p.Str(v, r, "integration_uri"), ConnectionType: strings.ToUpper(p.Str(v, r, "connection_type"))}
+			IntegrationURI: uri, ConnectionType: strings.ToUpper(p.Str(v, r, "connection_type"))}
+		if !settled && reachesIn(in.IntegrationType, in.ConnectionType) {
+			notes = append(notes, r.Address+": what it calls is known only after apply")
+		}
 		a := httpAPI(id)
 		a.Integrations = append(a.Integrations, in)
 	}
@@ -249,7 +274,11 @@ func (p *Plan) apis(v View) (apiBundle, []string) {
 			notes = append(notes, r.Address+": the API it belongs to is known only after apply")
 			continue
 		}
-		rt := httpRoute{RouteKey: p.Str(v, r, "route_key"), AuthorizationType: strings.ToUpper(p.Str(v, r, "authorization_type")), Target: p.routeTarget(v, r)}
+		target, settled := p.routeTarget(v, r)
+		if !settled {
+			notes = append(notes, r.Address+": the integration it routes to is known only after apply")
+		}
+		rt := httpRoute{RouteKey: p.Str(v, r, "route_key"), AuthorizationType: strings.ToUpper(p.Str(v, r, "authorization_type")), Target: target}
 		if rt.AuthorizationType == "" {
 			rt.AuthorizationType = "NONE"
 		}
@@ -261,7 +290,12 @@ func (p *Plan) apis(v View) (apiBundle, []string) {
 		if !r.Managed() {
 			continue
 		}
-		if id, name := p.Str(v, r, "api_id"), p.Str(v, r, "name"); id != "" && name != "" && !staged[[2]string{id, name}] {
+		id, name := p.Str(v, r, "api_id"), p.Str(v, r, "name")
+		if id == "" {
+			notes = append(notes, r.Address+": the API it deploys is known only after apply")
+			continue
+		}
+		if name != "" && !staged[[2]string{id, name}] {
 			staged[[2]string{id, name}] = true
 			a := httpAPI(id)
 			a.Stages = append(a.Stages, name)
@@ -279,21 +313,43 @@ func (p *Plan) apis(v View) (apiBundle, []string) {
 
 // routeTarget is a route's integration, integrations/<id>. A configuration writes it as
 // a template around the integration's id, which a plan that creates the integration
-// leaves unknown: the template's reference names the integration.
-func (p *Plan) routeTarget(v View, r *Resource) string {
-	if s, _ := r.Values["target"].(string); s != "" && !unknownAt(r.Unknown, "target") {
-		return s
+// leaves unknown: the template's reference names the integration. settled is false when
+// it names none of the plan's integrations, or more than one - each instance, when the
+// route picks one by count.index or each.key.
+func (p *Plan) routeTarget(v View, r *Resource) (target string, settled bool) {
+	if !unknownAt(r.Unknown, "target") {
+		s, _ := r.Values["target"].(string)
+		return s, true
 	}
 	cfg := p.configOf(r)
 	if cfg == nil {
-		return ""
+		return "", false
 	}
-	for _, x := range p.resolveAll(v, r.Module, p.targetRefs(cfg), 0) {
-		if id, _ := x.(string); id != "" {
-			return "integrations/" + id
+	refs := p.targetRefs(cfg)
+	if len(refs) == 0 {
+		return "", !p.written(r, "target")
+	}
+	var ids []string
+	for _, x := range p.resolveAll(v, r.Module, refs, 0) {
+		if id, _ := x.(string); id != "" && !contains(ids, id) {
+			ids = append(ids, id)
 		}
 	}
-	return ""
+	if len(ids) != 1 {
+		return "", false
+	}
+	return "integrations/" + ids[0], true
+}
+
+// reachesIn reports whether an integration of this type, over this connection, can call
+// what the graph holds: a function, or a load balancer through a VPC link. An HTTP or
+// mock integration over the internet calls nothing it holds, whatever its URI.
+func reachesIn(integrationType, connection string) bool {
+	switch strings.ToUpper(integrationType) {
+	case "HTTP", "HTTP_PROXY", "MOCK":
+		return strings.EqualFold(connection, "VPC_LINK")
+	}
+	return true
 }
 
 // targetRefs are the integrations a route block's target is written with, the most
@@ -303,6 +359,9 @@ func (p *Plan) routeTarget(v View, r *Resource) string {
 func (p *Plan) targetRefs(cfg *configResource) []string {
 	integrations, done := p.targets[cfg]
 	if !done {
+		if p.overBudget() { // the reading has stopped: no block is worked out anew
+			return nil
+		}
 		refs, _ := p.refsOf(cfg, cfg.Expressions, "target")
 		p.stepRefs(refs)
 		for _, ref := range refs {

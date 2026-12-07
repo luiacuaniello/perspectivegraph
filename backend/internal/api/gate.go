@@ -109,18 +109,27 @@ func (a *API) handleGateImpact(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 	// A change report - a Terraform plan - also says what state it starts from and what
 	// it leaves unknown; a scanner report is only the state it describes.
-	var ch ingestion.Change
+	//
+	// Reading a report is heavy work, as comparing is: following a plan's references can
+	// take seconds and hundreds of megabytes, as many as the plan's size allows, and so
+	// can each of the plans posted at the same time. So the report is read, body and all,
+	// in a slot of the compute pool too, and a plan's reading stops when the request's
+	// time is up or its caller has gone: a report read in part is never compared.
 	body := http.MaxBytesReader(w, r.Body, gateMaxBody)
-	var err error
-	if cp, ok := c.(ingestion.ChangeParser); ok {
-		ch, err = cp.ParseChange(body, opts)
-	} else {
-		ch.After, err = c.Parse(body, opts)
-	}
+	v, err := a.heavy(r.Context(), "gate.read|"+source+"|"+slug+"|"+sha, func(ctx context.Context) (any, error) {
+		if cp, ok := c.(ingestion.ChangeParser); ok {
+			return cp.ParseChangeContext(ctx, body, opts)
+		}
+		after, err := c.Parse(body, opts)
+		return ingestion.Change{After: after}, err
+	})
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		if !gateHeavyFailed(w, "the report could not be read", err) {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+		}
 		return
 	}
+	ch := v.(ingestion.Change)
 	for _, ev := range append(append([]ontology.Event(nil), ch.Before...), ch.After...) {
 		if err := ontology.ValidateVocabulary(ev); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "outside the ontology: "+err.Error())
@@ -136,19 +145,14 @@ func (a *API) handleGateImpact(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "could not read the graph")
 		return
 	}
-	v, err := a.heavy(r.Context(), "gate|"+source+"|"+slug+"|"+sha, func(ctx context.Context) (any, error) {
+	v, err = a.heavy(r.Context(), "gate|"+source+"|"+slug+"|"+sha, func(ctx context.Context) (any, error) {
 		return impact.Evaluate(ctx, impact.Input{Base: snap, Change: ch.After, BaseChange: ch.Before, Unknown: ch.Unknown,
 			Outside: ch.Outside, Slug: slug, SHA: sha, Normalizer: a.gateNormalizer})
 	})
 	if err != nil {
-		status := http.StatusInternalServerError
-		switch {
-		case errors.Is(err, errComputeBudget), errors.Is(err, context.DeadlineExceeded):
-			status = http.StatusServiceUnavailable
-		case errors.Is(err, context.Canceled):
-			return
+		if !gateHeavyFailed(w, "the change could not be evaluated", err) {
+			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("the change could not be evaluated: %v", err))
 		}
-		writeJSONError(w, status, fmt.Sprintf("the change could not be evaluated: %v", err))
 		return
 	}
 	res := v.(impact.Result)
@@ -178,4 +182,23 @@ func (a *API) handleGateImpact(w http.ResponseWriter, r *http.Request) {
 	out.CriticalPaths = len(out.Paths)
 	a.auditView(r.Context(), "gate.impact", map[string]any{"slug": slug, "sha": sha, "paths": out.CriticalPaths})
 	writeJSON(w, http.StatusOK, out)
+}
+
+// gateHeavyFailed answers a step of the gate - reading the report, comparing - that the
+// compute pool did not let finish, and reports whether err was one: no slot came free in
+// time, or the request's time ran out (503: the gate reports an error, which fails the
+// build, never a verdict from work left half done), or the caller went away (nothing to
+// answer). Both steps answer these the same way.
+func gateHeavyFailed(w http.ResponseWriter, step string, err error) bool {
+	switch {
+	case errors.Is(err, errComputeBudget):
+		// The gate runs two analyses a request, so it is never the count: the time ran out.
+		writeJSONError(w, http.StatusServiceUnavailable, fmt.Sprintf("%s in the %s a request's analyses may take", step, requestComputeTime))
+	case errors.Is(err, errServerBusy), errors.Is(err, context.DeadlineExceeded):
+		writeJSONError(w, http.StatusServiceUnavailable, fmt.Sprintf("%s: %v", step, err))
+	case errors.Is(err, context.Canceled):
+	default:
+		return false
+	}
+	return true
 }

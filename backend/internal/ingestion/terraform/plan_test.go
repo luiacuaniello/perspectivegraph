@@ -45,13 +45,59 @@ func TestUnknownIdentifiersFollowTheConfiguration(t *testing.T) {
 		t.Errorf("vpc_security_group_ids = %v", got)
 	}
 	rt := p.byAddr[Planned]["aws_route_table.public"]
-	if got := p.routeOf(Planned, rt, "route", 0).GatewayID; got != "igw-planned:aws_internet_gateway.gw" {
-		t.Errorf("route gateway = %q, want the internet gateway's placeholder: a route to igw-… is what makes a subnet public", got)
+	if got, settled := p.routeOf(Planned, rt, "route", 0); got.GatewayID != "igw-planned:aws_internet_gateway.gw" || !settled {
+		t.Errorf("route gateway = %q (settled %v), want the internet gateway's placeholder: a route to igw-… is what makes a subnet public", got.GatewayID, settled)
 	}
 	// An IAM role's ARN is built from its name, as AWS builds it.
 	role := p.byAddr[Planned]["aws_iam_role.web"]
 	if got := p.arnOf(Planned, role); got != "arn:aws:iam::planned:role/web-role" {
 		t.Errorf("role ARN = %q", got)
+	}
+}
+
+// A reference by count.index to a resource the plan creates is written as the resource
+// alone - aws_iam_role.r[count.index].arn becomes aws_iam_role.r and count.index - and
+// read as the attribute the field holds: the role's ARN for a function's role, the main
+// table for a route added through its VPC, the id where that is what the field holds.
+func TestAReferenceWithoutItsAttributeReadsTheOneTheFieldHolds(t *testing.T) {
+	for _, c := range []struct{ reader, attr, target, holds string }{
+		{"aws_api_gateway_integration", "uri", "aws_lambda_function", "invoke_arn"},
+		{"aws_apigatewayv2_integration", "integration_uri", "aws_lambda_function", "invoke_arn"},
+		{"aws_apigatewayv2_api", "target", "aws_lambda_function", "arn"},
+		{"aws_lb_target_group_attachment", "target_id", "aws_lambda_function", "arn"},
+		{"aws_ecs_task_definition", "task_role_arn", "aws_iam_role", "arn"},
+		{"aws_eks_pod_identity_association", "role_arn", "aws_iam_role", "arn"},
+		{"aws_eks_access_entry", "principal_arn", "aws_iam_role", "arn"},
+		{"aws_eks_access_entry", "principal_arn", "aws_iam_user", "arn"},
+		{"aws_lambda_function", "role", "aws_iam_role", "arn"},
+		{"aws_api_gateway_method", "resource_id", "aws_api_gateway_rest_api", "root_resource_id"},
+		{"aws_api_gateway_resource", "parent_id", "aws_api_gateway_rest_api", "root_resource_id"},
+		{"aws_route", "route_table_id", "aws_vpc", "main_route_table_id"},
+		{"aws_default_route_table", "default_route_table_id", "aws_vpc", "default_route_table_id"},
+		{"aws_network_acl_rule", "network_acl_id", "aws_vpc", "default_network_acl_id"},
+		{"aws_default_network_acl", "default_network_acl_id", "aws_vpc", "default_network_acl_id"},
+		{"aws_lb", "security_groups", "aws_vpc", "default_security_group_id"},
+		{"aws_instance", "vpc_security_group_ids", "aws_vpc", "default_security_group_id"},
+		{"aws_security_group_rule", "security_group_id", "aws_vpc", "default_security_group_id"},
+		{"aws_security_group_rule", "source_security_group_id", "aws_vpc", "default_security_group_id"},
+		{"aws_vpc_security_group_ingress_rule", "referenced_security_group_id", "aws_vpc", "default_security_group_id"},
+		// Where the field holds the id: a profile's role is the role's name, its id.
+		{"aws_iam_instance_profile", "role", "aws_iam_role", "id"},
+		{"aws_instance", "subnet_id", "aws_subnet", "id"},
+		{"aws_route", "route_table_id", "aws_route_table", "id"},
+		{"aws_api_gateway_method", "resource_id", "aws_api_gateway_resource", "id"},
+	} {
+		var root planParts
+		root.add("", c.target, "t", 0, map[string]any{"id": "id-of-t", "arn": "arn-of-t", c.holds: c.holds + "-of-t"}, nil)
+		root.add("", c.reader, "r", 0, map[string]any{}, map[string]any{c.attr: true})
+		root.declare(c.reader, "r", map[string]any{c.attr: map[string]any{"references": []any{c.target + ".t", "count.index"}}})
+		p, err := Read(bytes.NewReader(testPlanJSON(t, root, "", planParts{})), "111122223333", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := p.Str(Planned, p.byAddr[Planned][c.reader+".r[0]"], c.attr), c.holds+"-of-t"; got != want {
+			t.Errorf("%s.%s, a reference to %s by count.index = %q, want %q", c.reader, c.attr, c.target, got, want)
+		}
 	}
 }
 

@@ -154,6 +154,9 @@ func (a *API) acquireHeavy(ctx context.Context) (release func(), err error) {
 		return release, nil
 	default:
 	}
+	if a.heavyQueued != nil {
+		a.heavyQueued()
+	}
 	t := time.NewTimer(heavyWait)
 	defer t.Stop()
 	select {

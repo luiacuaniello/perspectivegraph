@@ -20,7 +20,8 @@ import (
 )
 
 // governanceDB opens the governance test database, migrated, with no shared pass of the
-// given tenants left from an earlier run.
+// given tenants left from an earlier run. Like the other governance tests, the tests skip
+// when the database cannot be reached.
 func governanceDB(t *testing.T, tenants ...string) *sql.DB {
 	t.Helper()
 	dsn := os.Getenv("PERSPECTIVE_TEST_MIGRATE_DSN")
@@ -32,6 +33,11 @@ func governanceDB(t *testing.T, tenants ...string) *sql.DB {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
+	ping, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := db.PingContext(ping); err != nil {
+		t.Skipf("no test database at PERSPECTIVE_TEST_MIGRATE_DSN (%v)", err)
+	}
 	ctx := context.Background()
 	if _, err := pgmigrate.Apply(ctx, db); err != nil {
 		t.Fatalf("migrate: %v", err)

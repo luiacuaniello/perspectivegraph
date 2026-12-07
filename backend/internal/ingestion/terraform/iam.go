@@ -83,6 +83,13 @@ const awsManagedPrefix = "arn:aws:iam::aws:policy/"
 func (p *Plan) iam(v View) (iamBundle, []string) {
 	b := iamBundle{UserDetailList: []iamUser{}, GroupDetailList: []any{}, RoleDetailList: []iamRole{}, Policies: []iamPolicy{}}
 	var notes []string
+	// Attachments whose principals or policies the plan does not settle (Members), and
+	// may be more than they will be: judged once every policy's document is read.
+	type looseAttachment struct {
+		note     string
+		policies []string
+	}
+	var loose []looseAttachment
 	roles := map[string]*iamRole{} // by ARN
 	var roleOrder []string
 	role := func(arn, name string) *iamRole {
@@ -159,8 +166,18 @@ func (p *Plan) iam(v View) (iamBundle, []string) {
 				}
 			}
 			if _, configured := cfg.Expressions["managed_policy_arns"]; configured {
-				for _, arn := range p.Strs(v, r, "managed_policy_arns") {
+				arns, settled := p.Members(v, r, "managed_policy_arns")
+				for _, arn := range arns {
 					rr.AttachedManagedPolicies = append(rr.AttachedManagedPolicies, attached{PolicyName: arn[strings.LastIndex(arn, "/")+1:], PolicyArn: arn})
+				}
+				// Read short of what it will hold, the list can be missing what grants
+				// anything; read past it, only what denies takes away (loose).
+				note := r.Address + ": its managed policies are known only after apply"
+				switch {
+				case !p.Whole(v, r, "managed_policy_arns"):
+					notes = append(notes, note)
+				case !settled:
+					loose = append(loose, looseAttachment{note, arns})
 				}
 			}
 		}
@@ -206,12 +223,21 @@ func (p *Plan) iam(v View) (iamBundle, []string) {
 			notes = append(notes, r.Address+": the policy it attaches is known only after apply")
 			continue
 		}
-		for _, target := range p.Strs(v, r, "roles") {
+		targets, rolesSettled := p.Members(v, r, "roles")
+		for _, target := range targets {
 			rr := role(p.roleARN(v, target), roleName(target))
 			rr.AttachedManagedPolicies = append(rr.AttachedManagedPolicies, attached{PolicyName: pol[strings.LastIndex(pol, "/")+1:], PolicyArn: pol})
 		}
-		for _, u := range p.Strs(v, r, "users") {
+		us, usersSettled := p.Members(v, r, "users")
+		for _, u := range us {
 			userAttachments = append(userAttachments, userAttachment{u, pol})
+		}
+		note := r.Address + ": the roles or users it attaches to are known only after apply"
+		switch {
+		case !p.Whole(v, r, "roles") || !p.Whole(v, r, "users"):
+			notes = append(notes, note)
+		case (!rolesSettled && len(targets) > 0) || (!usersSettled && len(us) > 0):
+			loose = append(loose, looseAttachment{note, []string{pol}})
 		}
 	}
 
@@ -239,6 +265,7 @@ func (p *Plan) iam(v View) (iamBundle, []string) {
 		}
 		name := p.Str(v, r, "user")
 		if name == "" {
+			notes = append(notes, r.Address+": the user it is written on is known only after apply")
 			continue
 		}
 		u := user(userARN(name), name)
@@ -257,6 +284,7 @@ func (p *Plan) iam(v View) (iamBundle, []string) {
 		}
 		name, pol := p.Str(v, r, "user"), p.Str(v, r, "policy_arn")
 		if name == "" || pol == "" {
+			notes = append(notes, r.Address+": what it attaches, or to which user, is known only after apply")
 			continue
 		}
 		u := user(userARN(name), name)
@@ -308,6 +336,23 @@ func (p *Plan) iam(v View) (iamBundle, []string) {
 		b.Policies = append(b.Policies, iamPolicy{PolicyName: name, Arn: arn, DefaultVersionID: "v1",
 			PolicyVersionList: []policyVersion{{Document: d, VersionID: "v1", IsDefaultVersion: true}}})
 	}
+	// A policy that only allows, attached to more principals than it will be, errs toward
+	// reporting; one that denies can take away what a principal keeps, and is noted. One
+	// whose document the plan does not carry denies nothing here.
+	denying := map[string]bool{}
+	for _, pol := range b.Policies {
+		for _, ver := range pol.PolicyVersionList {
+			denying[pol.Arn] = denying[pol.Arn] || denies(ver.Document)
+		}
+	}
+	for _, l := range loose {
+		for _, pol := range l.policies {
+			if denying[pol] {
+				notes = append(notes, l.note)
+				break
+			}
+		}
+	}
 
 	for _, arn := range roleOrder {
 		r := roles[arn]
@@ -322,6 +367,22 @@ func (p *Plan) iam(v View) (iamBundle, []string) {
 		b.UserDetailList = append(b.UserDetailList, *users[arn])
 	}
 	return b, notes
+}
+
+// denies reports whether a policy document holds a Deny statement.
+func denies(doc any) bool {
+	m, _ := doc.(map[string]any)
+	statements, _ := m["Statement"].([]any)
+	if one, ok := m["Statement"].(map[string]any); ok {
+		statements = []any{one}
+	}
+	for _, s := range statements {
+		st, _ := s.(map[string]any)
+		if effect, _ := st["Effect"].(string); strings.EqualFold(effect, "Deny") {
+			return true
+		}
+	}
+	return false
 }
 
 // roleName takes what a role attribute holds - a name, or an ARN - to the role's name.

@@ -1,10 +1,13 @@
 package terraform
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,6 +24,10 @@ type planJSON struct {
 	ResourceChanges []resourceChange `json:"resource_changes"`
 	Configuration   *configRoot      `json:"configuration"`
 	Timestamp       string           `json:"timestamp"`
+	// Variables are the root module's input variables, with the values planned with.
+	Variables map[string]struct {
+		Value any `json:"value"`
+	} `json:"variables"`
 }
 
 type stateJSON struct {
@@ -73,7 +80,12 @@ type configModule struct {
 	ModuleCalls map[string]moduleCall `json:"module_calls"`
 	Outputs     map[string]struct {
 		Expression json.RawMessage `json:"expression"`
+		Sensitive  bool            `json:"sensitive"`
 	} `json:"outputs"`
+	Variables map[string]struct {
+		Default   any  `json:"default"`
+		Sensitive bool `json:"sensitive"`
+	} `json:"variables"`
 }
 
 type configResource struct {
@@ -151,8 +163,10 @@ type Plan struct {
 	views  map[View][]*Resource
 	byAddr map[View]map[string]*Resource
 	byType map[View]map[string][]*Resource
-	// byRef is each view's resources by what a reference names: mode, module, type, name.
+	// byRef is each view's resources by what a reference names: mode, module, type, name;
+	// byKey, by that and the instance key a reference names one of them by, [0] or ["a"].
 	byRef   map[View]map[string][]*Resource
+	byKey   map[View]map[string][]*Resource
 	config  map[string]*configModule // by module path without instance keys
 	calls   map[string]*moduleCall   // the call that instantiates a module path
 	actions map[string][]string
@@ -183,9 +197,27 @@ type Plan struct {
 	// how deep (resolveOne): references that meet again are followed once, not once for
 	// each way of reaching them.
 	followed map[followKey][]any
+	// resolved is what an expression's references, all of them, are followed to from a
+	// module instance at a depth (resolvedFor): the expression is its block's, the same for
+	// every instance of the block that reads it.
+	resolved map[resolvedKey][]any
+	// vars are the root module's variables, as the plan holds their values; constants the
+	// expressions written as one, read once (constant).
+	vars      map[string]any
+	constants map[exprKey]constVal
+	// wholes is whether a reference has been followed to all it stands for, by where it was
+	// written and how deep (wholeOne): worked out once for every list that names it; and
+	// wholeExprs, whether an expression's references all are (wholeAt), once for its block.
+	wholes     map[wholeKey]bool
+	wholeExprs map[resolvedKey]wholeExpr
 	// cost is what following references has cost, in steps (step); past budget, which
 	// grows with the plan's size, the plan is refused (errTooCostly).
 	cost, budget int
+	// ctx is what the plan is read for, when that can end before the reading does
+	// (ParseChangeContext): a request to the gate, whose time runs out or whose caller
+	// goes away. Once it has ended nothing more is followed, and stopped says why.
+	ctx     context.Context
+	stopped error
 }
 
 // Read parses a plan. account and region, when given, win over what the plan suggests.
@@ -199,22 +231,31 @@ func Read(r io.Reader, account, region string) (*Plan, error) {
 		return nil, fmt.Errorf("not a terraform plan: no planned_values or resource_changes (expected the output of `terraform show -json <planfile>`)")
 	}
 	p := &Plan{
-		views:     map[View][]*Resource{},
-		byAddr:    map[View]map[string]*Resource{Prior: {}, Planned: {}},
-		byType:    map[View]map[string][]*Resource{Prior: {}, Planned: {}},
-		byRef:     map[View]map[string][]*Resource{Prior: {}, Planned: {}},
-		roles:     map[View]map[string]string{},
-		config:    map[string]*configModule{},
-		calls:     map[string]*moduleCall{},
-		actions:   map[string][]string{},
-		declared:  map[declKey]*configResource{},
-		instances: map[View]map[string][]string{},
-		blocks:    map[exprKey]blockList{},
-		specifics: map[exprKey]parsedRefs{},
-		targets:   map[*configResource][]string{},
-		referents: map[string]referent{},
-		followed:  map[followKey][]any{},
-		budget:    followBudget(dec.InputOffset()),
+		views:      map[View][]*Resource{},
+		byAddr:     map[View]map[string]*Resource{Prior: {}, Planned: {}},
+		byType:     map[View]map[string][]*Resource{Prior: {}, Planned: {}},
+		byRef:      map[View]map[string][]*Resource{Prior: {}, Planned: {}},
+		byKey:      map[View]map[string][]*Resource{Prior: {}, Planned: {}},
+		roles:      map[View]map[string]string{},
+		config:     map[string]*configModule{},
+		calls:      map[string]*moduleCall{},
+		actions:    map[string][]string{},
+		declared:   map[declKey]*configResource{},
+		instances:  map[View]map[string][]string{},
+		blocks:     map[exprKey]blockList{},
+		specifics:  map[exprKey]parsedRefs{},
+		targets:    map[*configResource][]string{},
+		referents:  map[string]referent{},
+		followed:   map[followKey][]any{},
+		resolved:   map[resolvedKey][]any{},
+		vars:       map[string]any{},
+		constants:  map[exprKey]constVal{},
+		wholes:     map[wholeKey]bool{},
+		wholeExprs: map[resolvedKey]wholeExpr{},
+		budget:     followBudget(dec.InputOffset()),
+	}
+	for name, v := range raw.Variables {
+		p.vars[name] = v.Value
 	}
 	if t, err := time.Parse(time.RFC3339, raw.Timestamp); err == nil {
 		p.Timestamp = t.UTC()
@@ -255,6 +296,13 @@ func Read(r io.Reader, account, region string) (*Plan, error) {
 	}
 	if raw.Configuration != nil {
 		p.indexConfig("", &raw.Configuration.RootModule)
+		// What a variable the configuration marks sensitive holds is not read: it is no
+		// member to name anywhere, and a list built from it is noted instead (Whole).
+		for name, v := range raw.Configuration.RootModule.Variables {
+			if v.Sensitive {
+				delete(p.vars, name)
+			}
+		}
 		if pc, ok := raw.Configuration.ProviderConfig["aws"]; ok {
 			if e, ok := pc.Expressions["region"]; ok {
 				var x expression
@@ -291,11 +339,19 @@ func (p *Plan) add(v View, r *Resource) {
 	p.byType[v][r.Type] = append(p.byType[v][r.Type], r)
 	k := refKey(r.Mode, r.Module, r.Type, r.Name)
 	p.byRef[v][k] = append(p.byRef[v][k], r)
+	if r.Index != nil {
+		k = instanceRefKey(k, indexKey(r.Index))
+		p.byKey[v][k] = append(p.byKey[v][k], r)
+	}
 }
 
 func refKey(mode, module, typ, name string) string {
 	return mode + "\x00" + module + "\x00" + typ + "\x00" + name
 }
+
+// instanceRefKey is refKey for one instance: the resource's, and the key written as a
+// reference writes it (indexKey).
+func instanceRefKey(resource, key string) string { return resource + "\x00" + key }
 
 // walkValues visits every resource of a module tree with the module instance it lives in.
 func walkValues(m *valuesModule, fn func(module string, r valuesResource)) {
@@ -397,20 +453,23 @@ const maxDepth = 32
 // the plan, and stepFloor more, so that a small plan is not refused for the reader's own
 // constant costs.
 //
-// Each reference is followed once (resolveOne), but what it leads to is handed to every
-// attribute that names it, and a plan can make that the square of its size: a thousand
-// instances, each in the same thousand groups, are a 500 KiB plan and a million values,
-// which took the reader nearly four minutes and 195 GiB of allocations. The plans
-// Terraform wrote for the tests take a step for every 600 bytes or more; the densest
-// written for them by hand - instances in sixteen groups each, the most AWS allows, deep
-// in a module, and nothing else - one for every five. Terraform writes the square too,
-// when one plan creates resources and refers to them by count.index or each.key: it
-// lists such a reference as the whole resource, and each is followed to every instance.
-// About 1,100 security groups with a rule each between two of them reach the budget, or
-// 1,800 IAM roles each attached to the policy of its key, which took the reader nearly
-// two minutes and four before; created by an earlier plan, what they refer to is known
-// and nothing is followed. A plan that takes more than the budget is refused
-// (errTooCostly), not read in part, which would answer for a state it does not describe.
+// Each reference is followed once (resolveOne), and each expression once for its block
+// (resolvedFor), but what they lead to is handed to every attribute that reads it (handOn),
+// and a plan can make that the square of its size: a thousand instances, each in the same
+// thousand groups, are a 500 KiB plan and a million values, which took the reader nearly
+// four minutes and 195 GiB of allocations. The plans Terraform wrote for the tests take a
+// step for every 600 bytes or more; the densest written for them by hand - instances in
+// sixteen groups each, the most AWS allows, deep in a module, and nothing else - one for
+// every ten. Terraform writes the square too, when one plan creates resources and lists
+// them by count.index or each.key: it writes such a reference as the whole resource, so
+// vpc_security_group_ids = [aws_security_group.g[count.index].id] puts each instance in
+// every group of the block. About 2,500 instances so written, each with its group, reach
+// the budget - a 12 MiB plan, read with 5 GiB of allocations - and created by an earlier
+// plan, the groups are known and nothing is followed. A single value so written, the
+// policy an attachment attaches or the group a rule opens, is worked out once for its
+// block and read as unknown: it names no one instance. A plan that takes more than the
+// budget is refused (errTooCostly), not read in part, which would answer for a state it
+// does not describe.
 const (
 	stepBytes = 2
 	stepFloor = 1 << 16
@@ -421,28 +480,47 @@ func followBudget(size int64) int { return stepFloor + int(size)/stepBytes }
 // step adds a step of following references - a reference followed, a resource it names, a
 // value handed back - to what following them has cost: one, and one more for every 64
 // bytes it reads, so that a long value handed on often costs what reading it does. It
-// reports whether that is still within the budget.
+// reports whether that is still within the budget, and whether what the plan is read for
+// is still on: the steps are where reading a plan takes its time, so a request whose time
+// is up stops the reading at the next one, not seconds later at the budget.
 func (p *Plan) step(bytes int) bool {
 	p.cost += 1 + bytes/64
+	if p.ctx != nil && p.stopped == nil {
+		p.stopped = p.ctx.Err()
+	}
 	return !p.overBudget()
 }
 
-// overBudget reports whether following references has cost more than the budget: from
-// then on nothing more is followed, and the plan is refused.
-func (p *Plan) overBudget() bool { return p.cost > p.budget }
+// overBudget reports whether following references has cost more than the budget, or what
+// the plan is read for has ended: from then on nothing more is followed, and the plan is
+// refused (refusal).
+func (p *Plan) overBudget() bool { return p.cost > p.budget || p.stopped != nil }
 
-// stepRefs pays for reading a list of references, a step each.
+// stepRefs pays for reading a list of references, a step each, until a step is refused.
 func (p *Plan) stepRefs(refs []string) {
 	for _, r := range refs {
-		p.step(len(r))
+		if !p.step(len(r)) {
+			return
+		}
 	}
 }
 
 // errTooCostly is the reading of a plan whose references lead further than its size
 // allows: refused, never read in part. Terraform writes one only when a plan creates
-// thousands of resources referred to by count.index or each.key, and the error says how
+// thousands of resources and lists them by count.index or each.key, and the error says how
 // to read it.
-var errTooCostly = fmt.Errorf("terraform plan refused: following its references takes more steps than a plan of its size may, one for every %d bytes; a reference by count.index or each.key to resources the same plan creates is followed to all of them, so create those in an earlier plan, or fewer at a time", stepBytes)
+var errTooCostly = fmt.Errorf("terraform plan refused: following its references takes more steps than a plan of its size may, one for every %d bytes; a list that names resources the same plan creates by count.index or each.key, such as [aws_security_group.g[count.index].id], is read as all of them for every instance, so create those in an earlier plan, or fewer at a time", stepBytes)
+
+// refusal is why a plan whose reading stopped is not answered: what it was read for has
+// ended - the context's error, a deadline passed or a caller gone - or following its
+// references took more steps than its size allows (errTooCostly). Either way it was read
+// in part, and the part says nothing of the state the plan describes.
+func (p *Plan) refusal() error {
+	if p.stopped != nil {
+		return p.stopped
+	}
+	return errTooCostly
+}
 
 func (p *Plan) attr(v View, r *Resource, depth int, path ...any) (any, bool) {
 	if len(path) == 0 || depth > maxDepth {
@@ -464,7 +542,8 @@ func (p *Plan) attr(v View, r *Resource, depth int, path ...any) (any, bool) {
 	if cfg == nil {
 		return nil, false
 	}
-	refs, ok := p.specific(cfg, cfg.Expressions, name, path...)
+	expr := exprKey{cfg, pathKey(path)}
+	refs, ok := p.specificAt(expr, cfg.Expressions, name, path...)
 	if !ok || p.overBudget() {
 		return nil, false
 	}
@@ -478,7 +557,7 @@ func (p *Plan) attr(v View, r *Resource, depth int, path ...any) (any, bool) {
 			}
 		}
 	}
-	resolved := p.resolveAll(v, r.Module, refs, depth)
+	resolved := p.resolvedFor(v, r.Module, expr, refs, depth)
 	if len(vals) == 0 {
 		vals = resolved // told apart already
 	} else {
@@ -606,6 +685,79 @@ func fitting(refs []string, attr string) []string {
 	return out
 }
 
+// heldAttr is the attribute of the resource an identifier attribute points at that it
+// holds, where that is not the resource's id: by the attribute - or by the attribute of one
+// type, aws_lambda_function.role - and the type it points at. A function's role is the
+// role's ARN, where a profile's is its name; the route table a route is added to, named
+// through its VPC, is the VPC's main table, not the VPC.
+var heldAttr = map[string]map[string]string{
+	"uri":                          {"aws_lambda_function": "invoke_arn"},
+	"integration_uri":              {"aws_lambda_function": "invoke_arn"},
+	"target":                       {"aws_lambda_function": "arn"},
+	"target_id":                    {"aws_lambda_function": "arn"},
+	"task_role_arn":                {"aws_iam_role": "arn"},
+	"role_arn":                     {"aws_iam_role": "arn"},
+	"principal_arn":                {"aws_iam_role": "arn", "aws_iam_user": "arn"},
+	"aws_lambda_function.role":     {"aws_iam_role": "arn"},
+	"resource_id":                  {"aws_api_gateway_rest_api": "root_resource_id"},
+	"parent_id":                    {"aws_api_gateway_rest_api": "root_resource_id"},
+	"route_table_id":               {"aws_vpc": "main_route_table_id"},
+	"default_route_table_id":       {"aws_vpc": "default_route_table_id"},
+	"network_acl_id":               {"aws_vpc": "default_network_acl_id"},
+	"default_network_acl_id":       {"aws_vpc": "default_network_acl_id"},
+	"security_groups":              {"aws_vpc": "default_security_group_id"},
+	"vpc_security_group_ids":       {"aws_vpc": "default_security_group_id"},
+	"security_group_id":            {"aws_vpc": "default_security_group_id"},
+	"source_security_group_id":     {"aws_vpc": "default_security_group_id"},
+	"referenced_security_group_id": {"aws_vpc": "default_security_group_id"},
+}
+
+// held names, in the references a resource of type typ builds attr from, the attribute of
+// what they point at that attr holds. Terraform writes aws_iam_role.r[count.index].arn - an
+// index that is an expression - as the resource alone, aws_iam_role.r, and so it writes a
+// splat or a for expression over it: the attribute is gone. Followed as written, such a
+// reference reads the resource's id, which is what most identifier attributes hold, and is
+// another value for the rest: a role's name where a function holds its ARN, which names
+// no role the graph has. A reference no other one extends (mostSpecific) and that names
+// no attribute is one of those, and is read as the attribute attr holds (heldAttr): the
+// one the configuration can have written there without AWS refusing it, or one naming the
+// same thing - an invoke ARN and a function ARN name the same function.
+func held(refs []string, typ, attr string) []string {
+	byType := heldAttr[typ+"."+attr]
+	if byType == nil {
+		byType = heldAttr[attr]
+	}
+	if byType == nil {
+		return refs
+	}
+	var out []string // a copy, made at the first reference completed: refs is remembered
+	for i, ref := range refs {
+		a := ""
+		steps := refStep.FindAllString(ref, -1)
+		t := 0
+		if len(steps) > 0 && steps[0] == "data" {
+			t = 1
+		}
+		// The resource alone, or one instance of it: type, name and perhaps a key.
+		if n := len(steps) - t; n == 2 || (n == 3 && strings.HasPrefix(steps[t+2], "[")) {
+			a = byType[steps[t]]
+		}
+		switch {
+		case a != "":
+			if out == nil {
+				out = append([]string(nil), refs[:i]...)
+			}
+			out = append(out, ref+"."+a)
+		case out != nil:
+			out = append(out, ref)
+		}
+	}
+	if out == nil {
+		return refs
+	}
+	return out
+}
+
 // Str is Attr for a single string.
 func (p *Plan) Str(v View, r *Resource, path ...any) string {
 	return p.str(v, r, 0, path...)
@@ -637,6 +789,9 @@ func (p *Plan) Strs(v View, r *Resource, path ...any) []string {
 			out = append(out, t)
 		}
 	case []any:
+		if unknownAt(r.Unknown, path...) && !p.handOn(t) {
+			return nil
+		}
 		for _, e := range t {
 			if s, ok := e.(string); ok && s != "" {
 				out = append(out, s)
@@ -644,6 +799,21 @@ func (p *Plan) Strs(v View, r *Resource, path ...any) []string {
 		}
 	}
 	return out
+}
+
+// handOn pays for handing on a list built by following references (step), a step for each
+// of its values: the list is worked out once for its block (resolvedFor), and handed on
+// for nothing, it would cost nothing to hand to every reader - a thousand instances, each
+// in the same thousand groups, are a million values handed on, which no index makes fewer.
+// It reports whether that is still within the budget, and stops paying once it is not.
+func (p *Plan) handOn(l []any) bool {
+	for _, e := range l {
+		s, _ := e.(string)
+		if !p.step(len(s)) {
+			return false
+		}
+	}
+	return true
 }
 
 // Known reports whether an attribute is settled in this view: known now, or known to be
@@ -654,6 +824,416 @@ func (p *Plan) Known(v View, r *Resource, path ...any) bool {
 		return true
 	}
 	return !unknownAt(r.Unknown, path...)
+}
+
+// resolvedFor is resolveAll for the references of an expression (specific), worked out once
+// for every instance of its block that reads it from the same module instance at the same
+// depth. A block's instances share its expressions, so what one refers to by count.index
+// or each.key - which Terraform lists as the whole resource, aws_instance.web, whatever
+// the index is - leads each of them to every instance of that resource, the same values
+// for all. Worked out for each instance, a plan that creates n of each and attaches them by
+// key cost the square of n, all of it to hand each instance a list of n that names no
+// single one (Str); a list read whole is handed on, and paid for, by Strs.
+func (p *Plan) resolvedFor(v View, module string, expr exprKey, refs []string, depth int) []any {
+	k := resolvedKey{v, module, expr, depth}
+	vals, done := p.resolved[k]
+	if !done {
+		vals = p.resolveAll(v, module, refs, depth)
+		p.resolved[k] = vals
+	}
+	return vals
+}
+
+// resolvedKey is an expression's references followed: in which view, from which module
+// instance, how deep.
+type resolvedKey struct {
+	v      View
+	module string
+	expr   exprKey
+	depth  int
+}
+
+// Single is Str for a value a reader stands on one of - the group a rule lets in, the
+// subnet an association covers - and whether the plan settles it. It does not when the
+// value is known only after apply and the configuration builds it from references that
+// name none of the plan's resources, or more than one: a reference by count.index or
+// each.key, which the plan records as the whole resource, names every instance. A reader
+// notes what it then drops, so that a run finding no route through it says it cannot
+// tell rather than that there is none. A value the configuration does not write is the
+// provider's to fill, and AWS leaves these empty - an instance's profile, the source
+// group of a rule that admits addresses - however the plan marks them.
+func (p *Plan) Single(v View, r *Resource, path ...any) (string, bool) {
+	s := p.Str(v, r, path...)
+	if s != "" || !unknownAt(r.Unknown, path...) {
+		return s, true
+	}
+	return "", !p.written(r, path...)
+}
+
+// Members is Strs for a list a reader applies a restriction to - the subnets a network ACL
+// covers, the policies attached to a role, the roles a policy is attached to - and whether
+// the plan settles what it holds. Known only after apply, it does when each reference the
+// configuration builds it from names one member by its identifier (named):
+// [aws_subnet.a.id, aws_subnet.b.id]. Other references name what the list may hold, not
+// what it holds: a slice of a splat, slice(aws_subnet.s[*].id, 0, 1), is written as the
+// whole resource, as the splat is; a reference by count.index names every instance; a
+// variable, a local value or a module output can be a list cut short, and a condition
+// picks one list of several. Read through them, the list may hold more than it will. More
+// of what only lets in errs toward reporting a route; more of what restricts can close one
+// that stays open, so a reader notes what it then applies.
+func (p *Plan) Members(v View, r *Resource, path ...any) ([]string, bool) {
+	l := p.Strs(v, r, path...)
+	if !unknownAt(r.Unknown, path...) {
+		return l, true
+	}
+	cfg := p.configOf(r)
+	if cfg == nil {
+		return l, false
+	}
+	refs, ok := p.refsOf(cfg, cfg.Expressions, path...)
+	if !ok {
+		return l, true // not written: the provider's to fill
+	}
+	attr, _ := path[len(path)-1].(string)
+	return l, p.named(v, r.Module, mostSpecific(refs), attr)
+}
+
+// memberRefs are, for a list a reader applies a restriction to, the resources a member is
+// one of and the attributes that name one.
+var memberRefs = map[string]struct{ types, attrs []string }{
+	"subnet_ids":          {[]string{"aws_subnet", "aws_default_subnet"}, []string{"id"}},
+	"managed_policy_arns": {[]string{"aws_iam_policy"}, []string{"arn", "id"}},
+	"roles":               {[]string{"aws_iam_role"}, []string{"name", "id"}},
+	"users":               {[]string{"aws_iam_user"}, []string{"name", "id"}},
+}
+
+// named reports whether each of an expression's references, written relative to a module
+// instance, names one member of the list at attr: an attribute that names a resource the
+// list holds (memberRefs), of one instance the view has - aws_subnet.a.id, or
+// aws_subnet.a[0].id where the subnets are counted.
+func (p *Plan) named(v View, module string, refs []string, attr string) bool {
+	m, ok := memberRefs[attr]
+	if !ok {
+		return false
+	}
+	for _, ref := range refs {
+		steps := refStep.FindAllString(ref, -1)
+		if len(steps) > 0 && steps[0] == "data" {
+			steps = steps[1:]
+		}
+		key := ""
+		if len(steps) == 4 && strings.HasPrefix(steps[2], "[") {
+			key, steps = steps[2], []string{steps[0], steps[1], steps[3]}
+		}
+		if len(steps) != 3 || !slices.Contains(m.types, steps[0]) || !slices.Contains(m.attrs, steps[2]) {
+			return false
+		}
+		t, _ := parseRef(ref)
+		n := 0
+		for _, res := range p.byRef[v][refKey(t.kind, module, t.typ, t.name)] {
+			if key == "" || indexKey(res.Index) == key {
+				n++
+			}
+		}
+		if n != 1 {
+			return false
+		}
+	}
+	return true
+}
+
+// written reports whether the configuration builds the attribute at path from references,
+// or may: a resource whose configuration the plan does not hold may write anything.
+func (p *Plan) written(r *Resource, path ...any) bool {
+	cfg := p.configOf(r)
+	if cfg == nil {
+		return true
+	}
+	_, ok := p.refsOf(cfg, cfg.Expressions, path...)
+	return ok
+}
+
+// Whole reports whether a list a reader reads members from is all there in this view:
+// known now, not written by the configuration (the provider's to fill), or built from
+// references each followed to all it stands for (wholeOne). What the reader cannot follow
+// - a local value, each.value, a module's output picked by an expression, a data source
+// read only at apply, a resource of a type the list does not hold - stands for members
+// missing from what it reads. A list that lets in, an instance's security groups or a load
+// balancer's subnets, read without them can hide a route; so can one that restricts,
+// missing what it will hold. A reader notes either.
+func (p *Plan) Whole(v View, r *Resource, path ...any) bool {
+	if !unknownAt(r.Unknown, path...) {
+		return true
+	}
+	w := p.wholeAt(v, r, 0, path...)
+	return w.whole || !w.written
+}
+
+// wholeExpr is, for an attribute known only after apply, whether the configuration writes
+// it from references, or may - one whose configuration the plan does not hold may write
+// anything - and if so whether each is followed to all it stands for.
+type wholeExpr struct{ whole, written bool }
+
+// wholeAt is wholeExpr for the attribute at path, worked out once for every instance of its
+// block that reads it from the same module instance at the same depth, as resolvedFor
+// works out what its references lead to: a block's instances share its expressions.
+func (p *Plan) wholeAt(v View, r *Resource, depth int, path ...any) wholeExpr {
+	cfg := p.configOf(r)
+	if cfg == nil || depth > maxDepth || p.overBudget() {
+		return wholeExpr{false, true}
+	}
+	k := resolvedKey{v, r.Module, exprKey{cfg, pathKey(path)}, depth}
+	w, done := p.wholeExprs[k]
+	if !done {
+		w = wholeExpr{true, false}
+		if refs, ok := p.refsOf(cfg, cfg.Expressions, path...); ok {
+			p.stepRefs(refs)
+			w.written = true
+			attr, _ := path[len(path)-1].(string)
+			types := attrTypes[attr]
+			if len(path) > 1 && p.blocks[exprKey{cfg, pathKey(path[:1])}].asAttr {
+				types = nil // blocks written as one attribute share its references
+			}
+			for _, ref := range mostSpecific(refs) {
+				if !ofTypes(ref, types) || !p.wholeOne(v, r.Module, ref, depth+1) {
+					w.whole = false
+					break
+				}
+			}
+		}
+		p.wholeExprs[k] = w
+	}
+	return w
+}
+
+// ofTypes reports whether a reference can hold members of a list of the given types: a
+// resource or data source of one of them, or what is not a resource at all. With no types,
+// any.
+func ofTypes(ref string, types []string) bool {
+	steps := refStep.FindAllString(ref, -1)
+	if len(types) == 0 || len(steps) < 2 {
+		return true
+	}
+	typ := steps[0]
+	switch typ {
+	case "var", "module", "local", "each", "count", "path", "self", "terraform":
+		return true
+	case "data":
+		typ = steps[1]
+	}
+	return slices.Contains(types, typ)
+}
+
+// wholeKey is a reference asked about (wholeOne): in which view, from which module
+// instance, how deep.
+type wholeKey struct {
+	v      View
+	module string
+	ref    string
+	depth  int
+}
+
+// wholeOne reports whether a reference, written relative to a module instance, is
+// followed to all it stands for, once for each place it is written and depth, as
+// resolveOne follows it.
+func (p *Plan) wholeOne(v View, module, ref string, depth int) bool {
+	if depth > maxDepth || !p.step(len(module)+len(ref)) {
+		return false
+	}
+	k := wholeKey{v, module, ref, depth}
+	w, done := p.wholes[k]
+	if !done {
+		w = p.wholeRef(v, module, ref, depth)
+		p.wholes[k] = w
+	}
+	return w
+}
+
+func (p *Plan) wholeRef(v View, module, ref string, depth int) bool {
+	steps := refStep.FindAllString(ref, -1)
+	if len(steps) == 0 {
+		return true
+	}
+	switch steps[0] {
+	case "count", "path", "terraform", "self":
+		return true // an index, a path or a name: what picks members, read as such
+	case "each":
+		return len(steps) > 1 && steps[1] == "key"
+	}
+	t, parsed := p.referents[ref]
+	if !parsed {
+		t, _ = parseRef(ref)
+		p.referents[ref] = t
+	}
+	switch t.kind {
+	case "":
+		return false // a local value, or a module's instance picked by an expression
+	case "var":
+		if module == "" {
+			_, ok := p.vars[t.name]
+			return ok
+		}
+		call := p.calls[keyless(module)]
+		if call == nil {
+			return false
+		}
+		refs, ok := p.specific(call, call.Expressions, "", t.name)
+		if !ok {
+			_, ok := p.passed(call, t.name) // a constant or the variable's default
+			return ok
+		}
+		for _, r := range refs {
+			if !p.wholeOne(v, parentModule(module), r, depth+1) {
+				return false
+			}
+		}
+		return true
+	case "module":
+		childBase := "module." + t.name
+		if module != "" {
+			childBase = module + "." + childBase
+		}
+		m := p.config[keyless(childBase)]
+		if m == nil {
+			return false
+		}
+		out, ok := m.Outputs[t.attr]
+		if !ok {
+			return false
+		}
+		exprs := map[string]json.RawMessage{t.attr: out.Expression}
+		refs, ok := p.specific(m, exprs, "", t.attr)
+		if !ok {
+			_, ok := p.constant(m, exprs, t.attr)
+			return ok && !out.Sensitive
+		}
+		for _, inst := range p.moduleInstances(v, childBase, t.key) {
+			for _, r := range refs {
+				if !p.wholeOne(v, inst, r, depth+1) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	instances := p.byRef[v][refKey(t.kind, module, t.typ, t.name)]
+	if t.key != "" {
+		instances = p.byKey[v][instanceRefKey(refKey(t.kind, module, t.typ, t.name), t.key)]
+	}
+	if len(instances) == 0 {
+		// None in the view: a resource counted to none holds nothing, but a data source
+		// not read while planning is read at apply, and what it holds is not in the plan.
+		return t.kind != "data"
+	}
+	for _, inst := range instances {
+		if !p.step(0) {
+			return false
+		}
+		if !unknownAt(inst.Unknown, t.attr) {
+			continue
+		}
+		if identifierAttr[t.attr] {
+			if w := p.wholeAt(v, inst, depth+1, t.attr); w.written {
+				if !w.whole {
+					return false
+				}
+				continue
+			}
+		}
+		if p.placeholderAt(v, inst, t.attr, depth+1) == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// constVal is an expression written as a constant (constant).
+type constVal struct {
+	val any
+	ok  bool
+}
+
+// constant is the value of the expression at name when the configuration writes it as a
+// constant - security_group_ids = ["sg-0a1"] passed to a module, or null - read once.
+// An expression of functions alone is written as neither a constant nor references.
+func (p *Plan) constant(owner any, exprs map[string]json.RawMessage, name string) (any, bool) {
+	k := exprKey{owner, pathKey([]any{name})}
+	c, done := p.constants[k]
+	if !done {
+		var e struct {
+			References    []string        `json:"references"`
+			ConstantValue json.RawMessage `json:"constant_value"`
+		}
+		if raw, set := exprs[name]; set && json.Unmarshal(raw, &e) == nil && len(e.References) == 0 && len(e.ConstantValue) > 0 {
+			c.ok = json.Unmarshal(e.ConstantValue, &c.val) == nil
+		}
+		p.constants[k] = c
+	}
+	return c.val, c.ok
+}
+
+// passed is what a module call gives a variable it does not build from references, and
+// whether the plan holds it: the constant the call writes, or, when it writes none, the
+// variable's default.
+func (p *Plan) passed(call *moduleCall, name string) (any, bool) {
+	if call.Module.Variables[name].Sensitive {
+		return nil, false // not read, as a root module's is not (Read)
+	}
+	if _, set := call.Expressions[name]; set {
+		return p.constant(call, call.Expressions, name)
+	}
+	return call.Module.Variables[name].Default, true
+}
+
+// valueAt is what a reference to a value reads of it: what is at the steps it goes into
+// it - var.network.groups, var.groups["web"] - and of that, every string and other scalar
+// through its lists and the values of its maps, in order of their keys. A step taken by an
+// expression is not written in the reference, which names the whole value: what is read
+// is all it can pick from.
+func (p *Plan) valueAt(x any, steps string) []any {
+	for _, step := range refStep.FindAllString(steps, -1) {
+		key := step
+		if strings.HasPrefix(step, "[") {
+			key = step[1 : len(step)-1]
+			if k, err := strconv.Unquote(key); err == nil {
+				key = k
+			}
+		}
+		switch t := x.(type) {
+		case map[string]any:
+			x = t[key]
+		case []any:
+			i, err := strconv.Atoi(key)
+			if err != nil || i < 0 || i >= len(t) {
+				return nil
+			}
+			x = t[i]
+		default:
+			return nil
+		}
+	}
+	return p.scalars(x, nil)
+}
+
+// scalars appends the scalars of a value to out (valueAt), a step each.
+func (p *Plan) scalars(x any, out []any) []any {
+	switch t := x.(type) {
+	case nil:
+	case []any:
+		for _, e := range t {
+			out = p.scalars(e, out)
+		}
+	case map[string]any:
+		for _, k := range slices.Sorted(maps.Keys(t)) {
+			out = p.scalars(t[k], out)
+		}
+	default:
+		s, _ := x.(string)
+		if p.step(len(s)) {
+			out = append(out, x)
+		}
+	}
+	return out
 }
 
 // resolveAll follows references, written relative to a module instance and already the
@@ -680,16 +1260,26 @@ func (p *Plan) resolveAll(v View, module string, refs []string, depth int) []any
 // specific (mostSpecific) of those that can be what attr holds (fitting), or of all of
 // them without attr.
 func (p *Plan) specific(owner any, exprs map[string]json.RawMessage, attr string, path ...any) ([]string, bool) {
-	k := exprKey{owner, pathKey(path)}
+	return p.specificAt(exprKey{owner, pathKey(path)}, exprs, attr, path...)
+}
+
+// specificAt is specific for the expression k names.
+func (p *Plan) specificAt(k exprKey, exprs map[string]json.RawMessage, attr string, path ...any) ([]string, bool) {
 	s, done := p.specifics[k]
 	if !done {
-		refs, ok := p.refsOf(owner, exprs, path...)
+		if p.overBudget() { // the reading has stopped: no expression is worked out anew
+			return nil, false
+		}
+		refs, ok := p.refsOf(k.owner, exprs, path...)
 		if ok {
 			p.stepRefs(refs)
 			if attr != "" {
 				refs = fitting(refs, attr)
 			}
 			refs = mostSpecific(refs)
+			if res, isRes := k.owner.(*configResource); isRes && attr != "" {
+				refs = held(refs, res.Type, attr)
+			}
 		}
 		s = parsedRefs{refs, ok}
 		p.specifics[k] = s
@@ -733,7 +1323,7 @@ type referent struct {
 	typ  string // a resource's type
 	name string // the variable's, the module call's or the resource's name
 	key  string // the instance key, [0] or ["a"], when it names one instance
-	attr string // the resource's attribute, or the module's output
+	attr string // the resource's attribute, the module's output, or the steps into a variable
 }
 
 func parseRef(ref string) (referent, bool) {
@@ -746,7 +1336,7 @@ func parseRef(ref string) (referent, bool) {
 		if len(steps) < 2 {
 			return referent{}, false
 		}
-		return referent{kind: "var", name: steps[1]}, true
+		return referent{kind: "var", name: steps[1], attr: strings.Join(steps[2:], ".")}, true
 	case "module":
 		if len(steps) < 3 {
 			return referent{}, false
@@ -824,7 +1414,7 @@ func (p *Plan) follow(v View, module string, t referent, depth int) []any {
 	switch t.kind {
 	case "var":
 		if module == "" {
-			return nil
+			return p.valueAt(p.vars[t.name], t.attr) // the root module's: the plan holds its value
 		}
 		call := p.calls[keyless(module)]
 		if call == nil {
@@ -832,7 +1422,8 @@ func (p *Plan) follow(v View, module string, t referent, depth int) []any {
 		}
 		refs, ok := p.specific(call, call.Expressions, "", t.name)
 		if !ok {
-			return nil
+			val, _ := p.passed(call, t.name)
+			return p.valueAt(val, t.attr)
 		}
 		var out []any
 		for _, r := range refs {
@@ -855,9 +1446,14 @@ func (p *Plan) follow(v View, module string, t referent, depth int) []any {
 		if !ok {
 			return nil
 		}
-		refs, ok := p.specific(m, map[string]json.RawMessage{t.attr: out.Expression}, "", t.attr)
+		exprs := map[string]json.RawMessage{t.attr: out.Expression}
+		refs, ok := p.specific(m, exprs, "", t.attr)
 		if !ok {
-			return nil
+			if out.Sensitive {
+				return nil // not read, as a sensitive variable is not (passed)
+			}
+			val, _ := p.constant(m, exprs, t.attr)
+			return p.valueAt(val, "")
 		}
 		var vals []any
 		for _, inst := range p.moduleInstances(v, childBase, t.key) {
@@ -872,16 +1468,24 @@ func (p *Plan) follow(v View, module string, t referent, depth int) []any {
 	}
 	var out []any
 	// Looked up, not searched: a plan's references are as many as its resources, and
-	// walking every resource for each would cost the square of the plan.
-	for _, r := range p.byRef[v][refKey(t.kind, module, t.typ, t.name)] {
+	// walking every resource for each would cost the square of the plan. So is the instance
+	// a reference names by its key, aws_instance.web[7]: n references, each looking for its
+	// instance among the n of the resource, cost n².
+	instances := p.byRef[v][refKey(t.kind, module, t.typ, t.name)]
+	if t.key != "" {
+		instances = p.byKey[v][instanceRefKey(refKey(t.kind, module, t.typ, t.name), t.key)]
+	}
+	for _, r := range instances {
 		if !p.step(0) {
 			break
 		}
-		if t.key != "" && indexKey(r.Index) != t.key {
-			continue
-		}
 		if val, ok := p.attr(v, r, depth+1, t.attr); ok {
 			out = append(out, val)
+			// A list each instance builds from the same references is one list, handed to
+			// each: n instances of n values, n² to collect, paid for as they are.
+			if l, isList := val.([]any); isList && unknownAt(r.Unknown, t.attr) {
+				p.handOn(l)
+			}
 			continue
 		}
 		if ph := p.placeholderAt(v, r, t.attr, depth+1); ph != "" {

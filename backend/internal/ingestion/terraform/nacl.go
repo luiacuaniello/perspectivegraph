@@ -31,6 +31,13 @@ func (p *Plan) networkACLs(v View, b *netBundle) []string {
 		return a
 	}
 	assoc := map[string]string{} // subnet -> ACL
+	// ACLs whose subnets the plan does not settle: read to cover more than they will
+	// (Members), or fewer (Whole). Judged once all their entries are read.
+	type looseACL struct {
+		address, id string
+		more, fewer bool
+	}
+	var loose []looseACL
 	// An ACL whose entries are rule resources, not written into it, shows them as AWS has
 	// them when the plan is made: a rule the plan deletes is still there. Those go here.
 	var dropped map[string][]entryKey
@@ -46,6 +53,8 @@ func (p *Plan) networkACLs(v View, b *netBundle) []string {
 		if r.Type == "aws_default_network_acl" {
 			if d := p.Str(v, r, "default_network_acl_id"); d != "" {
 				id = d
+			} else {
+				notes = append(notes, r.Address+": the network ACL it adopts is known only after apply")
 			}
 		}
 		a := acl(id)
@@ -73,8 +82,13 @@ func (p *Plan) networkACLs(v View, b *netBundle) []string {
 		// without them the attribute is computed from the rule resources read below.
 		notes = append(notes, p.unknownBlocks(v, r, "ingress", "its ingress entries", "rule_no", "action", "protocol",
 			"from_port", "to_port", "cidr_block", "ipv6_cidr_block")...)
-		for _, sn := range p.Strs(v, r, "subnet_ids") {
+		subnets, settled := p.Members(v, r, "subnet_ids")
+		for _, sn := range subnets {
 			assoc[sn] = id
+		}
+		more, fewer := !settled && len(subnets) > 0, !p.Whole(v, r, "subnet_ids")
+		if more || fewer {
+			loose = append(loose, looseACL{r.Address, id, more, fewer})
 		}
 	}
 	for _, r := range p.Resources(v, "aws_network_acl_rule") {
@@ -94,8 +108,23 @@ func (p *Plan) networkACLs(v View, b *netBundle) []string {
 		if !r.Managed() {
 			continue
 		}
-		if sn, id := p.Str(v, r, "subnet_id"), p.Str(v, r, "network_acl_id"); sn != "" && id != "" {
-			assoc[sn] = id
+		sn, id := p.Str(v, r, "subnet_id"), p.Str(v, r, "network_acl_id")
+		if sn == "" || id == "" {
+			notes = append(notes, r.Address+": the subnet it associates, or with which network ACL, is known only after apply")
+			continue
+		}
+		assoc[sn] = id
+	}
+	// An ACL that lets the whole internet in on every port changes nothing for a subnet it
+	// is read to cover and will not; one that keeps out anything can close a way in that
+	// stays open. One that keeps out everything changes nothing for a subnet it will cover
+	// and is not read to; one that lets in anything can leave that subnet judged by an ACL
+	// that keeps out more - one the account has it in now. Either way, what it covers is
+	// noted.
+	for _, l := range loose {
+		v4, v6 := aclAdmits(naclRecord{Entries: acls[l.id].list()})
+		if (l.more && (!admitsAll(v4) || !admitsAll(v6))) || (l.fewer && (!v4.Empty() || !v6.Empty())) {
+			notes = append(notes, l.address+": the subnets it applies to are known only after apply")
 		}
 	}
 
@@ -195,6 +224,9 @@ func aclAdmits(a naclRecord) (v4, v6 ingestion.PortSet) {
 	}
 	return ingestion.FirstMatch(ingestion.AllPorts(), r4), ingestion.FirstMatch(ingestion.AllPorts(), r6)
 }
+
+// admitsAll reports whether a set holds every port of every transport.
+func admitsAll(s ingestion.PortSet) bool { return ingestion.AllPorts().Minus(s).Empty() }
 
 func hasKey(keys []entryKey, k entryKey) bool {
 	for _, x := range keys {
