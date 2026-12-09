@@ -2,7 +2,6 @@ package terraform
 
 import (
 	"encoding/json"
-	"fmt"
 	"sort"
 	"strconv"
 	"strings"
@@ -195,14 +194,6 @@ type profileRecord struct {
 // instance has one; cloudnet does not read the value.
 const placeholderAddress = "(assigned on apply)"
 
-// id is a managed resource's identifier in a view: its own, or a placeholder.
-func (p *Plan) id(v View, r *Resource) string {
-	if s, _ := r.Values["id"].(string); s != "" {
-		return s
-	}
-	return p.placeholder(v, r, "id")
-}
-
 // network builds the network feed of a view.
 func (p *Plan) network(v View) (netBundle, []string) {
 	b := netBundle{described: map[string]bool{}, address: map[string]string{}}
@@ -224,51 +215,63 @@ func (p *Plan) network(v View) (netBundle, []string) {
 			continue
 		}
 		g := group(p.id(v, r))
-		g.GroupName, _ = r.Values["name"].(string)
+		// Shown only, settled or not: a group is found by its identifier (by name, nameOf).
+		g.GroupName, _ = p.Single(v, r, "name")
 		b.described[g.GroupID] = true
-		blocks, _ := r.Values["ingress"].([]any)
-		for i := range blocks {
-			perm, ok := p.ingressBlock(v, r, i)
-			if !ok {
-				notes = append(notes, r.Address+": an ingress rule is known only after apply")
-				continue
-			}
-			g.IpPermissions = append(g.IpPermissions, perm)
-		}
 		// Without ingress blocks of its own, the attribute is computed from the rule
 		// resources read below; only rules written into the group itself can be lost here.
-		notes = append(notes, p.unknownBlocks(v, r, "ingress", "its ingress rules", "cidr_blocks", "ipv6_cidr_blocks",
-			"security_groups", "from_port", "to_port", "protocol")...)
+		n, whole := p.Count(v, r, "ingress")
+		for i := range n {
+			perm, settled := p.ingressBlock(v, r, i)
+			whole = whole && settled
+			g.IpPermissions = append(g.IpPermissions, perm)
+		}
+		if !whole {
+			notes = append(notes, r.Address+": its ingress rules are known only after apply")
+		}
 	}
 	for _, r := range p.Resources(v, "aws_security_group_rule") {
-		if !r.Managed() || p.Str(v, r, "type") != "ingress" {
+		if !r.Managed() {
 			continue
 		}
-		sg := p.Str(v, r, "security_group_id")
-		if sg == "" {
+		typ, settled := p.Single(v, r, "type")
+		if !settled {
+			notes = append(notes, r.Address+": whether it lets traffic in is known only after apply")
+		}
+		if typ != "ingress" {
+			continue
+		}
+		sg, settled := p.Single(v, r, "security_group_id")
+		if !settled || sg == "" {
 			notes = append(notes, r.Address+": the group it opens is known only after apply")
 			continue
 		}
-		perm := ipPermission{IpProtocol: protocol(p.Str(v, r, "protocol"))}
-		perm.FromPort, perm.ToPort = ports(r.Values["from_port"], r.Values["to_port"], perm.IpProtocol)
-		for _, c := range p.Strs(v, r, "cidr_blocks") {
+		// Unsettled, the protocol reads as every protocol and the range as every port: both
+		// err toward reporting.
+		proto, _ := p.Single(v, r, "protocol")
+		perm := ipPermission{IpProtocol: protocol(proto)}
+		perm.FromPort, perm.ToPort, _ = p.portRange(v, r, perm.IpProtocol) // unsettled: every port
+		v4, v4Settled := p.All(v, r, "cidr_blocks")
+		for _, c := range v4 {
 			perm.IpRanges = append(perm.IpRanges, cidrV4{c})
 		}
-		for _, c := range p.Strs(v, r, "ipv6_cidr_blocks") {
+		v6, v6Settled := p.All(v, r, "ipv6_cidr_blocks")
+		for _, c := range v6 {
 			perm.Ipv6Ranges = append(perm.Ipv6Ranges, cidrV6{c})
 		}
-		src, settled := p.Single(v, r, "source_security_group_id")
+		if !v4Settled || !v6Settled {
+			notes = append(notes, r.Address+": the addresses it admits are known only after apply")
+		}
+		src, srcSettled := p.Single(v, r, "source_security_group_id")
 		if src != "" {
 			perm.UserIdGroupPairs = append(perm.UserIdGroupPairs, groupPair{src})
 		}
-		if !settled {
-			notes = append(notes, r.Address+": the group it lets in is known only after apply")
-		}
-		if self, _ := r.Values["self"].(bool); self {
+		self, _, selfSettled := p.Flag(v, r, "self")
+		if self {
 			perm.UserIdGroupPairs = append(perm.UserIdGroupPairs, groupPair{sg})
 		}
-		if !p.Known(v, r, "cidr_blocks") || !p.Known(v, r, "ipv6_cidr_blocks") {
-			notes = append(notes, r.Address+": the addresses it admits are known only after apply")
+		if !srcSettled || !selfSettled {
+			notes = append(notes, r.Address+": the group it lets in is known only after apply")
 		}
 		g := group(sg)
 		g.IpPermissions = append(g.IpPermissions, perm)
@@ -277,18 +280,23 @@ func (p *Plan) network(v View) (netBundle, []string) {
 		if !r.Managed() {
 			continue
 		}
-		sg := p.Str(v, r, "security_group_id")
-		if sg == "" {
+		sg, settled := p.Single(v, r, "security_group_id")
+		if !settled || sg == "" {
 			notes = append(notes, r.Address+": the group it opens is known only after apply")
 			continue
 		}
-		perm := ipPermission{IpProtocol: protocol(p.Str(v, r, "ip_protocol"))}
-		perm.FromPort, perm.ToPort = ports(r.Values["from_port"], r.Values["to_port"], perm.IpProtocol)
-		if c := p.Str(v, r, "cidr_ipv4"); c != "" {
-			perm.IpRanges = append(perm.IpRanges, cidrV4{c})
+		// Unsettled, the protocol reads as every protocol and the range as every port: both
+		// err toward reporting.
+		proto, _ := p.Single(v, r, "ip_protocol")
+		perm := ipPermission{IpProtocol: protocol(proto)}
+		perm.FromPort, perm.ToPort, _ = p.portRange(v, r, perm.IpProtocol) // unsettled: every port
+		c4, v4 := p.Single(v, r, "cidr_ipv4")
+		if c4 != "" {
+			perm.IpRanges = append(perm.IpRanges, cidrV4{c4})
 		}
-		if c := p.Str(v, r, "cidr_ipv6"); c != "" {
-			perm.Ipv6Ranges = append(perm.Ipv6Ranges, cidrV6{c})
+		c6, v6 := p.Single(v, r, "cidr_ipv6")
+		if c6 != "" {
+			perm.Ipv6Ranges = append(perm.Ipv6Ranges, cidrV6{c6})
 		}
 		src, settled := p.Single(v, r, "referenced_security_group_id")
 		if src != "" {
@@ -297,8 +305,6 @@ func (p *Plan) network(v View) (netBundle, []string) {
 		if !settled {
 			notes = append(notes, r.Address+": the group it lets in is known only after apply")
 		}
-		_, v4 := p.Single(v, r, "cidr_ipv4")
-		_, v6 := p.Single(v, r, "cidr_ipv6")
 		if !v4 || !v6 {
 			notes = append(notes, r.Address+": the addresses it admits are known only after apply")
 		}
@@ -329,18 +335,18 @@ func (p *Plan) network(v View) (netBundle, []string) {
 		// The VPC's main table, adopted: it is the table its VPC names, whatever the
 		// resource's own id says before apply.
 		if r.Type == "aws_default_route_table" {
-			if main := p.Str(v, r, "default_route_table_id"); main != "" {
+			if main, settled := p.Single(v, r, "default_route_table_id"); settled && main != "" {
 				id = main
 			} else {
 				notes = append(notes, r.Address+": the route table it adopts is known only after apply")
 			}
 		}
 		t := table(id)
-		blocks, _ := r.Values["route"].([]any)
-		if len(blocks) == 0 && p.unsettled(r, "route") {
+		n, settled := p.Count(v, r, "route")
+		if !settled {
 			notes = append(notes, r.Address+": its routes are known only after apply")
 		}
-		for i := range blocks {
+		for i := range n {
 			rr, settled := p.routeOf(v, r, "route", i)
 			t.Routes = append(t.Routes, rr)
 			if !settled {
@@ -352,8 +358,8 @@ func (p *Plan) network(v View) (netBundle, []string) {
 		if !r.Managed() {
 			continue
 		}
-		rt := p.Str(v, r, "route_table_id")
-		if rt == "" {
+		rt, settled := p.Single(v, r, "route_table_id")
+		if !settled || rt == "" {
 			notes = append(notes, r.Address+": the route table it adds to is known only after apply")
 			continue
 		}
@@ -374,11 +380,11 @@ func (p *Plan) network(v View) (netBundle, []string) {
 			continue
 		}
 		sn, settled := p.Single(v, r, "subnet_id")
-		rt := p.Str(v, r, "route_table_id")
+		rt, rtSettled := p.Single(v, r, "route_table_id")
 		if sn != "" && rt != "" {
 			subnetTable[sn] = rt
 		}
-		if !settled || rt == "" {
+		if !settled || !rtSettled || rt == "" {
 			notes = append(notes, r.Address+": the subnet it associates, or with which route table, is known only after apply")
 		}
 	}
@@ -396,18 +402,21 @@ func (p *Plan) network(v View) (netBundle, []string) {
 		}
 	}
 	for _, r := range p.Resources(v, "aws_default_route_table") {
-		if vpc := p.Str(v, r, "vpc_id"); vpc != "" && r.Managed() {
-			if main := p.Str(v, r, "default_route_table_id"); main != "" {
-				mainTable[vpc] = main
-			}
+		// Unsettled, the VPC's main table stays outside the plan, which errs toward
+		// reporting; the table it adopts is noted above.
+		vpc, _ := p.Single(v, r, "vpc_id")
+		main, _ := p.Single(v, r, "default_route_table_id") // unsettled: noted above
+		if vpc != "" && main != "" && r.Managed() {
+			mainTable[vpc] = main
 		}
 	}
 	for _, r := range p.Resources(v, "aws_main_route_table_association") {
 		if !r.Managed() {
 			continue
 		}
-		vpc, rt := p.Str(v, r, "vpc_id"), p.Str(v, r, "route_table_id")
-		if vpc == "" || rt == "" {
+		vpc, vpcSettled := p.Single(v, r, "vpc_id")
+		rt, rtSettled := p.Single(v, r, "route_table_id")
+		if !vpcSettled || !rtSettled || vpc == "" || rt == "" {
 			notes = append(notes, r.Address+": the VPC, or the route table it makes main, is known only after apply")
 			continue
 		}
@@ -424,15 +433,18 @@ func (p *Plan) network(v View) (netBundle, []string) {
 	for _, r := range p.Resources(v, "aws_subnet", "aws_default_subnet") {
 		id := p.id(v, r)
 		subnetKnown[id] = true
-		var known bool
-		publicOnLaunch[id], known = r.Values["map_public_ip_on_launch"].(bool)
-		launchUnsettled[id] = !known && p.unsettled(r, "map_public_ip_on_launch")
+		var settled bool
+		publicOnLaunch[id], _, settled = p.Flag(v, r, "map_public_ip_on_launch")
+		launchUnsettled[id] = !settled
 		if !r.Managed() {
 			continue
 		}
 		rt := subnetTable[id]
 		if rt == "" {
-			rt = mainTable[p.Str(v, r, "vpc_id")]
+			// Unsettled, the VPC names no main table here: the subnet's routing stays
+			// unknown, and the security groups alone decide, which errs toward reporting.
+			vpc, _ := p.Single(v, r, "vpc_id")
+			rt = mainTable[vpc]
 		}
 		b.Subnets = append(b.Subnets, subnetRecord{SubnetID: id, RouteTableID: rt})
 	}
@@ -499,18 +511,21 @@ func (p *Plan) network(v View) (netBundle, []string) {
 		}
 		id := p.id(v, r)
 		b.address[id] = r.Address
-		rec := instRecord{InstanceID: id, SubnetID: p.Str(v, r, "subnet_id")}
-		groupIDs := p.Strs(v, r, "vpc_security_group_ids")
-		whole := p.Whole(v, r, "vpc_security_group_ids")
+		// Unsettled, the subnet is none the plan holds: no address is told from it, and the
+		// security groups alone decide, which errs toward reporting.
+		sub, _ := p.Single(v, r, "subnet_id")
+		rec := instRecord{InstanceID: id, SubnetID: sub}
+		groupIDs, whole := p.All(v, r, "vpc_security_group_ids")
 		if len(groupIDs) == 0 {
-			whole = whole && p.Whole(v, r, "security_groups")
-			for _, name := range p.Strs(v, r, "security_groups") {
+			names, namesWhole := p.All(v, r, "security_groups")
+			whole = whole && namesWhole
+			for _, name := range names {
 				switch id := groupByName[name]; {
 				case id != "":
 					groupIDs = append(groupIDs, id)
 				case strings.HasPrefix(name, "sg-"):
 					groupIDs = append(groupIDs, name)
-				case unknownAt(r.Unknown, "security_groups"):
+				case p.unsettled(r, "security_groups"):
 					whole = false // followed to a name no group of the plan has
 				}
 			}
@@ -521,8 +536,10 @@ func (p *Plan) network(v View) (netBundle, []string) {
 		if !whole {
 			notes = append(notes, r.Address+": its security groups are known only after apply")
 		}
-		if tags, ok := r.Values["tags"].(map[string]any); ok {
-			rec.Tags = tagList(tags)
+		tags, settled := p.Tags(v, r)
+		rec.Tags = tagList(tags)
+		if !settled {
+			notes = append(notes, r.Address+": its tags are known only after apply")
 		}
 		prof, settled := p.Single(v, r, "iam_instance_profile")
 		if !settled {
@@ -538,26 +555,24 @@ func (p *Plan) network(v View) (netBundle, []string) {
 			}
 			rec.IamInstanceProfile = &arnRef{arn}
 		}
-		if tokens, ok := dig(r.Values, "metadata_options", 0, "http_tokens"); ok {
-			if s, _ := tokens.(string); s != "" {
-				rec.MetadataOptions = &metadataOpts{HTTPTokens: s}
-			}
+		// Unsettled, IMDSv2 reads as not required, which errs toward reporting.
+		if tokens, _ := p.Single(v, r, "metadata_options", 0, "http_tokens"); tokens != "" {
+			rec.MetadataOptions = &metadataOpts{HTTPTokens: tokens}
 		}
 		// Addresses: what the instance has, when AWS already gave it; otherwise what it
 		// will get - a public address when it asks for one, when an Elastic IP is bound
 		// to it, or when its subnet hands them out. When none of that can be told - as when
 		// whether it asks, or whether its subnet hands them out, is known only after apply
 		// - no address is recorded and the security groups alone decide.
-		pub, pubKnown := r.Values["public_ip"].(string)
-		pubKnown = pubKnown && !unknownAt(r.Unknown, "public_ip")
-		assoc, assocKnown := r.Values["associate_public_ip_address"].(bool)
+		pub, pubKnown := p.Assigned(v, r, "public_ip")
+		assoc, assocKnown, assocSettled := p.Flag(v, r, "associate_public_ip_address")
 		addressed := true
 		switch {
 		case eip[id] || (assocKnown && assoc):
 			pub = placeholderAddress
 		case pubKnown:
 			// AWS already said: an address, or none.
-		case !assocKnown && p.unsettled(r, "associate_public_ip_address"):
+		case !assocSettled:
 			addressed = false
 		case assocKnown && !assoc:
 			pub = ""
@@ -572,16 +587,22 @@ func (p *Plan) network(v View) (netBundle, []string) {
 		}
 		if addressed {
 			rec.PublicIPAddress = pub
-			rec.PrivateIPAddress, _ = r.Values["private_ip"].(string)
+			// Unsettled, it is an address assigned on apply, which the placeholder stands for.
+			rec.PrivateIPAddress, _ = p.Assigned(v, r, "private_ip")
 			if rec.PrivateIPAddress == "" {
 				rec.PrivateIPAddress = placeholderAddress
 			}
 		}
-		if n, _ := r.Values["ipv6_address_count"].(float64); n > 0 {
+		count, _, countSettled := p.Number(v, r, "ipv6_address_count")
+		if count > 0 {
 			rec.IPv6Address = placeholderAddress
 		}
-		if l, _ := r.Values["ipv6_addresses"].([]any); len(l) > 0 {
-			rec.IPv6Address = fmt.Sprint(l[0])
+		v6, v6Settled := p.All(v, r, "ipv6_addresses")
+		if len(v6) > 0 {
+			rec.IPv6Address = v6[0]
+		}
+		if !countSettled || !v6Settled {
+			notes = append(notes, r.Address+": whether it has an IPv6 address is known only after apply")
 		}
 		b.Instances = append(b.Instances, rec)
 	}
@@ -620,65 +641,37 @@ func (p *Plan) roleARN(v View, nameOrARN string) string {
 	return "arn:aws:iam::" + p.accountOr() + ":role/" + nameOrARN
 }
 
-// unknownBlocks notes what of the blocks a resource writes inline is known only after
-// apply: the whole list, or a field of a block that no reference of the configuration
-// names - a group created by the same plan is named, a range computed from something
-// unknown is not - or names only in part (Whole).
-func (p *Plan) unknownBlocks(v View, r *Resource, block, what string, fields ...string) []string {
-	cfg := p.configOf(r)
-	if cfg == nil || !unknownAt(r.Unknown, block) {
-		return nil
-	}
-	if _, inline := cfg.Expressions[block]; !inline {
-		// Not written into the resource itself, the attribute is computed from the rule
-		// resources, whole: a field of it known only after apply is a dynamic block's.
-		if whole, _ := r.Unknown[block].(bool); whole {
-			return nil
-		}
-	}
-	blocks, isList := r.Values[block].([]any)
-	if whole, _ := r.Unknown[block].(bool); whole || !isList {
-		return []string{r.Address + ": " + what + " are known only after apply"}
-	}
-	for i := range blocks {
-		for _, f := range fields {
-			if unknownAt(r.Unknown, block, i, f) && (!p.Known(v, r, block, i, f) || !p.Whole(v, r, block, i, f)) {
-				return []string{r.Address + ": " + what + " are known only after apply"}
-			}
-		}
-	}
-	return nil
-}
-
-// ingressBlock reads an inline ingress block of a security group.
-func (p *Plan) ingressBlock(v View, r *Resource, i int) (ipPermission, bool) {
-	blk, ok := dig(r.Values, "ingress", i)
-	m, isMap := blk.(map[string]any)
-	if !ok || !isMap {
-		return ipPermission{}, false
-	}
-	proto, _ := m["protocol"].(string)
-	perm := ipPermission{IpProtocol: protocol(proto)}
-	perm.FromPort, perm.ToPort = ports(m["from_port"], m["to_port"], perm.IpProtocol)
-	for _, c := range strList(m["cidr_blocks"]) {
+// ingressBlock reads the inline ingress block i of a security group, and whether the plan
+// settles all of it: a block written from what is known only after apply - or written in
+// a dynamic block - can let in more than it reads as.
+func (p *Plan) ingressBlock(v View, r *Resource, i int) (perm ipPermission, settled bool) {
+	proto, protoSettled := p.Single(v, r, "ingress", i, "protocol")
+	perm.IpProtocol = protocol(proto)
+	var portsSettled bool
+	perm.FromPort, perm.ToPort, portsSettled = p.portRange(v, r, perm.IpProtocol, "ingress", i)
+	v4, v4Settled := p.All(v, r, "ingress", i, "cidr_blocks")
+	for _, c := range v4 {
 		perm.IpRanges = append(perm.IpRanges, cidrV4{c})
 	}
-	for _, c := range strList(m["ipv6_cidr_blocks"]) {
+	v6, v6Settled := p.All(v, r, "ingress", i, "ipv6_cidr_blocks")
+	for _, c := range v6 {
 		perm.Ipv6Ranges = append(perm.Ipv6Ranges, cidrV6{c})
 	}
-	for _, sg := range p.Strs(v, r, "ingress", i, "security_groups") {
+	groups, groupsSettled := p.All(v, r, "ingress", i, "security_groups")
+	for _, sg := range groups {
 		perm.UserIdGroupPairs = append(perm.UserIdGroupPairs, groupPair{sg})
 	}
-	if self, _ := m["self"].(bool); self {
+	self, _, selfSettled := p.Flag(v, r, "ingress", i, "self")
+	if self {
 		perm.UserIdGroupPairs = append(perm.UserIdGroupPairs, groupPair{p.id(v, r)})
 	}
-	return perm, true
+	return perm, protoSettled && portsSettled && v4Settled && v6Settled && groupsSettled && selfSettled
 }
 
 // routeOf is a route: an aws_route, or the route block at path in a route table, which
 // names its destination without the prefix. It is settled when the plan says what the
 // route matches and where it leads.
-func (p *Plan) routeOf(v View, r *Resource, path ...any) (route, bool) {
+func (p *Plan) routeOf(v View, r *Resource, path ...any) (rr route, settled bool) {
 	settled, dest := true, "destination_"
 	if len(path) > 0 {
 		dest = ""
@@ -688,7 +681,7 @@ func (p *Plan) routeOf(v View, r *Resource, path ...any) (route, bool) {
 		settled = settled && ok
 		return x
 	}
-	rr := route{
+	rr = route{
 		DestinationCidrBlock:     s(dest + "cidr_block"),
 		DestinationIpv6CidrBlock: s(dest + "ipv6_cidr_block"),
 		GatewayID:                s("gateway_id"),
@@ -710,17 +703,20 @@ func protocol(p string) string {
 	return strings.ToLower(p)
 }
 
-// ports reads a rule's port range; every protocol has no range.
-func ports(from, to any, proto string) (*int, *int) {
+// portRange reads the port range of a rule, or of the rule block at path, and whether the
+// plan settles it; every protocol has no range, and neither has a rule whose range is not
+// there: both read as every port.
+func (p *Plan) portRange(v View, r *Resource, proto string, path ...any) (from, to *int, settled bool) {
 	if proto == "-1" {
-		return nil, nil
+		return nil, nil, true // every port, whatever the range says
 	}
-	f, fok := toInt(from)
-	t, tok := toInt(to)
+	at := func(attr string) []any { return append(path[:len(path):len(path)], attr) }
+	f, fok, fSettled := p.Number(v, r, at("from_port")...)
+	t, tok, tSettled := p.Number(v, r, at("to_port")...)
 	if !fok || !tok {
-		return nil, nil
+		return nil, nil, fSettled && tSettled
 	}
-	return &f, &t
+	return &f, &t, fSettled && tSettled
 }
 
 func toInt(v any) (int, bool) {
@@ -734,22 +730,10 @@ func toInt(v any) (int, bool) {
 	return 0, false
 }
 
-func strList(v any) []string {
-	l, _ := v.([]any)
-	var out []string
-	for _, e := range l {
-		if s, ok := e.(string); ok && s != "" {
-			out = append(out, s)
-		}
-	}
-	return out
-}
-
-func tagList(m map[string]any) []tag {
+func tagList(m map[string]string) []tag {
 	var out []tag
 	for k, v := range m {
-		s, _ := v.(string)
-		out = append(out, tag{Key: k, Value: s})
+		out = append(out, tag{Key: k, Value: v})
 	}
 	sortTags(out)
 	return out

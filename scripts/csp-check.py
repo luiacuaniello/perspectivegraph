@@ -13,6 +13,12 @@ Two things rot silently and only show up as a blank dashboard in production:
      while the image's did. Divergence means the header set you tested in `docker
      compose` is not the one Kubernetes serves.
 
+  3. /graphql serves the API's own GraphiQL page, under a policy of its own that lets it
+     run its pinned files alone. The dashboard's policy, added there as well, is enforced
+     beside it and refuses those files: the playground stays at "Loading GraphiQL...".
+     So that location must set headers of its own - nginx then adds none of the
+     server-level set - and no Content-Security-Policy, while keeping nosniff and DENY.
+
 Run: python3 scripts/csp-check.py   (from the repo root)
 """
 
@@ -40,6 +46,19 @@ REQUIRED = {
 }
 
 
+# The headers /graphql sets in place of the server-level set (see 3 above).
+GRAPHQL_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+}
+
+
+def location_block(text: str, path: str) -> str | None:
+    """The body of `location <path> { ... }`, up to the first line that is a bare `}`."""
+    m = re.search(r"location\s+" + re.escape(path) + r"\s*\{(.*?)\n\s*\}", text, re.S)
+    return m.group(1) if m else None
+
+
 def inline_script_hashes(html: str) -> set[str]:
     """sha256-<base64> for every inline <script> (those without a src attribute)."""
     out = set()
@@ -64,7 +83,25 @@ def main() -> int:
     for cfg in CONFIGS:
         if not cfg.exists():
             continue
-        found = policies(cfg.read_text(encoding="utf-8"))
+        text = cfg.read_text(encoding="utf-8")
+        graphql = location_block(text, "/graphql")
+        if graphql is None:
+            problems.append(f"{cfg.relative_to(ROOT)}: no `location /graphql`, where the dashboard proxies the API")
+        else:
+            if policies(graphql):
+                problems.append(
+                    f"{cfg.relative_to(ROOT)}: location /graphql declares a Content-Security-Policy - the API "
+                    f"sets the GraphiQL page's own, and a second one refuses the page's files"
+                )
+            if "add_header" not in graphql:
+                problems.append(
+                    f"{cfg.relative_to(ROOT)}: location /graphql sets no header of its own, so nginx adds the "
+                    f"dashboard's policy there, which refuses the API's GraphiQL page"
+                )
+            for name, value in GRAPHQL_HEADERS.items():
+                if not re.search(rf"add_header\s+{re.escape(name)}\s+{re.escape(value)}\s+always;", graphql):
+                    problems.append(f"{cfg.relative_to(ROOT)}: location /graphql does not set `{name} {value}`")
+        found = policies(text)
         if not found:
             problems.append(f"{cfg.relative_to(ROOT)}: serves the SPA but declares no Content-Security-Policy")
             continue
@@ -98,7 +135,10 @@ def main() -> int:
             print(f"csp-check: {p}", file=sys.stderr)
         return 1
 
-    print(f"csp-check: {len(wanted)} inline script(s) hashed and allowed, policies agree")
+    print(
+        f"csp-check: {len(wanted)} inline script(s) hashed and allowed, policies agree, "
+        f"/graphql leaves the API's GraphiQL policy alone"
+    )
     return 0
 
 

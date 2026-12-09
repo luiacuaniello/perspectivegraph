@@ -61,13 +61,17 @@ func (p *Plan) eksAccess(v View) (eksBundle, []string) {
 		if !r.Managed() {
 			continue
 		}
-		name, role := p.Str(v, r, "cluster_name"), p.Str(v, r, "role_arn")
-		if name == "" || role == "" {
+		name, nameSettled := p.Single(v, r, "cluster_name")
+		role, roleSettled := p.Single(v, r, "role_arn")
+		if !nameSettled || !roleSettled || name == "" || role == "" {
 			notes = append(notes, r.Address+": its cluster or role is known only after apply")
 			continue
 		}
-		ns, _ := r.Values["namespace"].(string)
-		sa, _ := r.Values["service_account"].(string)
+		ns, nsSettled := p.Single(v, r, "namespace")
+		sa, saSettled := p.Single(v, r, "service_account")
+		if !nsSettled || !saSettled {
+			notes = append(notes, r.Address+": the service account it binds is known only after apply")
+		}
 		c := cluster(name)
 		c.PodIdentityAssociations = append(c.PodIdentityAssociations, eksPodIdentity{Namespace: ns, ServiceAccount: sa, RoleArn: role})
 	}
@@ -75,8 +79,9 @@ func (p *Plan) eksAccess(v View) (eksBundle, []string) {
 		if !r.Managed() {
 			continue
 		}
-		name, principal := p.Str(v, r, "cluster_name"), p.Str(v, r, "principal_arn")
-		if name == "" || principal == "" {
+		name, nameSettled := p.Single(v, r, "cluster_name")
+		principal, principalSettled := p.Single(v, r, "principal_arn")
+		if !nameSettled || !principalSettled || name == "" || principal == "" {
 			notes = append(notes, r.Address+": its cluster or principal is known only after apply")
 			continue
 		}
@@ -84,8 +89,13 @@ func (p *Plan) eksAccess(v View) (eksBundle, []string) {
 		if r.Type != "aws_eks_access_policy_association" {
 			continue
 		}
-		pol := eksAccessPolicy{PolicyArn: p.Str(v, r, "policy_arn")}
-		pol.AccessScope.Type = p.Str(v, r, "access_scope", 0, "type")
+		arn, settled := p.Single(v, r, "policy_arn")
+		if !settled {
+			notes = append(notes, r.Address+": the access policy it grants is known only after apply")
+		}
+		pol := eksAccessPolicy{PolicyArn: arn}
+		// Unsettled, the scope reads as the whole cluster (eks), which errs toward reporting.
+		pol.AccessScope.Type, _ = p.Single(v, r, "access_scope", 0, "type")
 		e.AccessPolicies = append(e.AccessPolicies, pol)
 	}
 	for _, name := range order {

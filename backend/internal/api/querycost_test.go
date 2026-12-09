@@ -178,10 +178,10 @@ func TestGuardRejectsOverBudgetQueriesWithA400(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			reached := false
-			h := withQueryGuard(true, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))
+			h := guarded(true, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))
 
 			body := `{"query":` + quoteJSON(c.query) + `}`
-			req := httptest.NewRequest(http.MethodPost, "/graphql", strings.NewReader(body))
+			req := jsonBody(body)
 			rec := httptest.NewRecorder()
 
 			done := make(chan struct{})
@@ -315,7 +315,7 @@ func TestAPlanWideVerificationStillFits(t *testing.T) {
 // viewer-role token gives a stolen low-privilege credential a head start.
 func TestIntrospectionIsRefusedWhenDisabled(t *testing.T) {
 	reached := false
-	h := withQueryGuard(false, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))
+	h := guarded(false, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))
 
 	for _, q := range []string{
 		`{ __schema { types { name } } }`,
@@ -325,8 +325,7 @@ func TestIntrospectionIsRefusedWhenDisabled(t *testing.T) {
 	} {
 		reached = false
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/graphql",
-			strings.NewReader(`{"query":`+strconv.Quote(q)+`}`)))
+		h.ServeHTTP(rec, jsonBody(`{"query":`+strconv.Quote(q)+`}`))
 		if reached {
 			t.Errorf("introspection reached the executor: %s", q)
 		}
@@ -341,10 +340,9 @@ func TestIntrospectionIsRefusedWhenDisabled(t *testing.T) {
 // rejecting it would break ordinary clients while protecting nothing.
 func TestTypenameStillWorksWhenIntrospectionIsDisabled(t *testing.T) {
 	reached := false
-	h := withQueryGuard(false, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))
+	h := guarded(false, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/graphql",
-		strings.NewReader(`{"query":"{ posture { __typename criticalPaths } }"}`)))
+	h.ServeHTTP(rec, jsonBody(`{"query":"{ posture { __typename criticalPaths } }"}`))
 	if !reached {
 		t.Fatalf("a query selecting __typename was rejected (%d) - ordinary clients would break", rec.Code)
 	}
@@ -353,9 +351,8 @@ func TestTypenameStillWorksWhenIntrospectionIsDisabled(t *testing.T) {
 // The demo posture keeps GraphiQL, which cannot function without introspection.
 func TestIntrospectionIsAllowedWhenEnabled(t *testing.T) {
 	reached := false
-	h := withQueryGuard(true, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))
-	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/graphql",
-		strings.NewReader(`{"query":"{ __schema { types { name } } }"}`)))
+	h := guarded(true, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))
+	h.ServeHTTP(httptest.NewRecorder(), jsonBody(`{"query":"{ __schema { types { name } } }"}`))
 	if !reached {
 		t.Fatal("introspection was refused in the open posture, which breaks GraphiQL")
 	}

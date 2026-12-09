@@ -18,7 +18,8 @@ can build on it and know what a version bump means.
 
 ## The stable surface
 
-1. **GraphQL query API** (`POST /graphql`). The contract is frozen in
+1. **GraphQL query API** (`POST /graphql`, a JSON body sent as `application/json`; a
+   `GET` with the query in the URL is read too). The contract is frozen in
    [`docs/api/schema.graphql`](api/schema.graphql). Adding a type, a field, or an
    *optional* argument is backward-compatible (**minor**). Removing or renaming a field,
    removing an enum value, making an argument required, or narrowing a return type is

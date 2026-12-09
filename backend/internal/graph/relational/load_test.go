@@ -59,7 +59,10 @@ func TestHolds(t *testing.T) {
 }
 
 func loadSample(nodes int) graph.Dump {
-	at := time.Date(2026, 12, 1, 8, 0, 0, 1000, time.UTC)
+	// An hour ago, not a fixed date: an edge parked longer than graph.PendingEdgeTTL is swept
+	// before its endpoint can land it, so a date in the past turned this test red a week
+	// after it was written.
+	at := time.Now().UTC().Add(-time.Hour).Truncate(time.Second).Add(time.Microsecond)
 	d := graph.Dump{
 		Provenance: true, Version: 41, RemovalEpoch: 6,
 		Edges: []ontology.Edge{

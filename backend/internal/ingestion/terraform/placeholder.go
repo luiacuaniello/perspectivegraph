@@ -94,6 +94,14 @@ func (p *Plan) placeholderAt(v View, r *Resource, attr string, depth int) string
 	return ""
 }
 
+// id is a managed resource's identifier in a view: its own, or a placeholder.
+func (p *Plan) id(v View, r *Resource) string {
+	if s, _ := r.Values["id"].(string); s != "" {
+		return s
+	}
+	return p.placeholder(v, r, "id")
+}
+
 // nameOf is a resource's name: the one configured, or a stand-in when it is generated
 // (name_prefix) and so known only after apply.
 func (p *Plan) nameOf(v View, r *Resource) string {

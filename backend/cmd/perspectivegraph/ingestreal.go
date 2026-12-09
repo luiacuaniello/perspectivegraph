@@ -126,7 +126,7 @@ func runIngestReal(args []string) error {
 
 	fmt.Printf("ingestreal: ingested %s (%d CVEs) + topology → path %s → %s → %s\n",
 		rep.ArtifactName, len(cves), *entry, target, *jewel)
-	fmt.Printf("  give the analyzer a pass, then: curl -s -XPOST localhost:8080/graphql -d '{\"query\":\"{ attackPaths { id score nodes { name } } }\"}'\n")
+	fmt.Printf("  give the analyzer a pass, then: curl -s localhost:8080/graphql -H 'Content-Type: application/json' -d '{\"query\":\"{ attackPaths { id score nodes { name } } }\"}'\n")
 	fmt.Printf("  then exploit the target for real and record the verdict:\n")
 	fmt.Printf("    importverdicts with {\"target\":%q,\"from\":%q,\"outcome\":\"confirmed\"}\n", *jewel, *entry)
 	return nil

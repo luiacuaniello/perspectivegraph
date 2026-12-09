@@ -38,11 +38,11 @@ func readFixture(t *testing.T, name string) *Plan {
 func TestUnknownIdentifiersFollowTheConfiguration(t *testing.T) {
 	p := readFixture(t, "web-create.json")
 	web := p.byAddr[Planned]["aws_instance.web"]
-	if got := p.Str(Planned, web, "subnet_id"); got != "subnet-planned:aws_subnet.public" {
-		t.Errorf("subnet_id = %q", got)
+	if got, settled := p.Single(Planned, web, "subnet_id"); got != "subnet-planned:aws_subnet.public" || !settled {
+		t.Errorf("subnet_id = %q (settled %v)", got, settled)
 	}
-	if got := p.Strs(Planned, web, "vpc_security_group_ids"); len(got) != 1 || got[0] != "sg-planned:aws_security_group.web" {
-		t.Errorf("vpc_security_group_ids = %v", got)
+	if got, settled := p.All(Planned, web, "vpc_security_group_ids"); len(got) != 1 || got[0] != "sg-planned:aws_security_group.web" || !settled {
+		t.Errorf("vpc_security_group_ids = %v (settled %v)", got, settled)
 	}
 	rt := p.byAddr[Planned]["aws_route_table.public"]
 	if got, settled := p.routeOf(Planned, rt, "route", 0); got.GatewayID != "igw-planned:aws_internet_gateway.gw" || !settled {
@@ -95,8 +95,8 @@ func TestAReferenceWithoutItsAttributeReadsTheOneTheFieldHolds(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got, want := p.Str(Planned, p.byAddr[Planned][c.reader+".r[0]"], c.attr), c.holds+"-of-t"; got != want {
-			t.Errorf("%s.%s, a reference to %s by count.index = %q, want %q", c.reader, c.attr, c.target, got, want)
+		if got, _ := p.Single(Planned, p.byAddr[Planned][c.reader+".r[0]"], c.attr); got != c.holds+"-of-t" {
+			t.Errorf("%s.%s, a reference to %s by count.index = %q, want %q", c.reader, c.attr, c.target, got, c.holds+"-of-t")
 		}
 	}
 }
@@ -107,13 +107,13 @@ func TestAReferenceWithoutItsAttributeReadsTheOneTheFieldHolds(t *testing.T) {
 func TestADocumentIsNeverTakenForWhatItReferences(t *testing.T) {
 	p := readFixture(t, "web-create.json")
 	pol := p.byAddr[Planned]["aws_s3_bucket_policy.exports"]
-	if got := p.Str(Planned, pol, "policy"); got != "" {
-		t.Errorf("policy = %q, want unknown", got)
+	if got, settled := p.Single(Planned, pol, "policy"); got != "" || settled {
+		t.Errorf("policy = %q (settled %v), want unknown", got, settled)
 	}
 	if p.Known(Planned, pol, "policy") {
 		t.Error("the policy must read as unknown")
 	}
-	if got := p.Str(Planned, pol, "bucket"); got != "pg-tf-exports" {
+	if got, _ := p.Single(Planned, pol, "bucket"); got != "pg-tf-exports" {
 		t.Errorf("bucket = %q: an identifier attribute does follow its reference", got)
 	}
 	_, notes := p.s3(Planned)
@@ -130,21 +130,22 @@ func TestReferencesCrossModules(t *testing.T) {
 	if a == nil {
 		t.Fatal("the for_each instance is missing")
 	}
-	if got := p.Str(Planned, a, "subnet_id"); got != "subnet-planned:aws_subnet.a" {
+	if got, _ := p.Single(Planned, a, "subnet_id"); got != "subnet-planned:aws_subnet.a" {
 		t.Errorf("subnet through var.subnet_id = %q", got)
 	}
-	if got := p.Strs(Planned, a, "vpc_security_group_ids"); len(got) != 1 || got[0] != "sg-planned:module.app.aws_security_group.this" {
-		t.Errorf("group inside the module = %v", got)
+	if got, settled := p.All(Planned, a, "vpc_security_group_ids"); len(got) != 1 || got[0] != "sg-planned:module.app.aws_security_group.this" || !settled {
+		t.Errorf("group inside the module = %v (settled %v)", got, settled)
 	}
 	rule := p.byAddr[Planned]["aws_security_group_rule.from_app"]
-	if got := p.Str(Planned, rule, "source_security_group_id"); got != "sg-planned:module.app.aws_security_group.this" {
+	if got, _ := p.Single(Planned, rule, "source_security_group_id"); got != "sg-planned:module.app.aws_security_group.this" {
 		t.Errorf("group through module.app.sg_id = %q", got)
 	}
-	if got := p.Str(Planned, rule, "security_group_id"); got != "sg-planned:aws_vpc.main.default" {
+	if got, _ := p.Single(Planned, rule, "security_group_id"); got != "sg-planned:aws_vpc.main.default" {
 		t.Errorf("the VPC's default group = %q", got)
 	}
 	prof := p.byAddr[Planned]["module.app.aws_iam_instance_profile.this"]
-	if got := p.roleARN(Planned, p.Str(Planned, prof, "role")); got != "arn:aws:iam::planned:role/team/app-role" {
+	role, _ := p.Single(Planned, prof, "role")
+	if got := p.roleARN(Planned, role); got != "arn:aws:iam::planned:role/team/app-role" {
 		t.Errorf("profile role = %q, want the role's ARN with its path", got)
 	}
 }
