@@ -37,27 +37,37 @@ func (p *Plan) loadBalancers(v View, b *netBundle) []string {
 		rec := lb(arn)
 		rec.LoadBalancerName, rec.Type = p.nameOf(v, r), p.lbType(r)
 		rec.Scheme = "internet-facing"
-		if internal, _ := r.Values["internal"].(bool); internal {
+		// Unsettled, it reads as internet-facing, which errs toward reporting.
+		if internal, _, _ := p.Flag(v, r, "internal"); internal {
 			rec.Scheme = "internal"
 		}
-		rec.IPAddressType, _ = r.Values["ip_address_type"].(string)
-		rec.SecurityGroups = p.Strs(v, r, "security_groups")
-		subnets := p.Strs(v, r, "subnets")
-		blocks, _ := r.Values["subnet_mapping"].([]any)
-		for i := range blocks {
-			if sn := p.Str(v, r, "subnet_mapping", i, "subnet_id"); sn != "" {
+		ipType, settled := p.Single(v, r, "ip_address_type")
+		if !settled {
+			ipType = "dualstack" // public on both address families: the most it can be
+		}
+		rec.IPAddressType = ipType
+		groups, groupsSettled := p.All(v, r, "security_groups")
+		rec.SecurityGroups = groups
+		subnets, subnetsSettled := p.All(v, r, "subnets")
+		n, mappingSettled := p.Count(v, r, "subnet_mapping")
+		for i := range n {
+			sn, settled := p.Single(v, r, "subnet_mapping", i, "subnet_id")
+			if sn != "" {
 				subnets = append(subnets, sn)
-			} else {
+			}
+			if !settled || sn == "" {
 				notes = append(notes, r.Address+": a subnet it is in is known only after apply")
 			}
 		}
 		for _, sn := range dedupe(subnets) {
 			rec.AvailabilityZones = append(rec.AvailabilityZones, lbZone{SubnetID: sn})
 		}
-		if !p.Whole(v, r, "subnets") {
+		if !subnetsSettled || !mappingSettled {
 			notes = append(notes, r.Address+": the subnets it is in are known only after apply")
 		}
-		if (unknownAt(r.Unknown, "security_groups") && len(rec.SecurityGroups) == 0) || !p.Whole(v, r, "security_groups") {
+		// No group at all, a load balancer takes its VPC's default one, which the plan does
+		// not say: known only after apply, an empty list is not one.
+		if !groupsSettled || (len(groups) == 0 && !p.Known(v, r, "security_groups")) {
 			notes = append(notes, r.Address+": its security groups are known only after apply")
 		}
 		b.described[arn] = true
@@ -78,20 +88,26 @@ func (p *Plan) loadBalancers(v View, b *netBundle) []string {
 		if !r.Managed() {
 			continue
 		}
-		lbArn := p.Str(v, r, "load_balancer_arn")
-		if lbArn == "" {
+		lbArn, settled := p.Single(v, r, "load_balancer_arn")
+		if !settled || lbArn == "" {
 			notes = append(notes, r.Address+": the load balancer it listens on is known only after apply")
 			continue
 		}
 		rec := lb(lbArn)
-		l := listener{Protocol: strings.ToUpper(p.Str(v, r, "protocol"))}
-		if l.Protocol == "" {
+		proto, settled := p.Single(v, r, "protocol")
+		l := listener{Protocol: strings.ToUpper(proto)}
+		switch {
+		case !settled:
+			l.Protocol = "TCP_UDP" // every transport a listener serves: the most it can be
+		case l.Protocol == "":
 			l.Protocol = "HTTP"
 			if rec.Type == "network" {
 				l.Protocol = "TCP"
 			}
 		}
-		if port, ok := toInt(r.Values["port"]); ok {
+		// Unsettled, the port is not there, and the listener reads as serving every port,
+		// which errs toward reporting.
+		if port, ok, _ := p.Number(v, r, "port"); ok {
 			l.Port = &port
 		}
 		rec.Listeners = append(rec.Listeners, l)
@@ -106,12 +122,12 @@ func (p *Plan) loadBalancers(v View, b *netBundle) []string {
 		if !r.Managed() {
 			continue
 		}
-		l := p.Str(v, r, "listener_arn")
+		l, settled := p.Single(v, r, "listener_arn")
 		lbArn := listenerLB[l]
 		if lbArn == "" && strings.Contains(l, ":listener/") {
 			lbArn = ingestion.LoadBalancerARNFromListener(l)
 		}
-		if lbArn == "" {
+		if !settled || lbArn == "" {
 			notes = append(notes, r.Address+": the listener it adds to is known only after apply")
 			continue
 		}
@@ -141,22 +157,29 @@ func (p *Plan) loadBalancers(v View, b *netBundle) []string {
 		}
 		t := tg(p.arnOf(v, r))
 		typed[t.TargetGroupArn] = true
-		if s, _ := r.Values["target_type"].(string); s != "" {
-			t.TargetType = s
-		} else if p.unsettled(r, "target_type") {
+		if tt, settled := p.Single(v, r, "target_type"); tt != "" {
+			t.TargetType = tt
+		} else if !settled {
 			notes = append(notes, r.Address+": the type of its targets is known only after apply")
 		}
-		t.Protocol, _ = r.Values["protocol"].(string)
-		if port, ok := toInt(r.Values["port"]); ok {
+		// What a load balancer reaches its targets on: without it, it reaches none.
+		proto, protoSettled := p.Single(v, r, "protocol")
+		t.Protocol = proto
+		port, ok, portSettled := p.Number(v, r, "port")
+		if ok {
 			t.Port = &port
+		}
+		if !protoSettled || !portSettled {
+			notes = append(notes, r.Address+": the port its targets are reached on is known only after apply")
 		}
 	}
 	for _, r := range p.Resources(v, "aws_lb_target_group_attachment", "aws_alb_target_group_attachment") {
 		if !r.Managed() {
 			continue
 		}
-		group, id := p.Str(v, r, "target_group_arn"), p.Str(v, r, "target_id")
-		if group == "" || id == "" {
+		group, groupSettled := p.Single(v, r, "target_group_arn")
+		id, idSettled := p.Single(v, r, "target_id")
+		if !groupSettled || !idSettled || group == "" || id == "" {
 			notes = append(notes, r.Address+": the target it registers, or where, is known only after apply")
 			continue
 		}
@@ -168,8 +191,12 @@ func (p *Plan) loadBalancers(v View, b *netBundle) []string {
 			t.TargetType = targetTypeOf(id)
 		}
 		tt := target{ID: id}
-		if port, ok := toInt(r.Values["port"]); ok {
+		port, ok, settled := p.Number(v, r, "port")
+		if ok {
 			tt.Port = &port
+		}
+		if !settled {
+			notes = append(notes, r.Address+": the port its target is reached on is known only after apply")
 		}
 		t.Targets = append(t.Targets, tt)
 	}
@@ -197,7 +224,8 @@ func (p *Plan) loadBalancers(v View, b *netBundle) []string {
 // target group, or each group of a weighted forward. settled is false when the plan
 // cannot say which group one of them is.
 func (p *Plan) forwardTargets(v View, r *Resource, block string) (out []string, settled bool) {
-	settled = true
+	var actions int
+	actions, settled = p.Count(v, r, block) // unsettled: any of its actions may forward
 	add := func(path ...any) {
 		g, ok := p.Single(v, r, path...)
 		if g != "" {
@@ -205,18 +233,15 @@ func (p *Plan) forwardTargets(v View, r *Resource, block string) (out []string, 
 		}
 		settled = settled && ok
 	}
-	actions, _ := r.Values[block].([]any)
-	if len(actions) == 0 && p.unsettled(r, block) {
-		settled = false // its actions are known only after apply: any of them may forward
-	}
 	for i := range actions {
-		if t := p.Str(v, r, block, i, "type"); t != "" && t != "forward" {
+		// Unsettled, the type reads as a forward, which errs toward reporting.
+		if t, _ := p.Single(v, r, block, i, "type"); t != "" && t != "forward" {
 			continue
 		}
 		add(block, i, "target_group_arn")
-		groups, _ := dig(r.Values, block, i, "forward", 0, "target_group")
-		list, _ := groups.([]any)
-		for j := range list {
+		weighted, ok := p.Count(v, r, block, i, "forward", 0, "target_group")
+		settled = settled && ok
+		for j := range weighted {
 			add(block, i, "forward", 0, "target_group", j, "arn")
 		}
 	}
@@ -237,7 +262,9 @@ func (p *Plan) ecsServices(v View, b *netBundle) []string {
 		arn, settled := p.Single(v, r, "task_role_arn")
 		role := taskRole{arn, settled}
 		roles[p.arnOf(v, r)] = role
-		if family, _ := r.Values["family"].(string); family != "" {
+		// Unsettled, the definition is not found by its family: a service that names it so is
+		// noted as one whose definition is outside the plan (unknownTask).
+		if family, _ := p.Single(v, r, "family"); family != "" {
 			roles[family] = role
 		}
 	}
@@ -245,32 +272,35 @@ func (p *Plan) ecsServices(v View, b *netBundle) []string {
 		if !r.Managed() {
 			continue
 		}
-		if _, ok := dig(r.Values, "network_configuration", 0); !ok {
-			if p.unsettled(r, "network_configuration") {
+		if n, settled := p.Count(v, r, "network_configuration"); n == 0 {
+			if !settled {
 				notes = append(notes, r.Address+": its network configuration is known only after apply")
 			}
 			continue // bridge or host networking: no security groups of its own
 		}
-		cluster := p.Str(v, r, "cluster")
+		// Shown only, settled or not: the cluster a service runs in names it, and decides
+		// nothing.
+		cluster, _ := p.Single(v, r, "cluster")
 		if cluster != "" && !strings.HasPrefix(cluster, "arn:") {
 			cluster = "arn:aws:ecs:" + p.regionOf(r) + ":" + p.accountOr() + ":cluster/" + cluster
 		}
+		groups, groupsSettled := p.All(v, r, "network_configuration", 0, "security_groups")
+		subnets, subnetsSettled := p.All(v, r, "network_configuration", 0, "subnets")
 		svc := ecsRecord{ServiceArn: p.id(v, r), ServiceName: p.nameOf(v, r), ClusterArn: cluster,
-			SecurityGroups: p.Strs(v, r, "network_configuration", 0, "security_groups"),
-			Subnets:        p.Strs(v, r, "network_configuration", 0, "subnets"), AssignPublicIP: "DISABLED"}
-		if pub, _ := dig(r.Values, "network_configuration", 0, "assign_public_ip"); pub == true {
+			SecurityGroups: groups, Subnets: subnets, AssignPublicIP: "DISABLED"}
+		if pub, _, settled := p.Flag(v, r, "network_configuration", 0, "assign_public_ip"); pub {
 			svc.AssignPublicIP = "ENABLED"
-		} else if p.unsettled(r, "network_configuration", 0, "assign_public_ip") {
+		} else if !settled {
 			notes = append(notes, r.Address+": whether its tasks get a public address is known only after apply")
 		}
-		if !p.Whole(v, r, "network_configuration", 0, "security_groups") {
+		if !groupsSettled {
 			notes = append(notes, r.Address+": its security groups are known only after apply")
 		}
-		if !p.Whole(v, r, "network_configuration", 0, "subnets") {
+		if !subnetsSettled {
 			notes = append(notes, r.Address+": the subnets it is in are known only after apply")
 		}
-		lbBlocks, _ := r.Values["load_balancer"].([]any)
-		if len(lbBlocks) == 0 && p.unsettled(r, "load_balancer") {
+		lbBlocks, settled := p.Count(v, r, "load_balancer")
+		if !settled {
 			notes = append(notes, r.Address+": the target groups it registers in are known only after apply")
 		}
 		for i := range lbBlocks {

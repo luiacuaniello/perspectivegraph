@@ -41,16 +41,20 @@ func (p *Plan) s3(v View) (custodianBundle, []string) {
 			continue
 		}
 		res := bucket(p.nameOf(v, r))
-		if tags, ok := r.Values["tags"].(map[string]any); ok {
+		tags, settled := p.Tags(v, r)
+		if tags != nil {
 			res["Tags"] = tagList(tags)
+		}
+		if !settled {
+			notes = append(notes, r.Address+": its tags are known only after apply")
 		}
 		// The bucket's own policy attribute, from the provider versions that wrote it
 		// there; aws_s3_bucket_policy below wins when both are set.
 		if cfg := p.configOf(r); cfg != nil {
 			if _, configured := cfg.Expressions["policy"]; configured {
-				if s := p.Str(v, r, "policy"); s != "" {
+				if s, settled := p.Single(v, r, "policy"); s != "" {
 					res["Policy"] = s
-				} else if !p.Known(v, r, "policy") {
+				} else if !settled {
 					notes = append(notes, r.Address+": its policy is known only after apply")
 				}
 			}
@@ -60,13 +64,13 @@ func (p *Plan) s3(v View) (custodianBundle, []string) {
 		if !r.Managed() {
 			continue
 		}
-		name := p.Str(v, r, "bucket")
-		if name == "" {
+		name, settled := p.Single(v, r, "bucket")
+		if !settled || name == "" {
 			notes = append(notes, r.Address+": the bucket it applies to is known only after apply")
 			continue
 		}
 		res := bucket(name)
-		if s := p.Str(v, r, "policy"); s != "" && p.Known(v, r, "policy") {
+		if s, settled := p.Single(v, r, "policy"); settled && s != "" {
 			res["Policy"] = s
 			continue
 		}
@@ -76,14 +80,16 @@ func (p *Plan) s3(v View) (custodianBundle, []string) {
 		if !r.Managed() {
 			continue
 		}
-		name := p.Str(v, r, "bucket")
+		// Block Public Access only takes away: one whose bucket, or a setting, is unsettled
+		// is read as not there, or the setting as off, which errs toward reporting.
+		name, _ := p.Single(v, r, "bucket") // unsettled: dropped
 		if name == "" {
 			continue
 		}
 		res := bucket(name)
 		cfg := map[string]any{}
 		for tf, aws := range blockKeys {
-			on, _ := r.Values[tf].(bool)
+			on, _, _ := p.Flag(v, r, tf) // unsettled: off
 			cfg[aws] = on
 		}
 		res["c7n:PublicAccessBlock"] = cfg
@@ -92,14 +98,14 @@ func (p *Plan) s3(v View) (custodianBundle, []string) {
 		if !r.Managed() {
 			continue
 		}
-		name := p.Str(v, r, "bucket")
-		if name == "" {
+		name, settled := p.Single(v, r, "bucket")
+		if !settled || name == "" {
 			notes = append(notes, r.Address+": the bucket it applies to is known only after apply")
 			continue
 		}
 		var grants []any
-		acl := p.Str(v, r, "acl")
-		if acl == "" && p.unsettled(r, "acl") {
+		acl, settled := p.Single(v, r, "acl")
+		if !settled {
 			notes = append(notes, r.Address+": the canned ACL it sets is known only after apply")
 		}
 		switch acl {
@@ -122,14 +128,20 @@ func (p *Plan) s3(v View) (custodianBundle, []string) {
 		if !r.Managed() {
 			continue
 		}
+		// As a bucket's: a setting unsettled is read as off, and the block, where the account
+		// it applies to is unsettled, as not there - read as this plan's, it could close a
+		// route that another account's leaves open.
+		acct, settled := p.Single(v, r, "account_id")
+		if !settled {
+			continue
+		}
+		if acct == "" {
+			acct = p.Account // not written: the provider's own account
+		}
 		cfg := map[string]any{}
 		for tf, aws := range blockKeys {
-			on, _ := r.Values[tf].(bool)
+			on, _, _ := p.Flag(v, r, tf) // unsettled: off
 			cfg[aws] = on
-		}
-		acct := p.Str(v, r, "account_id")
-		if acct == "" {
-			acct = p.Account
 		}
 		b.Policies = append(b.Policies, custodianPart{Policy: "terraform-plan-account", Resource: "aws.account",
 			Resources: []map[string]any{{"account_id": acct, "c7n:s3-public-block": cfg}}})

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"regexp"
 	"strings"
@@ -207,6 +208,66 @@ func TestOpeningSSHInAPrivateSubnetIsNot(t *testing.T) {
 	}
 	if !r.Analysed {
 		t.Error("the plan describes the instance; it is analysed")
+	}
+}
+
+// What the gate does not decide by, known only after apply, leaves a plan that passes as
+// it passes: a group's name, a tag that cannot mark a crown jewel - on the route the
+// internet already has to an instance and its role. Noted, each would make the gate answer
+// UNKNOWN to every plan that names its resources after a variable, and a gate that answers
+// UNKNOWN to everything gets turned off. A tag that can mark a crown jewel is another
+// matter: known only after apply, it can make what a route reaches one.
+func TestAValueTheGateDoesNotDecideByLeavesAPassAlone(t *testing.T) {
+	prior := webTier([]any{ingress(443, "0.0.0.0/0")}, "igw-0a1", true)
+	if r := verdict(t, planOf(t, prior, prior)); len(r.Blocking) != 0 || r.Incomplete != "" || r.Preexisting == 0 {
+		t.Fatalf("the plan as it is: routes %v, incomplete %q, %d there before it - want a pass, past a route there before it",
+			routes(r), r.Incomplete, r.Preexisting)
+	}
+	// unknownIn is the plan with values of the resource at addr known only after apply,
+	// written from a variable.
+	unknownIn := func(addr string, values, unknown map[string]any) []res {
+		out := changed(prior, addr, values)
+		for i := range out {
+			if out[i].addr == addr {
+				out[i].unknown, out[i].refs = unknown, map[string][]string{}
+				for attr := range unknown {
+					out[i].refs[attr] = []string{"var.from_the_pipeline"}
+				}
+			}
+		}
+		return out
+	}
+	instance := func(tags map[string]any) map[string]any {
+		var v map[string]any
+		for _, r := range prior {
+			if r.addr == "aws_instance.web" {
+				v = maps.Clone(r.values)
+			}
+		}
+		v["tags"] = tags
+		return v
+	}
+	for _, c := range []struct {
+		what    string
+		planned []res
+		noted   string // "" where the plan still passes
+	}{
+		{"the group's name", unknownIn("aws_security_group.web", map[string]any{"id": "sg-0a1", "name": nil, "ingress": []any{ingress(443, "0.0.0.0/0")}},
+			map[string]any{"name": true}), ""},
+		{"the instance's Name tag", unknownIn("aws_instance.web", instance(map[string]any{}),
+			map[string]any{"tags": map[string]any{"Name": true}}), ""},
+		{"the instance's data-classification tag", unknownIn("aws_instance.web", instance(map[string]any{"Name": "web-1"}),
+			map[string]any{"tags": map[string]any{"data-classification": true}}), "aws_instance.web: its tags are known only after apply"},
+	} {
+		r := verdict(t, planOf(t, prior, c.planned))
+		switch {
+		case len(r.Blocking) != 0:
+			t.Errorf("%s known only after apply: routes %v", c.what, routes(r))
+		case c.noted == "" && r.Incomplete != "":
+			t.Errorf("%s known only after apply: incomplete %q, want the plan to pass", c.what, r.Incomplete)
+		case c.noted != "" && !strings.Contains(r.Incomplete, c.noted):
+			t.Errorf("%s known only after apply: incomplete %q, want %q", c.what, r.Incomplete, c.noted)
+		}
 	}
 }
 

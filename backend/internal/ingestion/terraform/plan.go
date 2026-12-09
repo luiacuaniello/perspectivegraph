@@ -437,17 +437,6 @@ func (p *Plan) configOf(r *Resource) *configResource {
 // keys, and its address there.
 type declKey struct{ module, address string }
 
-// Attr returns an attribute of a resource in a view: the value when it is known, or, when
-// it is known only after apply, what the configuration says it will be built from -
-// another resource's identifier, or a placeholder standing for it. The path walks nested
-// blocks: Attr(r, "route", 0, "gateway_id").
-//
-// The second result is false when nothing can be said: the attribute is unknown and its
-// expression cannot be followed (a local value, a function of something unknown).
-func (p *Plan) Attr(v View, r *Resource, path ...any) (any, bool) {
-	return p.attr(v, r, 0, path...)
-}
-
 // maxDepth bounds how far references are followed. Terraform's own references form no
 // cycle, but the plan is input: one written by hand can make two attributes refer to each
 // other, and following them without a bound would never end.
@@ -526,6 +515,13 @@ func (p *Plan) refusal() error {
 	return errTooCostly
 }
 
+// attr is an attribute of a resource in a view, read depth steps into following
+// references: the value when it is known, or, when it is known only after apply, what the
+// configuration says it will be built from - another resource's identifier, or a
+// placeholder standing for it. The path walks nested blocks: attr(v, r, 0, "route", 0,
+// "gateway_id"). The second result is false when nothing can be said: the attribute is
+// unknown and its expression cannot be followed (a local value, a function of something
+// unknown). Readers do not read it: what it cannot say, it says nothing of (read.go).
 func (p *Plan) attr(v View, r *Resource, depth int, path ...any) (any, bool) {
 	if len(path) == 0 || depth > maxDepth {
 		return nil, false
@@ -762,13 +758,9 @@ func held(refs []string, typ, attr string) []string {
 	return out
 }
 
-// Str is Attr for a single string.
-func (p *Plan) Str(v View, r *Resource, path ...any) string {
-	return p.str(v, r, 0, path...)
-}
-
-// str is Str for an attribute read depth steps into following references, as a
-// placeholder built from another attribute reads it (arnAt).
+// str is attr for a single string, "" when there is none - known only after apply, or not
+// there at all, which it does not tell apart (Single does). A placeholder built from another
+// attribute reads it (arnAt), depth steps into following references.
 func (p *Plan) str(v View, r *Resource, depth int, path ...any) string {
 	x, _ := p.attr(v, r, depth, path...)
 	switch t := x.(type) {
@@ -783,9 +775,10 @@ func (p *Plan) str(v View, r *Resource, depth int, path ...any) string {
 	return ""
 }
 
-// Strs is Attr for a list of strings (a single string counts as a list of one).
-func (p *Plan) Strs(v View, r *Resource, path ...any) []string {
-	x, _ := p.Attr(v, r, path...)
+// strs is attr for a list of strings (a single string counts as a list of one), nil when
+// there is none (Members and All say whether that is settled).
+func (p *Plan) strs(v View, r *Resource, path ...any) []string {
+	x, _ := p.attr(v, r, 0, path...)
 	var out []string
 	switch t := x.(type) {
 	case string:
@@ -823,7 +816,7 @@ func (p *Plan) handOn(l []any) bool {
 // Known reports whether an attribute is settled in this view: known now, or known to be
 // built from something the plan can name.
 func (p *Plan) Known(v View, r *Resource, path ...any) bool {
-	_, ok := p.Attr(v, r, path...)
+	_, ok := p.attr(v, r, 0, path...)
 	if ok {
 		return true
 	}
@@ -837,7 +830,7 @@ func (p *Plan) Known(v View, r *Resource, path ...any) bool {
 // the index is - leads each of them to every instance of that resource, the same values
 // for all. Worked out for each instance, a plan that creates n of each and attaches them by
 // key cost the square of n, all of it to hand each instance a list of n that names no
-// single one (Str); a list read whole is handed on, and paid for, by Strs.
+// single one (str); a list read whole is handed on, and paid for, by strs.
 func (p *Plan) resolvedFor(v View, module string, expr exprKey, refs []string, depth int) []any {
 	k := resolvedKey{v, module, expr, depth}
 	vals, done := p.resolved[k]
@@ -857,7 +850,7 @@ type resolvedKey struct {
 	depth  int
 }
 
-// Single is Str for a value a reader stands on one of - the group a rule lets in, the
+// Single is str for a value a reader stands on one of - the group a rule lets in, the
 // subnet an association covers - and whether the plan settles it. It does not when the
 // value is known only after apply and the configuration builds it from references that
 // name none of the plan's resources, or more than one: a reference by count.index or
@@ -866,15 +859,15 @@ type resolvedKey struct {
 // tell rather than that there is none. A value the configuration does not write is the
 // provider's to fill, and AWS leaves these empty - an instance's profile, the source
 // group of a rule that admits addresses - however the plan marks them.
-func (p *Plan) Single(v View, r *Resource, path ...any) (string, bool) {
-	s := p.Str(v, r, path...)
+func (p *Plan) Single(v View, r *Resource, path ...any) (s string, settled bool) {
+	s = p.str(v, r, 0, path...)
 	if s != "" || !unknownAt(r.Unknown, path...) {
 		return s, true
 	}
 	return "", !p.written(r, path...)
 }
 
-// Members is Strs for a list a reader applies a restriction to - the subnets a network ACL
+// Members is strs for a list a reader applies a restriction to - the subnets a network ACL
 // covers, the policies attached to a role, the roles a policy is attached to - and whether
 // the plan settles what it holds. Known only after apply, it does when each reference the
 // configuration builds it from names one member by its identifier (named):
@@ -885,8 +878,8 @@ func (p *Plan) Single(v View, r *Resource, path ...any) (string, bool) {
 // picks one list of several. Read through them, the list may hold more than it will. More
 // of what only lets in errs toward reporting a route; more of what restricts can close one
 // that stays open, so a reader notes what it then applies.
-func (p *Plan) Members(v View, r *Resource, path ...any) ([]string, bool) {
-	l := p.Strs(v, r, path...)
+func (p *Plan) Members(v View, r *Resource, path ...any) (l []string, settled bool) {
+	l = p.strs(v, r, path...)
 	if !unknownAt(r.Unknown, path...) {
 		return l, true
 	}
@@ -946,18 +939,58 @@ func (p *Plan) named(v View, module string, refs []string, attr string) bool {
 	return true
 }
 
-// written reports whether the configuration builds the attribute at path from references,
-// or may: a resource whose configuration the plan does not hold may write anything, and
-// so may a dynamic block, which the plan's configuration does not show (unshown).
+// written reports whether the configuration builds the attribute at path, or may: with
+// any expression the plan shows there (shown) - references; functions of none, uuid() or
+// timestamp(), which the plan writes as an expression holding neither references nor a
+// constant; blocks, beside which a dynamic block can stand - and wherever the plan's
+// configuration does not show what it writes: a resource whose configuration the plan does
+// not hold may write anything, and so may a dynamic block (unshown). Asked only of a value
+// known only after apply: written, it is the configuration's, and not the provider's to
+// fill. Where an expression has references the plan shows it, so they are not parsed here:
+// asked of each instance of a block, that cost the square of the references it shares.
 func (p *Plan) written(r *Resource, path ...any) bool {
 	cfg := p.configOf(r)
-	if cfg == nil {
-		return true
-	}
-	if _, ok := p.refsOf(cfg, cfg.Expressions, path...); ok {
+	if cfg == nil || p.shown(cfg, path...) {
 		return true
 	}
 	return p.unshown(r, cfg, path...)
+}
+
+// shown reports whether the configuration writes an expression at path, whatever it holds:
+// references, a constant, a function of none, blocks, or one expression for a whole list
+// of them.
+func (p *Plan) shown(cfg *configResource, path ...any) bool {
+	exprs, top := cfg.Expressions, true
+	for len(path) > 0 {
+		name, isName := path[0].(string)
+		raw, set := exprs[name]
+		if !isName || !set {
+			return false
+		}
+		if len(path) == 1 {
+			return true
+		}
+		var l blockList
+		if top {
+			k := exprKey{cfg, pathKey(path[:1])}
+			var done bool
+			if l, done = p.blocks[k]; !done {
+				l = parseBlocks(raw)
+				p.blocks[k] = l
+			}
+		} else {
+			l = parseBlocks(raw)
+		}
+		if l.asAttr {
+			return true // one expression writes all of it
+		}
+		i, isIndex := path[1].(int)
+		if !isIndex || i < 0 || i >= len(l.blocks) {
+			return false
+		}
+		exprs, path, top = l.blocks[i], path[2:], false
+	}
+	return true
 }
 
 // unshown reports whether the configuration writes the value at path, known only after

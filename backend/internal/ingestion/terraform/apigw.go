@@ -85,19 +85,18 @@ func (p *Plan) apis(v View) (apiBundle, []string) {
 			continue
 		}
 		a := restAPI(p.id(v, r))
-		a.Name, _ = r.Values["name"].(string)
-		a.EndpointTypes = p.Strs(v, r, "endpoint_configuration", 0, "types")
-		a.DisableExecuteAPIEndpoint, _ = r.Values["disable_execute_api_endpoint"].(bool)
-		if s, _ := r.Values["policy"].(string); s != "" && !unknownAt(r.Unknown, "policy") {
-			a.Policy = s
-		} else if unknownAt(r.Unknown, "policy") {
-			if cfg := p.configOf(r); cfg != nil {
-				if _, set := cfg.Expressions["policy"]; set {
-					notes = append(notes, r.Address+": its resource policy is known only after apply")
-				}
-			}
+		a.Name, _ = p.Single(v, r, "name") // shown only, settled or not
+		// Unsettled, the API reads as public, with its endpoint on, which errs toward
+		// reporting.
+		a.EndpointTypes, _ = p.All(v, r, "endpoint_configuration", 0, "types")
+		a.DisableExecuteAPIEndpoint, _, _ = p.Flag(v, r, "disable_execute_api_endpoint") // unsettled: on
+		if pol, settled := p.Single(v, r, "policy"); pol != "" {
+			a.Policy = pol
+		} else if !settled {
+			notes = append(notes, r.Address+": its resource policy is known only after apply")
 		}
-		root, _ := r.Values["root_resource_id"].(string)
+		// Unsettled, it is an identifier assigned on apply, which the placeholder stands for.
+		root, _ := p.Assigned(v, r, "root_resource_id")
 		if root == "" {
 			root = p.placeholder(v, r, "root_resource_id")
 		}
@@ -108,12 +107,15 @@ func (p *Plan) apis(v View) (apiBundle, []string) {
 		if !r.Managed() {
 			continue
 		}
-		id := p.Str(v, r, "rest_api_id")
+		id, settled := p.Single(v, r, "rest_api_id")
+		if !settled {
+			notes = append(notes, r.Address+": the API whose resource policy it sets is known only after apply")
+		}
 		if id == "" {
 			continue
 		}
-		if s, _ := r.Values["policy"].(string); s != "" && !unknownAt(r.Unknown, "policy") {
-			restAPI(id).Policy = s
+		if pol, settled := p.Single(v, r, "policy"); settled && pol != "" {
+			restAPI(id).Policy = pol
 			continue
 		}
 		notes = append(notes, r.Address+": the resource policy of API "+id+" is known only after apply")
@@ -125,10 +127,14 @@ func (p *Plan) apis(v View) (apiBundle, []string) {
 		if !r.Managed() {
 			continue
 		}
-		n := node{parent: p.Str(v, r, "parent_id")}
-		n.part, _ = r.Values["path_part"].(string)
-		if !unknownAt(r.Unknown, "path") {
-			n.path, _ = r.Values["path"].(string)
+		var parentSettled, partSettled bool
+		n := node{}
+		n.parent, parentSettled = p.Single(v, r, "parent_id")
+		n.part, partSettled = p.Single(v, r, "path_part")
+		// Unsettled, the path is worked out from the resource's parent and part.
+		n.path, _ = p.Assigned(v, r, "path")
+		if n.path == "" && (!parentSettled || !partSettled) {
+			notes = append(notes, r.Address+": the path it serves is known only after apply")
 		}
 		resources[p.id(v, r)] = n
 	}
@@ -145,30 +151,32 @@ func (p *Plan) apis(v View) (apiBundle, []string) {
 		return strings.TrimSuffix(pathOf(n.parent, depth+1), "/") + "/" + n.part
 	}
 
-	type key struct{ api, resource, method string }
-	methods := map[key]*restMethod{}
-	var methodOrder []key
+	methods := map[methodKeyOf]*restMethod{}
+	var methodOrder []methodKeyOf
 	for _, r := range p.Resources(v, "aws_api_gateway_method") {
 		if !r.Managed() {
 			continue
 		}
-		k := key{p.Str(v, r, "rest_api_id"), p.Str(v, r, "resource_id"), strings.ToUpper(p.Str(v, r, "http_method"))}
-		if k.api == "" {
+		k, apiSettled, resourceSettled, methodSettled := p.methodKey(v, r)
+		if !apiSettled || k.api == "" {
 			notes = append(notes, r.Address+": the API it belongs to is known only after apply")
 			continue
 		}
-		if k.resource == "" {
+		if !resourceSettled || k.resource == "" {
 			// Read at the API's root, where it may stand in for another method.
 			notes = append(notes, r.Address+": the resource it is on is known only after apply")
 		}
-		if k.method == "" && p.unsettled(r, "http_method") {
+		if !methodSettled {
 			notes = append(notes, r.Address+": the HTTP method it answers is known only after apply")
 		}
-		m := &restMethod{Path: pathOf(k.resource, 0), HTTPMethod: k.method, AuthorizationType: strings.ToUpper(p.Str(v, r, "authorization"))}
+		// Unsettled, it asks for no authorization and no API key, which errs toward
+		// reporting.
+		auth, _ := p.Single(v, r, "authorization")
+		m := &restMethod{Path: pathOf(k.resource, 0), HTTPMethod: k.method, AuthorizationType: strings.ToUpper(auth)}
 		if m.AuthorizationType == "" {
 			m.AuthorizationType = "NONE"
 		}
-		m.APIKeyRequired, _ = r.Values["api_key_required"].(bool)
+		m.APIKeyRequired, _, _ = p.Flag(v, r, "api_key_required") // unsettled: none
 		methods[k] = m
 		methodOrder = append(methodOrder, k)
 	}
@@ -176,13 +184,14 @@ func (p *Plan) apis(v View) (apiBundle, []string) {
 		if !r.Managed() {
 			continue
 		}
-		k := key{p.Str(v, r, "rest_api_id"), p.Str(v, r, "resource_id"), strings.ToUpper(p.Str(v, r, "http_method"))}
-		if k.api == "" || k.resource == "" || (k.method == "" && p.unsettled(r, "http_method")) {
+		k, apiSettled, resourceSettled, methodSettled := p.methodKey(v, r)
+		if !apiSettled || !resourceSettled || !methodSettled || k.api == "" || k.resource == "" {
 			notes = append(notes, r.Address+": the method it integrates is known only after apply")
 		}
 		if m, ok := methods[k]; ok {
-			m.IntegrationType = strings.ToUpper(p.Str(v, r, "type"))
-			if m.IntegrationType == "" && p.unsettled(r, "type") {
+			typ, settled := p.Single(v, r, "type")
+			m.IntegrationType = strings.ToUpper(typ)
+			if !settled {
 				notes = append(notes, r.Address+": its integration type is known only after apply")
 			}
 			uri, settled := p.Single(v, r, "uri")
@@ -203,12 +212,13 @@ func (p *Plan) apis(v View) (apiBundle, []string) {
 		if !r.Managed() {
 			continue
 		}
-		id, stage := p.Str(v, r, "rest_api_id"), p.Str(v, r, "stage_name")
-		if id == "" {
+		id, idSettled := p.Single(v, r, "rest_api_id")
+		stage, stageSettled := p.Single(v, r, "stage_name")
+		if !idSettled || id == "" {
 			notes = append(notes, r.Address+": the API it deploys is known only after apply")
 			continue
 		}
-		if stage == "" && p.unsettled(r, "stage_name") {
+		if !stageSettled {
 			notes = append(notes, r.Address+": the stage it deploys is known only after apply")
 		}
 		if stage != "" && !staged[[2]string{id, stage}] {
@@ -234,9 +244,11 @@ func (p *Plan) apis(v View) (apiBundle, []string) {
 			continue
 		}
 		a := httpAPI(p.id(v, r))
-		a.Name, _ = r.Values["name"].(string)
-		a.ProtocolType, _ = r.Values["protocol_type"].(string)
-		a.DisableExecuteAPIEndpoint, _ = r.Values["disable_execute_api_endpoint"].(bool)
+		// Shown only, settled or not: the name, and whether the API is an HTTP or a WebSocket
+		// one, name it and decide nothing.
+		a.Name, _ = p.Single(v, r, "name")
+		a.ProtocolType, _ = p.Single(v, r, "protocol_type")                              // shown only, settled or not
+		a.DisableExecuteAPIEndpoint, _, _ = p.Flag(v, r, "disable_execute_api_endpoint") // unsettled: on
 		b.described[a.APIID] = true
 		// Quick create: a target on the API itself is a default route, integration and
 		// stage, created with it and asking for nothing.
@@ -252,7 +264,9 @@ func (p *Plan) apis(v View) (apiBundle, []string) {
 			if strings.Contains(t, ":lambda:") {
 				typ = "AWS_PROXY"
 			}
-			routeKey, _ := r.Values["route_key"].(string)
+			// Shown only, settled or not: the key names the route, which asks for nothing
+			// whatever it is.
+			routeKey, _ := p.Single(v, r, "route_key")
 			if routeKey == "" {
 				routeKey = "$default"
 			}
@@ -266,19 +280,25 @@ func (p *Plan) apis(v View) (apiBundle, []string) {
 		if !r.Managed() {
 			continue
 		}
-		id := p.Str(v, r, "api_id")
-		if id == "" {
+		id, settled := p.Single(v, r, "api_id")
+		if !settled || id == "" {
 			notes = append(notes, r.Address+": the API it belongs to is known only after apply")
 			continue
 		}
 		uri, settled := p.Single(v, r, "integration_uri")
-		in := httpIntegration{IntegrationID: p.id(v, r), IntegrationType: strings.ToUpper(p.Str(v, r, "integration_type")),
-			IntegrationURI: uri, ConnectionType: strings.ToUpper(p.Str(v, r, "connection_type"))}
+		typ, typSettled := p.Single(v, r, "integration_type")
+		conn, connSettled := p.Single(v, r, "connection_type")
+		in := httpIntegration{IntegrationID: p.id(v, r), IntegrationType: strings.ToUpper(typ),
+			IntegrationURI: uri, ConnectionType: strings.ToUpper(conn)}
 		if !settled && reachesIn(in.IntegrationType, in.ConnectionType) {
 			notes = append(notes, r.Address+": what it calls is known only after apply")
 		}
-		if in.IntegrationType == "" && p.unsettled(r, "integration_type") {
+		if !typSettled {
 			notes = append(notes, r.Address+": its integration type is known only after apply")
+		}
+		if !connSettled {
+			// Over a VPC link, it calls what the graph holds; over the internet, nothing.
+			notes = append(notes, r.Address+": how it connects is known only after apply")
 		}
 		if a := p.mayName(v, "aws_lambda_function", "function_name", lambdaNameIn(uri)); a != "" {
 			notes = append(notes, r.Address+": what it calls may be "+a+", whose name is known only after apply")
@@ -290,8 +310,8 @@ func (p *Plan) apis(v View) (apiBundle, []string) {
 		if !r.Managed() {
 			continue
 		}
-		id := p.Str(v, r, "api_id")
-		if id == "" {
+		id, settled := p.Single(v, r, "api_id")
+		if !settled || id == "" {
 			notes = append(notes, r.Address+": the API it belongs to is known only after apply")
 			continue
 		}
@@ -299,11 +319,15 @@ func (p *Plan) apis(v View) (apiBundle, []string) {
 		if !settled {
 			notes = append(notes, r.Address+": the integration it routes to is known only after apply")
 		}
-		rt := httpRoute{RouteKey: p.Str(v, r, "route_key"), AuthorizationType: strings.ToUpper(p.Str(v, r, "authorization_type")), Target: target}
+		// Shown only, settled or not: the key names the route. Unsettled, the route asks
+		// for no authorization and no API key, which errs toward reporting.
+		key, _ := p.Single(v, r, "route_key")
+		auth, _ := p.Single(v, r, "authorization_type") // unsettled: none
+		rt := httpRoute{RouteKey: key, AuthorizationType: strings.ToUpper(auth), Target: target}
 		if rt.AuthorizationType == "" {
 			rt.AuthorizationType = "NONE"
 		}
-		rt.APIKeyRequired, _ = r.Values["api_key_required"].(bool)
+		rt.APIKeyRequired, _, _ = p.Flag(v, r, "api_key_required") // unsettled: none
 		a := httpAPI(id)
 		a.Routes = append(a.Routes, rt)
 	}
@@ -311,12 +335,13 @@ func (p *Plan) apis(v View) (apiBundle, []string) {
 		if !r.Managed() {
 			continue
 		}
-		id, name := p.Str(v, r, "api_id"), p.Str(v, r, "name")
-		if id == "" {
+		id, idSettled := p.Single(v, r, "api_id")
+		name, nameSettled := p.Single(v, r, "name")
+		if !idSettled || id == "" {
 			notes = append(notes, r.Address+": the API it deploys is known only after apply")
 			continue
 		}
-		if name == "" && p.unsettled(r, "name") {
+		if !nameSettled {
 			notes = append(notes, r.Address+": the stage it deploys is known only after apply")
 		}
 		if name != "" && !staged[[2]string{id, name}] {
@@ -341,17 +366,16 @@ func (p *Plan) apis(v View) (apiBundle, []string) {
 // it names none of the plan's integrations, or more than one - each instance, when the
 // route picks one by count.index or each.key.
 func (p *Plan) routeTarget(v View, r *Resource) (target string, settled bool) {
-	if !unknownAt(r.Unknown, "target") {
-		s, _ := r.Values["target"].(string)
-		return s, true
+	if target, settled = p.Raw(v, r, "target"); settled {
+		return target, true // known, or the provider's to fill
 	}
 	cfg := p.configOf(r)
 	if cfg == nil {
 		return "", false
 	}
-	refs := p.targetRefs(cfg)
+	refs := p.targetRefs(cfg) // worked out once for the block
 	if len(refs) == 0 {
-		return "", !p.written(r, "target")
+		return "", false
 	}
 	var ids []string
 	for _, x := range p.resolveAll(v, r.Module, refs, 0) {
@@ -364,6 +388,19 @@ func (p *Plan) routeTarget(v View, r *Resource) (target string, settled bool) {
 	}
 	return "integrations/" + ids[0], true
 }
+
+// methodKey is what names a REST method, or the method an integration is for - its API,
+// its resource and its HTTP method - and whether the plan settles each.
+func (p *Plan) methodKey(v View, r *Resource) (k methodKeyOf, apiSettled, resourceSettled, settled bool) {
+	k.api, apiSettled = p.Single(v, r, "rest_api_id")
+	k.resource, resourceSettled = p.Single(v, r, "resource_id")
+	method, settled := p.Single(v, r, "http_method")
+	k.method = strings.ToUpper(method)
+	return k, apiSettled, resourceSettled, settled
+}
+
+// methodKeyOf names a REST method: its API, resource and HTTP method.
+type methodKeyOf struct{ api, resource, method string }
 
 // reachesIn reports whether an integration of this type, over this connection, can call
 // what the graph holds: a function, or a load balancer through a VPC link. An HTTP or

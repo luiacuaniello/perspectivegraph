@@ -144,6 +144,12 @@ Every door is open by default for zero-config local dev - and the backend
   JWKS - each algorithm only with a key of its own kind and curve; `role` and
   `tenant` claims). RBAC roles are `viewer` / `operator` / `admin`; GraphiQL is
   disabled when auth is on, and the dashboard is built with `VITE_API_TOKEN`.
+  A query is read one way: a POST with a JSON body sent as `application/json`, or a GET
+  with it in the URL; any other content type is refused with 415, before the body is read.
+  While the API is open, the GraphiQL page loads its files from jsDelivr at pinned
+  versions, each checked by the browser against its hash (Subresource Integrity), under a
+  Content-Security-Policy that lets it run those files and nothing else, and sends no
+  Referer, which would hand the CDN the query in its URL.
 - **Multi-tenancy** - each tenant's assets live in their **own isolated graph**
   (a separate Apache AGE graph + search index). Ingest routes by the
   authenticated tenant; queries are scoped to it. A tenant can never read or

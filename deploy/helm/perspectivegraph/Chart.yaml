@@ -58,15 +58,21 @@ annotations:
   artifacthub.io/containsSecurityUpdates: "true"
   artifacthub.io/changes: |
     - kind: security
-      description: A GraphQL query sent in the URL of a POST, as application/graphql or as a form is now held to the guard's depth, cost and introspection limits
+      description: The API reads a GraphQL query one way - a GET's URL or a POST's JSON body - and the guard measures the query that runs; a query sent in the URL of a POST, as application/graphql or as a form, which ran past the guard's depth, cost and introspection limits, is refused
       links:
         - name: GHSA-87fv-fm57-qmf6
           url: https://github.com/luiacuaniello/perspectivegraph/security/advisories/GHSA-87fv-fm57-qmf6
+    - kind: changed
+      description: A POST to /graphql must send its JSON body as application/json; any other content type is answered 415, a POST with a query in its URL 400, another method 405
+    - kind: security
+      description: The GraphiQL playground loads GraphiQL 4.1.2 and React 18.3.1 at pinned versions checked by Subresource Integrity, under a Content-Security-Policy, instead of GraphiQL 0.11.11 and React 15.4.2 with no check
     - kind: security
       description: A Terraform plan whose route runs through a value known only after apply or a dynamic block no longer passes the merge gate
       links:
         - name: GHSA-9xqr-gm5w-4pqw
           url: https://github.com/luiacuaniello/perspectivegraph/security/advisories/GHSA-9xqr-gm5w-4pqw
+    - kind: security
+      description: The merge gate's Terraform reader takes every value through a read that says whether the plan settles it, held there by a test; tags that can mark a crown jewel, security group rule types, target group ports, Lambda URL authorization and more, known only after apply, now make the verdict unknown instead of pass
   artifacthub.io/images: |
     - name: backend
       image: ghcr.io/luiacuaniello/perspectivegraph:v1.43.1 # x-release-please-version

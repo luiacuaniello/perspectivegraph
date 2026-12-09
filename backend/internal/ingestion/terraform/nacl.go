@@ -51,7 +51,7 @@ func (p *Plan) networkACLs(v View, b *netBundle) []string {
 		}
 		id := p.id(v, r)
 		if r.Type == "aws_default_network_acl" {
-			if d := p.Str(v, r, "default_network_acl_id"); d != "" {
+			if d, settled := p.Single(v, r, "default_network_acl_id"); settled && d != "" {
 				id = d
 			} else {
 				notes = append(notes, r.Address+": the network ACL it adopts is known only after apply")
@@ -60,28 +60,30 @@ func (p *Plan) networkACLs(v View, b *netBundle) []string {
 		a := acl(id)
 		b.described[id] = true
 		cfg := p.configOf(r)
+		// Entries written into the ACL itself, known only after apply, are entries lost;
+		// without them the attribute is computed from the rule resources read below. Only
+		// the ingress ones can be: egress entries decide nothing the gate asks (aclAdmits).
+		whole := true
 		for _, dir := range []string{"ingress", "egress"} {
 			inline := false
 			if cfg != nil {
 				_, inline = cfg.Expressions[dir]
 			}
-			blocks, _ := r.Values[dir].([]any)
-			for _, blk := range blocks {
-				m, ok := blk.(map[string]any)
-				if !ok {
-					continue
-				}
-				e := naclEntryOf(m, dir == "egress", "rule_no", "action")
-				if !inline && hasKey(dropped[id], entryKey{e.Egress, e.RuleNumber}) {
-					continue
+			ingress := dir == "ingress"
+			n, settled := p.Count(v, r, dir)
+			whole = whole && (settled || !ingress)
+			for i := range n {
+				e, settled := p.naclEntry(v, r, !ingress, []any{dir, i}, "rule_no", "action")
+				whole = whole && (settled || !ingress)
+				if e.RuleNumber == 0 || (!inline && hasKey(dropped[id], entryKey{e.Egress, e.RuleNumber})) {
+					continue // without a number, not an entry AWS keeps
 				}
 				a.set(e)
 			}
 		}
-		// Entries written into the ACL itself, known only after apply, are entries lost;
-		// without them the attribute is computed from the rule resources read below.
-		notes = append(notes, p.unknownBlocks(v, r, "ingress", "its ingress entries", "rule_no", "action", "protocol",
-			"from_port", "to_port", "cidr_block", "ipv6_cidr_block")...)
+		if !whole {
+			notes = append(notes, r.Address+": its ingress entries are known only after apply")
+		}
 		subnets, settled := p.Members(v, r, "subnet_ids")
 		for _, sn := range subnets {
 			assoc[sn] = id
@@ -95,21 +97,28 @@ func (p *Plan) networkACLs(v View, b *netBundle) []string {
 		if !r.Managed() {
 			continue
 		}
-		id := p.Str(v, r, "network_acl_id")
-		if id == "" {
+		id, settled := p.Single(v, r, "network_acl_id")
+		if !settled || id == "" {
 			notes = append(notes, r.Address+": the network ACL it changes is known only after apply")
 			continue
 		}
-		egress, _ := r.Values["egress"].(bool)
+		egress, _, egressSettled := p.Flag(v, r, "egress")
+		e, settled := p.naclEntry(v, r, egress, nil, "rule_number", "rule_action")
+		if !egressSettled || (!egress && !settled) {
+			notes = append(notes, r.Address+": the entry it sets is known only after apply")
+		}
 		a := acl(id)
-		a.set(naclEntryOf(r.Values, egress, "rule_number", "rule_action"))
+		if e.RuleNumber != 0 {
+			a.set(e)
+		}
 	}
 	for _, r := range p.Resources(v, "aws_network_acl_association") {
 		if !r.Managed() {
 			continue
 		}
-		sn, id := p.Str(v, r, "subnet_id"), p.Str(v, r, "network_acl_id")
-		if sn == "" || id == "" {
+		sn, snSettled := p.Single(v, r, "subnet_id")
+		id, idSettled := p.Single(v, r, "network_acl_id")
+		if !snSettled || !idSettled || sn == "" || id == "" {
 			notes = append(notes, r.Address+": the subnet it associates, or with which network ACL, is known only after apply")
 			continue
 		}
@@ -145,24 +154,29 @@ func (p *Plan) networkACLs(v View, b *netBundle) []string {
 	return notes
 }
 
-// naclEntryOf reads one entry, written inline in an ACL (rule_no, action) or as a rule
-// resource (rule_number, rule_action), into EC2's shape.
-func naclEntryOf(m map[string]any, egress bool, numberKey, actionKey string) naclEntry {
-	str := func(k string) string {
-		s, _ := m[k].(string)
-		return s
-	}
-	n, _ := toInt(m[numberKey])
-	e := naclEntry{RuleNumber: n, Egress: egress, CidrBlock: str("cidr_block"), Ipv6CidrBlock: str("ipv6_cidr_block"),
-		RuleAction: strings.ToLower(str(actionKey)), Protocol: protocol(str("protocol"))}
+// naclEntry reads one entry - written inline in an ACL (rule_no, action), the block at
+// path, or as a rule resource (rule_number, rule_action), with no path - into EC2's shape,
+// and whether the plan settles all of it: an entry whose number, action, range or ports
+// are known only after apply can let in, or keep out, what it reads as not.
+func (p *Plan) naclEntry(v View, r *Resource, egress bool, path []any, numberKey, actionKey string) (e naclEntry, settled bool) {
+	at := func(attr string) []any { return append(path[:len(path):len(path)], attr) }
+	n, _, nSettled := p.Number(v, r, at(numberKey)...)
+	cidr, cidrSettled := p.Single(v, r, at("cidr_block")...)
+	cidr6, cidr6Settled := p.Single(v, r, at("ipv6_cidr_block")...)
+	action, actionSettled := p.Single(v, r, at(actionKey)...)
+	proto, protoSettled := p.Single(v, r, at("protocol")...)
+	e = naclEntry{RuleNumber: n, Egress: egress, CidrBlock: cidr, Ipv6CidrBlock: cidr6,
+		RuleAction: strings.ToLower(action), Protocol: protocol(proto)}
+	settled = nSettled && cidrSettled && cidr6Settled && actionSettled && protoSettled
 	if e.Protocol != "-1" {
-		from, fok := toInt(m["from_port"])
-		to, tok := toInt(m["to_port"])
+		from, fok, fSettled := p.Number(v, r, at("from_port")...)
+		to, tok, tSettled := p.Number(v, r, at("to_port")...)
 		if fok && tok {
 			e.PortRange = &portBounds{From: &from, To: &to}
 		}
+		settled = settled && fSettled && tSettled
 	}
-	return e
+	return e, settled
 }
 
 // entryList is an ACL's entries, one per rule number and direction, as AWS keeps them: an

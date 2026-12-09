@@ -92,3 +92,17 @@ func CrownJewelFromTags(tags map[string]string) bool {
 	}
 	return false
 }
+
+// IsCrownJewelTagKey reports whether a tag of this key can make a resource a crown jewel
+// (CrownJewelFromTags): one whose value a reader does not know may.
+func IsCrownJewelTagKey(key string) bool {
+	if strings.EqualFold(key, "crown-jewel") {
+		return true
+	}
+	for _, k := range CrownJewelTagKeys {
+		if strings.EqualFold(key, k) {
+			return true
+		}
+	}
+	return false
+}
