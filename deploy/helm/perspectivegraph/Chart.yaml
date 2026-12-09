@@ -66,6 +66,8 @@ annotations:
       description: A POST to /graphql must send its JSON body as application/json; any other content type is answered 415, a POST with a query in its URL 400, another method 405
     - kind: security
       description: The GraphiQL playground loads GraphiQL 4.1.2 and React 18.3.1 at pinned versions checked by Subresource Integrity, under a Content-Security-Policy, instead of GraphiQL 0.11.11 and React 15.4.2 with no check
+    - kind: fixed
+      description: The GraphQL playground opened from the dashboard loads; the dashboard's nginx no longer adds its own Content-Security-Policy to /graphql, where it refused the playground's files
     - kind: security
       description: A Terraform plan whose route runs through a value known only after apply or a dynamic block no longer passes the merge gate
       links:

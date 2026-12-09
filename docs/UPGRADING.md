@@ -51,10 +51,19 @@ from jsDelivr at pinned versions, each file checked by the browser against its h
 alone; the handler's page loaded GraphiQL 0.11.11 and React 15.4.2 with no check. A `query`
 in the URL opens in the editor and is run from it, not by the server as the page loads.
 
+The dashboard's "GraphQL playground" link opens that page through the dashboard's nginx, which
+added its own Content-Security-Policy to `/graphql` as to every page it serves. A browser
+enforces every policy it gets, and the dashboard's refused the playground's files: the page
+stayed at "Loading GraphiQL...", as the handler's page, whose files came from the CDN too, did
+before it. The dashboard's nginx - the image's and the chart's - now adds no policy there:
+`/graphql` keeps `X-Content-Type-Options` and `X-Frame-Options`, and the page runs under the
+API's policy alone.
+
 What to do: if a client of yours sends its queries one of the refused ways, send them as JSON
 with `Content-Type: application/json` - `curl` needs `-H 'Content-Type: application/json'`
 beside `-d`. The dashboard, the CLI, the GitHub Action, the MCP server and the Postman
-collection send JSON already.
+collection send JSON already. A proxy of yours that adds a Content-Security-Policy to every
+path does to the playground what the dashboard's did: leave `/graphql` out of it.
 
 ### The audit log on file names the records it could not write
 

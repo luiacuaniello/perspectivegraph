@@ -149,7 +149,9 @@ Every door is open by default for zero-config local dev - and the backend
   While the API is open, the GraphiQL page loads its files from jsDelivr at pinned
   versions, each checked by the browser against its hash (Subresource Integrity), under a
   Content-Security-Policy that lets it run those files and nothing else, and sends no
-  Referer, which would hand the CDN the query in its URL.
+  Referer, which would hand the CDN the query in its URL. The dashboard's nginx adds no
+  policy of its own on `/graphql`, so the page opened from the dashboard runs under that
+  one alone; `scripts/csp-check.py` holds both of the dashboard's nginx configs to it.
 - **Multi-tenancy** - each tenant's assets live in their **own isolated graph**
   (a separate Apache AGE graph + search index). Ingest routes by the
   authenticated tenant; queries are scoped to it. A tenant can never read or

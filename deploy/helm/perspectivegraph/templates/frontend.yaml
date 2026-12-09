@@ -43,6 +43,11 @@ data:
       location /graphql {
         proxy_pass http://{{ include "perspectivegraph.backendHost" . }}:{{ .Values.service.apiPort }}/graphql;
         proxy_set_header Host $host;
+        # As in the image's nginx.conf: the API sets the GraphiQL page's own policy, and
+        # the dashboard's added beside it would refuse the page's pinned files. Headers of
+        # its own here keep the server-level set, CSP with it, off this location.
+        add_header X-Content-Type-Options nosniff        always;
+        add_header X-Frame-Options        DENY           always;
       }
       location /export/ {
         proxy_pass http://{{ include "perspectivegraph.backendHost" . }}:{{ .Values.service.apiPort }}/export/;
