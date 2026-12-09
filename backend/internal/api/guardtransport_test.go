@@ -355,6 +355,22 @@ func TestThePlaygroundIsServedToABrowserWhileTheAPIIsOpen(t *testing.T) {
 	}
 }
 
+// A link to the playground carries its query, and its variables, in the URL. GraphiQL takes
+// them as `query` and `variables`, and opens them in the tab that holds them or in a new one
+// beside the tabs the browser has saved. Handed over as `defaultQuery`, a link opened the
+// saved tabs instead whenever there were any. What GraphiQL does with them is checked in a
+// browser; this keeps the page from going back.
+func TestAPlaygroundLinkOpensItsQuery(t *testing.T) {
+	for _, want := range []string{`query: params.get("query")`, `variables: params.get("variables")`} {
+		if !strings.Contains(graphiqlBootCode, want) {
+			t.Errorf("the GraphiQL page does not hand GraphiQL %s", want)
+		}
+	}
+	if strings.Contains(graphiqlBootCode, "defaultQuery") {
+		t.Error("the GraphiQL page hands a link's query over as defaultQuery, which GraphiQL drops once tabs are saved")
+	}
+}
+
 // The playground loads its code from a CDN, so the page is only as safe as the files it
 // is allowed to run. Each one is pinned to an exact version and carries the hash the
 // browser checks it against (Subresource Integrity); the Content-Security-Policy names

@@ -48,8 +48,9 @@ A query within budget comes back as before: 200, the same JSON, `errors` in the 
 The GraphiQL playground, served while the API is open, loads GraphiQL 4.1.2 and React 18.3.1
 from jsDelivr at pinned versions, each file checked by the browser against its hash
 (Subresource Integrity), under a Content-Security-Policy that lets the page run those files
-alone; the handler's page loaded GraphiQL 0.11.11 and React 15.4.2 with no check. A `query`
-in the URL opens in the editor and is run from it, not by the server as the page loads.
+alone; the handler's page loaded GraphiQL 0.11.11 and React 15.4.2 with no check. A link's
+`query` and `variables` open in the editor - in a tab of their own, beside the tabs the browser
+has saved - and are run from it, not by the server as the page loads.
 
 The dashboard's "GraphQL playground" link opens that page through the dashboard's nginx, which
 added its own Content-Security-Policy to `/graphql` as to every page it serves. A browser

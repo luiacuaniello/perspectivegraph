@@ -274,20 +274,24 @@ func wantsGraphiQL(r *http.Request) bool {
 // and the page stays empty - and TestTheGraphiQLPageChecksEveryFileItLoads keeps each file
 // pinned and checked.
 const (
-	graphiqlCSS      = "https://cdn.jsdelivr.net/npm/graphiql@4.1.2/graphiql.min.css"
-	graphiqlCSSHash  = "sha256-MEh+B2NdMSpj9kexQNN3QKc8UzMrCXW/Sx/phcpuyIU="
-	reactJS          = "https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js"
-	reactJSHash      = "sha256-2Unxw2h67a3O2shSYYZfKbF80nOZfn9rK/xTsvnUxN0="
-	reactDOMJS       = "https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js"
-	reactDOMJSHash   = "sha256-NfT5dPSyvNRNpzljNH+JUuNB+DkJ5EmCJ9Tia5j2bw0="
-	graphiqlJS       = "https://cdn.jsdelivr.net/npm/graphiql@4.1.2/graphiql.min.js"
-	graphiqlJSHash   = "sha256-hnImuor1znlJkD/FOTL3jayfS/xsyNoP04abi8bFJWs="
+	graphiqlCSS     = "https://cdn.jsdelivr.net/npm/graphiql@4.1.2/graphiql.min.css"
+	graphiqlCSSHash = "sha256-MEh+B2NdMSpj9kexQNN3QKc8UzMrCXW/Sx/phcpuyIU="
+	reactJS         = "https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js"
+	reactJSHash     = "sha256-2Unxw2h67a3O2shSYYZfKbF80nOZfn9rK/xTsvnUxN0="
+	reactDOMJS      = "https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js"
+	reactDOMJSHash  = "sha256-NfT5dPSyvNRNpzljNH+JUuNB+DkJ5EmCJ9Tia5j2bw0="
+	graphiqlJS      = "https://cdn.jsdelivr.net/npm/graphiql@4.1.2/graphiql.min.js"
+	graphiqlJSHash  = "sha256-hnImuor1znlJkD/FOTL3jayfS/xsyNoP04abi8bFJWs="
+	// A link's `query` and `variables` are handed to GraphiQL as `query` and `variables`:
+	// it opens them in the tab that already holds them, or in a new one beside the tabs the
+	// browser has saved. As `defaultQuery` they were dropped whenever tabs were saved.
 	graphiqlBootCode = `
 const params = new URLSearchParams(window.location.search);
 ReactDOM.createRoot(document.getElementById("graphiql")).render(
   React.createElement(GraphiQL, {
     fetcher: GraphiQL.createFetcher({ url: window.location.pathname }),
-    defaultQuery: params.get("query") || undefined,
+    query: params.get("query") || undefined,
+    variables: params.get("variables") || undefined,
   }),
 );
 `
@@ -329,7 +333,8 @@ func scriptHash(code string) string {
 }
 
 // serveGraphiQL writes the page. It reads nothing from the request: the editor takes a
-// `query` from the URL in the browser, and runs it with a POST like any other client.
+// link's `query` and `variables` from the URL in the browser, and runs them with a POST
+// like any other client.
 func serveGraphiQL(w http.ResponseWriter) {
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
