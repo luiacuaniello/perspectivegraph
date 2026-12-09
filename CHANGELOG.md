@@ -9,6 +9,14 @@ When a release needs you to **do** something - set a new variable, change a requ
 send - that is in [docs/UPGRADING.md](docs/UPGRADING.md). Read it before upgrading; a
 version absent from it needs no action.
 
+## [1.43.2](https://github.com/luiacuaniello/perspectivegraph/compare/v1.43.1...v1.43.2) (2026-12-09)
+
+
+### Bug Fixes
+
+* guard every GraphQL transport, name audit gaps, close gate passes ([#482](https://github.com/luiacuaniello/perspectivegraph/issues/482)) ([5c950e5](https://github.com/luiacuaniello/perspectivegraph/commit/5c950e51579d98764d1a9e1f68eb0ed71e9c05ea))
+* settle every Terraform read, serve GraphQL with our own transport ([#487](https://github.com/luiacuaniello/perspectivegraph/issues/487)) ([e7ff269](https://github.com/luiacuaniello/perspectivegraph/commit/e7ff269a718c00c7799e28f8ec83d84bdee450a4))
+
 ## [1.43.1](https://github.com/luiacuaniello/perspectivegraph/compare/v1.43.0...v1.43.1) (2026-12-07)
 
 
