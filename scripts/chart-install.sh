@@ -332,7 +332,8 @@ else
   # verify-full is the chart's default here, so a session that exists at all was checked
   # against the operator's CA and the Service's name. Check that it is encrypted too, from
   # the server's side - and that the graph's schema is the backend's, which it must create
-  # itself to be able to write to.
+  # itself to be able to write to. A new install keeps its graph in plain tables, AGE
+  # installed or not (1.44.0), so the schema is tables_<graph>, and no AGE graph is made.
   tls=""
   for _ in $(seq 1 30); do
     tls=$(sql "$primary" "SELECT bool_and(s.ssl) FROM pg_stat_ssl s JOIN pg_stat_activity a USING (pid) WHERE a.usename = 'perspective'")
@@ -340,9 +341,11 @@ else
     sleep 2
   done
   [ "$tls" = t ] || die "the backend's sessions are not all encrypted (ssl: '${tls:-no session}')"
-  owner=$(sql "$primary" "SELECT nspowner::regrole FROM pg_namespace WHERE nspname = 'perspective'")
+  owner=$(sql "$primary" "SELECT nspowner::regrole FROM pg_namespace WHERE nspname = 'tables_perspective'")
   [ "$owner" = perspective ] || die "the graph schema is owned by '${owner:-nobody}', not by the backend's role"
-  ok "the backend connects over verified TLS as a role that is not a superuser, and owns its graph"
+  graphs=$(sql "$primary" "SELECT count(*) FROM ag_catalog.ag_graph")
+  [ "$graphs" = 0 ] || die "a new install made ${graphs:-an unknown number of} Apache AGE graph(s): its graph belongs in plain tables"
+  ok "the backend connects over verified TLS as a role that is not a superuser, and owns its graph, in plain tables"
 
   restarts_before=$(kc get pods -l app.kubernetes.io/component=backend -o jsonpath='{.items[0].status.containerStatuses[0].restartCount}')
   # Killed, not deleted. A graceful delete is maintenance: the instance manager runs a
@@ -376,7 +379,7 @@ else
       --header "X-PerspectiveGraph-Signature-V2: $(sign_v2 "$ts" /ingest/k8s cluster=failover "$payload")" \
       --post-data "$payload" \
       "http://${RELEASE}-perspectivegraph-backend:8081/ingest/k8s?cluster=failover" >/dev/null 2>&1 || true
-    n=$(sql "$promoted" "LOAD 'age'; SET search_path = ag_catalog, public; SELECT count(*) FROM cypher('perspective', \$\$MATCH (n) WHERE n.name = 'probe/failover-probe' RETURN n\$\$) AS (n agtype)")
+    n=$(sql "$promoted" "SELECT count(*) FROM tables_perspective.nodes WHERE name = 'probe/failover-probe'")
     if [ "${n:-0}" -gt 0 ]; then written=1; break; fi
     sleep 4
   done

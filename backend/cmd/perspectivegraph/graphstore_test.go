@@ -1,9 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -13,6 +18,7 @@ import (
 	"github.com/luiacuaniello/perspectivegraph/internal/graph"
 	"github.com/luiacuaniello/perspectivegraph/internal/graph/age"
 	"github.com/luiacuaniello/perspectivegraph/internal/graph/relational"
+	"github.com/luiacuaniello/perspectivegraph/internal/metrics"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
 
@@ -159,6 +165,7 @@ func TestCheckGraphStore(t *testing.T) {
 		}
 	}
 
+	const both = "set GRAPH_STORE=tables to run on the plain tables, or GRAPH_STORE=age"
 	for _, tc := range []struct {
 		store, setting, tenant string
 		refused                string // "" when it opens
@@ -166,12 +173,15 @@ func TestCheckGraphStore(t *testing.T) {
 		{graphStoreTables, graphStoreTables, "inage", "copy it first"},
 		{graphStoreTables, graphStoreAuto, "inage", "copy it first"},
 		{graphStoreTables, graphStoreTables, "intables", ""},
+		{graphStoreTables, graphStoreAuto, "intables", ""},
 		{graphStoreTables, graphStoreTables, "both", ""},
+		{graphStoreTables, graphStoreAuto, "both", both},
 		{graphStoreTables, graphStoreTables, "none", ""},
+		{graphStoreTables, graphStoreAuto, "none", ""},
 		{graphStoreTables, graphStoreTables, "empty", ""},
 		{graphStoreAGE, graphStoreAuto, "intables", "set GRAPH_STORE=tables"},
 		{graphStoreAGE, graphStoreAGE, "intables", "set GRAPH_STORE=tables"},
-		{graphStoreAGE, graphStoreAuto, "both", "GRAPH_STORE=tables to run on the copy, or GRAPH_STORE=age"},
+		{graphStoreAGE, graphStoreAuto, "both", both},
 		{graphStoreAGE, graphStoreAGE, "both", ""},
 		{graphStoreAGE, graphStoreAuto, "inage", ""},
 		{graphStoreAGE, graphStoreAuto, "none", ""},
@@ -189,18 +199,146 @@ func TestCheckGraphStore(t *testing.T) {
 	}
 }
 
-// auto keeps the graph in AGE where the extension is installed; a store named is the one
-// used, without asking the database.
+// ageHolding makes an AGE graph that holds a node, dropped when the test ends, or a skip
+// where there is no AGE.
+func ageHolding(t *testing.T, db *sql.DB, dsn, name string) {
+	t.Helper()
+	ageGraph(t, db, name)
+	s, err := age.Open(context.Background(), dsn, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.UpsertNode(context.Background(), aNode("in-age")[0]); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// tablesHolding makes a graph in plain tables that holds a node, dropped when the test ends.
+func tablesHolding(t *testing.T, db *sql.DB, schema string) {
+	t.Helper()
+	dropSchemaAfter(t, db, schema)
+	s, err := relational.Open(context.Background(), db, schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertNode(context.Background(), aNode("in-tables")[0]); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A store named is the one used, without asking the database. auto keeps an install where
+// its graphs are: in AGE while AGE holds any of them and the plain tables none, and in plain
+// tables otherwise - a new install even where AGE is installed, and one whose AGE graphs hold
+// nothing. It decides for the whole install, any tenant's graph counting, and refuses one
+// whose graphs both stores hold. Each case has a base no other test's graph starts with.
 func TestResolveGraphStore(t *testing.T) {
 	for _, store := range []string{graphStoreAGE, graphStoreTables} {
-		if got, err := resolveGraphStore(context.Background(), nil, store); got != store || err != nil {
+		if got, _, err := resolveGraphStore(context.Background(), nil, config.Config{GraphStore: store}); got != store || err != nil {
 			t.Errorf("GRAPH_STORE=%s resolved to %q, %v", store, got, err)
 		}
 	}
-	db, _ := graphDB(t)
-	ageGraph(t, db, "graphstore_test_resolve") // the extension, installed
-	if got, err := resolveGraphStore(context.Background(), db, graphStoreAuto); got != graphStoreAGE || err != nil {
-		t.Errorf("auto with AGE installed = %q, %v, want age", got, err)
+	db, dsn := graphDB(t)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name      string
+		setUp     func(t *testing.T, base string)
+		want, why string // want "" when it refuses, why then the refusal
+	}{
+		{"new", func(*testing.T, string) {}, graphStoreTables, "no store holds a graph"},
+		{"emptyage", func(t *testing.T, base string) {
+			ageGraph(t, db, base) // as the bundled database's init script leaves it
+			ageGraph(t, db, base+"_acme")
+		}, graphStoreTables, "no store holds a graph"},
+		{"inage", func(t *testing.T, base string) {
+			ageGraph(t, db, base)
+			ageHolding(t, db, dsn, base+"_acme") // a tenant's graph is enough
+		}, graphStoreAGE, "Apache AGE holds this install's graphs"},
+		{"intables", func(t *testing.T, base string) {
+			ageGraph(t, db, base)
+			tablesHolding(t, db, tablesSchema(base))
+		}, graphStoreTables, "the plain tables hold this install's graphs"},
+		{"emptytables", func(t *testing.T, base string) {
+			// An empty schema beside an AGE graph that holds the install's nodes, as a
+			// rolling upgrade leaves it when a new replica started on the AGE graphs still
+			// empty and only the older ones wrote: the data are in AGE.
+			ageHolding(t, db, dsn, base)
+			dropSchemaAfter(t, db, tablesSchema(base+"_acme"))
+			if _, err := relational.Open(context.Background(), db, tablesSchema(base+"_acme")); err != nil {
+				t.Fatal(err)
+			}
+		}, graphStoreAGE, "Apache AGE holds this install's graphs"},
+		{"both", func(t *testing.T, base string) {
+			ageHolding(t, db, dsn, base)
+			tablesHolding(t, db, tablesSchema(base+"_acme"))
+		}, "", "Apache AGE holds graphs of this install (storechoice_both), and so do the plain tables (tables_storechoice_both_acme)"},
+		{"others", func(t *testing.T, base string) {
+			// Graphs of other names in the same database are not the install's.
+			ageHolding(t, db, dsn, base+"x")
+			ageHolding(t, db, dsn, base+"_default")
+			ageHolding(t, db, dsn, base+"_Acme")
+			tablesHolding(t, db, tablesSchema(base+"x"))
+		}, graphStoreTables, "no store holds a graph"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := "storechoice_" + tc.name
+			dropSchemaAfter(t, db, tablesSchema(base))
+			tc.setUp(t, base)
+			store, why, err := resolveGraphStore(ctx, db, config.Config{GraphStore: graphStoreAuto, AGEGraph: base})
+			switch {
+			case tc.want == "":
+				var c contradicted
+				if !errors.As(err, &c) || !strings.Contains(err.Error(), tc.why) {
+					t.Errorf("auto = %q, %v, want it refused, naming both stores' graphs (%q)", store, err, tc.why)
+				}
+			case err != nil || store != tc.want || !strings.Contains(why, tc.why):
+				t.Errorf("auto = %q (%q), %v, want %q (%q)", store, why, err, tc.want, tc.why)
+			}
+		})
+	}
+}
+
+// A list of graphs in a refusal names a few and counts the rest.
+func TestSomeOf(t *testing.T) {
+	if got := someOf([]string{"a", "b"}); got != "a, b" {
+		t.Errorf("someOf(a, b) = %q", got)
+	}
+	if got := someOf([]string{"a", "b", "c", "d", "e", "f", "g"}); got != "a, b, c, d, e and 2 more" {
+		t.Errorf("someOf of seven = %q", got)
+	}
+}
+
+// The store is on /metrics, one series of it, and Apache AGE is called deprecated at every
+// start, with the way off it.
+func TestReportGraphStore(t *testing.T) {
+	var logged bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	scrape := func() string {
+		rec := httptest.NewRecorder()
+		metrics.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		return rec.Body.String()
+	}
+
+	reportGraphStore(config.Config{GraphStore: graphStoreAuto, AnalyzerDBPaths: true}, backendAGE)
+	if got := scrape(); !strings.Contains(got, `perspectivegraph_graph_store_info{backend="apache-age"} 1`) {
+		t.Errorf("/metrics does not name Apache AGE as the store:\n%s", got)
+	}
+	for _, want := range []string{"Apache AGE is deprecated, and 2.0.0 removes it", "copy-graph -all", "GRAPH_STORE=tables", "ANALYZER_DB_PATHS"} {
+		if !strings.Contains(logged.String(), want) {
+			t.Errorf("the warning on Apache AGE does not say %q; logged:\n%s", want, logged.String())
+		}
+	}
+
+	logged.Reset()
+	reportGraphStore(config.Config{GraphStore: graphStoreAuto, AnalyzerDBPaths: true}, backendTables)
+	got := scrape()
+	if !strings.Contains(got, `perspectivegraph_graph_store_info{backend="postgres-tables"} 1`) || strings.Contains(got, `backend="apache-age"`) {
+		t.Errorf("/metrics does not name plain tables, and them alone, as the store:\n%s", got)
+	}
+	if logged.Len() > 0 {
+		t.Errorf("plain tables were warned about:\n%s", logged.String())
 	}
 }
 
@@ -261,9 +399,38 @@ func TestStoreFactoryOpensTheStoreAsked(t *testing.T) {
 		}
 	})
 
-	t.Run("auto, with AGE installed", func(t *testing.T) {
-		const name = "graphstore_test_factory_age"
+	// A new install keeps its graph in plain tables even where AGE is installed, and the
+	// AGE graph the bundled database's init script made stays empty.
+	t.Run("auto, on a new install with AGE installed", func(t *testing.T) {
+		const name = "storechoice_factory_new"
 		ageGraph(t, db, name)
+		dropSchemaAfter(t, db, tablesSchema(name))
+		var cl closers
+		defer cl.close()
+		factory, backend, err := storeFactory(ctx, config.Config{PostgresDSN: dsn, GraphStore: graphStoreAuto, AGEGraph: name}, &cl)
+		if err != nil || backend != backendTables {
+			t.Fatalf("storeFactory = %q, %v, want %q", backend, err, backendTables)
+		}
+		s, err := factory(ctx, graph.DefaultTenant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.UpsertNode(ctx, aNode("vm-1")[0]); err != nil {
+			t.Fatal(err)
+		}
+		if held, err := relational.Holds(ctx, db, tablesSchema(name)); err != nil || !held {
+			t.Errorf("the default tenant's graph is not in %s: %v, %v", tablesSchema(name), held, err)
+		}
+		if held, err := age.Holds(ctx, db, name); err != nil || held {
+			t.Errorf("Apache AGE holds the new install's graph: %v, %v", held, err)
+		}
+	})
+
+	// An install whose graph is in AGE stays there, and a tenant new to it gets its graph
+	// in AGE too: auto decides for the install, not tenant by tenant.
+	t.Run("auto, with the graph in AGE", func(t *testing.T) {
+		const name = "graphstore_test_factory_age"
+		ageHolding(t, db, dsn, name)
 		dropSchemaAfter(t, db, tablesSchema(name))
 		var cl closers
 		defer cl.close()
@@ -272,6 +439,7 @@ func TestStoreFactoryOpensTheStoreAsked(t *testing.T) {
 			t.Fatalf("storeFactory = %q, %v, want %q", backend, err, backendAGE)
 		}
 		dropGraphAfter(t, db, name+"_acme")
+		dropSchemaAfter(t, db, tablesSchema(name+"_acme"))
 		s, err := factory(ctx, "acme")
 		if err != nil {
 			t.Fatal(err)
@@ -282,6 +450,20 @@ func TestStoreFactoryOpensTheStoreAsked(t *testing.T) {
 		}
 		if held, err := age.Holds(ctx, db, name+"_acme"); err != nil || !held {
 			t.Errorf("acme's graph is not in AGE: %v, %v", held, err)
+		}
+	})
+
+	// Both stores holding graphs of the install is the operator's to settle: a refusal to
+	// start, never a fall back to memory, in a demo too.
+	t.Run("auto, with graphs in both stores", func(t *testing.T) {
+		const name = "storechoice_factory_both"
+		ageHolding(t, db, dsn, name)
+		tablesHolding(t, db, tablesSchema(name))
+		var cl closers
+		defer cl.close()
+		factory, backend, err := storeFactory(ctx, config.Config{PostgresDSN: dsn, GraphStore: graphStoreAuto, AGEGraph: name}, &cl)
+		if err == nil || factory != nil || backend != "" || !strings.Contains(err.Error(), "which store to run on is yours to say") {
+			t.Errorf("storeFactory = %q, %v, want a refusal to start", backend, err)
 		}
 	})
 }

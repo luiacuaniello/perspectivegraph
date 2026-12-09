@@ -26,6 +26,16 @@ var (
 		Help: "Always 1; the labels name the release and the Go toolchain of the running binary.",
 	}, []string{"version", "goversion"})
 
+	// GraphStoreInfo is 1, and its label names the store the graph is kept in, as BuildInfo's
+	// name the release: postgres-tables, apache-age, or memory-degraded when the database could
+	// not be opened. Apache AGE is deprecated and 2.0.0 removes it: the
+	// PerspectiveGraphApacheAGEDeprecated alert fires on a backend still keeping the graph there,
+	// and a migration is done once no replica reports it.
+	GraphStoreInfo = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "perspectivegraph_graph_store_info",
+		Help: "Always 1; the label names the store the graph is kept in: postgres-tables, apache-age (deprecated: 2.0.0 removes it), or memory-degraded (the database could not be opened, and nothing is persisted).",
+	}, []string{"backend"})
+
 	IngestEvents = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "perspectivegraph_ingest_events_total",
 		Help: "Events accepted at the ingest webhook, by source collector.",
@@ -246,7 +256,7 @@ func init() {
 	reg.MustRegister(
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
-		BuildInfo,
+		BuildInfo, GraphStoreInfo,
 		IngestEvents, IngestNodes, IngestEdges,
 		NormalizeEvents, BrokerDeadLettered, BrokerConnected,
 		AnalyzerPasses, AnalyzerPassSeconds, AnalyzerCriticalPaths,

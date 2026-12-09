@@ -17,6 +17,55 @@ digest, take the backup, stage it.
 
 ---
 
+## 1.44.0
+
+### Plain tables are the default, and Apache AGE is deprecated
+
+**Affects you if** you keep the graph in Apache AGE - every install from before 1.43.0, and
+one since whose PostgreSQL has the extension - or you start a new install.
+
+Plain PostgreSQL tables are the graph's default store, and Apache AGE is deprecated: it stays
+supported through 1.x, and 2.0.0 removes it ([ADR 0001](adr/0001-graph-storage.md)).
+`GRAPH_STORE` (Helm: `graph.store`) keeps its values and its default, `auto`, but `auto` now
+goes by where the install's graphs are rather than by whether the extension is installed. The
+backend logs what it picked and why, in the `graph core:` line at startup.
+
+- **An install whose graph is in AGE carries on there.** Nothing to do at the upgrade: no
+  tenant starts on an empty graph, and nothing stops. It says so, though: a warning at every
+  start, `perspectivegraph_graph_store_info{backend="apache-age"}` on `/metrics`, and the
+  shipped rule `PerspectiveGraphApacheAGEDeprecated`, at severity `info`
+  ([deploy/observability](../deploy/observability)).
+- **A new install keeps its graph in plain tables**, even where AGE is installed - the
+  bundled database and CloudNativePG included. Both still run the image with AGE, which a
+  graph kept there needs, and the bundled database's init script still makes an empty AGE
+  graph, which such an install leaves empty.
+- **So does an install whose AGE graphs hold no node yet.** With several replicas, upgrade
+  one like that while nothing is being ingested: until every replica runs 1.44.0, the older
+  ones write to AGE, and a backend that then finds graphs in both stores refuses to start.
+- **`auto` decides for the whole install, not tenant by tenant.** While AGE holds any
+  tenant's graph and the plain tables none, every tenant is on AGE, a new one included.
+- **Graphs in both stores stop the backend**, as a graph both held already did: set
+  `GRAPH_STORE=tables` to run on the plain tables, or `GRAPH_STORE=age` to run on AGE. The
+  message names the graphs each store holds.
+- **`ANALYZER_DB_PATHS` goes with AGE.** Unset it before you move: with the graph in plain
+  tables the backend refuses to start with it set, as before.
+
+Move before 2.0.0. With every replica stopped, copy the graphs, as
+[The graph in plain tables](#the-graph-in-plain-tables) describes:
+
+```bash
+perspectivegraph copy-graph -all -dry-run
+perspectivegraph copy-graph -all
+```
+
+With compose, run each as `docker compose --profile app run --rm backend copy-graph -all`,
+the dry run with `-dry-run` added. Then start the backend with `GRAPH_STORE=tables`, set by
+name: with the AGE graph and its copy both in the database, `auto` refuses to start. The
+warning and the alert stop once no replica keeps the graph in AGE, and the AGE graph stays
+as it was, the way back, until you drop it.
+
+---
+
 ## 1.43.2
 
 ### GraphQL: a query is read one way, and held to one budget

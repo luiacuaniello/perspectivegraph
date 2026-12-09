@@ -174,15 +174,17 @@ make prod-restore DUMP=backups/pg-graph-20261009T030000Z.dump
 
 [`scripts/prod-restore.sh`](../../scripts/prod-restore.sh) asks before it changes anything,
 then stops the backend and the backups, restores the dump into a new database, re-attaches
-AGE's catalog to the restored graph, swaps the new database in for the old one and starts
-everything again. A dump that turns out to be damaged stops it before the swap, with the old
-database untouched.
+AGE's catalog to the restored AGE graphs, swaps the new database in for the old one and
+starts everything again. A dump that turns out to be damaged stops it before the swap, with
+the old database untouched.
 
-The re-attaching is not optional, and it is why a plain `pg_restore` is not enough: AGE names
-each graph in its own catalog by the OID of the graph's schema, `pg_dump` writes that as a
-plain number, and the schema a restore creates gets a new one - so without it every query fails
-with `graph with oid N does not exist`. [Backup & restore](../OPERATIONS.md#4-backup--restore-the-graph-is-sensitive-data)
-has the same steps for a database you run yourself.
+The re-attaching is not optional for a graph still kept in Apache AGE, and it is why a plain
+`pg_restore` is not enough there: AGE names each graph in its own catalog by the OID of the
+graph's schema, `pg_dump` writes that as a plain number, and the schema a restore creates
+gets a new one - so without it every query fails with `graph with oid N does not exist`. A
+graph in plain tables, the default since 1.44.0, needs none of it.
+[Backup & restore](../OPERATIONS.md#4-backup--restore-the-graph-is-sensitive-data) has the
+same steps for a database you run yourself.
 
 **On a new machine**: clone the same release, copy `./secrets` into the checkout, run
 `make prod-init` with the same `DOMAIN` (it keeps the secrets it finds), then
