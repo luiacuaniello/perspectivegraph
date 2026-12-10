@@ -9,6 +9,13 @@ When a release needs you to **do** something - set a new variable, change a requ
 send - that is in [docs/UPGRADING.md](docs/UPGRADING.md). Read it before upgrading; a
 version absent from it needs no action.
 
+## [1.43.3](https://github.com/luiacuaniello/perspectivegraph/compare/v1.43.2...v1.43.3) (2026-12-10)
+
+
+### Bug Fixes
+
+* **gate:** read what AWS and the provider add to a Terraform plan ([#490](https://github.com/luiacuaniello/perspectivegraph/issues/490)) ([1469335](https://github.com/luiacuaniello/perspectivegraph/commit/14693359be7d6b1dbdad9d077df260c5b1394b57))
+
 ## [1.43.2](https://github.com/luiacuaniello/perspectivegraph/compare/v1.43.1...v1.43.2) (2026-12-09)
 
 
