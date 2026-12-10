@@ -429,6 +429,76 @@ func TestOnlyATagThatCanMarkACrownJewelUnsettlesTheTags(t *testing.T) {
 	}
 }
 
+// The tags a provider adds to every resource (default_tags) are a resource's as its own
+// are: the plan holds them merged in tags_all. Known only after apply whole, they are what
+// the provider configuration the resource is planned with writes: read where it writes them
+// as a constant, unsettled where it writes them otherwise - unless the resource's own tags
+// are all known, when the provider, which plans any merge it can, had none to make.
+func TestTheProvidersDefaultTagsAreTheResources(t *testing.T) {
+	constant := []any{map[string]any{"tags": map[string]any{"constant_value": map[string]any{"data-classification": "restricted"}}}}
+	fromVar := []any{map[string]any{"tags": map[string]any{"references": []any{"var.default_tags"}}}}
+	for _, c := range []struct {
+		what            string
+		values, unknown map[string]any
+		key             string         // the provider configuration it is planned with
+		defaults        map[string]any // default_tags, by provider configuration
+		restricted      bool           // read as tagged data-classification = restricted
+		settled         bool
+	}{
+		{"merged in tags_all", map[string]any{"tags": map[string]any{"Name": "db"}, "tags_all": map[string]any{"Name": "db", "data-classification": "restricted"}},
+			nil, "aws.data", map[string]any{"aws.data": constant}, true, true},
+		{"a crown-jewel tag in tags_all known only after apply", map[string]any{"tags": map[string]any{"Name": "db"}, "tags_all": map[string]any{"Name": "db"}},
+			map[string]any{"tags_all": map[string]any{"data-classification": true}}, "aws", map[string]any{"aws": fromVar}, false, false},
+		{"known only after apply, written as a constant", map[string]any{"tags": map[string]any{"Name": "db"}},
+			map[string]any{"tags": map[string]any{"owner": true}, "tags_all": true}, "aws", map[string]any{"aws": constant}, true, true},
+		{"known only after apply, written as a constant for its own configuration", map[string]any{"tags": map[string]any{"Name": "db"}},
+			map[string]any{"tags": map[string]any{"owner": true}, "tags_all": true}, "aws.data", map[string]any{"aws": nil, "aws.data": constant}, true, true},
+		{"known only after apply, a tag of its own over the provider's", map[string]any{"tags": map[string]any{"data-classification": "public"}},
+			map[string]any{"tags": map[string]any{"owner": true}, "tags_all": true}, "aws", map[string]any{"aws": constant}, false, true},
+		{"known only after apply, written from a variable", map[string]any{"tags": map[string]any{"Name": "db"}},
+			map[string]any{"tags": map[string]any{"owner": true}, "tags_all": true}, "aws", map[string]any{"aws": fromVar}, false, false},
+		{"known only after apply, its own all known", map[string]any{"tags": map[string]any{"Name": "db"}},
+			map[string]any{"tags_all": true}, "aws", map[string]any{"aws": fromVar}, false, true},
+		{"known only after apply, none written", map[string]any{"tags": map[string]any{"Name": "db"}},
+			map[string]any{"tags": map[string]any{"owner": true}, "tags_all": true}, "aws", map[string]any{"aws": nil}, false, true},
+		{"known only after apply, written for another configuration", map[string]any{"tags": map[string]any{"Name": "db"}},
+			map[string]any{"tags": map[string]any{"owner": true}, "tags_all": true}, "aws", map[string]any{"aws": nil, "aws.data": fromVar}, false, true},
+		{"known only after apply, of a configuration the plan does not hold", map[string]any{"tags": map[string]any{"Name": "db"}},
+			map[string]any{"tags": map[string]any{"owner": true}, "tags_all": true}, "aws.gone", map[string]any{"aws.data": fromVar}, false, false},
+	} {
+		var root planParts
+		root.add("", "aws_s3_bucket", "db", nil, c.values, c.unknown)
+		root.declare("aws_s3_bucket", "db", map[string]any{"tags": map[string]any{"references": []any{"var.tags"}}})
+		var doc map[string]any
+		if err := json.Unmarshal(testPlanJSON(t, root, "", planParts{}), &doc); err != nil {
+			t.Fatal(err)
+		}
+		cfg := doc["configuration"].(map[string]any)
+		cfg["root_module"].(map[string]any)["resources"].([]any)[0].(map[string]any)["provider_config_key"] = c.key
+		providers := map[string]any{}
+		for key, d := range c.defaults {
+			exprs := map[string]any{"region": map[string]any{"constant_value": "eu-north-1"}}
+			if d != nil {
+				exprs["default_tags"] = d
+			}
+			providers[key] = map[string]any{"name": "aws", "expressions": exprs}
+		}
+		cfg["provider_config"] = providers
+		raw, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := Read(bytes.NewReader(raw), "111122223333", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tags, settled := p.Tags(Planned, p.byAddr[Planned]["aws_s3_bucket.db"])
+		if restricted := tags["data-classification"] == "restricted"; restricted != c.restricted || settled != c.settled {
+			t.Errorf("%s: tags %v, settled %v - want restricted %v, settled %v", c.what, tags, settled, c.restricted, c.settled)
+		}
+	}
+}
+
 // A note is what keeps a value a reader drops from passing: each is held here to the case it
 // is for, beside the one it is not for - where it would make the gate answer UNKNOWN to a
 // plan it can judge.
@@ -444,8 +514,12 @@ func TestEachReaderNotesWhatItCannotSettle(t *testing.T) {
 	iamNotes := func(p *Plan) []string { _, n := p.iam(Planned); return n }
 	s3Notes := func(p *Plan) []string { _, n := p.s3(Planned); return n }
 	lambdaNotes := func(p *Plan) []string { _, n := p.lambda(Planned); return n }
+	netNotes := func(p *Plan) []string { _, n := p.network(Planned); return n }
 	staticBlock := map[string]any{"inline_policy": []any{map[string]any{"name": map[string]any{"constant_value": "a"},
 		"policy": map[string]any{"constant_value": "{}"}}}}
+	owner := []any{map[string]any{"id": "0123"}}
+	everyone := []any{map[string]any{"grant": []any{map[string]any{"grantee": []any{map[string]any{"type": "Group",
+		"uri": "http://acs.amazonaws.com/groups/global/AllUsers"}}, "permission": "READ"}}, "owner": owner}}
 	for _, c := range []struct {
 		what            string
 		typ             string
@@ -477,6 +551,26 @@ func TestEachReaderNotesWhatItCannotSettle(t *testing.T) {
 			map[string]any{"inline_policy": true}, staticBlock, iamNotes, "its inline policies are known only after apply", true},
 		{"a role's inline policies, the provider's to fill", "aws_iam_role", map[string]any{"name": "app", "assume_role_policy": trust},
 			map[string]any{"inline_policy": true}, map[string]any{}, iamNotes, "its inline policies are known only after apply", false},
+		{"an instance's groups, none named", "aws_instance", map[string]any{"subnet_id": "subnet-0a1", "tags": map[string]any{}},
+			map[string]any{"id": true, "vpc_security_group_ids": true, "security_groups": true}, map[string]any{}, netNotes, "its security groups are known only after apply", true},
+		{"an instance's groups, named", "aws_instance", map[string]any{"subnet_id": "subnet-0a1", "vpc_security_group_ids": []any{"sg-0a1"}, "tags": map[string]any{}},
+			map[string]any{"id": true, "security_groups": true}, map[string]any{}, netNotes, "its security groups are known only after apply", false},
+		{"a load balancer's subnets, derived from the mapping it is created with", "aws_lb", map[string]any{"name": "edge", "load_balancer_type": "application",
+			"security_groups": []any{"sg-0lb"}, "subnet_mapping": []any{map[string]any{"subnet_id": "subnet-0p1"}}},
+			map[string]any{"arn": true, "id": true, "subnets": true}, map[string]any{}, netNotes, "the subnets it is in are known only after apply", false},
+		{"an ACL's grants, in a dynamic block", "aws_s3_bucket_acl", map[string]any{"bucket": "exports", "acl": nil,
+			"access_control_policy": []any{map[string]any{"owner": owner}}}, map[string]any{"access_control_policy": []any{map[string]any{"grant": true}}},
+			map[string]any{"access_control_policy": []any{map[string]any{"owner": []any{map[string]any{"id": map[string]any{"constant_value": "0123"}}}}}},
+			s3Notes, "the grants it sets are known only after apply", true},
+		{"an ACL's grants, a name AWS gives in them", "aws_s3_bucket_acl", map[string]any{"bucket": "exports", "acl": nil, "access_control_policy": everyone},
+			map[string]any{"access_control_policy": []any{map[string]any{"grant": []any{map[string]any{"grantee": []any{map[string]any{"display_name": true}}}}}}},
+			map[string]any{}, s3Notes, "the grants it sets are known only after apply", false},
+		{"an ACL's grants, none", "aws_s3_bucket_acl", map[string]any{"bucket": "exports", "acl": nil,
+			"access_control_policy": []any{map[string]any{"grant": []any{}, "owner": owner}}}, map[string]any{}, map[string]any{}, s3Notes,
+			"the grants it sets are known only after apply", false},
+		{"a canned ACL's grants, AWS's to fill", "aws_s3_bucket_acl", map[string]any{"bucket": "exports", "acl": "private"},
+			map[string]any{"access_control_policy": true}, map[string]any{"acl": map[string]any{"constant_value": "private"}}, s3Notes,
+			"the grants it sets are known only after apply", false},
 	} {
 		var root planParts
 		root.add("", c.typ, "r", nil, c.values, c.unknown)

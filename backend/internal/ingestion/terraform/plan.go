@@ -89,11 +89,14 @@ type configModule struct {
 }
 
 type configResource struct {
-	Address     string                     `json:"address"`
-	Mode        string                     `json:"mode"`
-	Type        string                     `json:"type"`
-	Name        string                     `json:"name"`
-	Expressions map[string]json.RawMessage `json:"expressions"`
+	Address string `json:"address"`
+	Mode    string `json:"mode"`
+	Type    string `json:"type"`
+	Name    string `json:"name"`
+	// ProviderConfigKey is the provider configuration it is planned with, as
+	// provider_config names it: aws, aws.data - the one a module is passed, or inherits.
+	ProviderConfigKey string                     `json:"provider_config_key"`
+	Expressions       map[string]json.RawMessage `json:"expressions"`
 }
 
 type moduleCall struct {
@@ -208,6 +211,9 @@ type Plan struct {
 	// expressions written as one, read once (constant).
 	vars      map[string]any
 	constants map[exprKey]constVal
+	// providers are the expressions of each provider configuration, by its key
+	// (defaultTags).
+	providers map[string]map[string]json.RawMessage
 	// wholes is whether a reference has been followed to all it stands for, by where it was
 	// written and how deep (wholeOne): worked out once for every list that names it; and
 	// wholeExprs, whether an expression's references all are (wholeAt), once for its block.
@@ -254,6 +260,7 @@ func Read(r io.Reader, account, region string) (*Plan, error) {
 		resolved:    map[resolvedKey][]any{},
 		vars:        map[string]any{},
 		constants:   map[exprKey]constVal{},
+		providers:   map[string]map[string]json.RawMessage{},
 		wholes:      map[wholeKey]bool{},
 		wholeExprs:  map[resolvedKey]wholeExpr{},
 		budget:      followBudget(dec.InputOffset()),
@@ -306,6 +313,9 @@ func Read(r io.Reader, account, region string) (*Plan, error) {
 			if v.Sensitive {
 				delete(p.vars, name)
 			}
+		}
+		for key, pc := range raw.Configuration.ProviderConfig {
+			p.providers[key] = pc.Expressions
 		}
 		if pc, ok := raw.Configuration.ProviderConfig["aws"]; ok {
 			if e, ok := pc.Expressions["region"]; ok {

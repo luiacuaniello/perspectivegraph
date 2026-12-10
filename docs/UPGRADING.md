@@ -17,6 +17,46 @@ digest, take the backup, stage it.
 
 ---
 
+## 1.43.3
+
+### The merge gate: what AWS and the provider add on apply is read
+
+**Affects you if** the gate reads Terraform plans that launch EC2 instances with no security
+group or in subnets that give IPv6 addresses on creation, tag resources through the provider's
+`default_tags`, set an S3 bucket ACL through `access_control_policy` or as
+`authenticated-read`, or map a load balancer that exists to its subnets in a `dynamic`
+`subnet_mapping` block.
+
+The reader missed each of these, and a plan that opened a route through one could pass:
+
+- an instance launched in no security group was read as in none, open to nothing. AWS puts it
+  in its VPC's default group, which the plan does not describe: its groups are now listed in
+  `incomplete`;
+- an instance launched in a subnet with `assign_ipv6_address_on_creation` was read as having no
+  IPv6 address, and a group open to `::/0` reached nothing. AWS gives it one, and it now has
+  one - as has one launched in a subnet whose setting is known only after apply, or that the
+  plan does not describe;
+- a tag the provider adds through `default_tags` was not read, so a resource tagged a crown
+  jewel only there was not one. The plan holds it in `tags_all`, which is now read. Where
+  `tags_all` is known only after apply and the provider writes `default_tags` other than as a
+  constant, the tags are listed in `incomplete`, unless the resource's own tags are all known;
+- the grants of an `aws_s3_bucket_acl`'s `access_control_policy` were not read, nor the canned
+  `authenticated-read`: a bucket opened to everyone, or to any AWS account, through them was not
+  public. Both are read now, and grants written in a `dynamic` block whose `for_each` is known
+  only after apply are listed in `incomplete`;
+- a load balancer the plan changes in place, its `subnet_mapping` written in a `dynamic` block
+  whose `for_each` is known only after apply, was read in the subnets it had. The provider plans
+  that mapping as the one the load balancer has, and marks only the `subnets` it derives from it
+  as known only after apply. Its subnets are now listed in `incomplete`.
+
+A plan that passed can now block, or come back `unknown`.
+
+What to do: nothing, if `unknown` failing the build is what you want. Otherwise name an
+instance's groups in `vpc_security_group_ids`, write a load balancer's mapping from a `for_each`
+the plan knows, or set `allow-unknown`.
+
+---
+
 ## 1.43.2
 
 ### GraphQL: a query is read one way, and held to one budget
