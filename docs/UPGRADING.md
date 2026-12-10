@@ -57,6 +57,36 @@ read as the plan holds them: the provider plans them, in place, as the ones the 
 nothing in the plan tells them apart. Write them as `aws_iam_role_policy` resources, as the
 provider asks: `inline_policy` is deprecated.
 
+### The merge gate: an Elastic IP on an instance's network interface, and tags the provider adds on apply
+
+**Affects you if** the gate reads Terraform plans that bind an Elastic IP to an instance through
+its network interface - `aws_eip`'s `network_interface`, or `aws_eip_association`'s
+`network_interface_id` - or whose provider writes `default_tags` from anything but constants and
+the root module's variables: an attribute of a resource or a data source, a local value, a
+function such as `timestamp()`, or the variables of a module that configures its own provider.
+
+The reader missed both, and a plan that opened a route through one could pass:
+
+- an Elastic IP bound to the network interface AWS creates with an instance
+  (`primary_network_interface_id`) gave the instance no public address. It now gives it one, as
+  an Elastic IP bound to the instance does, whether the interface exists or is created on apply;
+  one bound to an interface the plan does not settle is listed in `incomplete`;
+- the tags a provider adds through `default_tags` written from a value it may know only on apply
+  were read as none where the resource's own tags were all known - a resource with no tags of its
+  own, for one. The provider adds them on apply, and the plan holds `tags_all` as known only after
+  apply: the tags are now listed in `incomplete`. Written from the root module's variables alone,
+  which Terraform knows while planning, they are read as before.
+
+Terraform writes a map with a reference in it as its references alone, without the constants
+beside them: a tag that marks a crown jewel, written as a constant in such a `default_tags`, is
+not in the plan, and cannot be read.
+
+A plan that passed can now block, or come back `unknown`.
+
+What to do: nothing, if `unknown` failing the build is what you want. Otherwise write a provider's
+`default_tags` from constants and the root module's variables alone - a tag whose value the plan
+creates can go on the resources themselves - or set `allow-unknown`.
+
 ---
 
 ## 1.43.3
@@ -89,7 +119,9 @@ The reader missed each of these, and a plan that opened a route through one coul
 - a load balancer the plan changes in place, its `subnet_mapping` written in a `dynamic` block
   whose `for_each` is known only after apply, was read in the subnets it had. The provider plans
   that mapping as the one the load balancer has, and marks only the `subnets` it derives from it
-  as known only after apply. Its subnets are now listed in `incomplete`.
+  as known only after apply. Terraform refuses to apply such a plan where the mapping changes
+  ("Provider produced inconsistent final plan"), so the route opens only when a new plan, one the
+  gate has not read, is applied. Its subnets are now listed in `incomplete`.
 
 A plan that passed can now block, or come back `unknown`.
 

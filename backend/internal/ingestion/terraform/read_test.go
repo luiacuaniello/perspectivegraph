@@ -432,11 +432,18 @@ func TestOnlyATagThatCanMarkACrownJewelUnsettlesTheTags(t *testing.T) {
 // The tags a provider adds to every resource (default_tags) are a resource's as its own
 // are: the plan holds them merged in tags_all. Known only after apply whole, they are what
 // the provider configuration the resource is planned with writes: read where it writes them
-// as a constant, unsettled where it writes them otherwise - unless the resource's own tags
-// are all known, when the provider, which plans any merge it can, had none to make.
+// as a constant, unsettled where it writes them otherwise - unless the provider knew them
+// while planning, written from the root module's variables, and the resource's own tags
+// are all known: the provider then plans any merge, and had none to make. Written from
+// anything else - what the plan creates, a function of none, a module's variable - it may
+// know them only on apply, and merge them then.
 func TestTheProvidersDefaultTagsAreTheResources(t *testing.T) {
 	constant := []any{map[string]any{"tags": map[string]any{"constant_value": map[string]any{"data-classification": "restricted"}}}}
 	fromVar := []any{map[string]any{"tags": map[string]any{"references": []any{"var.default_tags"}}}}
+	created := []any{"terraform_data.gen.id", "terraform_data.gen"}
+	fromCreated := []any{map[string]any{"tags": map[string]any{"references": created}}}
+	fromVarAndCreated := []any{map[string]any{"tags": map[string]any{"references": append([]any{"var.default_tags"}, created...)}}}
+	fromNone := []any{map[string]any{"tags": map[string]any{}}} // timestamp(): neither references nor a constant
 	for _, c := range []struct {
 		what            string
 		values, unknown map[string]any
@@ -459,12 +466,24 @@ func TestTheProvidersDefaultTagsAreTheResources(t *testing.T) {
 			map[string]any{"tags": map[string]any{"owner": true}, "tags_all": true}, "aws", map[string]any{"aws": fromVar}, false, false},
 		{"known only after apply, its own all known", map[string]any{"tags": map[string]any{"Name": "db"}},
 			map[string]any{"tags_all": true}, "aws", map[string]any{"aws": fromVar}, false, true},
+		{"known only after apply, its own all known, written from what the plan creates", map[string]any{"tags": map[string]any{"Name": "db"}},
+			map[string]any{"tags_all": true}, "aws", map[string]any{"aws": fromCreated}, false, false},
+		{"known only after apply, its own all known, written from a variable and what the plan creates", map[string]any{"tags": map[string]any{"Name": "db"}},
+			map[string]any{"tags_all": true}, "aws", map[string]any{"aws": fromVarAndCreated}, false, false},
+		{"known only after apply, its own all known, written from a function of none", map[string]any{"tags": map[string]any{"Name": "db"}},
+			map[string]any{"tags_all": true}, "aws", map[string]any{"aws": fromNone}, false, false},
+		{"known only after apply, its own all known, written in a module from its variable", map[string]any{"tags": map[string]any{"Name": "db"}},
+			map[string]any{"tags_all": true}, "module.data:aws", map[string]any{"module.data:aws": fromVar}, false, false},
 		{"known only after apply, none written", map[string]any{"tags": map[string]any{"Name": "db"}},
 			map[string]any{"tags": map[string]any{"owner": true}, "tags_all": true}, "aws", map[string]any{"aws": nil}, false, true},
 		{"known only after apply, written for another configuration", map[string]any{"tags": map[string]any{"Name": "db"}},
 			map[string]any{"tags": map[string]any{"owner": true}, "tags_all": true}, "aws", map[string]any{"aws": nil, "aws.data": fromVar}, false, true},
 		{"known only after apply, of a configuration the plan does not hold", map[string]any{"tags": map[string]any{"Name": "db"}},
 			map[string]any{"tags": map[string]any{"owner": true}, "tags_all": true}, "aws.gone", map[string]any{"aws.data": fromVar}, false, false},
+		{"known only after apply, its own all known, of a configuration the plan does not hold", map[string]any{"tags": map[string]any{"Name": "db"}},
+			map[string]any{"tags_all": true}, "aws.gone", map[string]any{"aws.data": fromCreated}, false, false},
+		{"known only after apply, its own all known, written as no block", map[string]any{"tags": map[string]any{"Name": "db"}},
+			map[string]any{"tags_all": true}, "aws", map[string]any{"aws": constant[0]}, false, false},
 	} {
 		var root planParts
 		root.add("", "aws_s3_bucket", "db", nil, c.values, c.unknown)

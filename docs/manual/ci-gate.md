@@ -218,9 +218,10 @@ policy - and Block Public Access, and Lambda functions with their URLs and permi
 resource's tags are its own and the ones its provider adds to every resource (`default_tags`),
 which the plan holds in `tags_all`. What AWS does on launch is read as it will do it: an instance
 launched in a subnet that gives IPv6 addresses on creation (`assign_ipv6_address_on_creation`) has
-one, though the plan says nothing of it. Which listener forwards to which target group is not
-read - here as from a live account, a load balancer the internet reaches on any port reaches every
-target it forwards to.
+one, though the plan says nothing of it. An Elastic IP bound to an instance, or to the network
+interface AWS creates with it (`primary_network_interface_id`), gives the instance its address.
+Which listener forwards to which target group is not read - here as from a live account, a load
+balancer the internet reaches on any port reaches every target it forwards to.
 
 Some of a plan is known only after apply: a bucket policy that names its own bucket's ARN, when
 the plan creates the bucket; or a reference by `count.index` or `each.key` to a resource the
@@ -239,8 +240,9 @@ configuration writes - from references, or from a function such as `uuid()` - a 
 routes, an ECS service's network configuration, a listener's actions, a target group's target
 type or port, a security group rule's type, a bucket's canned ACL or the grants of its access
 control policy, a tag that can mark a crown jewel - its own, or one its provider adds where it
-writes `default_tags` other than as a constant and the resource's own tags are not all known - a
-function URL's authorization type, an API Gateway method, integration or stage - or
+writes `default_tags` other than as a constant, from anything but the root module's variables,
+which Terraform knows while planning, or from those where the resource's own tags are not all
+known - a function URL's authorization type, an API Gateway method, integration or stage - or
 writes in a `dynamic` block, which the plan's
 configuration leaves out with what it is written from: a field of one, or, whole, a listener's
 actions, an ECS service's network or load balancers, a bucket ACL's grants and a VPC's default

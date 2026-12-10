@@ -511,6 +511,25 @@ func TestANewInstanceIsAddressedTheWayAWSWillAddressIt(t *testing.T) {
 	}
 }
 
+// An Elastic IP bound to an instance's network interface gives it the address one bound to
+// the instance does: AWS binds that one to the instance's primary interface, which it
+// creates with the instance. aws_eip's network_interface and aws_eip_association's
+// network_interface_id were not read, and a plan giving an administrator's instance a
+// public address so passed. Each is read, named one by one or by count.index, which
+// Terraform writes as the whole resource. One real plan: db-1, in the same subnet and group
+// with no Elastic IP, has no address.
+func TestAnElasticIPBoundToANetworkInterfaceAddressesItsInstance(t *testing.T) {
+	r := verdict(t, realPlan(t, "eip-eni-create.json"))
+	for _, name := range []string{"web-1", "api-1", "app-0", "job-0"} {
+		if want := "introduced: " + name + " -> web -> account-admin (effective)"; !has(routes(r), want) {
+			t.Errorf("missing %q in %v", want, routes(r))
+		}
+	}
+	if len(r.Blocking) != 4 || r.Incomplete != "" {
+		t.Errorf("routes %v, incomplete %q: want those four, and nothing known only after apply", routes(r), r.Incomplete)
+	}
+}
+
 // realPlan is a plan of testdata as Terraform writes it. The ones the tests below read were
 // written by Terraform 1.15.8 and the AWS provider 6.68.0, offline, from a configuration and
 // a state written for the test, with the provider's own settings - its endpoints and keys -
@@ -634,6 +653,29 @@ func TestADefaultTagMarksACrownJewel(t *testing.T) {
 	r := verdict(t, realPlan(t, "default-tags.json"))
 	if !has(routes(r), "introduced: acme-exports") || r.Incomplete != "" {
 		t.Errorf("a public bucket its provider tags restricted: routes %v, incomplete %q", routes(r), r.Incomplete)
+	}
+}
+
+// The tags a provider adds, written from a value known only after apply - an attribute of a
+// resource the same plan creates - are the provider's to know only on apply: it plans
+// tags_all known only after apply whole, and merges them then. The plan writes them as
+// their references alone, the constants beside them left out, so a crown-jewel tag among
+// them cannot be read; read as none where the resource's own tags were all known, a public
+// bucket the provider tags restricted passed. Its tags are noted, and so are those of a
+// bucket whose provider is configured in a module, from the module's variable. A provider
+// that writes them from the root module's variables knows them while planning, and merges
+// any it adds there: an untagged bucket's tags_all known only after apply whole says it adds
+// none. One real plan; Terraform applies it, each bucket created with its provider's tags.
+func TestADefaultTagKnownOnlyOnApplyIsNoted(t *testing.T) {
+	r := verdict(t, realPlan(t, "default-tags-unknown.json"))
+	for _, want := range []string{"aws_s3_bucket.exports: its tags are known only after apply",
+		"module.archive.aws_s3_bucket.this: its tags are known only after apply"} {
+		if !strings.Contains(r.Incomplete, want) {
+			t.Errorf("incomplete = %q, want %q", r.Incomplete, want)
+		}
+	}
+	if len(r.Blocking) != 0 || strings.Contains(r.Incomplete, "aws_s3_bucket.reports") {
+		t.Errorf("its provider's tags written from a variable that holds none: routes %v, incomplete %q", routes(r), r.Incomplete)
 	}
 }
 

@@ -489,16 +489,35 @@ func (p *Plan) network(v View) (netBundle, []string) {
 		b.InstanceProfiles = append(b.InstanceProfiles, rec)
 	}
 
-	// Elastic IPs give an instance a public address whatever its subnet does.
+	// Elastic IPs give an instance a public address whatever its subnet does: bound to it, or
+	// to its primary network interface, which AWS creates with it and binds one bound to the
+	// instance to. Unsettled, the interface is created on apply, and its placeholder is what
+	// a reference to it reads.
+	primary := map[string]string{}
+	for _, r := range p.Resources(v, "aws_instance") {
+		eni, assigned := p.Assigned(v, r, "primary_network_interface_id")
+		if !assigned {
+			eni = p.placeholder(v, r, "primary_network_interface_id")
+		}
+		primary[eni] = p.id(v, r)
+	}
 	eip := map[string]bool{}
-	for _, attr := range [][2]string{{"aws_eip", "instance"}, {"aws_eip_association", "instance_id"}} {
-		for _, r := range p.Resources(v, attr[0]) {
-			inst, settled := p.Single(v, r, attr[1])
-			if inst != "" {
-				eip[inst] = true
+	for _, b := range []struct{ typ, attr, what string }{
+		{"aws_eip", "instance", "instance"},
+		{"aws_eip_association", "instance_id", "instance"},
+		{"aws_eip", "network_interface", "network interface"},
+		{"aws_eip_association", "network_interface_id", "network interface"},
+	} {
+		for _, r := range p.Resources(v, b.typ) {
+			bound, settled := p.Single(v, r, b.attr)
+			if inst, isPrimary := primary[bound]; isPrimary {
+				bound = inst
+			}
+			if bound != "" {
+				eip[bound] = true
 			}
 			if !settled && r.Managed() {
-				notes = append(notes, r.Address+": the instance it addresses is known only after apply")
+				notes = append(notes, r.Address+": the "+b.what+" it addresses is known only after apply")
 			}
 		}
 	}

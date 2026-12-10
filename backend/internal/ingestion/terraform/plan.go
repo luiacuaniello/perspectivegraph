@@ -633,7 +633,7 @@ var identifierAttr = map[string]bool{
 	"subnet_id": true, "vpc_id": true, "vpc_security_group_ids": true, "security_groups": true,
 	"security_group_id": true, "source_security_group_id": true, "referenced_security_group_id": true,
 	"route_table_id": true, "gateway_id": true, "nat_gateway_id": true, "transit_gateway_id": true,
-	"vpc_peering_connection_id": true, "egress_only_gateway_id": true, "network_interface_id": true,
+	"vpc_peering_connection_id": true, "egress_only_gateway_id": true, "network_interface_id": true, "network_interface": true,
 	"instance": true, "instance_id": true, "roles": true, "users": true, "allocation_id": true, "iam_instance_profile": true,
 	"policy_arn": true, "permissions_boundary": true, "managed_policy_arns": true,
 	"default_route_table_id": true, "main_route_table_id": true, "default_security_group_id": true, "default_network_acl_id": true,
