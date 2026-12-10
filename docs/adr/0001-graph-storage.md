@@ -1,6 +1,7 @@
 # ADR 0001: where the graph is stored
 
-**Status:** accepted, 2026-12-05: option C. **Decided by:** the maintainer.
+**Status:** accepted, 2026-12-05: option C. Amended 2026-12-09: plain tables are the default
+from 1.44.0, Apache AGE is deprecated, and 2.0.0 removes it. **Decided by:** the maintainer.
 
 Every tenant's graph lived in PostgreSQL, in the Apache AGE extension. This record weighs
 keeping AGE against storing the graph in plain PostgreSQL tables. It was written with a
@@ -150,32 +151,40 @@ a setting.
 
 ## What was built
 
-1. **A setting picks the store.** `GRAPH_STORE` is `age`, `tables`, or `auto`: AGE where the
-   extension is installed, plain tables where it is not. That keeps every existing install
-   on AGE - a database holding an AGE graph has the extension - and puts the graph in plain
-   tables wherever AGE cannot run, RDS, Aurora, Cloud SQL and AlloyDB among them, where the
-   backend used to fall back to memory. A graph's tables go in a schema of their own,
-   `tables_<graph>`: AGE already names a schema after each graph. The backend refuses to open
-   a tenant's graph in one store while the other holds it, and under `auto` one both hold.
-2. **A command copies the graphs.** `perspectivegraph copy-graph` reads a tenant's AGE graph
-   whole under its write lock - nodes, edges, the parked edges and the provenance - and
-   writes it into an empty schema in one transaction, carrying the version and the removal
-   epoch past AGE's so no replica mistakes the copy for an unchanged graph. Before the
-   transaction commits it reads the copy back and compares it with what it read; it never
-   writes to the AGE graph. The vertices AGE kept for a node under a second label become one
-   node, merged as the store merges writes. [UPGRADING](../UPGRADING.md#the-graph-in-plain-tables)
-   has the procedure.
+1. **A setting picks the store** (1.43.0). `GRAPH_STORE` is `age`, `tables`, or `auto`, which
+   was AGE where the extension is installed and plain tables where it is not. That kept
+   every existing install on AGE - a database holding an AGE graph has the extension - and
+   put the graph in plain tables wherever AGE cannot run, RDS, Aurora, Cloud SQL and AlloyDB
+   among them, where the backend used to fall back to memory. A graph's tables go in a
+   schema of their own, `tables_<graph>`: AGE already names a schema after each graph. The
+   backend refuses to open a tenant's graph in one store while the other holds it, and
+   under `auto` one both hold.
+2. **A command copies the graphs** (1.43.0). `perspectivegraph copy-graph` reads a tenant's
+   AGE graph whole under its write lock - nodes, edges, the parked edges and the provenance -
+   and writes it into an empty schema in one transaction, carrying the version and the
+   removal epoch past AGE's so no replica mistakes the copy for an unchanged graph. Before
+   the transaction commits it reads the copy back and compares it with what it read; it
+   never writes to the AGE graph. The vertices AGE kept for a node under a second label
+   become one node, merged as the store merges writes.
+   [UPGRADING](../UPGRADING.md#the-graph-in-plain-tables) has the procedure.
+3. **New installs on plain tables** (1.44.0). This waited for the new store to have a
+   release of use behind it, the risk the numbers cannot measure, and for a trial on
+   2026-12-09: the same estate on both stores gave the same attack paths, posture and
+   pull-request verdicts, and `copy-graph` carried its graph across and back. `auto` now
+   goes by where an install's graphs are: in AGE while AGE holds any of them and the plain
+   tables none, in plain tables otherwise. A new install on the bundled image or
+   CloudNativePG starts on plain tables; one whose graph is in AGE stays there, with nothing
+   to do at the upgrade, and is told at every start, on `/metrics` and by an alert that AGE
+   is deprecated
+   ([UPGRADING](../UPGRADING.md#plain-tables-are-the-default-and-apache-age-is-deprecated)).
+   `auto` decides for the whole install, not tenant by tenant, and refuses to start when
+   both stores hold graphs of it. The chart and the single-VM recipe still run the image
+   with AGE, which the graphs kept there need.
 
-Two steps of option C are left:
+One step of option C is left:
 
-3. **New installs on plain tables.** `auto` still picks AGE where the extension is installed,
-   so a new install on the bundled image or CloudNativePG starts on AGE. Picking plain tables
-   for those - and the chart and the single-VM recipe no longer needing the AGE image -
-   waits until the new store has a release of use behind it: that is the risk the numbers
-   cannot measure.
-4. **An end to AGE.** It stays supported until a period stated in
-   [UPGRADING](../UPGRADING.md), with the copy command kept until then; OPERATIONS §3 and §4
-   then lose their AGE-only steps.
+4. **An end to AGE, in 2.0.0.** It stays supported through 1.x, with the copy command; 2.0.0
+   removes it, and OPERATIONS §3 and §4 lose their AGE-only steps.
 
 The graph is derived state: every element is re-ingested from the feeds within a connector
 run, so a copy that went wrong costs a re-seed, not data. The copy is still the way in,

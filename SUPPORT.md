@@ -29,7 +29,8 @@ Four lines that turn most reports into something answerable on the first reply:
    backend's log (`perspectivegraph starting version=...`); before 1.37, the image tag or
    digest, or `git rev-parse HEAD` if you built it.
 2. **Which stack** - `make demo`, Docker Compose, or Helm on a real cluster - and the
-   graph backend (in-memory or Apache AGE), because several behaviours differ between them.
+   graph backend (in-memory, plain tables or Apache AGE: the backend's `graph core:` log
+   line names it), because several behaviours differ between them.
 3. **What you expected and what happened**, ideally as the request you sent and the
    response you got.
 4. **The relevant log lines** - the backend logs the reason it refused something far more

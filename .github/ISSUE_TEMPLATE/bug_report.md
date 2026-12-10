@@ -28,7 +28,7 @@ If it involves ingestion, the source + a minimal sample payload helps a lot.
 
 - Deploy: `docker compose` / Helm (k8s) / host dev loop (`make run-backend`)
 - Version: <!-- what `perspectivegraph version` prints, or the first line of the backend's log; the image tag otherwise -->
-- Graph store: bundled Apache AGE / external Postgres+AGE / in-memory
+- Graph store: plain tables / Apache AGE / in-memory (the backend's `graph core:` log line names it), on the bundled or an external Postgres
 - OS + Docker/k8s version (if relevant):
 
 ## Logs / output

@@ -48,9 +48,10 @@ helm install perspective deploy/helm/perspectivegraph \
 Bring your own Postgres/NATS by disabling the bundled ones and pointing the chart at
 the external endpoints. Read
 [the database matrix](../OPERATIONS.md#3-the-database-postgresql--apache-age) before you
-pick one: any managed PostgreSQL holds the graph in plain tables, which `graph.store: auto`
-picks wherever Apache AGE is not installed; AGE is a managed offering on Azure only, so on
-AWS and GCP it means an instance you run - or one the chart hands to CloudNativePG, the
+pick one: any PostgreSQL, managed or not, holds the graph in plain tables, where
+`graph.store: auto` puts a new install. Apache AGE, deprecated since 1.44.0, is only for an
+install whose graph is still in it, and a managed offering on Azure only. To run the
+database inside the cluster instead, the chart can hand it to CloudNativePG, the
 [next section](#a-production-database-cloudnativepg).
 
 ```bash
@@ -63,15 +64,19 @@ helm install perspective deploy/helm/perspectivegraph \
   --set nats.externalUrl=nats://my-nats.example.internal:4222
 ```
 
-The external Postgres must have the [Apache AGE](https://age.apache.org/)
-extension installed and the graph created (see
+The external Postgres needs no extension: on its first start the backend creates the
+graph's schema of plain tables, which its role owns, so the role needs `CREATE` on the
+database ([what the engine needs of it](../OPERATIONS.md#what-the-engine-needs-of-it)). A
+graph still kept in [Apache AGE](https://age.apache.org/) needs the extension installed and
+the graph created (see
 [`deploy/postgres/init-age.sql`](../../deploy/postgres/init-age.sql)). All knobs:
 [`deploy/helm/perspectivegraph/values.yaml`](../../deploy/helm/perspectivegraph/values.yaml).
 
 ## A production database: CloudNativePG
 
-The bundled Postgres is one pod: no replica, no TLS, no backups. On AWS and GCP no managed
-PostgreSQL offers Apache AGE, so the chart can hand the database to
+The bundled Postgres is one pod: no replica, no TLS, no backups. Where a managed PostgreSQL
+is not what you want - or the graph is still kept in Apache AGE, which no managed PostgreSQL
+on AWS and GCP offers - the chart can hand the database to
 [CloudNativePG](https://cloudnative-pg.io), the Kubernetes operator for PostgreSQL. The
 database stays inside your cluster, and the operator runs it:
 
@@ -89,10 +94,11 @@ database stays inside your cluster, and the operator runs it:
 - **Backups with point-in-time recovery**, through the operator's Barman Cloud plugin: the
   WAL is archived continuously to object storage and a base backup is taken on a schedule,
   so a restore can stop at any moment rather than at the last backup.
-- **The engine's own requirements, set for you.** AGE is preloaded, because the backend's
-  role is not a superuser and cannot load it; the bootstrap creates the extension and the
-  grants [the database section](../OPERATIONS.md#what-the-engine-needs-of-it) lists, and the
-  backend creates its graph, so it owns the schema.
+- **The engine's own requirements, set for you.** The backend creates its graph - a new
+  install's in plain tables - so it owns the schema. AGE is preloaded too, for a graph
+  still kept there, because the backend's role is not a superuser and cannot load it; the
+  bootstrap creates the extension and the grants
+  [the database section](../OPERATIONS.md#what-the-engine-needs-of-it) lists.
 
 The operator runs **the same image as the bundled database**,
 `ghcr.io/luiacuaniello/perspectivegraph-postgres`: PostgreSQL 17 and Apache AGE on Alpine,
@@ -150,9 +156,9 @@ Without `backup.objectStore` there are no backups, and the release notes say so.
 
 **4. Restore** by bootstrapping a new cluster from the `ObjectStore`
 ([recovery](https://cloudnative-pg.io/docs/1.30/recovery/)). Two lines matter beyond the
-operator's own example: the new cluster must preload AGE, and must run as the image's uid,
-or it starts but cannot read what it restored. `serverName` is the cluster the backups came
-from:
+operator's own example: the new cluster must run as the image's uid, or it starts but
+cannot read what it restored, and preload AGE as the chart's cluster does, which a graph
+still kept there needs. `serverName` is the cluster the backups came from:
 
 ```yaml
 apiVersion: postgresql.cnpg.io/v1
@@ -311,7 +317,7 @@ chart then renders without any credential, and the release notes carry a ⚠.
   is left off, so an insecure exposure is never silent.
 - **Startup ordering** - the backend has `initContainers` that block on the bundled
   Postgres:5432 and NATS:4222 before it boots, so a fresh install connects to
-  Apache AGE on the first try instead of crash-looping on NATS or *silently* falling
+  its database on the first try instead of crash-looping on NATS or *silently* falling
   back to the in-memory graph when Postgres is slow. (External Postgres/NATS are
   assumed reachable and aren't gated.)
 

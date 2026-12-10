@@ -10,8 +10,9 @@ can open a second pull request with the fix.
 data, no signup needed: [demo.a3thinker.it](https://demo.a3thinker.it).
 
 This chart installs the whole thing: the Go backend (GraphQL API and ingest endpoint), the
-dashboard behind nginx and, unless you bring your own, PostgreSQL with
-[Apache AGE](https://age.apache.org/) and a NATS broker.
+dashboard behind nginx and, unless you bring your own, PostgreSQL - the graph in plain
+tables; [Apache AGE](https://age.apache.org/), which it also carries, is deprecated - and a
+NATS broker.
 
 ## Install
 
@@ -96,10 +97,10 @@ helm install perspectivegraph ./perspectivegraph \
 Create the Secret first: the production file lists the keys it expects. Or let the chart
 generate them, with `--set secrets.existingSecret="" --set secrets.generate=true` and the
 database's own password (`postgres.auth.password`): it keeps them across upgrades, and the
-release notes say how to read the admin token back. A managed PostgreSQL without Apache
-AGE - RDS, Aurora, Cloud SQL, AlloyDB - holds the graph in plain tables: `graph.store: auto`
-picks them wherever AGE is not installed. To have the CloudNativePG operator run the database
-in the cluster instead, add `--set postgres.cloudnativepg.enabled=true` in place of
+release notes say how to read the admin token back. Any PostgreSQL holds the graph, a
+managed one included - RDS, Aurora, Cloud SQL, AlloyDB: a new install keeps it in plain
+tables, which need no extension. To have the CloudNativePG operator run the database in the
+cluster instead, add `--set postgres.cloudnativepg.enabled=true` in place of
 `postgres.externalHost`.
 
 ## The values to read first
@@ -109,9 +110,9 @@ in the cluster instead, add `--set postgres.cloudnativepg.enabled=true` in place
 | `backend.env` | `production` | The backend refuses to start without an API credential and an ingest secret, and the chart refuses to render without a source for them (see [Install](#install)). `demo` runs open - an unauthenticated API and unsigned ingest - for a trial in a cluster you trust. |
 | `auth.apiTokens` / `auth.oidc` | empty | Static bearer tokens, or SSO. With `ingest.hmacSecret`, one of the three ways to give a default install its credentials; under `backend.env: demo` and left empty, anyone who can reach the service can read your attack paths. |
 | `auth.anonymousRole` | empty | `viewer` publishes the install read-only, like the live demo: visitors can look around and every change is refused. Set `backend.trustedProxyCidrs` to your ingress controller's pod network as well, so rate limits apply to each visitor rather than to all of them at once. |
-| `postgres.enabled` | `true` | The bundled database, meant for trying things out. In production, set it to `false` and point `postgres.externalHost` (or `postgres.dsn`) at your own PostgreSQL, with Apache AGE or without. |
-| `postgres.cloudnativepg.enabled` | `false` | Hands the database to the [CloudNativePG](https://cloudnative-pg.io) operator, installed beforehand: a primary with replicas and failover, TLS the backend verifies, and continuous backups to object storage when `backup.objectStore` names a Barman Cloud `ObjectStore`. The way to keep Apache AGE on AWS and GCP, where no managed PostgreSQL offers it. Replaces the bundled database; see [the guide](https://docs.a3thinker.it/manual/kubernetes/#a-production-database-cloudnativepg). |
-| `graph.store` | `auto` | Where the graph is kept: Apache AGE where the extension is installed, plain tables where it is not - any PostgreSQL holds those. `age` or `tables` names one. A graph moves from AGE to plain tables with `perspectivegraph copy-graph`, with the backend scaled to 0 ([upgrade notes](https://docs.a3thinker.it/upgrading/#the-graph-in-plain-tables)). |
+| `postgres.enabled` | `true` | The bundled database, meant for trying things out. In production, set it to `false` and point `postgres.externalHost` (or `postgres.dsn`) at your own PostgreSQL: any will do, with the graph in plain tables. |
+| `postgres.cloudnativepg.enabled` | `false` | Hands the database to the [CloudNativePG](https://cloudnative-pg.io) operator, installed beforehand: a primary with replicas and failover, TLS the backend verifies, and continuous backups to object storage when `backup.objectStore` names a Barman Cloud `ObjectStore`. Also the way to keep a graph still in Apache AGE on AWS and GCP, where no managed PostgreSQL offers it. Replaces the bundled database; see [the guide](https://docs.a3thinker.it/manual/kubernetes/#a-production-database-cloudnativepg). |
+| `graph.store` | `auto` | Where the graph is kept. `auto` goes by where the install's graphs are: in Apache AGE while AGE holds any of them and the plain tables none, in plain tables otherwise - a new install's included. `tables` or `age` names one; AGE is deprecated, and 2.0.0 removes it. A graph moves from AGE to plain tables with `perspectivegraph copy-graph`, with the backend scaled to 0 ([upgrade notes](https://docs.a3thinker.it/upgrading/#plain-tables-are-the-default-and-apache-age-is-deprecated)). |
 | `secrets.generate` | `false` | The shortest way to give a default install its credentials. Fills every credential left empty with a generated one, kept across upgrades: an admin API token (unless OIDC is set), the ingest HMAC secret, the encryption and signing keys. With `values-production.yaml`, add `--set secrets.existingSecret="" --set secrets.generate=true` to install without preparing a Secret - plus `postgres.auth.password`, which only your database knows, unless `postgres.cloudnativepg.enabled` runs it. Not for `helm template` (Argo CD, Flux), which would draw new values every render. |
 | `serviceAccount` | created | The backend's own service account, with no Kubernetes API token mounted (no pod in the chart mounts one). On EKS, bind the AWS connector's read-only role to it with EKS Pod Identity, or IRSA via `serviceAccount.annotations`; `deploy/aws` in the repository has the role. |
 | `connectors.enabled` | empty | `kubernetes` reads the cluster the chart is installed in, on a schedule, instead of waiting for a posted dump; set `connectors.kubernetes.clusterName` too (on EKS, the EKS name). The backend's service account gets `get`/`list` on pods, services, service accounts, nodes, ingresses and RBAC objects, and the `aws-auth` config map by name - never secrets. `aws` and `azure` read cloud accounts. |

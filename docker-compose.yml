@@ -39,7 +39,8 @@ services:
       - "127.0.0.1:5432:5432"
     volumes:
       - perspective-pgdata:/var/lib/postgresql/data
-      # Runs once on first boot to create + load the AGE graph.
+      # Runs once on first boot: loads Apache AGE and creates an empty AGE graph. A new
+      # install keeps its graph in plain tables, and leaves that one empty.
       - ./deploy/postgres/init-age.sql:/docker-entrypoint-initdb.d/init-age.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-perspective} -d ${POSTGRES_DB:-perspectivegraph}"]
@@ -88,7 +89,7 @@ services:
       # this at a managed/external DB and set "require" (encrypt) or "verify-full"
       # (encrypt + verify cert) - the connection carries the attack map.
       POSTGRES_SSLMODE: ${POSTGRES_SSLMODE:-disable}
-      # auto: Apache AGE, which the bundled Postgres has; tables runs on any PostgreSQL.
+      # auto: plain tables, unless Apache AGE (deprecated, gone in 2.0.0) holds the graph.
       GRAPH_STORE: ${GRAPH_STORE:-auto}
       AGE_GRAPH_NAME: ${AGE_GRAPH_NAME:-perspective}
       # The bus runs inside the backend, keeping its stream on the backend's volume: no

@@ -18,10 +18,10 @@ The software is not what sets your calendar. These are, and none of them is fast
 inside a large organisation, so start them on day one and run the stages while they move:
 
 1. **A PostgreSQL.** Any will do, a managed one included - RDS, Aurora, Cloud SQL,
-   AlloyDB, Azure - with the graph in plain tables; the Apache AGE extension, which only
-   Azure offers managed, is the other way to keep it. On Kubernetes the chart can hand the
-   database to the CloudNativePG operator instead, and on one machine `make prod-init` runs
-   and backs up the bundled one. Settle this first: a database is rarely quick to get -
+   AlloyDB, Azure - with the graph in plain tables, the default. The Apache AGE extension,
+   the other way to keep it, is deprecated, and 2.0.0 removes it. On Kubernetes the chart
+   can hand the database to the CloudNativePG operator instead, and on one machine
+   `make prod-init` runs and backs up the bundled one. Settle this first: a database is rarely quick to get -
    [OPERATIONS §3](OPERATIONS.md#3-the-database-postgresql--apache-age) is the matrix and
    the recipes.
 2. **A read-only cloud role.** Everything the AWS connector calls is inside the AWS-managed

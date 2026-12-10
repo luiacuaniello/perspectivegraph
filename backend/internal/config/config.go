@@ -11,10 +11,11 @@ import (
 )
 
 type Config struct {
-	// Graph core: PostgreSQL, the graph kept in Apache AGE or in plain tables. GraphStore is
-	// GRAPH_STORE: "auto" (AGE where the extension is installed, plain tables where it is
-	// not), "age" or "tables" (docs/adr/0001-graph-storage.md). AGEGraph names the graph,
-	// and every tenant's is named after it, in either store.
+	// Graph core: PostgreSQL, the graph kept in plain tables or in Apache AGE, which is
+	// deprecated and leaves in 2.0.0. GraphStore is GRAPH_STORE: "auto" (where the install's
+	// graphs are: AGE while it holds them and the plain tables none, plain tables otherwise),
+	// "tables" or "age" (docs/adr/0001-graph-storage.md). AGEGraph names the graph, and every
+	// tenant's is named after it, in either store.
 	PostgresDSN string
 	GraphStore  string
 	AGEGraph    string

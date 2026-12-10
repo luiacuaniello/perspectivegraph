@@ -401,6 +401,7 @@ func run(parent context.Context, cfg config.Config) error {
 	if err != nil {
 		return err
 	}
+	reportGraphStore(cfg, backend)
 	manager, err := graph.NewManager(ctx, factory)
 	if err != nil {
 		return err
