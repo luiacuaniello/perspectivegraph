@@ -17,6 +17,48 @@ digest, take the backup, stage it.
 
 ---
 
+## 1.43.4
+
+### The merge gate: a list the provider plans as it was is known only after apply
+
+**Affects you if** the gate reads Terraform plans that change resources in place and write one
+of their lists - an instance's security groups, a security group's or network ACL's rules, a
+route table's routes, the subnets a network ACL covers, a role's managed policies, a load
+balancer's subnets or security groups - from a value known only after apply as a whole: a `for`
+expression over a list that is, `concat` with one, a conditional whose results differ in length,
+a data source read at apply. Or that write a VPC's default network ACL's entries in a `dynamic`
+block whose `for_each` is known only after apply.
+
+The AWS provider plans such a list, where the plan changes its resource in place, as the one the
+resource has, and does not mark it known only after apply; Terraform plans the resource again on
+apply, with the value known, and applies that. The reader took the list as planned, and a plan
+that changed it could pass: one that put an administrator's instance in a group open to SSH, for
+one. Such a list is now read as one known only after apply: worked out from what it is written
+from where the reader can follow that, listed in `incomplete` where it cannot, and, for the
+subnets an ACL that lets nothing in covers, read as the fewest it could cover. A list the plan
+leaves as it is keeps what it has, since Terraform does not apply it, and one it creates or
+replaces is planned as known only after apply already: both read as before.
+
+The reader tells such a list by what it is written from, which it follows through the plan's
+resources, data sources, variables, module calls and outputs, and `for_each`. A local value is not
+in the plan: a list written from one is read as planned where the plan says each value its
+changes are built from is known - Terraform says which they are, from 1.2 on, in
+`relevant_attributes` - and as known only after apply otherwise.
+
+A default network ACL's entries written in a `dynamic` block were read as none, the ACL letting
+nothing in. They are listed in `incomplete` now.
+
+A plan that passed can now block, or come back `unknown`.
+
+What to do: nothing, if `unknown` failing the build is what you want. Otherwise write the list
+from values the plan knows - a data source that `depends_on` what the plan changes is read at
+apply - or set `allow-unknown`. A role's inline policies written in a `dynamic` block are still
+read as the plan holds them: the provider plans them, in place, as the ones the role has, and
+nothing in the plan tells them apart. Write them as `aws_iam_role_policy` resources, as the
+provider asks: `inline_policy` is deprecated.
+
+---
+
 ## 1.43.3
 
 ### The merge gate: what AWS and the provider add on apply is read

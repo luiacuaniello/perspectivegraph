@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -24,10 +25,23 @@ type planJSON struct {
 	ResourceChanges []resourceChange `json:"resource_changes"`
 	Configuration   *configRoot      `json:"configuration"`
 	Timestamp       string           `json:"timestamp"`
+	// TerraformVersion is the version that wrote the plan; RelevantAttributes, the
+	// attributes of resources the plan's changes are built from, followed through local
+	// values, variables and module outputs, which Terraform writes from 1.2 on and leaves
+	// out when there are none (markKept).
+	TerraformVersion   string         `json:"terraform_version"`
+	RelevantAttributes []relevantAttr `json:"relevant_attributes"`
 	// Variables are the root module's input variables, with the values planned with.
 	Variables map[string]struct {
 		Value any `json:"value"`
 	} `json:"variables"`
+}
+
+// relevantAttr is an attribute the plan's changes are built from: a resource instance's
+// address, and the path to the attribute in it.
+type relevantAttr struct {
+	Resource  string `json:"resource"`
+	Attribute []any  `json:"attribute"`
 }
 
 type stateJSON struct {
@@ -97,11 +111,14 @@ type configResource struct {
 	// provider_config names it: aws, aws.data - the one a module is passed, or inherits.
 	ProviderConfigKey string                     `json:"provider_config_key"`
 	Expressions       map[string]json.RawMessage `json:"expressions"`
+	// ForEachExpression is what for_each is written from: what each.value is (eachKnown).
+	ForEachExpression json.RawMessage `json:"for_each_expression"`
 }
 
 type moduleCall struct {
-	Expressions map[string]json.RawMessage `json:"expressions"`
-	Module      configModule               `json:"module"`
+	Expressions       map[string]json.RawMessage `json:"expressions"`
+	ForEachExpression json.RawMessage            `json:"for_each_expression"`
+	Module            configModule               `json:"module"`
 }
 
 // expression is one attribute's expression in the configuration: a constant, or the
@@ -219,6 +236,14 @@ type Plan struct {
 	// wholeExprs, whether an expression's references all are (wholeAt), once for its block.
 	wholes     map[wholeKey]bool
 	wholeExprs map[resolvedKey]wholeExpr
+	// relevant are the attributes the plan's changes are built from, and relevantSaid
+	// whether the plan says which they are (relevantAllKnown). knowns is whether a
+	// reference holds a value known when planning (knownOne), and kept whether an
+	// attribute is one the provider planned as it was (keptAsItWas), each worked out once.
+	relevant     []relevantAttr
+	relevantSaid bool
+	knowns       map[wholeKey]bool
+	kept         map[keptKey]bool
 	// cost is what following references has cost, in steps (step); past budget, which
 	// grows with the plan's size, the plan is refused (errTooCostly).
 	cost, budget int
@@ -263,6 +288,8 @@ func Read(r io.Reader, account, region string) (*Plan, error) {
 		providers:   map[string]map[string]json.RawMessage{},
 		wholes:      map[wholeKey]bool{},
 		wholeExprs:  map[resolvedKey]wholeExpr{},
+		knowns:      map[wholeKey]bool{},
+		kept:        map[keptKey]bool{},
 		budget:      followBudget(dec.InputOffset()),
 	}
 	for name, v := range raw.Variables {
@@ -326,6 +353,9 @@ func Read(r io.Reader, account, region string) (*Plan, error) {
 			}
 		}
 	}
+	p.relevant = raw.RelevantAttributes
+	p.relevantSaid = raw.RelevantAttributes != nil || writesRelevant(raw.TerraformVersion)
+	p.markKept()
 	p.Account = account
 	if p.Account == "" {
 		p.Account = p.inferAccount()
@@ -1061,6 +1091,9 @@ var configuredBlocks = map[string]map[string]bool{
 	"aws_lb_listener_rule":  {"action": true},
 	"aws_alb_listener_rule": {"action": true},
 	"aws_ecs_service":       {"network_configuration": true, "load_balancer": true},
+	// A VPC's default ACL keeps only the entries the configuration writes: the provider
+	// removes the others.
+	"aws_default_network_acl": {"ingress": true, "egress": true},
 }
 
 // namedKey is a view, a type and the attribute its resources are named by.
@@ -1323,6 +1356,280 @@ func (p *Plan) wholeRef(v View, module, ref string, depth int) bool {
 		}
 	}
 	return true
+}
+
+// The AWS provider plans with the legacy plugin SDK, which takes a set or list the
+// configuration writes, but the provider fills when it does not - an instance's security
+// groups, a security group's rules, a role's managed policies, a load balancer's subnets -
+// for one the configuration leaves out when the whole of its value is known only after
+// apply: built by a for expression over a list that is, by a conditional whose results
+// differ in length, by concat with one, read from a data source read at apply. It plans
+// such a list as the one the resource has, and Terraform, which lets that SDK plan so, plans
+// the resource again on apply, with the value known, and applies that. A resource the plan
+// changes in place takes the value the plan does not show, and a plan whose route ran
+// through it passed: read as leaving the list as it was. One it does not change is not
+// applied, and keeps what it has; one it creates or replaces is planned as known only after
+// apply. A real plan, by Terraform 1.15.8 and the AWS provider 6.68.0, plans each of these
+// so; a conditional whose results are as long as each other, it plans as unknown.
+//
+// markKept reads each such list as Terraform plans one known only after apply: not there,
+// and marked so. The readers then read it as they read any value known only after apply.
+// A list in a dynamic block is not among them: the configuration the plan holds leaves the
+// block out, and nothing tells it from a list the configuration does not write
+// (configuredBlocks, mappedAsItWas).
+func (p *Plan) markKept() {
+	if p.relevantAllKnown() {
+		return // nothing the changes are built from is known only after apply
+	}
+	for _, r := range p.views[Planned] {
+		if !updated(r) {
+			continue
+		}
+		for _, name := range slices.Sorted(maps.Keys(r.Values)) {
+			if !p.keptAsItWas(r, name, 0) {
+				continue
+			}
+			delete(r.Values, name)
+			if r.Unknown == nil {
+				r.Unknown = map[string]any{}
+			}
+			r.Unknown[name] = true
+		}
+	}
+}
+
+// updated reports whether the plan changes a resource in place: neither creates nor
+// replaces it, and does not leave it alone.
+func updated(r *Resource) bool { return r.Managed() && slices.Equal(r.Actions, []string{"update"}) }
+
+// keptKey is an attribute asked about (keptAsItWas): of which instance, how deep.
+type keptKey struct {
+	r     *Resource
+	name  string
+	depth int
+}
+
+// keptAsItWas reports whether an attribute of a resource the plan changes in place is a
+// list the provider planned as the one the resource has, though the configuration writes
+// it from a value known only after apply: written as one expression, from references - not
+// a constant, nor blocks written one by one, as many as the plan says - of which one
+// holds a value known only after apply (knownOne); planned as it was.
+func (p *Plan) keptAsItWas(r *Resource, name string, depth int) bool {
+	l, isList := r.Values[name].([]any) // one known only after apply, in whole or part, is not planned as it was
+	if !isList || !updated(r) {
+		return false
+	}
+	was, cfg := p.byAddr[Prior][r.Address], p.configOf(r)
+	if was == nil || cfg == nil {
+		return false
+	}
+	k := keptKey{r, name, depth}
+	kept, done := p.kept[k]
+	if !done {
+		// All its references, not the ones of the type the list holds (specific): what is
+		// unknown in any of them can make the whole list so. A constant, or blocks written
+		// one by one, has none.
+		kept = reflect.DeepEqual(l, was.Values[name])
+		if kept {
+			refs, _ := refsIn(cfg.Expressions[name])
+			p.stepRefs(refs)
+			kept = !p.knownRefs(r.Module, cfg, mostSpecific(refs), depth+1)
+		}
+		p.kept[k] = kept
+	}
+	return kept
+}
+
+// knownRefs reports whether references, written relative to a module instance in a block
+// (a resource's or a module call's, for each.value), all hold values known when planning.
+func (p *Plan) knownRefs(module string, owner any, refs []string, depth int) bool {
+	for _, ref := range refs {
+		if !p.knownOne(module, owner, ref, depth) {
+			return false
+		}
+	}
+	return true
+}
+
+// knownOne reports whether a reference holds a value known when planning, once for each
+// place it is written and depth, as wholeOne asks whether it is followed to all it stands
+// for. Each.value is the block's own (eachKnown).
+func (p *Plan) knownOne(module string, owner any, ref string, depth int) bool {
+	if depth > maxDepth || !p.step(len(module)+len(ref)) {
+		return false
+	}
+	if steps := refStep.FindAllString(ref, -1); len(steps) > 0 && steps[0] == "each" {
+		return (len(steps) > 1 && steps[1] == "key") || p.eachKnown(module, owner, depth)
+	}
+	k := wholeKey{Planned, module, ref, depth}
+	known, done := p.knowns[k]
+	if !done {
+		known = p.knownRef(module, ref, depth)
+		p.knowns[k] = known
+	}
+	return known
+}
+
+// knownRef is asked only of a plan whose changes are built from something known only after
+// apply (markKept): what the plan does not hold - a local value, a module or output its
+// configuration lacks - may be it.
+func (p *Plan) knownRef(module, ref string, depth int) bool {
+	steps := refStep.FindAllString(ref, -1)
+	if len(steps) == 0 {
+		return true
+	}
+	switch steps[0] {
+	case "count", "path", "terraform", "self":
+		return true
+	}
+	t, parsed := p.referents[ref]
+	if !parsed {
+		t, _ = parseRef(ref)
+		p.referents[ref] = t
+	}
+	switch t.kind {
+	case "":
+		return false // a local value, or a module's instance picked by an expression
+	case "var":
+		if module == "" {
+			return true // a root module's variable is known when planning
+		}
+		call := p.calls[keyless(module)]
+		if call == nil {
+			return false
+		}
+		refs, ok := p.specific(call, call.Expressions, "", t.name)
+		if !ok {
+			return true // a constant, the variable's default, or functions of nothing
+		}
+		return p.knownRefs(parentModule(module), call, refs, depth+1)
+	case "module":
+		childBase := "module." + t.name
+		if module != "" {
+			childBase = module + "." + childBase
+		}
+		m := p.config[keyless(childBase)]
+		if m == nil {
+			return false
+		}
+		out, ok := m.Outputs[t.attr]
+		if !ok {
+			return false
+		}
+		exprs := map[string]json.RawMessage{t.attr: out.Expression}
+		refs, ok := p.specific(m, exprs, "", t.attr)
+		if !ok {
+			return true
+		}
+		for _, inst := range p.moduleInstances(Planned, childBase, t.key) {
+			if !p.knownRefs(inst, nil, refs, depth+1) {
+				return false
+			}
+		}
+		return true
+	}
+	instances := p.byRef[Planned][refKey(t.kind, module, t.typ, t.name)]
+	if t.key != "" {
+		instances = p.byKey[Planned][instanceRefKey(refKey(t.kind, module, t.typ, t.name), t.key)]
+	}
+	if len(instances) == 0 {
+		// None in the plan: a resource counted to none holds nothing, but a data source
+		// not read while planning is read at apply.
+		return t.kind != "data"
+	}
+	whole := !attrWritten(steps, t.kind) // the resource as a whole, not one attribute
+	for _, inst := range instances {
+		if !p.step(0) {
+			return false
+		}
+		switch {
+		case whole && (anyTrue(inst.Unknown) || p.someKept(inst, depth+1)):
+			return false
+		case !whole && (unknownAt(inst.Unknown, t.attr) || p.keptAsItWas(inst, t.attr, depth+1)):
+			return false
+		}
+	}
+	return true
+}
+
+// someKept reports whether a list of a resource is one the provider planned as it was
+// (keptAsItWas), and a reference to the whole resource holds it: whether markKept has
+// marked it yet or not.
+func (p *Plan) someKept(r *Resource, depth int) bool {
+	for _, name := range slices.Sorted(maps.Keys(r.Values)) {
+		if !p.step(0) || p.keptAsItWas(r, name, depth) {
+			return true // past the budget the plan is refused, and nothing is known
+		}
+	}
+	return false
+}
+
+// attrWritten reports whether a reference to a resource, in its steps, names one of its
+// attributes - aws_subnet.a.id - and not only the resource or its instance: aws_subnet.a,
+// aws_subnet.a[0].
+func attrWritten(steps []string, kind string) bool {
+	n := 2 // type, name
+	if kind == "data" {
+		n = 3
+	}
+	if len(steps) > n && strings.HasPrefix(steps[n], "[") {
+		n++
+	}
+	return len(steps) > n
+}
+
+// eachKnown reports whether each.value, in a block written with for_each, is known when
+// planning: for_each is written as a constant or from references known then. Terraform
+// needs only its keys. Asked, as knownRef is, of a plan built from something known only
+// after apply.
+func (p *Plan) eachKnown(module string, owner any, depth int) bool {
+	var raw json.RawMessage
+	switch o := owner.(type) {
+	case *configResource:
+		raw = o.ForEachExpression
+	case *moduleCall:
+		raw = o.ForEachExpression
+	}
+	if len(raw) == 0 {
+		return false // a block the plan holds no for_each of
+	}
+	refs, _ := refsIn(raw)
+	return p.knownRefs(module, nil, mostSpecific(refs), depth+1)
+}
+
+// relevantAllKnown reports whether every attribute the plan's changes are built from is
+// known when planning: none is of a data source read at apply, nor marked known only
+// after apply. Then no value of the configuration of what the plan changes is, a local
+// value's neither. A plan that does not say which they are - written before Terraform 1.2,
+// or by hand - may be built from anything.
+func (p *Plan) relevantAllKnown() bool {
+	if !p.relevantSaid {
+		return false
+	}
+	for _, a := range p.relevant {
+		r := p.byAddr[Planned][a.Resource]
+		path := make([]any, len(a.Attribute))
+		for i, step := range a.Attribute {
+			path[i] = step
+			if n, isNumber := step.(float64); isNumber {
+				path[i] = int(n) // an index, which JSON writes as a number
+			}
+		}
+		if r == nil || unknownAt(r.Unknown, path...) {
+			return false
+		}
+	}
+	return true
+}
+
+// writesRelevant reports whether a Terraform version writes the attributes the plan's
+// changes are built from, leaving them out only when there are none: 1.2 and later.
+func writesRelevant(version string) bool {
+	var major, minor int
+	if _, err := fmt.Sscanf(version, "%d.%d", &major, &minor); err != nil {
+		return false
+	}
+	return major > 1 || (major == 1 && minor >= 2)
 }
 
 // constVal is an expression written as a constant (constant).
