@@ -90,6 +90,10 @@ func (p *Plan) placeholderAt(v View, r *Resource, attr string, depth int) string
 		return "rtb-" + plannedMark + r.Address + ".main"
 	case "default_network_acl_id":
 		return "acl-" + plannedMark + r.Address + ".default"
+	case "primary_network_interface_id":
+		// The network interface AWS creates with an instance, which an Elastic IP can be
+		// bound to by its id (network.go).
+		return "eni-" + plannedMark + r.Address
 	}
 	return ""
 }

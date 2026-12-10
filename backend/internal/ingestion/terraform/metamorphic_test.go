@@ -218,7 +218,7 @@ var providerFilled = map[string]bool{
 	"id": true, "arn": true, "unique_id": true, "tags_all": true, "owner_id": true, "invoke_arn": true,
 	"qualified_arn": true, "qualified_invoke_arn": true, "execution_arn": true, "root_resource_id": true,
 	"api_endpoint": true, "invoke_url": true, "dns_name": true, "zone_id": true, "public_ip": true,
-	"public_dns": true, "private_dns": true, "function_url": true, "url_id": true,
+	"public_dns": true, "private_dns": true, "function_url": true, "url_id": true, "primary_network_interface_id": true,
 }
 
 // unknowns makes each value of a plan's root-module resources unknown, one at a time: a

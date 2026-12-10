@@ -59,6 +59,14 @@ annotations:
   artifacthub.io/changes: |
     - kind: security
       description: A Terraform plan opening a route through a list the AWS provider plans as it was no longer passes the merge gate - an instance's groups, a security group's or network ACL's rules, a route table's routes, an ACL's subnets, a role's managed policies or a load balancer's subnets or groups, written from a value known only after apply on a resource changed in place, are known only after apply, and so are a default network ACL's entries written in a dynamic block
+      links:
+        - name: GHSA-m2cf-4q5m-73p8
+          url: https://github.com/luiacuaniello/perspectivegraph/security/advisories/GHSA-m2cf-4q5m-73p8
+    - kind: security
+      description: A Terraform plan opening a route through an Elastic IP bound to an instance's network interface, or through default_tags the provider adds on apply, no longer passes the merge gate - the Elastic IP gives the instance its address, and tags written from what the provider may know only on apply are known only after apply
+      links:
+        - name: GHSA-m2cf-4q5m-73p8
+          url: https://github.com/luiacuaniello/perspectivegraph/security/advisories/GHSA-m2cf-4q5m-73p8
   artifacthub.io/images: |
     - name: backend
       image: ghcr.io/luiacuaniello/perspectivegraph:v1.43.3 # x-release-please-version
