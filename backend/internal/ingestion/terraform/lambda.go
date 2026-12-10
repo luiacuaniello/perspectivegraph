@@ -52,15 +52,15 @@ func (p *Plan) lambda(v View) (lambdaBundle, []string) {
 		}
 		name := p.nameOf(v, r)
 		f := &lambdaFunction{FunctionName: name, FunctionArn: p.arnOf(v, r)}
-		f.Role = p.Str(v, r, "role")
-		if f.Role == "" {
+		role, settled := p.Single(v, r, "role")
+		f.Role = role
+		if !settled || role == "" {
 			notes = append(notes, r.Address+": its execution role is known only after apply")
 		}
-		if tags, ok := r.Values["tags"].(map[string]any); ok {
-			f.Tags = map[string]string{}
-			for k, x := range tags {
-				f.Tags[k], _ = x.(string)
-			}
+		tags, settled := p.Tags(v, r)
+		f.Tags = tags
+		if !settled {
+			notes = append(notes, r.Address+": its tags are known only after apply")
 		}
 		fns[name] = f
 		order = append(order, name)
@@ -82,8 +82,9 @@ func (p *Plan) lambda(v View) (lambdaBundle, []string) {
 		if !r.Managed() {
 			continue
 		}
-		name := nameOf(p.Str(v, r, "function_name"))
-		if name == "" {
+		fn, settled := p.Single(v, r, "function_name")
+		name := nameOf(fn)
+		if !settled || name == "" {
 			notes = append(notes, r.Address+": the function it opens is known only after apply")
 			continue
 		}
@@ -91,7 +92,12 @@ func (p *Plan) lambda(v View) (lambdaBundle, []string) {
 			notes = append(notes, r.Address+": the function it opens may be "+a+", whose name is known only after apply")
 		}
 		f := function(name)
-		u := &functionURL{AuthType: p.Str(v, r, "authorization_type"), FunctionURL: p.Str(v, r, "function_url")}
+		auth, settled := p.Single(v, r, "authorization_type")
+		if !settled {
+			notes = append(notes, r.Address+": whether it lets anyone in is known only after apply")
+		}
+		u := &functionURL{AuthType: auth}
+		u.FunctionURL, _ = p.Assigned(v, r, "function_url") // shown only, settled or not
 		if u.FunctionURL == "" {
 			u.FunctionURL = placeholderAddress
 		}
@@ -111,8 +117,9 @@ func (p *Plan) lambda(v View) (lambdaBundle, []string) {
 		if !r.Managed() {
 			continue
 		}
-		name := nameOf(p.Str(v, r, "function_name"))
-		if name == "" {
+		fn, settled := p.Single(v, r, "function_name")
+		name := nameOf(fn)
+		if !settled || name == "" {
 			notes = append(notes, r.Address+": the function it opens is known only after apply")
 			continue
 		}
@@ -120,16 +127,22 @@ func (p *Plan) lambda(v View) (lambdaBundle, []string) {
 			notes = append(notes, r.Address+": the function it opens may be "+a+", whose name is known only after apply")
 		}
 		f := function(name)
-		principal := p.Str(v, r, "principal")
-		if principal == "" {
+		principal, settled := p.Single(v, r, "principal")
+		if !settled || principal == "" {
 			notes = append(notes, r.Address+": whom it lets in is known only after apply")
 			continue
 		}
+		action, settled := p.Single(v, r, "action")
+		if !settled {
+			notes = append(notes, r.Address+": what it lets them do is known only after apply")
+			continue
+		}
+		sid, _ := p.Single(v, r, "statement_id") // shown only, settled or not
 		stmt := map[string]any{
-			"Sid":       p.Str(v, r, "statement_id"),
+			"Sid":       sid,
 			"Effect":    "Allow",
 			"Principal": principalOf(principal),
-			"Action":    p.Str(v, r, "action"),
+			"Action":    action,
 			"Resource":  f.FunctionArn,
 		}
 		cond := map[string]map[string]any{}
@@ -142,11 +155,18 @@ func (p *Plan) lambda(v View) (lambdaBundle, []string) {
 			}
 			cond[op][key] = val
 		}
-		set("ArnLike", "AWS:SourceArn", p.Str(v, r, "source_arn"))
-		set("StringEquals", "AWS:SourceAccount", p.Str(v, r, "source_account"))
-		set("StringEquals", "lambda:FunctionUrlAuthType", p.Str(v, r, "function_url_auth_type"))
-		set("StringEquals", "aws:PrincipalOrgID", p.Str(v, r, "principal_org_id"))
-		if via, _ := r.Values["invoked_via_function_url"].(bool); via {
+		// A condition only narrows whom the statement lets in: unsettled, the statement reads
+		// as having none, which errs toward reporting.
+		sourceARN, _ := p.Single(v, r, "source_arn")           // unsettled: no condition
+		sourceAccount, _ := p.Single(v, r, "source_account")   // unsettled: no condition
+		urlAuth, _ := p.Single(v, r, "function_url_auth_type") // unsettled: no condition
+		org, _ := p.Single(v, r, "principal_org_id")           // unsettled: no condition
+		via, _, _ := p.Flag(v, r, "invoked_via_function_url")  // unsettled: no condition
+		set("ArnLike", "AWS:SourceArn", sourceARN)
+		set("StringEquals", "AWS:SourceAccount", sourceAccount)
+		set("StringEquals", "lambda:FunctionUrlAuthType", urlAuth)
+		set("StringEquals", "aws:PrincipalOrgID", org)
+		if via {
 			set("Bool", "lambda:InvokedViaFunctionUrl", "true")
 		}
 		if len(cond) > 0 {

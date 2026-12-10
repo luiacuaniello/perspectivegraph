@@ -846,6 +846,7 @@
 		},
 		{
 			"name": "GraphQL",
+			"description": "Every request here is a POST with a JSON body sent as `Content-Type: application/json`. That, and a GET carrying the query in its URL (`?query=`, with `variables` and `operationName` beside it), are the two ways the API reads a GraphQL request. Since 1.43.2 a body sent as `application/graphql`, as a form, as `text/plain` or with no content type is refused with 415, a POST that also names a query in its URL with 400, and another method with 405. Open `{{apiUrl}}/graphql` in a browser while the API is open to get the GraphiQL playground.",
 			"item": [
 				{
 					"name": "Dashboard (everything)",

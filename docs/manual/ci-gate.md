@@ -230,15 +230,21 @@ could close a route that stays open; or a list of members - the groups of an ins
 groups or subnets of a load balancer or a service, the groups a rule lets in, and the lists that
 restrict as well - with a reference the reader cannot follow to what it will hold, so that the
 list can hold members the reader does not see; or any other value the reader needs that the
-configuration writes from references - a route table's routes, an ECS service's network
-configuration, a listener's actions, a target group's target type, a bucket's canned ACL, an API
-Gateway method, integration or stage - or writes in a `dynamic` block, which the plan's
+configuration writes - from references, or from a function such as `uuid()` - a route table's
+routes, an ECS service's network configuration, a listener's actions, a target group's target
+type or port, a security group rule's type, a bucket's canned ACL, a tag that can mark a crown
+jewel, a function URL's authorization type, an API Gateway method, integration or stage - or
+writes in a `dynamic` block, which the plan's
 configuration leaves out with what it is written from: a field of one, or, whole, a listener's
 actions and an ECS service's network or load balancers; or a name written as a literal - an instance profile, a
 role, a function - that matches none of the plan's resources while one of that type has its name
 known only after apply, and may then be it. A route through such a value can be neither found nor
 ruled out, so a run that finds no route is `unknown`, and says which values were missing; plan
-again once the resource exists, or set `allow-unknown`. What the plan records is followed: its
+again once the resource exists, or set `allow-unknown`. Every value the reader takes says whether
+the plan settles it, and a test fails the build where a reader takes one any other way. Where an
+unknown value can be read as the most it could be, it is - a load balancer's address type as dual
+stack, a listener's protocol as every transport, a rule's ports as all of them - and what the
+gate does not decide by, a name or a tag such as `Name`, is not listed. What the plan records is followed: its
 variables, and what a module is called with, defaults to or returns where it is a constant; a
 sensitive variable or output is never read, and a list built from one is known only after
 apply. Where the plan creates one instance, the

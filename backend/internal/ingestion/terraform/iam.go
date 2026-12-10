@@ -113,11 +113,11 @@ func (p *Plan) iam(v View) (iamBundle, []string) {
 		return u
 	}
 	doc := func(owner *Resource, attr, what string) (any, bool) {
-		if !p.Known(v, owner, attr) {
+		s, settled := p.Single(v, owner, attr)
+		if !settled {
 			notes = append(notes, owner.Address+": "+what+" is known only after apply")
 			return nil, false
 		}
-		s := p.Str(v, owner, attr)
 		if s == "" {
 			return nil, false
 		}
@@ -138,45 +138,42 @@ func (p *Plan) iam(v View) (iamBundle, []string) {
 		if d, ok := doc(r, "assume_role_policy", "its trust policy"); ok {
 			rr.AssumeRolePolicyDocument = d
 		}
-		if pb := p.Str(v, r, "permissions_boundary"); pb != "" {
+		// A boundary caps, and never grants: unsettled, the role reads as having none, which
+		// errs toward reporting.
+		if pb, _ := p.Single(v, r, "permissions_boundary"); pb != "" {
 			rr.PermissionsBoundary = &boundaryRef{Type: "Policy", Arn: pb}
 		}
-		if tags, ok := r.Values["tags"].(map[string]any); ok {
-			rr.Tags = tagList(tags)
+		tags, settled := p.Tags(v, r)
+		rr.Tags = tagList(tags)
+		if !settled {
+			notes = append(notes, r.Address+": its tags are known only after apply")
 		}
 		// The inline policies the plan holds the role to: written in the role - as they are, or
 		// in a dynamic block, which the plan's configuration does not show - or, where it
 		// writes none, the ones put on the role otherwise, by aws_iam_role_policy or by hand,
 		// which the attribute reflects as the role has them before the plan. The role holds
-		// them either way. An empty block, inline_policy {}, holds none.
-		cfg := p.configOf(r)
-		shown := false
-		if cfg != nil {
-			_, shown = cfg.Expressions["inline_policy"]
+		// them either way. An empty block, inline_policy {}, holds none. Not shown and known
+		// only after apply, the attribute is the provider's to fill, as where the plan creates
+		// a role that writes none - or a dynamic block's whose for_each is known only after
+		// apply: the plan does not tell them apart (Count).
+		n, settled := p.Count(v, r, "inline_policy")
+		if !settled {
+			notes = append(notes, r.Address+": its inline policies are known only after apply")
 		}
-		blocks, _ := r.Values["inline_policy"].([]any)
-		for i := range blocks {
-			name, _ := dig(r.Values, "inline_policy", i, "name")
-			text, _ := dig(r.Values, "inline_policy", i, "policy")
-			n, _ := name.(string)
-			s, _ := text.(string)
-			if s == "" && !unknownAt(r.Unknown, "inline_policy", i) {
+		for i := range n {
+			name, _ := p.Single(v, r, "inline_policy", i, "name") // shown only, settled or not
+			text, settled := p.Single(v, r, "inline_policy", i, "policy")
+			if text == "" && settled {
 				continue // inline_policy {}
 			}
 			var d any
-			if s == "" || json.Unmarshal([]byte(s), &d) != nil {
+			if text == "" || json.Unmarshal([]byte(text), &d) != nil {
 				notes = append(notes, r.Address+": an inline policy is known only after apply")
 				continue
 			}
-			rr.RolePolicyList = append(rr.RolePolicyList, inline{PolicyName: n, PolicyDocument: d})
+			rr.RolePolicyList = append(rr.RolePolicyList, inline{PolicyName: name, PolicyDocument: d})
 		}
-		// Not shown and known only after apply, the attribute is the provider's to fill, as
-		// where the plan creates a role that writes none - or a dynamic block's whose for_each
-		// is known only after apply: the plan does not tell them apart.
-		if shown && unknownAt(r.Unknown, "inline_policy") {
-			notes = append(notes, r.Address+": its inline policies are known only after apply")
-		}
-		if cfg != nil {
+		if cfg := p.configOf(r); cfg != nil {
 			if _, configured := cfg.Expressions["managed_policy_arns"]; configured {
 				arns, settled := p.Members(v, r, "managed_policy_arns")
 				for _, arn := range arns {
@@ -198,8 +195,8 @@ func (p *Plan) iam(v View) (iamBundle, []string) {
 		if !r.Managed() {
 			continue
 		}
-		target := p.Str(v, r, "role")
-		if target == "" {
+		target, settled := p.Single(v, r, "role")
+		if !settled || target == "" {
 			notes = append(notes, r.Address+": the role it is written on is known only after apply")
 			continue
 		}
@@ -208,7 +205,7 @@ func (p *Plan) iam(v View) (iamBundle, []string) {
 		}
 		rr := role(p.roleARN(v, target), roleName(target))
 		if d, ok := doc(r, "policy", "its policy"); ok {
-			name, _ := r.Values["name"].(string)
+			name, _ := p.Single(v, r, "name") // shown only, settled or not
 			rr.RolePolicyList = append(rr.RolePolicyList, inline{PolicyName: name, PolicyDocument: d})
 		}
 	}
@@ -216,8 +213,9 @@ func (p *Plan) iam(v View) (iamBundle, []string) {
 		if !r.Managed() {
 			continue
 		}
-		target, pol := p.Str(v, r, "role"), p.Str(v, r, "policy_arn")
-		if target == "" || pol == "" {
+		target, targetSettled := p.Single(v, r, "role")
+		pol, polSettled := p.Single(v, r, "policy_arn")
+		if !targetSettled || !polSettled || target == "" || pol == "" {
 			notes = append(notes, r.Address+": what it attaches, or to which role, is known only after apply")
 			continue
 		}
@@ -236,8 +234,8 @@ func (p *Plan) iam(v View) (iamBundle, []string) {
 		if !r.Managed() {
 			continue
 		}
-		pol := p.Str(v, r, "policy_arn")
-		if pol == "" {
+		pol, settled := p.Single(v, r, "policy_arn")
+		if !settled || pol == "" {
 			notes = append(notes, r.Address+": the policy it attaches is known only after apply")
 			continue
 		}
@@ -268,7 +266,9 @@ func (p *Plan) iam(v View) (iamBundle, []string) {
 		}
 		u := user(p.arnOf(v, r), p.nameOf(v, r))
 		u.managed = true
-		if pb := p.Str(v, r, "permissions_boundary"); pb != "" {
+		// A boundary caps, and never grants: unsettled, the user reads as having none, which
+		// errs toward reporting.
+		if pb, _ := p.Single(v, r, "permissions_boundary"); pb != "" {
 			u.PermissionsBoundary = &boundaryRef{Type: "Policy", Arn: pb}
 		}
 	}
@@ -284,14 +284,14 @@ func (p *Plan) iam(v View) (iamBundle, []string) {
 		if !r.Managed() {
 			continue
 		}
-		name := p.Str(v, r, "user")
-		if name == "" {
+		name, settled := p.Single(v, r, "user")
+		if !settled || name == "" {
 			notes = append(notes, r.Address+": the user it is written on is known only after apply")
 			continue
 		}
 		u := user(userARN(name), name)
 		if d, ok := doc(r, "policy", "its policy"); ok {
-			pn, _ := r.Values["name"].(string)
+			pn, _ := p.Single(v, r, "name") // shown only, settled or not
 			u.UserPolicyList = append(u.UserPolicyList, inline{PolicyName: pn, PolicyDocument: d})
 		}
 	}
@@ -303,8 +303,9 @@ func (p *Plan) iam(v View) (iamBundle, []string) {
 		if !r.Managed() {
 			continue
 		}
-		name, pol := p.Str(v, r, "user"), p.Str(v, r, "policy_arn")
-		if name == "" || pol == "" {
+		name, nameSettled := p.Single(v, r, "user")
+		pol, polSettled := p.Single(v, r, "policy_arn")
+		if !nameSettled || !polSettled || name == "" || pol == "" {
 			notes = append(notes, r.Address+": what it attaches, or to which user, is known only after apply")
 			continue
 		}

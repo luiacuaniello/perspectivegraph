@@ -19,19 +19,52 @@ digest, take the backup, stage it.
 
 ## 1.43.2
 
-### GraphQL: every way of sending a query is held to the same budget
+### GraphQL: a query is read one way, and held to one budget
 
-**Affects you if** a client sends GraphQL queries other than as a JSON body in a POST: in the
-URL's `query` (a GET, or any method), as an `application/graphql` body, or as a form.
+**Affects you if** a client sends GraphQL queries other than as a POST with a JSON body and
+`Content-Type: application/json`, or as a GET with the query in the URL: as an
+`application/graphql` body, as a form, as JSON sent as `text/plain` or with no content type,
+or in the URL of a POST.
 
-The GraphQL handler runs a query sent any of those ways, but the guard that refuses one too
-deep, too costly or asking for the schema read the JSON body alone. A query sent the other ways
-ran unmeasured, whatever its cost, and with `GRAPHQL_INTROSPECTION` off the schema could still
-be read. The guard now measures the query the handler runs, read the way the handler reads it:
-such a query is refused with a 400 as a JSON one always was.
+The GraphQL handler, graphql-go/handler, ran a query sent any of those ways, but the guard that
+refuses one too deep, too costly or asking for the schema read the JSON body alone. A query sent
+the other ways ran unmeasured, whatever its cost, and with `GRAPHQL_INTROSPECTION` off the
+schema could still be read. The handler is gone: the API reads the request itself, once, and
+the guard and the executor both take the query from that one reading. It reads what the
+GraphQL-over-HTTP specification asks a server to read - a GET with `query`, `variables` and
+`operationName` in the URL, each at most once, and a POST whose body is a JSON object sent as
+`application/json` - and refuses the rest before reading it:
 
-What to do: nothing, unless a client of yours sends one of these queries and was relying on
-the guard not seeing it. The dashboard, the CLI and the MCP server send JSON.
+| Request | Answer |
+|---|---|
+| A body sent as `application/graphql`, as a form, as `text/plain`, with no content type, or as JSON in a charset other than UTF-8 | 415 |
+| A POST that also has `query` in its URL, a GET naming a parameter twice, a request without a query, a body that is not one JSON object, `variables` that are not an object | 400 |
+| A method other than GET and POST | 405, with `Allow: GET, POST` |
+| A query string longer than the 256 KiB a body may carry | 414 |
+
+A query within budget comes back as before: 200, the same JSON, `errors` in the body.
+`variables` may still be a string holding a JSON object, as the handler took it.
+
+The GraphiQL playground, served while the API is open, loads GraphiQL 4.1.2 and React 18.3.1
+from jsDelivr at pinned versions, each file checked by the browser against its hash
+(Subresource Integrity), under a Content-Security-Policy that lets the page run those files
+alone; the handler's page loaded GraphiQL 0.11.11 and React 15.4.2 with no check. A link's
+`query` and `variables` open in the editor - in a tab of their own, beside the tabs the browser
+has saved - and are run from it, not by the server as the page loads.
+
+The dashboard's "GraphQL playground" link opens that page through the dashboard's nginx, which
+added its own Content-Security-Policy to `/graphql` as to every page it serves. A browser
+enforces every policy it gets, and the dashboard's refused the playground's files: the page
+stayed at "Loading GraphiQL...", as the handler's page, whose files came from the CDN too, did
+before it. The dashboard's nginx - the image's and the chart's - now adds no policy there:
+`/graphql` keeps `X-Content-Type-Options` and `X-Frame-Options`, and the page runs under the
+API's policy alone.
+
+What to do: if a client of yours sends its queries one of the refused ways, send them as JSON
+with `Content-Type: application/json` - `curl` needs `-H 'Content-Type: application/json'`
+beside `-d`. The dashboard, the CLI, the GitHub Action, the MCP server and the Postman
+collection send JSON already. A proxy of yours that adds a Content-Security-Policy to every
+path does to the playground what the dashboard's did: leave `/graphql` out of it.
 
 ### The audit log on file names the records it could not write
 
@@ -99,6 +132,50 @@ inline policy the plan holds a role to is now read; an empty block, `inline_poli
 none.
 
 What to do: nothing. A plan that passed can now block, on a route through such a role.
+
+### The merge gate: every value the reader takes says whether the plan settles it
+
+**Affects you if** the gate reads Terraform plans in which values are known only after apply.
+
+The two sections above were found one value at a time. The reader now takes every value of a
+plan through a read that says whether the plan settles it, and a test fails the build when a
+reader takes a value any other way, or drops what a read says with no comment saying why that
+is safe. Held to that, the reader showed more values it still took as absent when they were
+known only after apply. Each is now listed in `incomplete`, and a run that finds no route
+through the rest of the plan is `unknown` instead of `pass`:
+
+- a security group rule's `type` or `self`;
+- a tag that can mark a crown jewel - `crown-jewel`, `classification`, `data-classification`,
+  `data`, `sensitivity` - or the whole `tags`, on an instance, a role, a Lambda function or an
+  S3 bucket;
+- an instance's `ipv6_address_count` or `ipv6_addresses`;
+- a target group's `protocol` or `port`, and the `port` of a target registered in it;
+- a load balancer's `subnet_mapping`, and the target groups a listener's weighted forward
+  lists;
+- an `aws_network_acl_rule` that lets traffic in, in any field, or whose `egress` is known only
+  after apply;
+- the API of an `aws_api_gateway_rest_api_policy`, the path of a REST resource whose parent or
+  part is known only after apply, and an HTTP API integration's `connection_type`;
+- a Lambda function URL's `authorization_type`, and a Lambda permission's `action`;
+- the `namespace` or `service_account` of an EKS pod identity association, and the policy of an
+  access policy association;
+- a policy document - a trust policy, an inline or attached policy - written from references
+  that lead to more than one value.
+
+A value known only after apply that the configuration writes from no reference - a function
+such as `uuid()` or `timestamp()`, or a constant the provider changes - was taken as one the
+provider fills in, and is now the configuration's: unsettled. Where an unknown value can be
+read as the most it could be, it is, and a plan that passed can now block: a load balancer's
+`ip_address_type` reads as `dualstack`, a listener's `protocol` as every transport, and an
+account-wide S3 Block Public Access whose `account_id` is known only after apply is no longer
+taken for the plan's own account.
+
+What the gate does not decide by stays out of `incomplete` when it is known only after apply:
+names, route keys, statement ids, and tags that cannot mark a crown jewel, such as `Name`.
+
+What to do: as for the first of these sections - nothing, if `unknown` failing the build is
+what you want; otherwise create what the listed values refer to in an earlier plan, or set
+`allow-unknown`.
 
 ### `ATTACKER_PROFILE_PRIORS`: what is not used is said
 

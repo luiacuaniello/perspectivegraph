@@ -93,16 +93,23 @@ func (p *Plan) droppedACLEntries() map[string][]entryKey {
 		if !r.Managed() {
 			continue
 		}
-		if now := p.byAddr[Planned][r.Address]; now != nil && now.Values["rule_number"] == r.Values["rule_number"] &&
-			now.Values["egress"] == r.Values["egress"] && p.Str(Planned, now, "network_acl_id") == p.Str(Prior, r, "network_acl_id") {
-			continue
-		}
-		n, ok := toInt(r.Values["rule_number"])
-		acl := p.Str(Prior, r, "network_acl_id")
+		n, ok, _ := p.Number(Prior, r, "rule_number")  // settled: the state holds every value
+		egress, _, _ := p.Flag(Prior, r, "egress")     // settled: the state holds every value
+		acl, _ := p.Single(Prior, r, "network_acl_id") // settled: the state holds every value
 		if !ok || acl == "" {
 			continue
 		}
-		egress, _ := r.Values["egress"].(bool)
+		// Kept where the plan leaves its number, its direction and its ACL as they are. What
+		// the plan does not settle it may change, and the entry is read as gone: a rule the
+		// plan writes is read where the plan puts it, and noted where that is unsettled.
+		if now := p.byAddr[Planned][r.Address]; now != nil {
+			nowN, nowOK, _ := p.Number(Planned, now, "rule_number") // unsettled: changed
+			nowEgress, nowHeld, _ := p.Flag(Planned, now, "egress") // unsettled: changed
+			nowACL, _ := p.Single(Planned, now, "network_acl_id")   // unsettled: "", never the ACL it was
+			if nowOK && nowN == n && nowHeld && nowEgress == egress && nowACL == acl {
+				continue
+			}
+		}
 		out[acl] = append(out[acl], entryKey{egress, n})
 	}
 	return out
