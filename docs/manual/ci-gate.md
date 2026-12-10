@@ -243,10 +243,18 @@ writes `default_tags` other than as a constant and the resource's own tags are n
 function URL's authorization type, an API Gateway method, integration or stage - or
 writes in a `dynamic` block, which the plan's
 configuration leaves out with what it is written from: a field of one, or, whole, a listener's
-actions, an ECS service's network or load balancers and a bucket ACL's grants; or the subnets of
-a load balancer the plan changes in place, its `subnet_mapping` written in a `dynamic` block
-whose `for_each` is known only after apply - the provider plans it as the mapping the load
-balancer has, and marks only the subnets it derives from it known only after apply; or a name
+actions, an ECS service's network or load balancers, a bucket ACL's grants and a VPC's default
+network ACL's entries; or the subnets of a load balancer the plan changes in place, its
+`subnet_mapping` written in a `dynamic` block whose `for_each` is known only after apply - the
+provider plans it as the mapping the load balancer has, and marks only the subnets it derives
+from it known only after apply; or a list of a resource the plan changes in place - an
+instance's groups, a security group's or network ACL's rules, a route table's routes, the subnets
+a network ACL covers, a role's managed policies, a load balancer's subnets or groups - written
+from a value known only after apply as a whole, a `for` expression over one or a data source read
+at apply, or from a local value, which the plan does not hold, unless the plan says each value its
+changes are built from is known (`relevant_attributes`, which Terraform writes from 1.2 on): the
+provider plans such a list as the one the resource has, unmarked, and Terraform applies the value;
+or a name
 written as a literal - an instance profile, a role, a function - that matches none of the plan's
 resources while one of that type has its name known only after apply, and may then be it. A
 route through such a value can be neither found nor
@@ -256,7 +264,7 @@ the plan settles it, and a test fails the build where a reader takes one any oth
 unknown value can be read as the most it could be, it is - a load balancer's address type as dual
 stack, a listener's protocol as every transport, a rule's ports as all of them, a subnet's
 `assign_ipv6_address_on_creation` as giving an address, a grant's permission as
-`FULL_CONTROL` - and what the
+`FULL_CONTROL`, the subnets an ACL that lets nothing in covers as the fewest it could - and what the
 gate does not decide by, a name or a tag such as `Name`, is not listed. What the plan records is followed: its
 variables, and what a module is called with, defaults to or returns where it is a constant; a
 sensitive variable or output is never read, and a list built from one is known only after
@@ -266,11 +274,13 @@ a function's role as the role's ARN, a route added through a VPC as going into i
 table. A group an instance names by its `name` is found by the name it will have, written or
 generated from `name_prefix`, and a role's inline policies are read as the plan holds them,
 whether its configuration writes them - as they are, or in a `dynamic` block - or they were put
-on it otherwise. The plan alone also has limits worth knowing. A route table's routes, a
-security group's or network ACL's rules, or a role's inline policies, written in a `dynamic`
-block whose `for_each` is known only after apply, look in the plan like the ones AWS fills in
-otherwise - from rule resources, or as none - and are read as none: write them as resources of
-their own, or from a `for_each` the plan knows. An AWS
+on it otherwise. The plan alone also has limits worth knowing. A role's inline policies written
+in a `dynamic` block whose `for_each` is known only after apply look in the plan like the ones
+AWS fills in otherwise, from `aws_iam_role_policy` resources: where the plan creates the role
+they are known only after apply, as those are, and read as none; where it changes the role in
+place the provider plans them as the ones it has, and they are read so. Write them as
+`aws_iam_role_policy` resources - `inline_policy` is deprecated - or from a `for_each` the plan
+knows. An AWS
 managed policy's text is not in the plan: AdministratorAccess, PowerUserAccess and IAMFullAccess
 are read from a copy built into the engine, any other as granting nothing. An instance in a
 subnet the configuration does not describe is judged by its security groups alone, erring toward
