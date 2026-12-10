@@ -9,6 +9,14 @@ When a release needs you to **do** something - set a new variable, change a requ
 send - that is in [docs/UPGRADING.md](docs/UPGRADING.md). Read it before upgrading; a
 version absent from it needs no action.
 
+## [1.43.4](https://github.com/luiacuaniello/perspectivegraph/compare/v1.43.3...v1.43.4) (2026-12-10)
+
+
+### Bug Fixes
+
+* **gate:** read a list the provider plans as it was as unknown ([#494](https://github.com/luiacuaniello/perspectivegraph/issues/494)) ([9367a61](https://github.com/luiacuaniello/perspectivegraph/commit/9367a6139e469a4bb1589ddba5e03e9cb416c363))
+* **gate:** read more of what a Terraform plan leaves to apply ([#496](https://github.com/luiacuaniello/perspectivegraph/issues/496)) ([5ecb2fa](https://github.com/luiacuaniello/perspectivegraph/commit/5ecb2fa2d06be7693528f027e2294070189450c1))
+
 ## [1.43.3](https://github.com/luiacuaniello/perspectivegraph/compare/v1.43.2...v1.43.3) (2026-12-10)
 
 
