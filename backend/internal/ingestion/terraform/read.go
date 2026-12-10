@@ -1,6 +1,10 @@
 package terraform
 
-import "github.com/luiacuaniello/perspectivegraph/internal/ingestion"
+import (
+	"encoding/json"
+
+	"github.com/luiacuaniello/perspectivegraph/internal/ingestion"
+)
 
 // How a reader reads a plan. A value known only after apply is not a value the plan leaves
 // out: read as one, it can take away the route it opens, and a plan whose route runs through
@@ -96,23 +100,103 @@ func (p *Plan) All(v View, r *Resource, path ...any) (l []string, settled bool) 
 // can make the asset a route ends at one. A tag known only after apply is not among them,
 // and is missing here; when the whole map is known only after apply, any of them may be
 // such a tag. One the configuration does not write is the provider's to fill.
+//
+// They are its own and the ones its provider adds to every resource (default_tags), which
+// the plan holds merged in tags_all: a tag set there alone marks a crown jewel as one set on
+// the resource does. tags_all known only after apply whole, the provider merges them on
+// apply, and they are the ones its configuration writes (defaultTags); not written as a
+// constant, they are unsettled only where its own tags are not all known - otherwise there
+// was nothing to merge, since the provider plans any merge it can.
 func (p *Plan) Tags(v View, r *Resource) (tags map[string]string, settled bool) {
-	if m, ok := r.Values["tags"].(map[string]any); ok {
-		tags = make(map[string]string, len(m))
-		for k, x := range m {
-			tags[k], _ = x.(string)
+	for _, attr := range []string{"tags_all", "tags"} { // its own last: they win
+		if m, ok := r.Values[attr].(map[string]any); ok {
+			if tags == nil {
+				tags = make(map[string]string, len(m))
+			}
+			for k, x := range m {
+				tags[k], _ = x.(string)
+			}
 		}
 	}
-	if !unknownAt(r.Unknown, "tags") || !p.written(r, "tags") {
-		return tags, true
+	if mayMarkACrownJewel(r.Unknown, "tags") && p.written(r, "tags") {
+		return tags, false
 	}
-	unknown, ok := r.Unknown["tags"].(map[string]any)
+	if _, whole := r.Unknown["tags_all"].(bool); !whole || !unknownAt(r.Unknown, "tags_all") {
+		return tags, !mayMarkACrownJewel(r.Unknown, "tags_all")
+	}
+	defaults, settled := p.defaultTags(r)
+	for k, x := range defaults {
+		if _, own := tags[k]; !own {
+			if tags == nil {
+				tags = make(map[string]string, len(defaults))
+			}
+			tags[k] = x
+		}
+	}
+	return tags, settled || !unknownAt(r.Unknown, "tags")
+}
+
+// mayMarkACrownJewel reports whether the tags at attr, known only after apply whole or in
+// part, may hold a tag that can mark a crown jewel: the whole map, or such a tag.
+func mayMarkACrownJewel(unknown map[string]any, attr string) bool {
+	m, ok := unknown[attr].(map[string]any)
 	if !ok {
-		return tags, false // the whole map
+		return unknownAt(unknown, attr) // the whole map
 	}
-	for k, x := range unknown {
+	for k, x := range m {
 		if anyTrue(x) && ingestion.IsCrownJewelTagKey(k) {
-			return tags, false
+			return true
+		}
+	}
+	return false
+}
+
+// defaultTags are the tags the provider configuration a resource is planned with adds to
+// it (default_tags), and whether the plan says which: none where it writes none, the ones
+// it writes as a constant, and settled false where it writes them otherwise - from
+// references, which the plan does not follow for a provider. Where the plan does not hold
+// the configuration the resource is planned with, any that writes them may be it.
+func (p *Plan) defaultTags(r *Resource) (tags map[string]string, settled bool) {
+	key := "aws"
+	if cfg := p.configOf(r); cfg != nil && cfg.ProviderConfigKey != "" {
+		key = cfg.ProviderConfigKey
+	}
+	exprs, held := p.providers[key]
+	if !held {
+		for _, other := range p.providers {
+			if _, written := other["default_tags"]; written {
+				return nil, false
+			}
+		}
+		return nil, true
+	}
+	raw, written := exprs["default_tags"]
+	if !written {
+		return nil, true
+	}
+	var blocks []map[string]json.RawMessage
+	if json.Unmarshal(raw, &blocks) != nil {
+		return nil, false
+	}
+	for _, b := range blocks {
+		e, set := b["tags"]
+		if !set {
+			continue
+		}
+		// Terraform writes a constant only for a value it knows with no references at all;
+		// where it writes none, there is nothing to unmarshal, and that fails.
+		var x struct {
+			ConstantValue json.RawMessage `json:"constant_value"`
+		}
+		var m map[string]any
+		if json.Unmarshal(e, &x) != nil || json.Unmarshal(x.ConstantValue, &m) != nil {
+			return nil, false
+		}
+		for k, v := range m {
+			if tags == nil {
+				tags = make(map[string]string, len(m))
+			}
+			tags[k], _ = v.(string)
 		}
 	}
 	return tags, true

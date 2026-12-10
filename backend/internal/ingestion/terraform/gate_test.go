@@ -511,6 +511,188 @@ func TestANewInstanceIsAddressedTheWayAWSWillAddressIt(t *testing.T) {
 	}
 }
 
+// realPlan is a plan of testdata as Terraform writes it. The ones the tests below read were
+// written by Terraform 1.15.8 and the AWS provider 6.68.0, offline, from a configuration and
+// a state written for the test, with the provider's own settings - its endpoints and keys -
+// cut from the configuration.
+func realPlan(t *testing.T, name string) string {
+	t.Helper()
+	b, err := os.ReadFile("testdata/" + name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// An instance launched in no security group is in its VPC's default one, which the plan
+// does not describe: what it lets in is not the plan's to say. Read as in no group, it was
+// open to nothing, and a plan launching an administrator in a public subnet passed. Its
+// groups are noted; with its group named, the gate judges it. One real plan: the provider
+// asks for no group, and AWS picks it.
+func TestAnInstanceInNoGroupIsInItsVPCsDefaultOne(t *testing.T) {
+	const note = "its security groups are known only after apply"
+	r := verdict(t, realPlan(t, "nosg-create.json"))
+	if len(r.Blocking) != 0 || !strings.Contains(r.Incomplete, "aws_instance.web: "+note) {
+		t.Errorf("a real plan launching an instance in no group: routes %v, incomplete %q", routes(r), r.Incomplete)
+	}
+
+	prior := webTier([]any{ingress(22, "10.0.0.0/8")}, "igw-0a1", true)
+	launch := func(groups any) res {
+		values := map[string]any{"subnet_id": "subnet-0a1", "iam_instance_profile": "web", "associate_public_ip_address": true,
+			"tags": map[string]any{"Name": "bastion"}}
+		unknown := map[string]any{"id": true, "public_ip": true, "private_ip": true, "security_groups": true}
+		if groups == nil {
+			unknown["vpc_security_group_ids"] = true
+		} else {
+			values["vpc_security_group_ids"] = groups
+		}
+		return res{addr: "aws_instance.bastion", actions: []string{"create"}, values: values, unknown: unknown}
+	}
+	r = verdict(t, planOf(t, prior, with(prior, launch(nil))))
+	if len(r.Blocking) != 0 || !strings.Contains(r.Incomplete, "aws_instance.bastion: "+note) {
+		t.Errorf("no group: routes %v, incomplete %q", routes(r), r.Incomplete)
+	}
+	r = verdict(t, planOf(t, prior, with(prior, launch([]any{"sg-0a1"}))))
+	if len(r.Blocking) != 0 || r.Incomplete != "" {
+		t.Errorf("in web's group, which lets in only the VPC: routes %v, incomplete %q", routes(r), r.Incomplete)
+	}
+}
+
+// An instance launched in a subnet that gives IPv6 addresses on creation gets one, though
+// the plan says nothing of it: the provider asks for none, and AWS gives it one. Read as
+// having none, an instance open to the internet on IPv6 alone was reached by nothing. A
+// subnet that gives none leaves it so; one whose setting is known only after apply, or that
+// the plan does not describe, may give it one. An instance already running keeps the
+// addresses it has. One real plan.
+func TestANewInstanceTakesAnIPv6AddressFromItsSubnet(t *testing.T) {
+	if got := routes(verdict(t, realPlan(t, "ipv6-create.json"))); !has(got, "introduced: web-1 -> web -> account-admin (effective)") {
+		t.Errorf("a real plan launching an instance open on IPv6 in a subnet that gives it an address: %v", got)
+	}
+
+	ssh6 := map[string]any{"from_port": 22, "to_port": 22, "protocol": "tcp", "cidr_blocks": []any{}, "ipv6_cidr_blocks": []any{"::/0"},
+		"security_groups": []any{}, "self": false}
+	tier := func(subnet map[string]any, ingress ...any) []res {
+		out := []res{
+			{addr: "aws_route_table.main", values: map[string]any{"id": "rtb-0a1", "route": []any{
+				map[string]any{"cidr_block": "", "ipv6_cidr_block": "::/0", "gateway_id": "igw-0a1"}}}},
+			{addr: "aws_route_table_association.web", values: map[string]any{"id": "rtbassoc-1", "subnet_id": "subnet-0a1", "route_table_id": "rtb-0a1"}},
+			{addr: "aws_security_group.web", values: map[string]any{"id": "sg-0a1", "name": "web", "ingress": ingress}},
+			roleRes("aws_iam_role.web", "web", ec2Trust),
+			adminAttach("aws_iam_role_policy_attachment.admin", "web"),
+			exists("aws_iam_instance_profile.web", vals{"name": "web", "arn": "arn:aws:iam::" + account + ":instance-profile/web", "role": "web"}),
+		}
+		if subnet != nil {
+			out = append(out, res{addr: "aws_subnet.web", values: subnet})
+		}
+		return out
+	}
+	bastion := res{addr: "aws_instance.bastion", actions: []string{"create"}, values: map[string]any{"subnet_id": "subnet-0a1",
+		"vpc_security_group_ids": []any{"sg-0a1"}, "iam_instance_profile": "web", "associate_public_ip_address": false,
+		"tags": map[string]any{"Name": "bastion"}},
+		unknown: map[string]any{"id": true, "public_ip": true, "private_ip": true, "ipv6_addresses": true, "ipv6_address_count": true}}
+	const route = "introduced: bastion -> web -> account-admin (effective)"
+	gives := func(on any) map[string]any {
+		return map[string]any{"id": "subnet-0a1", "map_public_ip_on_launch": false, "assign_ipv6_address_on_creation": on}
+	}
+	for _, c := range []struct {
+		what   string
+		prior  []res
+		subnet *res // the subnet as planned; as it was where nil
+		reach  bool
+	}{
+		{"a subnet that gives one", tier(gives(true), ssh6), nil, true},
+		{"a subnet that gives none", tier(gives(false), ssh6), nil, false},
+		{"a subnet whose setting is known only after apply", tier(gives(false), ssh6), &res{addr: "aws_subnet.web", actions: []string{"update"},
+			values: map[string]any{"id": "subnet-0a1", "map_public_ip_on_launch": false}, unknown: map[string]any{"assign_ipv6_address_on_creation": true},
+			refs: map[string][]string{"assign_ipv6_address_on_creation": {"var.ipv6"}}}, true},
+		{"a subnet the plan does not describe", tier(nil, ssh6), nil, true},
+	} {
+		planned := with(c.prior, bastion)
+		if c.subnet != nil {
+			planned = replace(planned, *c.subnet)
+		}
+		if got := routes(verdict(t, planOf(t, c.prior, planned))); has(got, route) != c.reach {
+			t.Errorf("%s: routes %v, want %q: %v", c.what, got, route, c.reach)
+		}
+	}
+
+	// web-1 runs in the subnet with no IPv6 address: opening its group on IPv6 reaches nothing.
+	running := exists("aws_instance.web", vals{"id": "i-0a1", "subnet_id": "subnet-0a1", "vpc_security_group_ids": []any{"sg-0a1"},
+		"iam_instance_profile": "web", "private_ip": "10.0.1.10", "public_ip": "", "associate_public_ip_address": false,
+		"ipv6_addresses": []any{}, "ipv6_address_count": 0, "tags": vals{"Name": "web-1"}})
+	prior := with(tier(gives(true)), running)
+	planned := changed(prior, "aws_security_group.web", map[string]any{"id": "sg-0a1", "name": "web", "ingress": []any{ssh6}})
+	if got := routes(verdict(t, planOf(t, prior, planned))); len(got) != 0 {
+		t.Errorf("an instance running with no IPv6 address: %v", got)
+	}
+}
+
+// A crown-jewel tag the provider adds to every resource (default_tags) marks the bucket as
+// one set on it does: the plan holds it in tags_all. Read from tags alone, a public bucket
+// tagged so passed. One real plan, its provider an alias.
+func TestADefaultTagMarksACrownJewel(t *testing.T) {
+	r := verdict(t, realPlan(t, "default-tags.json"))
+	if !has(routes(r), "introduced: acme-exports") || r.Incomplete != "" {
+		t.Errorf("a public bucket its provider tags restricted: routes %v, incomplete %q", routes(r), r.Incomplete)
+	}
+}
+
+// A bucket ACL that sets no canned ACL writes its grants in its access control policy: one
+// that lets everyone (AllUsers) or any AWS account (AuthenticatedUsers) read opens the
+// bucket as a public policy does, and so does the canned authenticated-read. Neither was
+// read, and a plan opening a sensitive bucket so passed. Grants known only after apply are
+// noted: written in a dynamic block, the plan leaves them out. Real plans.
+func TestABucketACLGrantOpensTheBucket(t *testing.T) {
+	r := verdict(t, realPlan(t, "acl-create.json"))
+	for _, want := range []string{"introduced: acme-exports", "introduced: acme-reports"} {
+		if !has(routes(r), want) {
+			t.Errorf("grants to AllUsers, and the canned authenticated-read: missing %q in %v", want, routes(r))
+		}
+	}
+	if r.Incomplete != "" {
+		t.Errorf("incomplete = %q, want nothing: only what the provider fills in a grant is known only after apply", r.Incomplete)
+	}
+	r = verdict(t, realPlan(t, "acl-dynamic-update.json"))
+	if len(r.Blocking) != 0 || !strings.Contains(r.Incomplete, "aws_s3_bucket_acl.exports: the grants it sets are known only after apply") {
+		t.Errorf("grants written in a dynamic block whose for_each is known only after apply: routes %v, incomplete %q", routes(r), r.Incomplete)
+	}
+
+	bucket := res{addr: "aws_s3_bucket.exports", values: map[string]any{"bucket": "acme-exports", "arn": "arn:aws:s3:::acme-exports",
+		"tags": map[string]any{"crown-jewel": "true"}}}
+	acl := func(grantee map[string]any, permission any, unknown map[string]any, r map[string][]string) res {
+		g := map[string]any{"grantee": []any{grantee}}
+		if permission != nil {
+			g["permission"] = permission
+		}
+		return res{addr: "aws_s3_bucket_acl.exports", actions: []string{"create"}, values: map[string]any{"bucket": "acme-exports", "acl": nil,
+			"access_control_policy": []any{map[string]any{"grant": []any{g}, "owner": []any{map[string]any{"id": "0123"}}}}},
+			unknown: unknown, refs: r}
+	}
+	everyone := map[string]any{"type": "Group", "uri": "http://acs.amazonaws.com/groups/global/AllUsers"}
+	for _, c := range []struct {
+		what  string
+		acl   res
+		route bool
+		note  string
+	}{
+		{"read by everyone", acl(everyone, "READ", map[string]any{"id": true}, nil), true, ""},
+		{"read by any AWS account", acl(map[string]any{"type": "Group", "uri": "http://acs.amazonaws.com/groups/global/AuthenticatedUsers"}, "FULL_CONTROL",
+			map[string]any{"id": true}, nil), true, ""},
+		{"read by its owner", acl(map[string]any{"type": "CanonicalUser", "id": "0123"}, "FULL_CONTROL", map[string]any{"id": true}, nil), false, ""},
+		{"to everyone, with a permission known only after apply", acl(everyone, nil,
+			map[string]any{"id": true, "access_control_policy": []any{map[string]any{"grant": []any{map[string]any{"permission": true}}}}},
+			map[string][]string{"access_control_policy": {"var.permission"}}), true, ""},
+		{"to a grantee known only after apply", acl(map[string]any{"type": "Group"}, "READ",
+			map[string]any{"id": true, "access_control_policy": []any{map[string]any{"grant": []any{map[string]any{"grantee": []any{map[string]any{"uri": true}}}}}}},
+			map[string][]string{"access_control_policy": {"var.group"}}), false, "aws_s3_bucket_acl.exports: a grant it sets is known only after apply"},
+	} {
+		r := verdict(t, planOf(t, []res{bucket}, []res{bucket, c.acl}))
+		if has(routes(r), "introduced: acme-exports") != c.route || !strings.Contains(r.Incomplete, c.note) || (c.note == "" && r.Incomplete != "") {
+			t.Errorf("%s: routes %v, incomplete %q - want a route %v, noted %q", c.what, routes(r), r.Incomplete, c.route, c.note)
+		}
+	}
+}
+
 // A route table written with its routes as one expression: each route's target is the
 // reference of the right type - the default route the internet gateway, the other the
 // peering connection - not every reference the expression holds.

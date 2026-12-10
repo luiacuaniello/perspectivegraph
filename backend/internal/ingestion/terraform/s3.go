@@ -1,5 +1,7 @@
 package terraform
 
+import "strings"
+
 // S3, in the shape of a Cloud Custodian export, which is how the engine reads buckets: per
 // bucket its tags, its policy, its Block Public Access settings and its ACL, and the
 // account's own Block Public Access settings when the configuration sets them.
@@ -110,9 +112,16 @@ func (p *Plan) s3(v View) (custodianBundle, []string) {
 		}
 		switch acl {
 		case "public-read":
-			grants = append(grants, grant("READ"))
+			grants = append(grants, grant(allUsers, "READ"))
 		case "public-read-write":
-			grants = append(grants, grant("READ"), grant("WRITE"))
+			grants = append(grants, grant(allUsers, "READ"), grant(allUsers, "WRITE"))
+		case "authenticated-read":
+			grants = append(grants, grant(authenticatedUsers, "READ"))
+		case "":
+			if settled {
+				g, gNotes := p.aclGrants(v, r)
+				grants, notes = append(grants, g...), append(notes, gNotes...)
+			}
 		}
 		if len(grants) > 0 {
 			bucket(name)["Acl"] = map[string]any{"Grants": grants}
@@ -149,9 +158,46 @@ func (p *Plan) s3(v View) (custodianBundle, []string) {
 	return b, notes
 }
 
-func grant(permission string) map[string]any {
+// The groups a grant makes a bucket public to: anyone, and any AWS account in the world.
+const (
+	allUsers           = "http://acs.amazonaws.com/groups/global/AllUsers"
+	authenticatedUsers = "http://acs.amazonaws.com/groups/global/AuthenticatedUsers"
+)
+
+func grant(uri, permission string) map[string]any {
 	return map[string]any{
-		"Grantee":    map[string]any{"Type": "Group", "URI": "http://acs.amazonaws.com/groups/global/AllUsers"},
+		"Grantee":    map[string]any{"Type": "Group", "URI": uri},
 		"Permission": permission,
 	}
+}
+
+// aclGrants are the grants of an aws_s3_bucket_acl that sets no canned ACL, to the groups
+// that make a bucket public, and what it cannot settle of them. Its access control policy
+// is then the configuration's, grants and all - AWS fills the policy only for a canned ACL
+// - so grants known only after apply were written in a dynamic block, which the plan leaves
+// out, and are noted. A permission known only after apply reads as FULL_CONTROL: everything
+// a grant gives, the most it can be.
+func (p *Plan) aclGrants(v View, r *Resource) (grants []any, notes []string) {
+	// Settled or not as Count says, which takes them for AWS's where the plan shows none: an
+	// element the plan holds is the configuration's, what is in it read field by field.
+	n, _ := p.Count(v, r, "access_control_policy", 0, "grant")
+	if n == 0 && !p.Known(v, r, "access_control_policy", 0, "grant") {
+		notes = append(notes, r.Address+": the grants it sets are known only after apply")
+	}
+	for i := range n {
+		uri, settled := p.Single(v, r, "access_control_policy", 0, "grant", i, "grantee", 0, "uri")
+		if !settled {
+			notes = append(notes, r.Address+": a grant it sets is known only after apply")
+			continue
+		}
+		if !strings.HasSuffix(uri, "/AllUsers") && !strings.HasSuffix(uri, "/AuthenticatedUsers") {
+			continue
+		}
+		perm, settled := p.Single(v, r, "access_control_policy", 0, "grant", i, "permission")
+		if !settled {
+			perm = "FULL_CONTROL"
+		}
+		grants = append(grants, grant(uri, perm))
+	}
+	return grants, notes
 }

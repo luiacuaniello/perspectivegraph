@@ -429,6 +429,7 @@ func (p *Plan) network(v View) (netBundle, []string) {
 
 	publicOnLaunch := map[string]bool{}
 	launchUnsettled := map[string]bool{} // subnets whether that hand out public addresses is known only after apply
+	ipv6OnLaunch := map[string]bool{}    // subnets that give an instance launched in them an IPv6 address, or may
 	subnetKnown := map[string]bool{}
 	for _, r := range p.Resources(v, "aws_subnet", "aws_default_subnet") {
 		id := p.id(v, r)
@@ -436,6 +437,9 @@ func (p *Plan) network(v View) (netBundle, []string) {
 		var settled bool
 		publicOnLaunch[id], _, settled = p.Flag(v, r, "map_public_ip_on_launch")
 		launchUnsettled[id] = !settled
+		// Unsettled, it reads as giving one: the most it can be.
+		assigns, _, settled := p.Flag(v, r, "assign_ipv6_address_on_creation")
+		ipv6OnLaunch[id] = assigns || !settled
 		if !r.Managed() {
 			continue
 		}
@@ -533,7 +537,10 @@ func (p *Plan) network(v View) (netBundle, []string) {
 		for _, sg := range groupIDs {
 			rec.SecurityGroups = append(rec.SecurityGroups, groupPair{sg})
 		}
-		if !whole {
+		// No group at all, an instance is in its VPC's default one, which the plan does not
+		// say: AWS puts every instance in a group, and the provider names none unless the
+		// configuration does - an empty list names none.
+		if !whole || len(groupIDs) == 0 {
 			notes = append(notes, r.Address+": its security groups are known only after apply")
 		}
 		tags, settled := p.Tags(v, r)
@@ -603,6 +610,15 @@ func (p *Plan) network(v View) (netBundle, []string) {
 		}
 		if !countSettled || !v6Settled {
 			notes = append(notes, r.Address+": whether it has an IPv6 address is known only after apply")
+		}
+		// One the plan launches with no IPv6 address of its own gets one from its subnet where
+		// the subnet gives them on creation: the provider asks AWS for addresses only where
+		// the configuration names some or a count above 0, and AWS otherwise follows the
+		// subnet. Where the subnet's setting is unsettled, or the subnet is none the plan
+		// describes, it reads as getting one, which errs toward reporting.
+		launched := v == Planned && contains(r.Actions, "create")
+		if launched && rec.IPv6Address == "" && (!subnetKnown[rec.SubnetID] || ipv6OnLaunch[rec.SubnetID]) {
+			rec.IPv6Address = placeholderAddress
 		}
 		b.Instances = append(b.Instances, rec)
 	}

@@ -1,0 +1,794 @@
+{
+ "applyable": true,
+ "complete": true,
+ "configuration": {
+  "provider_config": {
+   "aws": {
+    "expressions": {
+     "region": {
+      "constant_value": "eu-north-1"
+     }
+    },
+    "full_name": "registry.terraform.io/hashicorp/aws",
+    "name": "aws",
+    "version_constraint": "6.68.0"
+   }
+  },
+  "root_module": {
+   "resources": [
+    {
+     "address": "aws_lb.web",
+     "expressions": {
+      "internal": {
+       "constant_value": false
+      },
+      "load_balancer_type": {
+       "constant_value": "application"
+      },
+      "name": {
+       "constant_value": "web"
+      },
+      "security_groups": {
+       "constant_value": [
+        "sg-0lb0000000000001"
+       ]
+      }
+     },
+     "mode": "managed",
+     "name": "web",
+     "provider_config_key": "aws",
+     "schema_version": 0,
+     "type": "aws_lb"
+    },
+    {
+     "address": "aws_subnet.pub",
+     "expressions": {
+      "cidr_block": {
+       "constant_value": "10.44.9.0/24"
+      },
+      "vpc_id": {
+       "references": [
+        "aws_vpc.main.id",
+        "aws_vpc.main"
+       ]
+      }
+     },
+     "mode": "managed",
+     "name": "pub",
+     "provider_config_key": "aws",
+     "schema_version": 1,
+     "type": "aws_subnet"
+    },
+    {
+     "address": "aws_vpc.main",
+     "expressions": {
+      "cidr_block": {
+       "constant_value": "10.44.0.0/16"
+      }
+     },
+     "mode": "managed",
+     "name": "main",
+     "provider_config_key": "aws",
+     "schema_version": 1,
+     "type": "aws_vpc"
+    },
+    {
+     "address": "data.aws_subnets.public",
+     "depends_on": [
+      "aws_subnet.pub"
+     ],
+     "expressions": {
+      "filter": [
+       {
+        "name": {
+         "constant_value": "vpc-id"
+        },
+        "values": {
+         "references": [
+          "aws_vpc.main.id",
+          "aws_vpc.main"
+         ]
+        }
+       }
+      ]
+     },
+     "mode": "data",
+     "name": "public",
+     "provider_config_key": "aws",
+     "schema_version": 0,
+     "type": "aws_subnets"
+    }
+   ]
+  }
+ },
+ "errored": false,
+ "format_version": "1.2",
+ "planned_values": {
+  "root_module": {
+   "resources": [
+    {
+     "address": "aws_lb.web",
+     "identity": {
+      "arn": null
+     },
+     "identity_schema_version": 0,
+     "mode": "managed",
+     "name": "web",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 0,
+     "sensitive_values": {
+      "access_logs": [],
+      "connection_logs": [],
+      "health_check_logs": [],
+      "ipam_pools": [],
+      "minimum_load_balancer_capacity": [],
+      "security_groups": [
+       false
+      ],
+      "subnet_mapping": [
+       {}
+      ],
+      "subnets": [],
+      "tags": {},
+      "tags_all": {}
+     },
+     "type": "aws_lb",
+     "values": {
+      "access_logs": [],
+      "arn": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:loadbalancer/app/web/0abc",
+      "arn_suffix": "x",
+      "client_keep_alive": 3600,
+      "connection_logs": [],
+      "customer_owned_ipv4_pool": "",
+      "desync_mitigation_mode": "defensive",
+      "dns_name": "web.example",
+      "dns_record_client_routing_policy": "any_availability_zone",
+      "drop_invalid_header_fields": false,
+      "enable_cross_zone_load_balancing": true,
+      "enable_deletion_protection": false,
+      "enable_http2": true,
+      "enable_prefix_for_ipv6_source_nat": null,
+      "enable_tls_version_and_cipher_suite_headers": false,
+      "enable_waf_fail_open": false,
+      "enable_xff_client_port": false,
+      "enable_zonal_shift": false,
+      "enforce_security_group_inbound_rules_on_private_link_traffic": "",
+      "health_check_logs": [],
+      "id": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:loadbalancer/app/web/0abc",
+      "idle_timeout": 60,
+      "internal": false,
+      "ip_address_type": "ipv4",
+      "ipam_pools": [],
+      "load_balancer_type": "application",
+      "minimum_load_balancer_capacity": [],
+      "name": "web",
+      "name_prefix": "",
+      "preserve_host_header": false,
+      "region": "eu-north-1",
+      "secondary_ips_auto_assigned_per_subnet": 0,
+      "security_groups": [
+       "sg-0lb0000000000001"
+      ],
+      "subnet_mapping": [
+       {
+        "allocation_id": "",
+        "ipv6_address": "",
+        "outpost_id": "",
+        "private_ipv4_address": "",
+        "subnet_id": "subnet-0priva00000000001"
+       }
+      ],
+      "tags": {},
+      "tags_all": {},
+      "timeouts": null,
+      "vpc_id": "vpc-0main000000000001",
+      "xff_header_processing_mode": "append",
+      "zone_id": "Z1"
+     }
+    },
+    {
+     "address": "aws_subnet.pub",
+     "identity": {
+      "account_id": null,
+      "id": null,
+      "region": null
+     },
+     "identity_schema_version": 0,
+     "mode": "managed",
+     "name": "pub",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 1,
+     "sensitive_values": {
+      "tags_all": {}
+     },
+     "type": "aws_subnet",
+     "values": {
+      "assign_ipv6_address_on_creation": false,
+      "cidr_block": "10.44.9.0/24",
+      "customer_owned_ipv4_pool": null,
+      "enable_dns64": false,
+      "enable_lni_at_device_index": null,
+      "enable_resource_name_dns_a_record_on_launch": false,
+      "enable_resource_name_dns_aaaa_record_on_launch": false,
+      "ipv4_ipam_pool_id": null,
+      "ipv4_netmask_length": null,
+      "ipv6_ipam_pool_id": null,
+      "ipv6_native": false,
+      "ipv6_netmask_length": null,
+      "map_customer_owned_ip_on_launch": null,
+      "map_public_ip_on_launch": false,
+      "outpost_arn": null,
+      "region": "eu-north-1",
+      "tags": null,
+      "timeouts": null,
+      "vpc_id": "vpc-0main000000000001"
+     }
+    },
+    {
+     "address": "aws_vpc.main",
+     "mode": "managed",
+     "name": "main",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 1,
+     "sensitive_values": {
+      "tags": {},
+      "tags_all": {}
+     },
+     "type": "aws_vpc",
+     "values": {
+      "arn": "arn:aws:ec2:eu-north-1:111122223333:vpc/vpc-0main000000000001",
+      "assign_generated_ipv6_cidr_block": false,
+      "cidr_block": "10.44.0.0/16",
+      "default_network_acl_id": "acl-0main0000000001",
+      "default_route_table_id": "rtb-0main0000000001",
+      "default_security_group_id": "sg-0default000000001",
+      "dhcp_options_id": "dopt-0",
+      "enable_dns_hostnames": false,
+      "enable_dns_support": true,
+      "enable_network_address_usage_metrics": false,
+      "id": "vpc-0main000000000001",
+      "instance_tenancy": "default",
+      "ipv4_ipam_pool_id": null,
+      "ipv4_netmask_length": null,
+      "ipv6_association_id": "",
+      "ipv6_cidr_block": "",
+      "ipv6_cidr_block_network_border_group": "",
+      "ipv6_ipam_pool_id": "",
+      "ipv6_netmask_length": 0,
+      "main_route_table_id": "rtb-0main0000000001",
+      "owner_id": "111122223333",
+      "region": "eu-north-1",
+      "tags": {},
+      "tags_all": {}
+     }
+    },
+    {
+     "address": "data.aws_subnets.public",
+     "mode": "data",
+     "name": "public",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 0,
+     "sensitive_values": {
+      "filter": [
+       {
+        "values": [
+         false
+        ]
+       }
+      ],
+      "ids": [],
+      "tags": {}
+     },
+     "type": "aws_subnets",
+     "values": {
+      "filter": [
+       {
+        "name": "vpc-id",
+        "values": [
+         "vpc-0main000000000001"
+        ]
+       }
+      ],
+      "timeouts": null
+     }
+    }
+   ]
+  }
+ },
+ "prior_state": {
+  "format_version": "1.0",
+  "terraform_version": "1.15.8",
+  "values": {
+   "root_module": {
+    "resources": [
+     {
+      "address": "aws_lb.web",
+      "mode": "managed",
+      "name": "web",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "schema_version": 0,
+      "sensitive_values": {
+       "access_logs": [],
+       "connection_logs": [],
+       "health_check_logs": [],
+       "ipam_pools": [],
+       "minimum_load_balancer_capacity": [],
+       "security_groups": [
+        false
+       ],
+       "subnet_mapping": [
+        {}
+       ],
+       "subnets": [
+        false
+       ],
+       "tags": {},
+       "tags_all": {}
+      },
+      "type": "aws_lb",
+      "values": {
+       "access_logs": [],
+       "arn": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:loadbalancer/app/web/0abc",
+       "arn_suffix": "x",
+       "client_keep_alive": 3600,
+       "connection_logs": [],
+       "customer_owned_ipv4_pool": "",
+       "desync_mitigation_mode": "defensive",
+       "dns_name": "web.example",
+       "dns_record_client_routing_policy": "any_availability_zone",
+       "drop_invalid_header_fields": false,
+       "enable_cross_zone_load_balancing": true,
+       "enable_deletion_protection": false,
+       "enable_http2": true,
+       "enable_prefix_for_ipv6_source_nat": null,
+       "enable_tls_version_and_cipher_suite_headers": false,
+       "enable_waf_fail_open": false,
+       "enable_xff_client_port": false,
+       "enable_zonal_shift": false,
+       "enforce_security_group_inbound_rules_on_private_link_traffic": "",
+       "health_check_logs": [],
+       "id": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:loadbalancer/app/web/0abc",
+       "idle_timeout": 60,
+       "internal": false,
+       "ip_address_type": "ipv4",
+       "ipam_pools": [],
+       "load_balancer_type": "application",
+       "minimum_load_balancer_capacity": [],
+       "name": "web",
+       "name_prefix": "",
+       "preserve_host_header": false,
+       "region": "eu-north-1",
+       "secondary_ips_auto_assigned_per_subnet": 0,
+       "security_groups": [
+        "sg-0lb0000000000001"
+       ],
+       "subnet_mapping": [
+        {
+         "allocation_id": "",
+         "ipv6_address": "",
+         "outpost_id": "",
+         "private_ipv4_address": "",
+         "subnet_id": "subnet-0priva00000000001"
+        }
+       ],
+       "subnets": [
+        "subnet-0priva00000000001"
+       ],
+       "tags": {},
+       "tags_all": {},
+       "timeouts": null,
+       "vpc_id": "vpc-0main000000000001",
+       "xff_header_processing_mode": "append",
+       "zone_id": "Z1"
+      }
+     },
+     {
+      "address": "aws_vpc.main",
+      "mode": "managed",
+      "name": "main",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "schema_version": 1,
+      "sensitive_values": {
+       "tags": {},
+       "tags_all": {}
+      },
+      "type": "aws_vpc",
+      "values": {
+       "arn": "arn:aws:ec2:eu-north-1:111122223333:vpc/vpc-0main000000000001",
+       "assign_generated_ipv6_cidr_block": false,
+       "cidr_block": "10.44.0.0/16",
+       "default_network_acl_id": "acl-0main0000000001",
+       "default_route_table_id": "rtb-0main0000000001",
+       "default_security_group_id": "sg-0default000000001",
+       "dhcp_options_id": "dopt-0",
+       "enable_dns_hostnames": false,
+       "enable_dns_support": true,
+       "enable_network_address_usage_metrics": false,
+       "id": "vpc-0main000000000001",
+       "instance_tenancy": "default",
+       "ipv4_ipam_pool_id": null,
+       "ipv4_netmask_length": null,
+       "ipv6_association_id": "",
+       "ipv6_cidr_block": "",
+       "ipv6_cidr_block_network_border_group": "",
+       "ipv6_ipam_pool_id": "",
+       "ipv6_netmask_length": 0,
+       "main_route_table_id": "rtb-0main0000000001",
+       "owner_id": "111122223333",
+       "region": "eu-north-1",
+       "tags": {},
+       "tags_all": {}
+      }
+     }
+    ]
+   }
+  }
+ },
+ "relevant_attributes": [
+  {
+   "attribute": [
+    "ids"
+   ],
+   "resource": "data.aws_subnets.public"
+  },
+  {
+   "attribute": [
+    "id"
+   ],
+   "resource": "aws_vpc.main"
+  }
+ ],
+ "resource_changes": [
+  {
+   "action_reason": "read_because_dependency_pending",
+   "address": "data.aws_subnets.public",
+   "change": {
+    "actions": [
+     "read"
+    ],
+    "after": {
+     "filter": [
+      {
+       "name": "vpc-id",
+       "values": [
+        "vpc-0main000000000001"
+       ]
+      }
+     ],
+     "timeouts": null
+    },
+    "after_sensitive": {
+     "filter": [
+      {
+       "values": [
+        false
+       ]
+      }
+     ],
+     "ids": [],
+     "tags": {}
+    },
+    "after_unknown": {
+     "filter": [
+      {
+       "values": [
+        false
+       ]
+      }
+     ],
+     "id": true,
+     "ids": true,
+     "region": true,
+     "tags": true
+    },
+    "before": null,
+    "before_sensitive": false
+   },
+   "mode": "data",
+   "name": "public",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "type": "aws_subnets"
+  },
+  {
+   "address": "aws_lb.web",
+   "change": {
+    "actions": [
+     "update"
+    ],
+    "after": {
+     "access_logs": [],
+     "arn": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:loadbalancer/app/web/0abc",
+     "arn_suffix": "x",
+     "client_keep_alive": 3600,
+     "connection_logs": [],
+     "customer_owned_ipv4_pool": "",
+     "desync_mitigation_mode": "defensive",
+     "dns_name": "web.example",
+     "dns_record_client_routing_policy": "any_availability_zone",
+     "drop_invalid_header_fields": false,
+     "enable_cross_zone_load_balancing": true,
+     "enable_deletion_protection": false,
+     "enable_http2": true,
+     "enable_prefix_for_ipv6_source_nat": null,
+     "enable_tls_version_and_cipher_suite_headers": false,
+     "enable_waf_fail_open": false,
+     "enable_xff_client_port": false,
+     "enable_zonal_shift": false,
+     "enforce_security_group_inbound_rules_on_private_link_traffic": "",
+     "health_check_logs": [],
+     "id": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:loadbalancer/app/web/0abc",
+     "idle_timeout": 60,
+     "internal": false,
+     "ip_address_type": "ipv4",
+     "ipam_pools": [],
+     "load_balancer_type": "application",
+     "minimum_load_balancer_capacity": [],
+     "name": "web",
+     "name_prefix": "",
+     "preserve_host_header": false,
+     "region": "eu-north-1",
+     "secondary_ips_auto_assigned_per_subnet": 0,
+     "security_groups": [
+      "sg-0lb0000000000001"
+     ],
+     "subnet_mapping": [
+      {
+       "allocation_id": "",
+       "ipv6_address": "",
+       "outpost_id": "",
+       "private_ipv4_address": "",
+       "subnet_id": "subnet-0priva00000000001"
+      }
+     ],
+     "tags": {},
+     "tags_all": {},
+     "timeouts": null,
+     "vpc_id": "vpc-0main000000000001",
+     "xff_header_processing_mode": "append",
+     "zone_id": "Z1"
+    },
+    "after_identity": {
+     "arn": null
+    },
+    "after_sensitive": {
+     "access_logs": [],
+     "connection_logs": [],
+     "health_check_logs": [],
+     "ipam_pools": [],
+     "minimum_load_balancer_capacity": [],
+     "security_groups": [
+      false
+     ],
+     "subnet_mapping": [
+      {}
+     ],
+     "subnets": [],
+     "tags": {},
+     "tags_all": {}
+    },
+    "after_unknown": {
+     "access_logs": [],
+     "connection_logs": [],
+     "health_check_logs": [],
+     "ipam_pools": [],
+     "minimum_load_balancer_capacity": [],
+     "security_groups": [
+      false
+     ],
+     "subnet_mapping": [
+      {}
+     ],
+     "subnets": true,
+     "tags": {},
+     "tags_all": {}
+    },
+    "before": {
+     "access_logs": [],
+     "arn": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:loadbalancer/app/web/0abc",
+     "arn_suffix": "x",
+     "client_keep_alive": 3600,
+     "connection_logs": [],
+     "customer_owned_ipv4_pool": "",
+     "desync_mitigation_mode": "defensive",
+     "dns_name": "web.example",
+     "dns_record_client_routing_policy": "any_availability_zone",
+     "drop_invalid_header_fields": false,
+     "enable_cross_zone_load_balancing": true,
+     "enable_deletion_protection": false,
+     "enable_http2": true,
+     "enable_prefix_for_ipv6_source_nat": null,
+     "enable_tls_version_and_cipher_suite_headers": false,
+     "enable_waf_fail_open": false,
+     "enable_xff_client_port": false,
+     "enable_zonal_shift": false,
+     "enforce_security_group_inbound_rules_on_private_link_traffic": "",
+     "health_check_logs": [],
+     "id": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:loadbalancer/app/web/0abc",
+     "idle_timeout": 60,
+     "internal": false,
+     "ip_address_type": "ipv4",
+     "ipam_pools": [],
+     "load_balancer_type": "application",
+     "minimum_load_balancer_capacity": [],
+     "name": "web",
+     "name_prefix": "",
+     "preserve_host_header": false,
+     "region": "eu-north-1",
+     "secondary_ips_auto_assigned_per_subnet": 0,
+     "security_groups": [
+      "sg-0lb0000000000001"
+     ],
+     "subnet_mapping": [
+      {
+       "allocation_id": "",
+       "ipv6_address": "",
+       "outpost_id": "",
+       "private_ipv4_address": "",
+       "subnet_id": "subnet-0priva00000000001"
+      }
+     ],
+     "subnets": [
+      "subnet-0priva00000000001"
+     ],
+     "tags": {},
+     "tags_all": {},
+     "timeouts": null,
+     "vpc_id": "vpc-0main000000000001",
+     "xff_header_processing_mode": "append",
+     "zone_id": "Z1"
+    },
+    "before_sensitive": {
+     "access_logs": [],
+     "connection_logs": [],
+     "health_check_logs": [],
+     "ipam_pools": [],
+     "minimum_load_balancer_capacity": [],
+     "security_groups": [
+      false
+     ],
+     "subnet_mapping": [
+      {}
+     ],
+     "subnets": [
+      false
+     ],
+     "tags": {},
+     "tags_all": {}
+    }
+   },
+   "mode": "managed",
+   "name": "web",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "type": "aws_lb"
+  },
+  {
+   "address": "aws_subnet.pub",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "after": {
+     "assign_ipv6_address_on_creation": false,
+     "cidr_block": "10.44.9.0/24",
+     "customer_owned_ipv4_pool": null,
+     "enable_dns64": false,
+     "enable_lni_at_device_index": null,
+     "enable_resource_name_dns_a_record_on_launch": false,
+     "enable_resource_name_dns_aaaa_record_on_launch": false,
+     "ipv4_ipam_pool_id": null,
+     "ipv4_netmask_length": null,
+     "ipv6_ipam_pool_id": null,
+     "ipv6_native": false,
+     "ipv6_netmask_length": null,
+     "map_customer_owned_ip_on_launch": null,
+     "map_public_ip_on_launch": false,
+     "outpost_arn": null,
+     "region": "eu-north-1",
+     "tags": null,
+     "timeouts": null,
+     "vpc_id": "vpc-0main000000000001"
+    },
+    "after_identity": {
+     "account_id": null,
+     "id": null,
+     "region": null
+    },
+    "after_sensitive": {
+     "tags_all": {}
+    },
+    "after_unknown": {
+     "arn": true,
+     "availability_zone": true,
+     "availability_zone_id": true,
+     "id": true,
+     "ipv6_cidr_block": true,
+     "ipv6_cidr_block_association_id": true,
+     "owner_id": true,
+     "private_dns_hostname_type_on_launch": true,
+     "tags_all": true
+    },
+    "before": null,
+    "before_sensitive": false
+   },
+   "mode": "managed",
+   "name": "pub",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "type": "aws_subnet"
+  },
+  {
+   "address": "aws_vpc.main",
+   "change": {
+    "actions": [
+     "no-op"
+    ],
+    "after": {
+     "arn": "arn:aws:ec2:eu-north-1:111122223333:vpc/vpc-0main000000000001",
+     "assign_generated_ipv6_cidr_block": false,
+     "cidr_block": "10.44.0.0/16",
+     "default_network_acl_id": "acl-0main0000000001",
+     "default_route_table_id": "rtb-0main0000000001",
+     "default_security_group_id": "sg-0default000000001",
+     "dhcp_options_id": "dopt-0",
+     "enable_dns_hostnames": false,
+     "enable_dns_support": true,
+     "enable_network_address_usage_metrics": false,
+     "id": "vpc-0main000000000001",
+     "instance_tenancy": "default",
+     "ipv4_ipam_pool_id": null,
+     "ipv4_netmask_length": null,
+     "ipv6_association_id": "",
+     "ipv6_cidr_block": "",
+     "ipv6_cidr_block_network_border_group": "",
+     "ipv6_ipam_pool_id": "",
+     "ipv6_netmask_length": 0,
+     "main_route_table_id": "rtb-0main0000000001",
+     "owner_id": "111122223333",
+     "region": "eu-north-1",
+     "tags": {},
+     "tags_all": {}
+    },
+    "after_sensitive": {
+     "tags": {},
+     "tags_all": {}
+    },
+    "after_unknown": {},
+    "before": {
+     "arn": "arn:aws:ec2:eu-north-1:111122223333:vpc/vpc-0main000000000001",
+     "assign_generated_ipv6_cidr_block": false,
+     "cidr_block": "10.44.0.0/16",
+     "default_network_acl_id": "acl-0main0000000001",
+     "default_route_table_id": "rtb-0main0000000001",
+     "default_security_group_id": "sg-0default000000001",
+     "dhcp_options_id": "dopt-0",
+     "enable_dns_hostnames": false,
+     "enable_dns_support": true,
+     "enable_network_address_usage_metrics": false,
+     "id": "vpc-0main000000000001",
+     "instance_tenancy": "default",
+     "ipv4_ipam_pool_id": null,
+     "ipv4_netmask_length": null,
+     "ipv6_association_id": "",
+     "ipv6_cidr_block": "",
+     "ipv6_cidr_block_network_border_group": "",
+     "ipv6_ipam_pool_id": "",
+     "ipv6_netmask_length": 0,
+     "main_route_table_id": "rtb-0main0000000001",
+     "owner_id": "111122223333",
+     "region": "eu-north-1",
+     "tags": {},
+     "tags_all": {}
+    },
+    "before_sensitive": {
+     "tags": {},
+     "tags_all": {}
+    }
+   },
+   "mode": "managed",
+   "name": "main",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "type": "aws_vpc"
+  }
+ ],
+ "terraform_version": "1.15.8",
+ "timestamp": "2026-12-09T15:37:51Z"
+}
