@@ -1,6 +1,9 @@
 package config
 
 import (
+	"errors"
+	"io/fs"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -13,7 +16,8 @@ import (
 // dependency starts importing the advised package, the file would keep hiding it. So every
 // ignored advisory names the package it is about here, and the test asks the Go toolchain
 // whether that package is compiled into any binary or test - of the backend, and of the
-// single-VM recipe's Caddy (deploy/caddy), a module of its own.
+// single-VM recipe's Caddy (deploy/caddy), a module of its own. A module without the file
+// ignores nothing, and has nothing to check.
 func TestIgnoredAdvisoriesStayUnreachable(t *testing.T) {
 	for _, module := range [][]string{{"backend"}, {"deploy", "caddy"}} {
 		t.Run(filepath.Join(module...), func(t *testing.T) {
@@ -23,11 +27,18 @@ func TestIgnoredAdvisoriesStayUnreachable(t *testing.T) {
 }
 
 func checkIgnoredAdvisories(t *testing.T, dir string) {
-	packageOf := map[string]string{
-		"GO-2026-5932": "golang.org/x/crypto/openpgp",
-	}
+	// The package each ignored advisory is about, by advisory ID - "GO-2026-5932":
+	// "golang.org/x/crypto/openpgp", say. No advisory is ignored at present.
+	packageOf := map[string]string{}
 
-	ignored := regexp.MustCompile(`(?m)^id = "([^"]+)"`).FindAllStringSubmatch(mustRead(t, dir, "osv-scanner.toml"), -1)
+	toml, err := os.ReadFile(filepath.Join(dir, "osv-scanner.toml"))
+	if errors.Is(err, fs.ErrNotExist) {
+		t.Skip("no osv-scanner.toml: this module ignores no advisory")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	ignored := regexp.MustCompile(`(?m)^id = "([^"]+)"`).FindAllStringSubmatch(string(toml), -1)
 	if len(ignored) == 0 {
 		t.Fatal("osv-scanner.toml ignores nothing - delete the file rather than keep an empty one")
 	}
