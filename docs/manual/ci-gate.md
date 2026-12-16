@@ -255,7 +255,8 @@ a network ACL covers, a role's managed policies, a load balancer's subnets or gr
 from a value known only after apply as a whole, a `for` expression over one or a data source read
 at apply, or from a local value, which the plan does not hold, unless the plan says each value its
 changes are built from is known (`relevant_attributes`, which Terraform writes from 1.2 on): the
-provider plans such a list as the one the resource has, unmarked, and Terraform applies the value;
+provider plans such a list as the one the resource has, unmarked; Terraform stops on that resource
+on apply where the list would change, and the list changes when the apply is run again;
 or a name
 written as a literal - an instance profile, a role, a function - that matches none of the plan's
 resources while one of that type has its name known only after apply, and may then be it. A

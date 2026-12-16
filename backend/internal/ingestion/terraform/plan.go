@@ -1365,12 +1365,14 @@ func (p *Plan) wholeRef(v View, module, ref string, depth int) bool {
 // apply: built by a for expression over a list that is, by a conditional whose results
 // differ in length, by concat with one, read from a data source read at apply. It plans
 // such a list as the one the resource has, and Terraform, which lets that SDK plan so, plans
-// the resource again on apply, with the value known, and applies that. A resource the plan
-// changes in place takes the value the plan does not show, and a plan whose route ran
-// through it passed: read as leaving the list as it was. One it does not change is not
-// applied, and keeps what it has; one it creates or replaces is planned as known only after
-// apply. A real plan, by Terraform 1.15.8 and the AWS provider 6.68.0, plans each of these
-// so; a conditional whose results are as long as each other, it plans as unknown.
+// the resource again on apply, with the value known. Where the list would change on a
+// resource the plan changes in place, Terraform stops on it ("Provider produced inconsistent
+// final plan"), and the list changes when the apply is run again, from a new plan: a plan
+// whose route ran through it passed, read as leaving the list as it was. One it does not
+// change is not applied, and keeps what it has; one it creates or replaces is planned as
+// known only after apply. A real plan, by Terraform 1.15.8 and the AWS provider 6.68.0,
+// plans each of these so; a conditional whose results are as long as each other, it plans
+// as unknown.
 //
 // markKept reads each such list as Terraform plans one known only after apply: not there,
 // and marked so. The readers then read it as they read any value known only after apply.

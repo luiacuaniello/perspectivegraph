@@ -6,12 +6,13 @@ package terraform_test
 // load balancer's subnets and groups - is taken, when the whole of its value is known only
 // after apply, for one the configuration leaves out: a resource the plan changes in place is
 // planned with the list it has, unmarked. Terraform, which lets that SDK plan so, plans the
-// resource again on apply, with the value known, and applies that. Read as planned, the list
-// stayed as it was, and the gate passed a plan that changed it. What makes the whole of a
-// value known only after apply is how it is written: a for expression over a list that is,
-// concat with one, a conditional whose results differ in length, a data source read at
-// apply; a conditional whose results are as long as each other the provider plans as
-// unknown.
+// resource again on apply, with the value known, and stops on it where the list would change
+// ("Provider produced inconsistent final plan"): the list changes when the apply is run
+// again, from a new plan. Read as planned, the list stayed as it was, and the gate passed the
+// plan that led to that change. What makes the whole of a value known only after apply is how
+// it is written: a for expression over a list that is, concat with one, a conditional whose
+// results differ in length, a data source read at apply; a conditional whose results are as
+// long as each other the provider plans as unknown.
 
 import (
 	"maps"
