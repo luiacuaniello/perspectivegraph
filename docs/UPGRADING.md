@@ -79,10 +79,12 @@ a data source read at apply. Or that write a VPC's default network ACL's entries
 block whose `for_each` is known only after apply.
 
 The AWS provider plans such a list, where the plan changes its resource in place, as the one the
-resource has, and does not mark it known only after apply; Terraform plans the resource again on
-apply, with the value known, and applies that. The reader took the list as planned, and a plan
-that changed it could pass: one that put an administrator's instance in a group open to SSH, for
-one. Such a list is now read as one known only after apply: worked out from what it is written
+resource has, and does not mark it known only after apply. Terraform plans the resource again on
+apply, with the value known, and where the list would change it stops on that resource ("Provider
+produced inconsistent final plan"): the list changes when the apply is run again, from a new
+plan. The reader took the list as planned, and a plan that led to such a change could pass: one
+that put an administrator's instance in a group open to SSH, for one. Such a list is now read as
+one known only after apply: worked out from what it is written
 from where the reader can follow that, listed in `incomplete` where it cannot, and, for the
 subnets an ACL that lets nothing in covers, read as the fewest it could cover. A list the plan
 leaves as it is keeps what it has, since Terraform does not apply it, and one it creates or
