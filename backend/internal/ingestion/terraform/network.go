@@ -2,6 +2,7 @@ package terraform
 
 import (
 	"encoding/json"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,9 +34,14 @@ type netBundle struct {
 	address   map[string]string
 	// looseGroups are target groups that gain targets and that no load balancer of the
 	// view forwards to; unknownTask are the ECS services (address, ARN and task
-	// definition) whose task definition is not in the plan.
-	looseGroups []tgRecord
-	unknownTask []string
+	// definition) whose task definition is not in the plan; foreignIface are the instances
+	// reached through a network interface the plan does not describe (address, interface,
+	// and how: launched with it, or through an Elastic IP bound to it), and foreignEIP the
+	// Elastic IPs (address and interface) bound to one it neither describes nor attaches.
+	looseGroups  []tgRecord
+	unknownTask  []string
+	foreignIface []string
+	foreignEIP   []string
 }
 
 // naclRecord is a network ACL as describe-network-acls returns it.
@@ -490,35 +496,55 @@ func (p *Plan) network(v View) (netBundle, []string) {
 	}
 
 	// Elastic IPs give an instance a public address whatever its subnet does: bound to it, or
-	// to its primary network interface, which AWS creates with it and binds one bound to the
-	// instance to. Unsettled, the interface is created on apply, and its placeholder is what
-	// a reference to it reads.
-	primary := map[string]string{}
-	for _, r := range p.Resources(v, "aws_instance") {
-		eni, assigned := p.Assigned(v, r, "primary_network_interface_id")
-		if !assigned {
-			eni = p.placeholder(v, r, "primary_network_interface_id")
-		}
-		primary[eni] = p.id(v, r)
-	}
+	// to one of its network interfaces (iface.go) - the one AWS creates with it, which one
+	// bound to the instance is bound to, or another, through whose groups the address is then
+	// reached (carried).
+	ifs := p.interfaces(v)
 	eip := map[string]bool{}
-	for _, b := range []struct{ typ, attr, what string }{
+	carried := map[string][]string{} // instance -> its interfaces, besides its own, an Elastic IP is bound to
+	unattached := map[string]bool{}  // interfaces an Elastic IP is bound to that the plan attaches to no instance
+	for _, bind := range []struct{ typ, attr, what string }{
 		{"aws_eip", "instance", "instance"},
 		{"aws_eip_association", "instance_id", "instance"},
 		{"aws_eip", "network_interface", "network interface"},
 		{"aws_eip_association", "network_interface_id", "network interface"},
 	} {
-		for _, r := range p.Resources(v, b.typ) {
-			bound, settled := p.Single(v, r, b.attr)
-			if inst, isPrimary := primary[bound]; isPrimary {
-				bound = inst
-			}
-			if bound != "" {
-				eip[bound] = true
-			}
+		for _, r := range p.Resources(v, bind.typ) {
+			to, settled := p.Single(v, r, bind.attr)
 			if !settled && r.Managed() {
-				notes = append(notes, r.Address+": the "+b.what+" it addresses is known only after apply")
+				notes = append(notes, r.Address+": the "+bind.what+" it addresses is known only after apply")
 			}
+			switch {
+			case to == "":
+			case bind.what == "instance" || ifs.instances[to]:
+				// An instance's interface written by count.index or each.key: the plan records
+				// the whole instance, which reads as its identifier.
+				eip[to] = true
+			case len(ifs.attached[to]) == 0:
+				unattached[to] = true
+				// One the plan does not describe may be attached to an instance outside it,
+				// or to one of its own (outside).
+				if ifs.described[to] == nil && !IsPlaceholder(to) && r.Managed() {
+					b.foreignEIP = append(b.foreignEIP, r.Address+"\x00"+to)
+				}
+			default:
+				for _, inst := range ifs.attached[to] {
+					eip[inst] = true
+					if !ifs.own[to] && !slices.Contains(carried[inst], to) {
+						carried[inst] = append(carried[inst], to)
+					}
+				}
+			}
+		}
+	}
+	// An interface an Elastic IP is bound to that the plan attaches to no instance may be the
+	// one an attachment the plan does not settle attaches: the address is then an instance's
+	// that cannot be told.
+	noted := map[string]bool{}
+	for _, l := range ifs.loose {
+		if (unattached[l.iface] || (l.iface == "" && len(unattached) > 0)) && !noted[l.note] {
+			noted[l.note] = true
+			notes = append(notes, l.note)
 		}
 	}
 	// Groups named, as an instance outside a VPC names them, by name: the one configured,
@@ -551,6 +577,57 @@ func (p *Plan) network(v View) (netBundle, []string) {
 				case p.unsettled(r, "security_groups"):
 					whole = false // followed to a name no group of the plan has
 				}
+			}
+		}
+		// Its interfaces besides the one AWS creates with it: those it is launched with, whose
+		// subnet and groups it has in place of that one, and those an Elastic IP is bound to,
+		// whose groups the address is reached through. In more than one subnet, or in one the
+		// plan does not say - its own, unsettled or not written, included - it is in none the
+		// plan holds: the groups alone decide, which errs toward reporting.
+		whole = whole && !ifs.blind[id]
+		subnets := map[string]bool{}
+		if len(ifs.launched[id]) == 0 {
+			subnets[sub] = true
+		}
+		var through []string
+		for _, iface := range append(slices.Clone(ifs.launched[id]), carried[id]...) {
+			if !slices.Contains(through, iface) {
+				through = append(through, iface)
+			}
+		}
+		for _, iface := range through {
+			e := ifs.described[iface]
+			if e == nil {
+				// One the plan does not describe: its subnet and groups are not the plan's to
+				// say - the instance's, launched with it, or those an Elastic IP bound to it
+				// is reached through. Outside the plan (outside).
+				subnets[""] = true
+				how := "bound"
+				if slices.Contains(ifs.launched[id], iface) {
+					how = "launched"
+				}
+				b.foreignIface = append(b.foreignIface, r.Address+"\x00"+iface+"\x00"+how)
+				continue
+			}
+			sn, settled := p.Single(v, e, "subnet_id")
+			if !settled {
+				sn = ""
+			}
+			subnets[sn] = true
+			// None at all, it is in its VPC's default group, which the plan does not say.
+			groups, settled := p.All(v, e, "security_groups")
+			if !settled || len(groups) == 0 {
+				notes = append(notes, e.Address+": its security groups are known only after apply")
+			}
+			for _, sg := range groups {
+				if !slices.Contains(groupIDs, sg) {
+					groupIDs = append(groupIDs, sg)
+				}
+			}
+		}
+		if rec.SubnetID = ""; len(subnets) == 1 {
+			for sn := range subnets {
+				rec.SubnetID = sn
 			}
 		}
 		for _, sg := range groupIDs {
@@ -592,13 +669,22 @@ func (p *Plan) network(v View) (netBundle, []string) {
 		// - no address is recorded and the security groups alone decide.
 		pub, pubKnown := p.Assigned(v, r, "public_ip")
 		assoc, assocKnown, assocSettled := p.Flag(v, r, "associate_public_ip_address")
+		// Launched with an interface the plan does not create, it has the address that one
+		// already has - one an Elastic IP outside the plan gives it - which the plan does
+		// not say: the resource holds none.
+		held := false
+		for _, iface := range ifs.launched[id] {
+			if e := ifs.described[iface]; e == nil || !contains(e.Actions, "create") {
+				held = true
+			}
+		}
 		addressed := true
 		switch {
 		case eip[id] || (assocKnown && assoc):
 			pub = placeholderAddress
 		case pubKnown:
 			// AWS already said: an address, or none.
-		case !assocSettled:
+		case !assocSettled || held:
 			addressed = false
 		case assocKnown && !assoc:
 			pub = ""
@@ -634,9 +720,11 @@ func (p *Plan) network(v View) (netBundle, []string) {
 		// the subnet gives them on creation: the provider asks AWS for addresses only where
 		// the configuration names some or a count above 0, and AWS otherwise follows the
 		// subnet. Where the subnet's setting is unsettled, or the subnet is none the plan
-		// describes, it reads as getting one, which errs toward reporting.
+		// describes, it reads as getting one, which errs toward reporting. The subnet is the
+		// one it names: launched with interfaces of its own, it names none, and reads as
+		// getting one.
 		launched := v == Planned && contains(r.Actions, "create")
-		if launched && rec.IPv6Address == "" && (!subnetKnown[rec.SubnetID] || ipv6OnLaunch[rec.SubnetID]) {
+		if launched && rec.IPv6Address == "" && (!subnetKnown[sub] || ipv6OnLaunch[sub]) {
 			rec.IPv6Address = placeholderAddress
 		}
 		b.Instances = append(b.Instances, rec)

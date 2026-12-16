@@ -68,6 +68,11 @@ annotations:
         - name: Upgrade notes
           url: https://docs.a3thinker.it/upgrading/#plain-tables-are-the-default-and-apache-age-is-deprecated
     - kind: security
+      description: A Terraform plan opening a route through an Elastic IP bound to an instance's network interface other than the one AWS creates with it - one attached to it, or one it is launched with - no longer passes the merge gate; the instance has the address, reached through that interface's security groups, and an interface the plan does not describe, or an attachment it does not settle, is listed as unknown
+      links:
+        - name: Upgrade notes
+          url: https://docs.a3thinker.it/upgrading/#the-merge-gate-an-elastic-ip-on-any-of-an-instances-network-interfaces
+    - kind: security
       description: The dashboard image runs nginx 1.31.11, which fixes six flaws in the worker process of nginx 1.31.10; the configuration the image and the chart ship uses none of the features they need - TLS, HTTP/3, FastCGI, subrequests, a variable root, mp4
       links:
         - name: nginx 1.31.11 changes

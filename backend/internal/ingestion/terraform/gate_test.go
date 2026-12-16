@@ -530,6 +530,125 @@ func TestAnElasticIPBoundToANetworkInterfaceAddressesItsInstance(t *testing.T) {
 	}
 }
 
+// An instance is reached through each network interface it has, not only the one AWS
+// creates with it: one attached to it after - by an aws_network_interface_attachment, or by
+// the interface's own attachment block - and one it is launched with, created apart from it
+// (network_interface, primary_network_interface), whose subnet and groups it has. An
+// Elastic IP bound to one gives the instance a public address, reached through that
+// interface's groups. Two real plans. In the first, web-1 and api-1 are in a group that
+// lets nothing in, api-1 in a subnet not routed to the internet, and the Elastic IP is on
+// an interface in an open group and a routed subnet; app-1 and job-1 are launched with
+// theirs; db-1 and ops-1 have such interfaces and no Elastic IP, and no address. In the
+// second the interfaces already exist: web-1's and api-1's gain an Elastic IP, and app-1 is
+// launched with one, whose address, which it may already have, the plan does not show -
+// its open group alone decides.
+func TestAnElasticIPOnAnyOfAnInstancesInterfacesAddressesIt(t *testing.T) {
+	for _, c := range []struct {
+		plan string
+		want []string
+	}{
+		{"eip-eni-secondary-create.json", []string{"web-1", "api-1", "app-1", "job-1"}},
+		{"eip-eni-existing.json", []string{"web-1", "api-1", "app-1"}},
+	} {
+		r := verdict(t, realPlan(t, c.plan))
+		for _, name := range c.want {
+			if want := "introduced: " + name + " -> web -> account-admin (effective)"; !has(routes(r), want) {
+				t.Errorf("%s: missing %q in %v", c.plan, want, routes(r))
+			}
+		}
+		if len(r.Blocking) != len(c.want) || r.Incomplete != "" {
+			t.Errorf("%s: routes %v, incomplete %q: want %v, and nothing known only after apply", c.plan, routes(r), r.Incomplete, c.want)
+		}
+	}
+}
+
+// An Elastic IP bound to an interface the plan does not describe is an address it cannot
+// place: attached by the plan to web-1, which is in a group that lets nothing in, the groups
+// the address is reached through are that interface's; attached to nothing the plan holds,
+// it may be any instance's. Each is noted. One real plan.
+func TestAnElasticIPOnAnInterfaceOutsideThePlanIsNoted(t *testing.T) {
+	r := verdict(t, realPlan(t, "eip-eni-outside-create.json"))
+	for _, note := range []string{
+		"aws_instance.web: its network interface eni-0aaaaaaaaaaaaaaa1, which an Elastic IP is bound to, is outside the plan",
+		"aws_eip.spare: the network interface eni-0bbbbbbbbbbbbbbb2 it is bound to is outside the plan",
+	} {
+		if !strings.Contains(r.Incomplete, note) {
+			t.Errorf("incomplete %q: want %q", r.Incomplete, note)
+		}
+	}
+	if len(r.Blocking) != 0 {
+		t.Errorf("routes %v: want none", routes(r))
+	}
+}
+
+// An instance launched with an interface the plan does not describe has that interface's
+// groups, which the plan does not say. Launched by the plan, in the closed group through its
+// other interface, it is noted; already running, which the plan leaves as it is, it is
+// not, or every plan of the configuration would be.
+func TestAnInstanceLaunchedWithAnInterfaceOutsideThePlanIsNoted(t *testing.T) {
+	prior := with(closedBase(), eipInterfaceIn("c", "sg-0c1", 0, false, nil))
+	ifaces := []any{vals{"device_index": 0, "network_interface_id": "eni-0c0"}, vals{"device_index": 1, "network_interface_id": "eni-0zz0"}}
+	launch := creates("aws_instance.w", vals{"iam_instance_profile": "web", "tags": vals{"Name": "w-0"}, "network_interface": ifaces},
+		vals{"id": true, "public_ip": true, "private_ip": true, "associate_public_ip_address": true, "subnet_id": true,
+			"vpc_security_group_ids": true, "primary_network_interface_id": true}, nil)
+	const note = "aws_instance.w: it is launched with the network interface eni-0zz0, which is outside the plan"
+	if r := verdict(t, planOf(t, prior, with(prior, launch))); len(r.Blocking) != 0 || !strings.Contains(r.Incomplete, note) {
+		t.Errorf("launched: routes %v, incomplete %q: want %q", routes(r), r.Incomplete, note)
+	}
+	running := exists("aws_instance.w", vals{"id": "i-0w0", "iam_instance_profile": "web", "tags": vals{"Name": "w-0"}, "network_interface": ifaces,
+		"subnet_id": "subnet-0a1", "vpc_security_group_ids": []any{"sg-0c1"}, "private_ip": "10.0.1.30", "public_ip": "",
+		"associate_public_ip_address": false, "primary_network_interface_id": "eni-0c0"})
+	prior = with(prior, running)
+	other := creates("aws_security_group.other", vals{"name": "other", "ingress": []any{}}, vals{"id": true, "arn": true}, nil)
+	if r := verdict(t, planOf(t, prior, with(prior, other))); len(r.Blocking) != 0 || r.Incomplete != "" {
+		t.Errorf("running, left as it is: routes %v, incomplete %q: want neither", routes(r), r.Incomplete)
+	}
+}
+
+// An interface the plan reads as a data source is one it describes: the instance its
+// attachment names is the one an Elastic IP bound to it addresses, through its groups.
+func TestAnElasticIPOnAnInterfaceReadAsADataSourceAddressesItsInstance(t *testing.T) {
+	prior := with(eipBase(), eipInstance(0, false),
+		exists("data.aws_network_interface.n", vals{"id": "eni-0n0", "subnet_id": "subnet-0a1", "security_groups": []any{"sg-0a1"},
+			"attachment": []any{vals{"instance_id": "i-0w0", "device_index": 1}}}))
+	r := verdict(t, planOf(t, prior, with(prior, eipOnInterface(0, "eni-0n0"))))
+	if want := "introduced: w-0 -> web -> account-admin (effective)"; !has(routes(r), want) || r.Incomplete != "" {
+		t.Errorf("routes %v, incomplete %q: want %q", routes(r), r.Incomplete, want)
+	}
+}
+
+// An instance whose interfaces are in subnets apart is in none the plan holds: its groups
+// alone decide. Its own subnet counts, though the plan does not say which it is: read as
+// the subnet of the interface the Elastic IP is on, which is not routed to the internet, the
+// address the instance asks for in its own was lost.
+func TestAnInstanceInSubnetsApartIsJudgedByItsGroups(t *testing.T) {
+	prior := with(eipBase(),
+		exists("aws_subnet.priv", vals{"id": "subnet-0b1", "map_public_ip_on_launch": false}),
+		exists("aws_route_table.priv", vals{"id": "rtb-0b1", "route": []any{vals{"cidr_block": "10.0.0.0/16", "gateway_id": "local"}}}),
+		exists("aws_route_table_association.priv", vals{"id": "rtbassoc-2", "subnet_id": "subnet-0b1", "route_table_id": "rtb-0b1"}),
+		exists("aws_network_interface.n", vals{"id": "eni-0n0", "subnet_id": "subnet-0b1", "security_groups": []any{"sg-0a1"}}))
+	launch := func(subnet any) res {
+		v := vals{"vpc_security_group_ids": []any{"sg-0a1"}, "iam_instance_profile": "web", "associate_public_ip_address": true,
+			"tags": vals{"Name": "w-0"}}
+		u, r := vals{"id": true, "public_ip": true, "private_ip": true, "primary_network_interface_id": true}, refs(nil)
+		if subnet != nil {
+			v["subnet_id"] = subnet
+		} else {
+			u["subnet_id"], r = true, refs{"subnet_id": refTo("terraform_data.subnet", "output")}
+		}
+		return creates("aws_instance.w", v, u, r)
+	}
+	attach := creates("aws_network_interface_attachment.a", vals{"network_interface_id": "eni-0n0", "device_index": 1},
+		vals{"id": true, "instance_id": true}, refs{"instance_id": refTo("aws_instance.w", "id")})
+	const want = "introduced: w-0 -> web -> account-admin (effective)"
+	for name, subnet := range map[string]any{"its own known only after apply": nil, "its own not routed either": "subnet-0b1"} {
+		r := verdict(t, planOf(t, prior, with(prior, launch(subnet), attach, eipOnInterface(0, "eni-0n0"))))
+		if got := has(routes(r), want); got != (subnet == nil) {
+			t.Errorf("%s: routes %v, incomplete %q", name, routes(r), r.Incomplete)
+		}
+	}
+}
+
 // realPlan is a plan of testdata as Terraform writes it. The ones the tests below read were
 // written by Terraform 1.15.8 and the AWS provider 6.68.0, offline, from a configuration and
 // a state written for the test, with the provider's own settings - its endpoints and keys -

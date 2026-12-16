@@ -732,6 +732,31 @@ func outside(prior, planned bundles, live *liveState) []string {
 		}
 		notes = append(notes, parts[0]+": its task definition "+parts[2]+" is outside the plan, so the role its tasks hold is not known")
 	}
+	// A network interface the plan does not describe, which an instance is launched with or
+	// an Elastic IP is bound to: the instance is reached through that interface's groups,
+	// which the plan does not hold, and where the plan attaches it to no instance, whose
+	// address the Elastic IP is is not known either. The account read live holds no
+	// interface by its identifier, so it does not say.
+	wasIface := map[string]bool{}
+	for _, f := range append(slices.Clone(was.foreignIface), was.foreignEIP...) {
+		wasIface[f] = true
+	}
+	for _, f := range now.foreignIface {
+		parts := strings.SplitN(f, "\x00", 3)
+		switch {
+		case wasIface[f] || len(parts) < 3:
+		case parts[2] == "launched":
+			notes = append(notes, parts[0]+": it is launched with the network interface "+parts[1]+", which is outside the plan, so the security groups it is reached through are not known")
+		default:
+			notes = append(notes, parts[0]+": its network interface "+parts[1]+", which an Elastic IP is bound to, is outside the plan, so the security groups the address is reached through are not known")
+		}
+	}
+	for _, f := range now.foreignEIP {
+		eip, iface, _ := strings.Cut(f, "\x00")
+		if !wasIface[f] {
+			notes = append(notes, eip+": the network interface "+iface+" it is bound to is outside the plan, so the instance it is an address of, if any, is not known")
+		}
+	}
 	wasLoose := map[string]bool{}
 	for _, g := range was.looseGroups {
 		for _, t := range g.Targets {

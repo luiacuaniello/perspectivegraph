@@ -64,6 +64,42 @@ name: with the AGE graph and its copy both in the database, `auto` refuses to st
 warning and the alert stop once no replica keeps the graph in AGE, and the AGE graph stays
 as it was, the way back, until you drop it.
 
+### The merge gate: an Elastic IP on any of an instance's network interfaces
+
+**Affects you if** the gate reads Terraform plans with instances that have network interfaces
+besides the one AWS creates with them - attached by an `aws_network_interface_attachment` or by an
+`aws_network_interface`'s `attachment` block, or created apart and launched with the instance
+(`network_interface`, `primary_network_interface`) - or that bind an Elastic IP to one of them
+(`aws_eip`'s `network_interface`, `aws_eip_association`'s `network_interface_id`).
+
+The reader read only the interface AWS creates with an instance:
+
+- an Elastic IP bound to an interface attached to an instance gave the instance no public address,
+  and a plan that opened a route through it could pass. The instance now has the address, reached
+  through that interface's security groups; where its interfaces are in subnets apart, its groups
+  alone decide, as for an instance in a subnet the plan does not describe;
+- an instance the plan launches with interfaces created apart from it was always `unknown`: its own
+  security groups, which the provider refuses beside them, are known only after apply. It is now
+  judged by those interfaces' subnet and groups, with the address an Elastic IP bound to one of
+  them gives it. Where one of them already exists, the address it may already have is not in the
+  plan, and the instance's groups alone decide;
+- an Elastic IP bound to an interface the plan does not describe, and an instance the plan launches
+  with one, are listed as outside the plan, with or without `aws-region`, whose live read holds no
+  interface by its identifier. An attachment the plan does not settle - written by `count.index`
+  among several, say - is listed in `incomplete` where it may attach the interface an Elastic IP is
+  bound to.
+
+An instance is judged by one set of security groups, those of all the interfaces it is reached
+through: an Elastic IP on an interface whose groups let nothing in, on an instance whose own groups
+are open, can block.
+
+A plan that passed can now block, or come back `unknown`; one that came back `unknown` can pass.
+
+What to do: nothing, if `unknown` failing the build is what you want. Otherwise describe the
+interface in the plan - as a resource, or as an `aws_network_interface` data source read while
+planning - and write each attachment's interface and instance so that the plan says which they
+are, not by `count.index` or `each.key` among several; or set `allow-unknown`.
+
 ---
 
 ## 1.43.4

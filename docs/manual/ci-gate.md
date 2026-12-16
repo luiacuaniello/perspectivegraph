@@ -199,7 +199,10 @@ route added to an existing API is as public as the load balancer or the API is. 
 read - the plan alone, an `estate` file, or server mode, none of which hold them - that is not
 there to meet. What the plan opens of a group, subnet, route table, network ACL, load balancer or
 API it did not create, and the rules of a group it uses but does not hold, are then listed as
-outside the plan, and a run that finds no route is `unknown` rather than clean.
+outside the plan, and a run that finds no route is `unknown` rather than clean. So, with a live
+read or without - it holds no network interface by its identifier - is a network interface the
+plan does not describe that an Elastic IP is bound to, or that an instance is launched with: the
+instance the address is of, or the groups it is reached through, are not the plan's to say.
 
 Nothing in the plan is judged by rules of its own. Each state is written in the shapes the AWS
 API returns and read by the collectors that read a live account, so a planned instance is judged
@@ -218,8 +221,15 @@ policy - and Block Public Access, and Lambda functions with their URLs and permi
 resource's tags are its own and the ones its provider adds to every resource (`default_tags`),
 which the plan holds in `tags_all`. What AWS does on launch is read as it will do it: an instance
 launched in a subnet that gives IPv6 addresses on creation (`assign_ipv6_address_on_creation`) has
-one, though the plan says nothing of it. An Elastic IP bound to an instance, or to the network
-interface AWS creates with it (`primary_network_interface_id`), gives the instance its address.
+one, though the plan says nothing of it. An instance has the network interface AWS creates with it
+(`primary_network_interface_id`), any attached to it after - by an `aws_network_interface_attachment`
+or by the interface's own `attachment` block - and any it is launched with, created apart from it
+(`network_interface`, `primary_network_interface`), whose subnet and security groups it then has.
+An Elastic IP bound to the instance, or to any of these, gives the instance its address, reached
+through that interface's security groups; an instance is judged by the groups of all the interfaces
+it is reached through, and where those are in subnets apart, by its groups alone. One launched with
+an interface the plan does not create may already have an address the plan does not show, and is
+judged by its groups alone as well.
 Which listener forwards to which target group is not read - here as from a live account, a load
 balancer the internet reaches on any port reaches every target it forwards to.
 

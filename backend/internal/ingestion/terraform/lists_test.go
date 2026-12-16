@@ -79,6 +79,34 @@ func blockRefs(t *testing.T, plan, address, block string, attrs refs) string {
 	return string(marshal(t, doc))
 }
 
+// configBlocks writes, in planOf's plan, the expressions of the blocks a resource writes as
+// nested blocks, block by block, as Terraform does.
+func configBlocks(t *testing.T, plan, address, block string, blocks ...vals) string {
+	t.Helper()
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(plan), &doc); err != nil {
+		t.Fatal(err)
+	}
+	var l []any
+	for _, b := range blocks {
+		l = append(l, map[string]any(b))
+	}
+	for _, r := range doc["configuration"].(map[string]any)["root_module"].(map[string]any)["resources"].([]any) {
+		if m := r.(map[string]any); m["address"] == address {
+			m["expressions"].(map[string]any)[block] = l
+		}
+	}
+	return string(marshal(t, doc))
+}
+
+func asAny(l []string) []any {
+	out := make([]any, len(l))
+	for i, s := range l {
+		out[i] = s
+	}
+	return out
+}
+
 // sshGroup is a group of the account that opens SSH to the internet.
 func sshGroup() res {
 	return exists("aws_security_group.ssh", vals{"id": "sg-0ssh", "name": "ssh", "ingress": []any{ingress(22, "0.0.0.0/0")}})

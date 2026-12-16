@@ -306,6 +306,162 @@ func elasticIP(typ, attr string) ambiguity {
 	}
 }
 
+// closedBase is eipBase with a group that lets nothing in, and closedInstance eipInstance
+// in it: reached only through another of its interfaces.
+func closedBase() []res {
+	return with(eipBase(), exists("aws_security_group.closed", vals{"id": "sg-0c1", "name": "closed", "ingress": []any{}}))
+}
+
+func closedInstance(i int, created bool) res {
+	r := eipInstance(i, created)
+	r.values["vpc_security_group_ids"] = []any{"sg-0c1"}
+	return r
+}
+
+// eipInterface is a network interface for each instance, n, in web's subnet and the open
+// group, with the attachment block given, if any - created by the plan, its attachment is
+// the provider's to read back unless written; eipInterfaceIn names it and its group: c is
+// in the closed one.
+func eipInterface(i int, created bool, attachment []any) res {
+	return eipInterfaceIn("n", "sg-0a1", i, created, attachment)
+}
+
+func eipInterfaceIn(name, group string, i int, created bool, attachment []any) res {
+	v := vals{"subnet_id": "subnet-0a1", "security_groups": []any{group}}
+	u := vals{"id": true, "attachment": true}
+	if attachment != nil {
+		v["attachment"] = attachment
+		u["attachment"] = []any{vals{"attachment_id": true}}
+	}
+	addr := fmt.Sprintf("aws_network_interface.%s[%d]", name, i)
+	if created {
+		return creates(addr, v, u, nil)
+	}
+	v["id"] = fmt.Sprintf("eni-0%s%d", name, i)
+	return exists(addr, v)
+}
+
+// eipOnInterface is an Elastic IP for each interface, bound to the one given, or to the one
+// the plan creates at its index.
+func eipOnInterface(i int, iface any) res {
+	if iface != nil {
+		return creates(fmt.Sprintf("aws_eip.e[%d]", i), vals{"domain": "vpc", "network_interface": iface}, vals{"id": true, "public_ip": true}, nil)
+	}
+	return creates(fmt.Sprintf("aws_eip.e[%d]", i), vals{"domain": "vpc"}, vals{"id": true, "public_ip": true, "network_interface": true},
+		refs{"network_interface": refToIndex("aws_network_interface.n", i, "id")})
+}
+
+// interfaceAttachment: instances in the closed group, each with a second interface in the
+// open one, attached by an aws_network_interface_attachment that names, by count.index,
+// the instance or the interface; an Elastic IP bound to each interface. w-0 holds the role
+// web.
+func interfaceAttachment(attr string) ambiguity {
+	attachment := func(i int, ambiguous bool) res {
+		v := vals{"instance_id": fmt.Sprintf("i-0w%d", i), "network_interface_id": fmt.Sprintf("eni-0n%d", i), "device_index": 1}
+		u, r := vals{"id": true}, refs(nil)
+		if ambiguous {
+			target := map[string]string{"instance_id": "aws_instance.w", "network_interface_id": "aws_network_interface.n"}[attr]
+			delete(v, attr)
+			u[attr], r = true, refs{attr: byCount(target)}
+		}
+		return creates(fmt.Sprintf("aws_network_interface_attachment.a[%d]", i), v, u, r)
+	}
+	return ambiguity{name: "aws_network_interface_attachment: " + attr,
+		known: func(t *testing.T) string {
+			prior := with(closedBase(), closedInstance(0, false), closedInstance(1, false), eipInterface(0, false, nil), eipInterface(1, false, nil))
+			return planOf(t, prior, with(prior, attachment(0, false), attachment(1, false), eipOnInterface(0, "eni-0n0"), eipOnInterface(1, "eni-0n1")))
+		},
+		ambiguous: func(t *testing.T) string {
+			if attr == "instance_id" {
+				prior := with(closedBase(), eipInterface(0, false, nil), eipInterface(1, false, nil))
+				return planOf(t, prior, with(prior, closedInstance(0, true), closedInstance(1, true), attachment(0, true), attachment(1, true),
+					eipOnInterface(0, "eni-0n0"), eipOnInterface(1, "eni-0n1")))
+			}
+			prior := with(closedBase(), closedInstance(0, false), closedInstance(1, false))
+			return planOf(t, prior, with(prior, eipInterface(0, true, nil), eipInterface(1, true, nil), attachment(0, true), attachment(1, true),
+				eipOnInterface(0, nil), eipOnInterface(1, nil)))
+		},
+	}
+}
+
+// inlineAttachment: instances in the closed group, each with a second interface in the
+// open one, attached by its own attachment block, which names the instance by count.index;
+// an Elastic IP bound to each interface.
+func inlineAttachment() ambiguity {
+	return ambiguity{name: "aws_network_interface: attachment instance",
+		known: func(t *testing.T) string {
+			prior := with(closedBase(), closedInstance(0, false), closedInstance(1, false))
+			return planOf(t, prior, with(prior, eipInterface(0, true, []any{vals{"instance": "i-0w0", "device_index": 1}}),
+				eipInterface(1, true, []any{vals{"instance": "i-0w1", "device_index": 1}}), eipOnInterface(0, nil), eipOnInterface(1, nil)))
+		},
+		ambiguous: func(t *testing.T) string {
+			prior := closedBase()
+			iface := func(i int) res {
+				r := eipInterface(i, true, []any{vals{"device_index": 1}})
+				r.unknown["attachment"] = []any{vals{"instance": true, "attachment_id": true}}
+				return r
+			}
+			plan := planOf(t, prior, with(prior, closedInstance(0, true), closedInstance(1, true), iface(0), iface(1),
+				eipOnInterface(0, nil), eipOnInterface(1, nil)))
+			return blockRefs(t, plan, "aws_network_interface.n", "attachment", refs{"instance": byCount("aws_instance.w")})
+		},
+	}
+}
+
+// launchedWith: instances launched with interfaces created apart from them. Settled, the
+// interfaces already exist, and what address they have the plan does not show: the
+// instance's groups alone decide. Not settled, the plan creates them and names each by
+// count.index. With network_interface, each instance has two: the first in the closed
+// group, by its identifier, and the second in the open one; with
+// primary_network_interface, the one in the open group.
+func launchedWith(block string) ambiguity {
+	launch := func(i int, ifaces ...any) res {
+		v := vals{"tags": vals{"Name": fmt.Sprintf("w-%d", i)}}
+		if i == 0 {
+			v["iam_instance_profile"] = "web"
+		}
+		u := vals{"id": true, "public_ip": true, "private_ip": true, "associate_public_ip_address": true, "subnet_id": true,
+			"vpc_security_group_ids": true, "primary_network_interface_id": true}
+		var blocks, unknown []any
+		for d, iface := range ifaces {
+			b, bu := vals{"network_interface_id": iface}, vals{}
+			if block == "network_interface" {
+				b["device_index"] = d
+			}
+			if iface == nil {
+				delete(b, "network_interface_id")
+				bu["network_interface_id"] = true
+			}
+			blocks, unknown = append(blocks, b), append(unknown, bu)
+		}
+		v[block], u[block] = blocks, unknown
+		return creates(fmt.Sprintf("aws_instance.w[%d]", i), v, u, nil)
+	}
+	return ambiguity{name: "aws_instance: " + block,
+		known: func(t *testing.T) string {
+			prior := with(closedBase(), eipInterface(0, false, nil), eipInterface(1, false, nil))
+			if block == "primary_network_interface" {
+				return planOf(t, prior, with(prior, launch(0, "eni-0n0"), launch(1, "eni-0n1")))
+			}
+			prior = with(prior, eipInterfaceIn("c", "sg-0c1", 0, false, nil), eipInterfaceIn("c", "sg-0c1", 1, false, nil))
+			return planOf(t, prior, with(prior, launch(0, "eni-0c0", "eni-0n0"), launch(1, "eni-0c1", "eni-0n1")))
+		},
+		ambiguous: func(t *testing.T) string {
+			byIndex := map[string]any{"references": asAny(byCount("aws_network_interface.n"))}
+			if block == "primary_network_interface" {
+				prior := closedBase()
+				plan := planOf(t, prior, with(prior, eipInterface(0, true, nil), eipInterface(1, true, nil), launch(0, nil), launch(1, nil)))
+				return configBlocks(t, plan, "aws_instance.w", block, vals{"network_interface_id": byIndex})
+			}
+			prior := with(closedBase(), eipInterfaceIn("c", "sg-0c1", 0, false, nil), eipInterfaceIn("c", "sg-0c1", 1, false, nil))
+			plan := planOf(t, prior, with(prior, eipInterface(0, true, nil), eipInterface(1, true, nil), launch(0, "eni-0c0", nil), launch(1, "eni-0c1", nil)))
+			return configBlocks(t, plan, "aws_instance.w", block,
+				vals{"device_index": vals{"constant_value": 0}, "network_interface_id": vals{"references": []any{"local.closed", "count.index"}}},
+				vals{"device_index": vals{"constant_value": 1}, "network_interface_id": byIndex})
+		},
+	}
+}
+
 // routeTable: route tables per zone, a default route in each by count.index; web-1's
 // subnet moves to the first.
 func routeTable() ambiguity {
@@ -1511,6 +1667,14 @@ func referenceCases() []settledCase {
 			"aws_eip.e[0]: the network interface it addresses is known only after apply"},
 		{elasticIP("aws_eip_association", "network_interface_id"), "introduced: w-0 -> web -> account-admin (effective)",
 			"aws_eip_association.e[0]: the network interface it addresses is known only after apply"},
+		{interfaceAttachment("instance_id"), "introduced: w-0 -> web -> account-admin (effective)",
+			"aws_network_interface_attachment.a[0]: the network interface it attaches, or the instance, is known only after apply"},
+		{interfaceAttachment("network_interface_id"), "introduced: w-0 -> web -> account-admin (effective)",
+			"aws_network_interface_attachment.a[0]: the network interface it attaches, or the instance, is known only after apply"},
+		{inlineAttachment(), "introduced: w-0 -> web -> account-admin (effective)", "aws_network_interface.n[0]: the instance it is attached to is known only after apply"},
+		{launchedWith("network_interface"), "introduced: w-0 -> web -> account-admin (effective)", "aws_instance.w[0]: its security groups are known only after apply"},
+		{launchedWith("primary_network_interface"), "introduced: w-0 -> web -> account-admin (effective)",
+			"aws_instance.w[0]: its security groups are known only after apply"},
 		{routeTable(), web, "aws_route.d[0]: the route table it adds to is known only after apply"},
 		{routeGateway(), web, "aws_route.d[0]: where it leads is known only after apply"},
 		{inlineRoute(), web, "aws_route_table.rt[0]: where a route of it leads is known only after apply"},
