@@ -86,9 +86,11 @@ plan. The reader took the list as planned, and a plan that led to such a change 
 that put an administrator's instance in a group open to SSH, for one. Such a list is now read as
 one known only after apply: worked out from what it is written
 from where the reader can follow that, listed in `incomplete` where it cannot, and, for the
-subnets an ACL that lets nothing in covers, read as the fewest it could cover. A list the plan
-leaves as it is keeps what it has, since Terraform does not apply it, and one it creates or
-replaces is planned as known only after apply already: both read as before.
+subnets an ACL that lets nothing in covers, read as the fewest it could cover. A list on a
+resource where the plan changes nothing else keeps what it has, since Terraform does not apply
+the resource, and one on a resource the plan creates or replaces is planned as known only after
+apply already: both read as before. The first changes only with the next plan, which shows the
+change: a route through it passes only where that plan is not gated.
 
 The reader tells such a list by what it is written from, which it follows through the plan's
 resources, data sources, variables, module calls and outputs, and `for_each`. A local value is not
