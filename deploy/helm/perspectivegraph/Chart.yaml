@@ -55,6 +55,7 @@ maintainers:
 annotations:
   artifacthub.io/category: security
   artifacthub.io/license: Apache-2.0
+  artifacthub.io/containsSecurityUpdates: "true"
   artifacthub.io/changes: |
     - kind: changed
       description: A new install keeps its graph in plain PostgreSQL tables, even where Apache AGE is installed; an install whose graph is in AGE stays there, with nothing to do at the upgrade
@@ -66,6 +67,11 @@ annotations:
       links:
         - name: Upgrade notes
           url: https://docs.a3thinker.it/upgrading/#plain-tables-are-the-default-and-apache-age-is-deprecated
+    - kind: security
+      description: The dashboard image runs nginx 1.31.11, which fixes six flaws in the worker process of nginx 1.31.10; the configuration the image and the chart ship uses none of the features they need - TLS, HTTP/3, FastCGI, subrequests, a variable root, mp4
+      links:
+        - name: nginx 1.31.11 changes
+          url: https://nginx.org/en/CHANGES
   artifacthub.io/images: |
     - name: backend
       image: ghcr.io/luiacuaniello/perspectivegraph:v1.43.4 # x-release-please-version
