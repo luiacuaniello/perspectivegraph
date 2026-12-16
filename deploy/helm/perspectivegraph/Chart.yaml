@@ -67,6 +67,23 @@ annotations:
       links:
         - name: GHSA-m2cf-4q5m-73p8
           url: https://github.com/luiacuaniello/perspectivegraph/security/advisories/GHSA-m2cf-4q5m-73p8
+    - kind: security
+      description: The engine is built with Go 1.27.5 and embeds nats-server 2.15.4, and the chart deploys NATS 2.15.4, whose nats-server is built with Go 1.27.5 too - Go 1.27.4's net/http, mime/multipart and encoding/json carry six advisories that 1.27.5 fixes
+      links:
+        - name: GO-2026-7037
+          url: https://pkg.go.dev/vuln/GO-2026-7037
+        - name: GO-2026-7038
+          url: https://pkg.go.dev/vuln/GO-2026-7038
+        - name: GO-2026-7039
+          url: https://pkg.go.dev/vuln/GO-2026-7039
+        - name: GO-2026-7049
+          url: https://pkg.go.dev/vuln/GO-2026-7049
+        - name: GO-2026-7051
+          url: https://pkg.go.dev/vuln/GO-2026-7051
+        - name: GO-2026-7052
+          url: https://pkg.go.dev/vuln/GO-2026-7052
+        - name: Upgrade notes
+          url: https://docs.a3thinker.it/upgrading/#go-1275-and-nats-2154
   artifacthub.io/images: |
     - name: backend
       image: ghcr.io/luiacuaniello/perspectivegraph:v1.43.3 # x-release-please-version
@@ -75,7 +92,7 @@ annotations:
     - name: postgres-age
       image: ghcr.io/luiacuaniello/perspectivegraph-postgres:v1.43.3 # x-release-please-version
     - name: nats
-      image: nats:2.15.3-scratch@sha256:cf783105b65fd68ed9c40fdae8f624f97177c1fc1b705b4939eb25f27df22019
+      image: nats:2.15.4-scratch@sha256:0991889c3f87631b510ecdf0cd0a93cc119bd4107c07f992419a1bd9349c6f7f
     - name: governance-init
       image: busybox:1.37@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028
   artifacthub.io/links: |

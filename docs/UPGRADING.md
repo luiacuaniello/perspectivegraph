@@ -87,6 +87,76 @@ What to do: nothing, if `unknown` failing the build is what you want. Otherwise 
 `default_tags` from constants and the root module's variables alone - a tag whose value the plan
 creates can go on the resources themselves - or set `allow-unknown`.
 
+### Go 1.27.5 and NATS 2.15.4
+
+**Affects you if** you run the single-VM recipe (`make prod-init`), whose Caddy is compiled on
+your host, or deploy the Helm chart with its own NATS (`nats.enabled`, the default), whose image
+changes. The engine's images and binaries are built with Go 1.27.5 as well, and need only the
+usual upgrade.
+
+Go 1.27.4's standard library carries six advisories that Go 1.27.5 fixes, and `govulncheck`
+traces calls from the engine into each of them:
+
+- GO-2026-7037 (CVE-2026-97048): a `Content-Type` or `Content-Disposition` header with many
+  unused RFC 2231 continuation parameters makes media-type parsing allocate excessively, in
+  `net/http` form parsing, `httputil.ReverseProxy` and `mime/multipart`;
+- GO-2026-7039 (CVE-2026-97049): a small field or file name in a long `Content-Disposition` value
+  kept the whole header in memory, while only the name counted against `mime/multipart`'s limits;
+- GO-2026-7038 (CVE-2026-97050): `encoding/json` could build a large number of error values while
+  decoding a crafted input, at a cost out of proportion to its size;
+- GO-2026-7049 (CVE-2026-97053): a `net/http` client sending a plain HTTP request through an
+  `https://` proxy pooled the proxy's connection under the target's address, so a later HTTPS
+  request to that target went to the proxy, which could read it;
+- GO-2026-7051 (CVE-2026-97044): converting a long, invalid Unicode hostname to ASCII cost
+  excessive CPU, as DNS label lengths were not checked first;
+- GO-2026-7052 (CVE-2026-97047): a backend returning a very large number of trailers cost a
+  `ReverseProxy` excessive CPU, in the server's trailer deduplication.
+
+The single-VM recipe's Caddy is compiled with the same Go, and two of its dependencies change
+for advisories `govulncheck` also traces calls to; two dozen others move with them:
+
+- `golang.org/x/net` goes to v0.64.0, which fixes GO-2026-7051 in its own copy of the IDNA code;
+- `go-jose` v3 leaves the build. Caddy reached it through smallstep's PKI libraries, and no v3
+  release fixes four advisories against it: a crafted RSA key in a JWK costs excessive CPU
+  (GO-2026-6810), deeply nested JSON exhausts the stack (GO-2026-6812, GO-2026-6813), and
+  decrypting untrusted input with one of the AES-CBC-HMAC algorithms can panic (GO-2026-6811,
+  GO-2026-6813). Two days after 2.11.9, Caddy's main branch moved to smallstep versions built on
+  `go-jose` v4, changing no code, only its `go.mod` and `go.sum`; the recipe takes the same
+  versions under Caddy 2.11.9.
+
+The chart deploys upstream's NATS image, pinned by digest: the `nats-server` in
+`nats:2.15.3-scratch` is built with Go 1.27.4, the one in `nats:2.15.4-scratch` with Go 1.27.5.
+The bus inside the engine, which compose and the single VM run, moves to nats-server 2.15.4 as
+well, compiled into the engine with Go 1.27.5. The authorization fixes 2.15.4 also carries, in
+subscription permissions and operator-mode JWTs, concern features that bus does not use: it
+listens on no port and has no users.
+
+What to do: upgrade as usual.
+
+On the chart, `helm upgrade` restarts NATS on the new image; with `nats.persistence` on, as by
+default, its streams stay on its volume. A `nats.image` you set yourself, a mirror say, is kept:
+move it to `nats:2.15.4-scratch@sha256:0991889c3f87631b510ecdf0cd0a93cc119bd4107c07f992419a1bd9349c6f7f`.
+`helm upgrade --reuse-values` keeps the old chart's image as well: pass your values files again,
+or use `--reset-then-reuse-values` (Helm 3.14 and later). A NATS of your own
+(`nats.enabled: false`, as `values-ha.yaml` sets) is yours to update; nats-server 2.15.4 and
+2.14.11 are built with Go 1.27.5. To see what the chart's NATS runs:
+
+```bash
+kubectl get pods -l app.kubernetes.io/component=nats -o jsonpath='{.items[*].spec.containers[*].image}'
+```
+
+It names `nats:2.15.4-scratch` once NATS has restarted.
+
+On the single VM, upgrade as [the recipe describes](manual/single-vm.md#upgrade): `make prod-init`
+rebuilds Caddy's image, and `docker compose up -d` on its own keeps the old one running. To see
+what the running Caddy was built with:
+
+```bash
+docker compose exec caddy caddy build-info | grep -E '^go[[:space:]]|go-jose'
+```
+
+Once the upgrade is done, the lines name `go1.27.5` and `go-jose/v4` alone.
+
 ---
 
 ## 1.43.3
