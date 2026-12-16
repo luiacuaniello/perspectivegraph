@@ -66,6 +66,190 @@ as it was, the way back, until you drop it.
 
 ---
 
+## 1.43.4
+
+### The merge gate: a list the provider plans as it was is known only after apply
+
+**Affects you if** the gate reads Terraform plans that change resources in place and write one
+of their lists - an instance's security groups, a security group's or network ACL's rules, a
+route table's routes, the subnets a network ACL covers, a role's managed policies, a load
+balancer's subnets or security groups - from a value known only after apply as a whole: a `for`
+expression over a list that is, `concat` with one, a conditional whose results differ in length,
+a data source read at apply. Or that write a VPC's default network ACL's entries in a `dynamic`
+block whose `for_each` is known only after apply.
+
+The AWS provider plans such a list, where the plan changes its resource in place, as the one the
+resource has, and does not mark it known only after apply; Terraform plans the resource again on
+apply, with the value known, and applies that. The reader took the list as planned, and a plan
+that changed it could pass: one that put an administrator's instance in a group open to SSH, for
+one. Such a list is now read as one known only after apply: worked out from what it is written
+from where the reader can follow that, listed in `incomplete` where it cannot, and, for the
+subnets an ACL that lets nothing in covers, read as the fewest it could cover. A list the plan
+leaves as it is keeps what it has, since Terraform does not apply it, and one it creates or
+replaces is planned as known only after apply already: both read as before.
+
+The reader tells such a list by what it is written from, which it follows through the plan's
+resources, data sources, variables, module calls and outputs, and `for_each`. A local value is not
+in the plan: a list written from one is read as planned where the plan says each value its
+changes are built from is known - Terraform says which they are, from 1.2 on, in
+`relevant_attributes` - and as known only after apply otherwise.
+
+A default network ACL's entries written in a `dynamic` block were read as none, the ACL letting
+nothing in. They are listed in `incomplete` now.
+
+A plan that passed can now block, or come back `unknown`.
+
+What to do: nothing, if `unknown` failing the build is what you want. Otherwise write the list
+from values the plan knows - a data source that `depends_on` what the plan changes is read at
+apply - or set `allow-unknown`. A role's inline policies written in a `dynamic` block are still
+read as the plan holds them: the provider plans them, in place, as the ones the role has, and
+nothing in the plan tells them apart. Write them as `aws_iam_role_policy` resources, as the
+provider asks: `inline_policy` is deprecated.
+
+### The merge gate: an Elastic IP on an instance's network interface, and tags the provider adds on apply
+
+**Affects you if** the gate reads Terraform plans that bind an Elastic IP to an instance through
+its network interface - `aws_eip`'s `network_interface`, or `aws_eip_association`'s
+`network_interface_id` - or whose provider writes `default_tags` from anything but constants and
+the root module's variables: an attribute of a resource or a data source, a local value, a
+function such as `timestamp()`, or the variables of a module that configures its own provider.
+
+The reader missed both, and a plan that opened a route through one could pass:
+
+- an Elastic IP bound to the network interface AWS creates with an instance
+  (`primary_network_interface_id`) gave the instance no public address. It now gives it one, as
+  an Elastic IP bound to the instance does, whether the interface exists or is created on apply;
+  one bound to an interface the plan does not settle is listed in `incomplete`;
+- the tags a provider adds through `default_tags` written from a value it may know only on apply
+  were read as none where the resource's own tags were all known - a resource with no tags of its
+  own, for one. The provider adds them on apply, and the plan holds `tags_all` as known only after
+  apply: the tags are now listed in `incomplete`. Written from the root module's variables alone,
+  which Terraform knows while planning, they are read as before.
+
+Terraform writes a map with a reference in it as its references alone, without the constants
+beside them: a tag that marks a crown jewel, written as a constant in such a `default_tags`, is
+not in the plan, and cannot be read.
+
+A plan that passed can now block, or come back `unknown`.
+
+What to do: nothing, if `unknown` failing the build is what you want. Otherwise write a provider's
+`default_tags` from constants and the root module's variables alone - a tag whose value the plan
+creates can go on the resources themselves - or set `allow-unknown`.
+
+### Go 1.27.5 and NATS 2.15.4
+
+**Affects you if** you run the single-VM recipe (`make prod-init`), whose Caddy is compiled on
+your host, or deploy the Helm chart with its own NATS (`nats.enabled`, the default), whose image
+changes. The engine's images and binaries are built with Go 1.27.5 as well, and need only the
+usual upgrade.
+
+Go 1.27.4's standard library carries six advisories that Go 1.27.5 fixes, and `govulncheck`
+traces calls from the engine into each of them:
+
+- GO-2026-7037 (CVE-2026-97048): a `Content-Type` or `Content-Disposition` header with many
+  unused RFC 2231 continuation parameters makes media-type parsing allocate excessively, in
+  `net/http` form parsing, `httputil.ReverseProxy` and `mime/multipart`;
+- GO-2026-7039 (CVE-2026-97049): a small field or file name in a long `Content-Disposition` value
+  kept the whole header in memory, while only the name counted against `mime/multipart`'s limits;
+- GO-2026-7038 (CVE-2026-97050): `encoding/json` could build a large number of error values while
+  decoding a crafted input, at a cost out of proportion to its size;
+- GO-2026-7049 (CVE-2026-97053): a `net/http` client sending a plain HTTP request through an
+  `https://` proxy pooled the proxy's connection under the target's address, so a later HTTPS
+  request to that target went to the proxy, which could read it;
+- GO-2026-7051 (CVE-2026-97044): converting a long, invalid Unicode hostname to ASCII cost
+  excessive CPU, as DNS label lengths were not checked first;
+- GO-2026-7052 (CVE-2026-97047): a backend returning a very large number of trailers cost a
+  `ReverseProxy` excessive CPU, in the server's trailer deduplication.
+
+The single-VM recipe's Caddy is compiled with the same Go, and two of its dependencies change
+for advisories `govulncheck` also traces calls to; two dozen others move with them:
+
+- `golang.org/x/net` goes to v0.64.0, which fixes GO-2026-7051 in its own copy of the IDNA code;
+- `go-jose` v3 leaves the build. Caddy reached it through smallstep's PKI libraries, and no v3
+  release fixes four advisories against it: a crafted RSA key in a JWK costs excessive CPU
+  (GO-2026-6810), deeply nested JSON exhausts the stack (GO-2026-6812, GO-2026-6813), and
+  decrypting untrusted input with one of the AES-CBC-HMAC algorithms can panic (GO-2026-6811,
+  GO-2026-6813). Two days after 2.11.9, Caddy's main branch moved to smallstep versions built on
+  `go-jose` v4, changing no code, only its `go.mod` and `go.sum`; the recipe takes the same
+  versions under Caddy 2.11.9.
+
+The chart deploys upstream's NATS image, pinned by digest: the `nats-server` in
+`nats:2.15.3-scratch` is built with Go 1.27.4, the one in `nats:2.15.4-scratch` with Go 1.27.5.
+The bus inside the engine, which compose and the single VM run, moves to nats-server 2.15.4 as
+well, compiled into the engine with Go 1.27.5. The authorization fixes 2.15.4 also carries, in
+subscription permissions and operator-mode JWTs, concern features that bus does not use: it
+listens on no port and has no users.
+
+What to do: upgrade as usual.
+
+On the chart, `helm upgrade` restarts NATS on the new image; with `nats.persistence` on, as by
+default, its streams stay on its volume. A `nats.image` you set yourself, a mirror say, is kept:
+move it to `nats:2.15.4-scratch@sha256:0991889c3f87631b510ecdf0cd0a93cc119bd4107c07f992419a1bd9349c6f7f`.
+`helm upgrade --reuse-values` keeps the old chart's image as well: pass your values files again,
+or use `--reset-then-reuse-values` (Helm 3.14 and later). A NATS of your own
+(`nats.enabled: false`, as `values-ha.yaml` sets) is yours to update; nats-server 2.15.4 and
+2.14.11 are built with Go 1.27.5. To see what the chart's NATS runs:
+
+```bash
+kubectl get pods -l app.kubernetes.io/component=nats -o jsonpath='{.items[*].spec.containers[*].image}'
+```
+
+It names `nats:2.15.4-scratch` once NATS has restarted.
+
+On the single VM, upgrade as [the recipe describes](manual/single-vm.md#upgrade): `make prod-init`
+rebuilds Caddy's image, and `docker compose up -d` on its own keeps the old one running. To see
+what the running Caddy was built with:
+
+```bash
+docker compose exec caddy caddy build-info | grep -E '^go[[:space:]]|go-jose'
+```
+
+Once the upgrade is done, the lines name `go1.27.5` and `go-jose/v4` alone.
+
+---
+
+## 1.43.3
+
+### The merge gate: what AWS and the provider add on apply is read
+
+**Affects you if** the gate reads Terraform plans that launch EC2 instances with no security
+group or in subnets that give IPv6 addresses on creation, tag resources through the provider's
+`default_tags`, set an S3 bucket ACL through `access_control_policy` or as
+`authenticated-read`, or map a load balancer that exists to its subnets in a `dynamic`
+`subnet_mapping` block.
+
+The reader missed each of these, and a plan that opened a route through one could pass:
+
+- an instance launched in no security group was read as in none, open to nothing. AWS puts it
+  in its VPC's default group, which the plan does not describe: its groups are now listed in
+  `incomplete`;
+- an instance launched in a subnet with `assign_ipv6_address_on_creation` was read as having no
+  IPv6 address, and a group open to `::/0` reached nothing. AWS gives it one, and it now has
+  one - as has one launched in a subnet whose setting is known only after apply, or that the
+  plan does not describe;
+- a tag the provider adds through `default_tags` was not read, so a resource tagged a crown
+  jewel only there was not one. The plan holds it in `tags_all`, which is now read. Where
+  `tags_all` is known only after apply and the provider writes `default_tags` other than as a
+  constant, the tags are listed in `incomplete`, unless the resource's own tags are all known;
+- the grants of an `aws_s3_bucket_acl`'s `access_control_policy` were not read, nor the canned
+  `authenticated-read`: a bucket opened to everyone, or to any AWS account, through them was not
+  public. Both are read now, and grants written in a `dynamic` block whose `for_each` is known
+  only after apply are listed in `incomplete`;
+- a load balancer the plan changes in place, its `subnet_mapping` written in a `dynamic` block
+  whose `for_each` is known only after apply, was read in the subnets it had. The provider plans
+  that mapping as the one the load balancer has, and marks only the `subnets` it derives from it
+  as known only after apply. Terraform refuses to apply such a plan where the mapping changes
+  ("Provider produced inconsistent final plan"), so the route opens only when a new plan, one the
+  gate has not read, is applied. Its subnets are now listed in `incomplete`.
+
+A plan that passed can now block, or come back `unknown`.
+
+What to do: nothing, if `unknown` failing the build is what you want. Otherwise name an
+instance's groups in `vpc_security_group_ids`, write a load balancer's mapping from a `for_each`
+the plan knows, or set `allow-unknown`.
+
+---
+
 ## 1.43.2
 
 ### GraphQL: a query is read one way, and held to one budget

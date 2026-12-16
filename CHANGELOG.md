@@ -9,6 +9,22 @@ When a release needs you to **do** something - set a new variable, change a requ
 send - that is in [docs/UPGRADING.md](docs/UPGRADING.md). Read it before upgrading; a
 version absent from it needs no action.
 
+## [1.43.4](https://github.com/luiacuaniello/perspectivegraph/compare/v1.43.3...v1.43.4) (2026-12-16)
+
+
+### Bug Fixes
+
+* build with Go 1.27.5 and NATS 2.15.4 for six stdlib advisories ([#506](https://github.com/luiacuaniello/perspectivegraph/issues/506)) ([7deeb0a](https://github.com/luiacuaniello/perspectivegraph/commit/7deeb0a7431242bd815ef3a17a6a3fe15f3ba236))
+* **gate:** read a list the provider plans as it was as unknown ([#494](https://github.com/luiacuaniello/perspectivegraph/issues/494)) ([9367a61](https://github.com/luiacuaniello/perspectivegraph/commit/9367a6139e469a4bb1589ddba5e03e9cb416c363))
+* **gate:** read more of what a Terraform plan leaves to apply ([#496](https://github.com/luiacuaniello/perspectivegraph/issues/496)) ([5ecb2fa](https://github.com/luiacuaniello/perspectivegraph/commit/5ecb2fa2d06be7693528f027e2294070189450c1))
+
+## [1.43.3](https://github.com/luiacuaniello/perspectivegraph/compare/v1.43.2...v1.43.3) (2026-12-10)
+
+
+### Bug Fixes
+
+* **gate:** read what AWS and the provider add to a Terraform plan ([#490](https://github.com/luiacuaniello/perspectivegraph/issues/490)) ([1469335](https://github.com/luiacuaniello/perspectivegraph/commit/14693359be7d6b1dbdad9d077df260c5b1394b57))
+
 ## [1.43.2](https://github.com/luiacuaniello/perspectivegraph/compare/v1.43.1...v1.43.2) (2026-12-09)
 
 

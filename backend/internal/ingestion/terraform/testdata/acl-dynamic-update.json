@@ -1,0 +1,358 @@
+{
+ "applyable": true,
+ "complete": true,
+ "configuration": {
+  "provider_config": {
+   "aws": {
+    "expressions": {
+     "region": {
+      "constant_value": "eu-north-1"
+     }
+    },
+    "full_name": "registry.terraform.io/hashicorp/aws",
+    "name": "aws",
+    "version_constraint": "6.68.0"
+   }
+  },
+  "root_module": {
+   "resources": [
+    {
+     "address": "aws_iam_role.r",
+     "expressions": {
+      "assume_role_policy": {},
+      "name": {
+       "constant_value": "r"
+      }
+     },
+     "mode": "managed",
+     "name": "r",
+     "provider_config_key": "aws",
+     "schema_version": 0,
+     "type": "aws_iam_role"
+    },
+    {
+     "address": "aws_s3_bucket_acl.exports",
+     "expressions": {
+      "access_control_policy": [
+       {
+        "owner": [
+         {
+          "id": {
+           "constant_value": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          }
+         }
+        ]
+       }
+      ],
+      "bucket": {
+       "constant_value": "acme-exports"
+      }
+     },
+     "mode": "managed",
+     "name": "exports",
+     "provider_config_key": "aws",
+     "schema_version": 0,
+     "type": "aws_s3_bucket_acl"
+    }
+   ]
+  }
+ },
+ "errored": false,
+ "format_version": "1.2",
+ "planned_values": {
+  "root_module": {
+   "resources": [
+    {
+     "address": "aws_iam_role.r",
+     "identity": {
+      "account_id": null,
+      "name": null
+     },
+     "identity_schema_version": 0,
+     "mode": "managed",
+     "name": "r",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 0,
+     "sensitive_values": {
+      "inline_policy": [],
+      "managed_policy_arns": [],
+      "tags_all": {}
+     },
+     "type": "aws_iam_role",
+     "values": {
+      "assume_role_policy": "{\"Statement\":[{\"Action\":\"sts:AssumeRole\",\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"ec2.amazonaws.com\"}}],\"Version\":\"2012-10-17\"}",
+      "description": null,
+      "force_detach_policies": false,
+      "max_session_duration": 3600,
+      "name": "r",
+      "path": "/",
+      "permissions_boundary": null,
+      "tags": null
+     }
+    },
+    {
+     "address": "aws_s3_bucket_acl.exports",
+     "identity": {
+      "account_id": null,
+      "bucket": null,
+      "region": null
+     },
+     "identity_schema_version": 1,
+     "mode": "managed",
+     "name": "exports",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 0,
+     "sensitive_values": {
+      "access_control_policy": [
+       {
+        "grant": [],
+        "owner": [
+         {}
+        ]
+       }
+      ]
+     },
+     "type": "aws_s3_bucket_acl",
+     "values": {
+      "access_control_policy": [
+       {
+        "owner": [
+         {
+          "display_name": "",
+          "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+         }
+        ]
+       }
+      ],
+      "acl": null,
+      "bucket": "acme-exports",
+      "expected_bucket_owner": "",
+      "id": "acme-exports",
+      "region": "eu-north-1"
+     }
+    }
+   ]
+  }
+ },
+ "prior_state": {
+  "format_version": "1.0",
+  "terraform_version": "1.15.8",
+  "values": {
+   "root_module": {
+    "resources": [
+     {
+      "address": "aws_s3_bucket_acl.exports",
+      "mode": "managed",
+      "name": "exports",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "schema_version": 0,
+      "sensitive_values": {
+       "access_control_policy": [
+        {
+         "grant": [
+          {
+           "grantee": [
+            {}
+           ]
+          }
+         ],
+         "owner": [
+          {}
+         ]
+        }
+       ]
+      },
+      "type": "aws_s3_bucket_acl",
+      "values": {
+       "access_control_policy": [
+        {
+         "grant": [
+          {
+           "grantee": [
+            {
+             "display_name": "",
+             "email_address": "",
+             "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+             "type": "CanonicalUser",
+             "uri": ""
+            }
+           ],
+           "permission": "FULL_CONTROL"
+          }
+         ],
+         "owner": [
+          {
+           "display_name": "",
+           "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          }
+         ]
+        }
+       ],
+       "acl": null,
+       "bucket": "acme-exports",
+       "expected_bucket_owner": "",
+       "id": "acme-exports",
+       "region": "eu-north-1"
+      }
+     }
+    ]
+   }
+  }
+ },
+ "relevant_attributes": [
+  {
+   "attribute": [
+    "unique_id"
+   ],
+   "resource": "aws_iam_role.r"
+  }
+ ],
+ "resource_changes": [
+  {
+   "address": "aws_iam_role.r",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "after": {
+     "assume_role_policy": "{\"Statement\":[{\"Action\":\"sts:AssumeRole\",\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"ec2.amazonaws.com\"}}],\"Version\":\"2012-10-17\"}",
+     "description": null,
+     "force_detach_policies": false,
+     "max_session_duration": 3600,
+     "name": "r",
+     "path": "/",
+     "permissions_boundary": null,
+     "tags": null
+    },
+    "after_identity": {
+     "account_id": null,
+     "name": null
+    },
+    "after_sensitive": {
+     "inline_policy": [],
+     "managed_policy_arns": [],
+     "tags_all": {}
+    },
+    "after_unknown": {
+     "arn": true,
+     "create_date": true,
+     "id": true,
+     "inline_policy": true,
+     "managed_policy_arns": true,
+     "name_prefix": true,
+     "tags_all": true,
+     "unique_id": true
+    },
+    "before": null,
+    "before_sensitive": false
+   },
+   "mode": "managed",
+   "name": "r",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "type": "aws_iam_role"
+  },
+  {
+   "address": "aws_s3_bucket_acl.exports",
+   "change": {
+    "actions": [
+     "update"
+    ],
+    "after": {
+     "access_control_policy": [
+      {
+       "owner": [
+        {
+         "display_name": "",
+         "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        }
+       ]
+      }
+     ],
+     "acl": null,
+     "bucket": "acme-exports",
+     "expected_bucket_owner": "",
+     "id": "acme-exports",
+     "region": "eu-north-1"
+    },
+    "after_identity": {
+     "account_id": null,
+     "bucket": null,
+     "region": null
+    },
+    "after_sensitive": {
+     "access_control_policy": [
+      {
+       "grant": [],
+       "owner": [
+        {}
+       ]
+      }
+     ]
+    },
+    "after_unknown": {
+     "access_control_policy": [
+      {
+       "grant": true,
+       "owner": [
+        {}
+       ]
+      }
+     ]
+    },
+    "before": {
+     "access_control_policy": [
+      {
+       "grant": [
+        {
+         "grantee": [
+          {
+           "display_name": "",
+           "email_address": "",
+           "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+           "type": "CanonicalUser",
+           "uri": ""
+          }
+         ],
+         "permission": "FULL_CONTROL"
+        }
+       ],
+       "owner": [
+        {
+         "display_name": "",
+         "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        }
+       ]
+      }
+     ],
+     "acl": null,
+     "bucket": "acme-exports",
+     "expected_bucket_owner": "",
+     "id": "acme-exports",
+     "region": "eu-north-1"
+    },
+    "before_sensitive": {
+     "access_control_policy": [
+      {
+       "grant": [
+        {
+         "grantee": [
+          {}
+         ]
+        }
+       ],
+       "owner": [
+        {}
+       ]
+      }
+     ]
+    }
+   },
+   "mode": "managed",
+   "name": "exports",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "type": "aws_s3_bucket_acl"
+  }
+ ],
+ "terraform_version": "1.15.8",
+ "timestamp": "2026-12-09T15:53:24Z"
+}

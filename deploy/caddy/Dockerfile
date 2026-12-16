@@ -15,12 +15,13 @@
 #     keeps this pin, and go.mod's, in step with the rest - the standard library is patched
 #     whenever this project takes a Go release;
 #   * the source is main.go and go.mod beside this file: Caddy's own main package, with
-#     go.mod deciding every dependency's version. It requires exactly what Caddy 2.11.7
-#     does except where a fix needed more - which Trivy's scan of this image reports in
-#     CI - and Dependabot proposes Caddy's releases. go.sum pins every module's hash.
+#     go.mod deciding every dependency's version. It requires exactly what its Caddy
+#     release does except where a fix needed more - which govulncheck on this module and
+#     Trivy's scan of this image report in CI - and Dependabot proposes Caddy's releases.
+#     go.sum pins every module's hash.
 #
 # The official image's Alpine userland is gone with it: it carried a High of its own, in zlib.
-FROM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build
+FROM golang:1.27.5-alpine@sha256:5f45016684b61f62471a0fb44e9f5db16a4583df2cd2897c8e601123415c124d AS build
 WORKDIR /src
 COPY go.mod go.sum main.go ./
 # Caddy reads its version from the build information of the module that requires it, so

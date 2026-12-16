@@ -213,10 +213,15 @@ profiles, load balancers with their listeners, listener rules, target groups and
 services and the task roles of their task definitions, API Gateway REST, HTTP and WebSocket APIs
 with their resources, methods or routes, integrations and stages, EKS Pod Identity associations
 and access entries, IAM roles and users with their policies, attachments and permissions
-boundaries, S3 buckets with their policies, ACLs and Block Public Access, and Lambda functions
-with their URLs and permissions. Which listener forwards to which target group is not read - here
-as from a live account, a load balancer the internet reaches on any port reaches every target it
-forwards to.
+boundaries, S3 buckets with their policies, ACLs - canned, or the grants of an access control
+policy - and Block Public Access, and Lambda functions with their URLs and permissions. A
+resource's tags are its own and the ones its provider adds to every resource (`default_tags`),
+which the plan holds in `tags_all`. What AWS does on launch is read as it will do it: an instance
+launched in a subnet that gives IPv6 addresses on creation (`assign_ipv6_address_on_creation`) has
+one, though the plan says nothing of it. An Elastic IP bound to an instance, or to the network
+interface AWS creates with it (`primary_network_interface_id`), gives the instance its address.
+Which listener forwards to which target group is not read - here as from a live account, a load
+balancer the internet reaches on any port reaches every target it forwards to.
 
 Some of a plan is known only after apply: a bucket policy that names its own bucket's ARN, when
 the plan creates the bucket; or a reference by `count.index` or `each.key` to a resource the
@@ -229,21 +234,39 @@ for more than it will hold, where an ACL that keeps something out, or a policy t
 could close a route that stays open; or a list of members - the groups of an instance, the
 groups or subnets of a load balancer or a service, the groups a rule lets in, and the lists that
 restrict as well - with a reference the reader cannot follow to what it will hold, so that the
-list can hold members the reader does not see; or any other value the reader needs that the
+list can hold members the reader does not see; or the groups of an instance launched in none,
+which are its VPC's default one; or any other value the reader needs that the
 configuration writes - from references, or from a function such as `uuid()` - a route table's
 routes, an ECS service's network configuration, a listener's actions, a target group's target
-type or port, a security group rule's type, a bucket's canned ACL, a tag that can mark a crown
-jewel, a function URL's authorization type, an API Gateway method, integration or stage - or
+type or port, a security group rule's type, a bucket's canned ACL or the grants of its access
+control policy, a tag that can mark a crown jewel - its own, or one its provider adds where it
+writes `default_tags` other than as a constant, from anything but the root module's variables,
+which Terraform knows while planning, or from those where the resource's own tags are not all
+known - a function URL's authorization type, an API Gateway method, integration or stage - or
 writes in a `dynamic` block, which the plan's
 configuration leaves out with what it is written from: a field of one, or, whole, a listener's
-actions and an ECS service's network or load balancers; or a name written as a literal - an instance profile, a
-role, a function - that matches none of the plan's resources while one of that type has its name
-known only after apply, and may then be it. A route through such a value can be neither found nor
+actions, an ECS service's network or load balancers, a bucket ACL's grants and a VPC's default
+network ACL's entries; or the subnets of a load balancer the plan changes in place, its
+`subnet_mapping` written in a `dynamic` block whose `for_each` is known only after apply - the
+provider plans it as the mapping the load balancer has, and marks only the subnets it derives
+from it known only after apply; or a list of a resource the plan changes in place - an
+instance's groups, a security group's or network ACL's rules, a route table's routes, the subnets
+a network ACL covers, a role's managed policies, a load balancer's subnets or groups - written
+from a value known only after apply as a whole, a `for` expression over one or a data source read
+at apply, or from a local value, which the plan does not hold, unless the plan says each value its
+changes are built from is known (`relevant_attributes`, which Terraform writes from 1.2 on): the
+provider plans such a list as the one the resource has, unmarked, and Terraform applies the value;
+or a name
+written as a literal - an instance profile, a role, a function - that matches none of the plan's
+resources while one of that type has its name known only after apply, and may then be it. A
+route through such a value can be neither found nor
 ruled out, so a run that finds no route is `unknown`, and says which values were missing; plan
 again once the resource exists, or set `allow-unknown`. Every value the reader takes says whether
 the plan settles it, and a test fails the build where a reader takes one any other way. Where an
 unknown value can be read as the most it could be, it is - a load balancer's address type as dual
-stack, a listener's protocol as every transport, a rule's ports as all of them - and what the
+stack, a listener's protocol as every transport, a rule's ports as all of them, a subnet's
+`assign_ipv6_address_on_creation` as giving an address, a grant's permission as
+`FULL_CONTROL`, the subnets an ACL that lets nothing in covers as the fewest it could - and what the
 gate does not decide by, a name or a tag such as `Name`, is not listed. What the plan records is followed: its
 variables, and what a module is called with, defaults to or returns where it is a constant; a
 sensitive variable or output is never read, and a list built from one is known only after
@@ -253,17 +276,20 @@ a function's role as the role's ARN, a route added through a VPC as going into i
 table. A group an instance names by its `name` is found by the name it will have, written or
 generated from `name_prefix`, and a role's inline policies are read as the plan holds them,
 whether its configuration writes them - as they are, or in a `dynamic` block - or they were put
-on it otherwise. The plan alone also has limits worth knowing. A route table's routes, a
-security group's or network ACL's rules, or a role's inline policies, written in a `dynamic`
-block whose `for_each` is known only after apply, look in the plan like the ones AWS fills in
-otherwise - from rule resources, or as none - and are read as none: write them as resources of
-their own, or from a `for_each` the plan knows. An AWS
+on it otherwise. The plan alone also has limits worth knowing. A role's inline policies written
+in a `dynamic` block whose `for_each` is known only after apply look in the plan like the ones
+AWS fills in otherwise, from `aws_iam_role_policy` resources: where the plan creates the role
+they are known only after apply, as those are, and read as none; where it changes the role in
+place the provider plans them as the ones it has, and they are read so. Write them as
+`aws_iam_role_policy` resources - `inline_policy` is deprecated - or from a `for_each` the plan
+knows. An AWS
 managed policy's text is not in the plan: AdministratorAccess, PowerUserAccess and IAMFullAccess
 are read from a copy built into the engine, any other as granting nothing. An instance in a
 subnet the configuration does not describe is judged by its security groups alone, erring toward
 reporting - by the subnet's own routing and network ACL with `aws-region`, and, with an `estate`
 file or in server mode, by the estate's own verdict when the plan leaves the instance's exposure
-as it was. And a plan whose resources
+as it was - and one the plan launches there is read as getting an IPv6 address from it. And a
+plan whose resources
 are all new names no account: a live read supplies it, and otherwise `account` (`-account`)
 does, so its instances meet the estate's. A plan is never written into the live graph - the
 ingest webhook does not take one, and `persist` is refused - because it describes what does not

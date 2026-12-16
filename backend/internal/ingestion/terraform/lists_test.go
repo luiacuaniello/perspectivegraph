@@ -187,6 +187,82 @@ func behindEdge(sgs, subnets []string) func(t *testing.T) string {
 	}
 }
 
+// mappedEdge is the function orders-0, which holds the role web, behind the load balancer
+// edge, which maps the private subnet subnet-0p1, its group open on 80. The plan maps the
+// subnets given, the subnets the provider derives from the mapping known only after apply,
+// or leaves the load balancer as it is (nil); it changes the load balancer in place, or
+// with the actions given.
+func mappedEdge(t *testing.T, mapping []string, actions ...string) string {
+	fn := "arn:aws:lambda:eu-north-1:" + account + ":function:orders-0"
+	lb := func(mapping ...string) vals {
+		m := []any{}
+		for _, sn := range mapping {
+			m = append(m, vals{"subnet_id": sn})
+		}
+		return vals{"arn": edgeLB, "id": edgeLB, "name": "edge", "internal": false, "load_balancer_type": "application",
+			"security_groups": []any{"sg-0lb"}, "subnet_mapping": m}
+	}
+	was := lb("subnet-0p1")
+	was["subnets"] = []any{"subnet-0p1"}
+	prior := with(webTier([]any{ingress(8080, "10.0.0.0/8")}, "igw-0a1", true),
+		exists("aws_security_group.lb", vals{"id": "sg-0lb", "name": "edge", "ingress": []any{ingress(80, "0.0.0.0/0")}}),
+		exists("aws_subnet.private", vals{"id": "subnet-0p1", "map_public_ip_on_launch": false}),
+		exists("aws_route_table.private", vals{"id": "rtb-0p1", "route": []any{}}),
+		exists("aws_route_table_association.private", vals{"id": "rtbassoc-p", "subnet_id": "subnet-0p1", "route_table_id": "rtb-0p1"}),
+		exists("aws_lb.edge", was),
+		exists("aws_lb_target_group.fn", vals{"arn": tgARN0, "id": tgARN0, "name": "tg-0", "target_type": "lambda"}),
+		exists("aws_lambda_function.f", vals{"function_name": "orders-0", "role": webRoleARN, "arn": fn}),
+		exists("aws_lb_listener.l", vals{"load_balancer_arn": edgeLB, "port": 80, "protocol": "HTTP",
+			"default_action": []any{vals{"type": "forward", "target_group_arn": tgARN0}}}),
+		exists("aws_lb_target_group_attachment.a", vals{"id": "a", "target_group_arn": tgARN0, "target_id": fn}))
+	if mapping == nil {
+		return planOf(t, prior, prior)
+	}
+	planned := updates("aws_lb.edge", lb(mapping...), vals{"subnets": true}, nil)
+	if len(actions) > 0 {
+		planned.actions = actions
+	}
+	return planOf(t, prior, replace(prior, planned))
+}
+
+// A load balancer's subnet_mapping written in a dynamic block whose for_each is known only
+// after apply is planned, where the load balancer is changed in place, as the mapping it
+// has: the provider keeps a set of blocks it cannot plan as it was, and marks only the
+// subnets it derives from it known only after apply. Read as planned, the load balancer
+// stayed in its private subnet, and a plan moving it into a public one passed. The mapping
+// it had, beside subnets known only after apply, is noted; one the plan changes is read as
+// planned, and a load balancer left as it is, or replaced - planned as one created, from no
+// mapping - is not noted. One real plan: an application load balancer mapped to the subnets
+// a data source finds on apply.
+func TestALoadBalancerMappedAsItWasIsNotWhereItWillBe(t *testing.T) {
+	r := verdict(t, realPlan(t, "lb-mapping-update.json"))
+	if len(r.Blocking) != 0 || !strings.Contains(r.Incomplete, "aws_lb.web: the subnets it is in are known only after apply") {
+		t.Errorf("a real plan: routes %v, incomplete %q", routes(r), r.Incomplete)
+	}
+	const (
+		note  = "aws_lb.edge: the subnets it is in are known only after apply"
+		route = "introduced: edge -> orders-0 -> web -> account-admin (effective)"
+	)
+	for _, c := range []struct {
+		what    string
+		mapping []string
+		actions []string
+		route   bool
+		noted   bool
+	}{
+		{"the mapping it had, its subnets known only after apply", []string{"subnet-0p1"}, nil, false, true},
+		{"moved into the public subnet", []string{"subnet-0a1"}, nil, true, false},
+		{"moved into the public subnet as well", []string{"subnet-0p1", "subnet-0a1"}, nil, true, false},
+		{"left as it is", nil, nil, false, false},
+		{"replaced, with the mapping it had", []string{"subnet-0p1"}, []string{"delete", "create"}, false, false},
+	} {
+		r := verdict(t, mappedEdge(t, c.mapping, c.actions...))
+		if has(routes(r), route) != c.route || strings.Contains(r.Incomplete, note) != c.noted {
+			t.Errorf("%s: routes %v, incomplete %q - want the route %v, noted %v", c.what, routes(r), r.Incomplete, c.route, c.noted)
+		}
+	}
+}
+
 // apiService is the service api, whose tasks hold the role web, with a public address, put
 // by the plan in the groups and subnets given: in the account's group that opens SSH, in
 // web-1's public subnet, where nil.

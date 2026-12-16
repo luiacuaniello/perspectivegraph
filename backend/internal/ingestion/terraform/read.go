@@ -1,6 +1,11 @@
 package terraform
 
-import "github.com/luiacuaniello/perspectivegraph/internal/ingestion"
+import (
+	"encoding/json"
+	"strings"
+
+	"github.com/luiacuaniello/perspectivegraph/internal/ingestion"
+)
 
 // How a reader reads a plan. A value known only after apply is not a value the plan leaves
 // out: read as one, it can take away the route it opens, and a plan whose route runs through
@@ -96,24 +101,131 @@ func (p *Plan) All(v View, r *Resource, path ...any) (l []string, settled bool) 
 // can make the asset a route ends at one. A tag known only after apply is not among them,
 // and is missing here; when the whole map is known only after apply, any of them may be
 // such a tag. One the configuration does not write is the provider's to fill.
+//
+// They are its own and the ones its provider adds to every resource (default_tags), which
+// the plan holds merged in tags_all: a tag set there alone marks a crown jewel as one set on
+// the resource does. tags_all known only after apply whole, the provider merges them on
+// apply, and they are the ones its configuration writes (defaultTags); not written as a
+// constant, they are unsettled, unless the provider knew them while planning and the
+// resource's own tags are all known: it then plans any merge, and there was nothing to
+// merge. Written from a value known only after apply - an attribute of a resource the plan
+// creates - they are known to the provider only on apply, which merges them then: read as
+// none, a public bucket the provider tags restricted passed.
 func (p *Plan) Tags(v View, r *Resource) (tags map[string]string, settled bool) {
-	if m, ok := r.Values["tags"].(map[string]any); ok {
-		tags = make(map[string]string, len(m))
-		for k, x := range m {
-			tags[k], _ = x.(string)
+	for _, attr := range []string{"tags_all", "tags"} { // its own last: they win
+		if m, ok := r.Values[attr].(map[string]any); ok {
+			if tags == nil {
+				tags = make(map[string]string, len(m))
+			}
+			for k, x := range m {
+				tags[k], _ = x.(string)
+			}
 		}
 	}
-	if !unknownAt(r.Unknown, "tags") || !p.written(r, "tags") {
-		return tags, true
+	if mayMarkACrownJewel(r.Unknown, "tags") && p.written(r, "tags") {
+		return tags, false
 	}
-	unknown, ok := r.Unknown["tags"].(map[string]any)
+	if _, whole := r.Unknown["tags_all"].(bool); !whole || !unknownAt(r.Unknown, "tags_all") {
+		return tags, !mayMarkACrownJewel(r.Unknown, "tags_all")
+	}
+	defaults, planned, settled := p.defaultTags(r)
+	for k, x := range defaults {
+		if _, own := tags[k]; !own {
+			if tags == nil {
+				tags = make(map[string]string, len(defaults))
+			}
+			tags[k] = x
+		}
+	}
+	return tags, settled || (planned && !unknownAt(r.Unknown, "tags"))
+}
+
+// mayMarkACrownJewel reports whether the tags at attr, known only after apply whole or in
+// part, may hold a tag that can mark a crown jewel: the whole map, or such a tag.
+func mayMarkACrownJewel(unknown map[string]any, attr string) bool {
+	m, ok := unknown[attr].(map[string]any)
 	if !ok {
-		return tags, false // the whole map
+		return unknownAt(unknown, attr) // the whole map
 	}
-	for k, x := range unknown {
+	for k, x := range m {
 		if anyTrue(x) && ingestion.IsCrownJewelTagKey(k) {
-			return tags, false
+			return true
 		}
 	}
-	return tags, true
+	return false
+}
+
+// defaultTags are the tags the provider configuration a resource is planned with adds to
+// it (default_tags), and whether the plan says which: none where it writes none, the ones
+// it writes as a constant, and settled false where it writes them otherwise - from
+// references, which the plan does not follow for a provider. Where the plan does not hold
+// the configuration the resource is planned with, any that writes them may be it.
+//
+// planned is whether the provider knew them while planning: written as a constant, or from
+// the root module's variables alone, which Terraform knows before it plans. The plan says
+// no more of what they are written from - a map with a reference in it is written as its
+// references, the constants beside them left out - so one written from anything else, a
+// resource the plan creates, a local value, a module's variable, may be known only on apply.
+func (p *Plan) defaultTags(r *Resource) (tags map[string]string, planned, settled bool) {
+	key := "aws"
+	if cfg := p.configOf(r); cfg != nil && cfg.ProviderConfigKey != "" {
+		key = cfg.ProviderConfigKey
+	}
+	exprs, held := p.providers[key]
+	if !held {
+		for _, other := range p.providers {
+			if _, written := other["default_tags"]; written {
+				return nil, false, false
+			}
+		}
+		return nil, true, true
+	}
+	raw, written := exprs["default_tags"]
+	if !written {
+		return nil, true, true
+	}
+	var blocks []map[string]json.RawMessage
+	if json.Unmarshal(raw, &blocks) != nil {
+		return nil, false, false
+	}
+	for _, b := range blocks {
+		e, set := b["tags"]
+		if !set {
+			continue
+		}
+		// Terraform writes a constant only for a value it knows with no references at all;
+		// where it writes none, there is nothing to unmarshal, and that fails.
+		var x struct {
+			References    []string        `json:"references"`
+			ConstantValue json.RawMessage `json:"constant_value"`
+		}
+		var m map[string]any
+		if json.Unmarshal(e, &x) != nil || json.Unmarshal(x.ConstantValue, &m) != nil {
+			return nil, rootVariables(key, x.References), false
+		}
+		for k, v := range m {
+			if tags == nil {
+				tags = make(map[string]string, len(m))
+			}
+			tags[k], _ = v.(string)
+		}
+	}
+	return tags, true, true
+}
+
+// rootVariables reports whether an expression of the provider configuration at key is
+// written from the root module's variables alone, and from one at least: a function of
+// none, timestamp(), is written with no references, and may be known only on apply. The
+// configuration of a provider in a module is keyed by the module - module.data:aws - and
+// reads the module's variables, which its call can write from anything.
+func rootVariables(key string, refs []string) bool {
+	if strings.Contains(key, ":") || len(refs) == 0 {
+		return false
+	}
+	for _, ref := range refs {
+		if !strings.HasPrefix(ref, "var.") {
+			return false
+		}
+	}
+	return true
 }

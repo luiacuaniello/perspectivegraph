@@ -243,7 +243,7 @@ nats:
   # That userland was twenty of this image's twenty-three findings, two of them high; what
   # is left is the binary itself. A broker reachable from every workload in the namespace
   # is a poor place to keep a shell and a package manager it never uses.
-  image: nats:2.15.3-scratch@sha256:cf783105b65fd68ed9c40fdae8f624f97177c1fc1b705b4939eb25f27df22019
+  image: nats:2.15.4-scratch@sha256:0991889c3f87631b510ecdf0cd0a93cc119bd4107c07f992419a1bd9349c6f7f
   stream: PERSPECTIVE
   subject: perspective.events.*
   # How long an event may wait unprocessed, and how long a dead-lettered one is kept.

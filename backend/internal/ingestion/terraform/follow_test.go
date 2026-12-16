@@ -66,6 +66,7 @@ func TestFollowingReferencesGrowsWithThePlan(t *testing.T) {
 		{"policies attached by each.key", 500, attachmentsByKey},
 		{"targets registered by count.index", 500, targetsByIndex},
 		{"targets registered by a literal key", 500, targetsByLiteralKey},
+		{"lists planned as they were", 500, listsPlannedAsTheyWere},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			small, large := c.plan(t, c.n), c.plan(t, 4*c.n)
@@ -373,6 +374,63 @@ func partlyKnown(t *testing.T, n int) []byte {
 	root.add("", "aws_instance", "wide", nil, map[string]any{"vpc_security_group_ids": known}, map[string]any{"vpc_security_group_ids": unknown})
 	root.declare("aws_instance", "wide", map[string]any{"vpc_security_group_ids": map[string]any{"references": refs}})
 	return testPlanJSON(t, root, "", planParts{})
+}
+
+// listsPlannedAsTheyWere: n instances of one block and n groups of another, the plan
+// changing each in place - a tag - and planning, as the provider does, a list written from
+// a data source read on apply as the one it has (markKept): each group's rules, and those
+// of one more group, which each instance's groups are written from as a whole and which
+// comes after them in the plan.
+func listsPlannedAsTheyWere(t *testing.T, n int) []byte {
+	var prior, planned, changes []any
+	add := func(typ, name string, index any, was, now map[string]any) {
+		addr := typ + "." + name
+		if index != nil {
+			addr = fmt.Sprintf("%s[%v]", addr, index)
+		}
+		for _, side := range []struct {
+			l      *[]any
+			values map[string]any
+		}{{&prior, was}, {&planned, now}} {
+			r := map[string]any{"address": addr, "mode": "managed", "type": typ, "name": name, "values": side.values}
+			if index != nil {
+				r["index"] = index
+			}
+			*side.l = append(*side.l, r)
+		}
+		changes = append(changes, map[string]any{"address": addr, "change": map[string]any{"actions": []any{"update"}, "after_unknown": map[string]any{}}})
+	}
+	group := func(id, tier string) map[string]any {
+		return map[string]any{"id": id, "name": id, "tags": map[string]any{"Tier": tier},
+			"ingress": []any{map[string]any{"from_port": 443, "to_port": 443, "protocol": "tcp", "cidr_blocks": []any{"10.0.0.0/8"}}}}
+	}
+	instance := func(i int, tier string) map[string]any {
+		return map[string]any{"id": fmt.Sprint("i-", i), "subnet_id": "subnet-0a1", "vpc_security_group_ids": []any{"sg-edge"},
+			"tags": map[string]any{"Tier": tier}}
+	}
+	for i := 0; i < n; i++ {
+		add("aws_instance", "web", i, instance(i, "old"), instance(i, "new"))
+		add("aws_security_group", "tier", i, group(fmt.Sprint("sg-", i), "old"), group(fmt.Sprint("sg-", i), "new"))
+	}
+	add("aws_security_group", "edge", nil, group("sg-edge", "old"), group("sg-edge", "new"))
+	fromData := map[string]any{"references": []any{"data.aws_security_groups.edge.ids", "data.aws_security_groups.edge"}}
+	block := func(typ, name string, exprs map[string]any) map[string]any {
+		return map[string]any{"address": typ + "." + name, "mode": "managed", "type": typ, "name": name, "expressions": exprs}
+	}
+	raw, err := json.Marshal(map[string]any{"format_version": "1.2", "terraform_version": "1.15.8",
+		"relevant_attributes": []any{map[string]any{"resource": "data.aws_security_groups.edge", "attribute": []any{"ids"}}},
+		"prior_state":         map[string]any{"values": map[string]any{"root_module": map[string]any{"resources": prior}}},
+		"planned_values":      map[string]any{"root_module": map[string]any{"resources": planned}},
+		"resource_changes":    changes,
+		"configuration": map[string]any{"root_module": map[string]any{"resources": []any{
+			block("aws_instance", "web", map[string]any{"vpc_security_group_ids": map[string]any{"references": []any{"aws_security_group.edge"}}}),
+			block("aws_security_group", "tier", map[string]any{"ingress": fromData}),
+			block("aws_security_group", "edge", map[string]any{"ingress": fromData}),
+		}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
 }
 
 // layersOfReferences: an instance whose subnet is built from two subnets, each of whose ids

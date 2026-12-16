@@ -268,11 +268,17 @@ func eipInstance(i int, created bool) res {
 		return creates(addr, v, vals{"id": true, "public_ip": true, "private_ip": true, "associate_public_ip_address": true}, nil)
 	}
 	v["id"], v["private_ip"], v["public_ip"], v["associate_public_ip_address"] = fmt.Sprintf("i-0w%d", i), fmt.Sprintf("10.0.1.%d", 30+i), "", false
+	v["primary_network_interface_id"] = fmt.Sprintf("eni-0w%d", i)
 	return exists(addr, v)
 }
 
-// elasticIP: an Elastic IP for each instance by count.index; w-0 holds the role web.
+// elasticIP: an Elastic IP for each instance by count.index, bound to the instance or to its
+// network interface; w-0 holds the role web.
 func elasticIP(typ, attr string) ambiguity {
+	bound := "i-0w%d"
+	if strings.HasPrefix(attr, "network_interface") {
+		bound = "eni-0w%d"
+	}
 	eip := func(i int, inst any) res {
 		v := vals{"domain": "vpc"}
 		if typ == "aws_eip_association" {
@@ -291,7 +297,7 @@ func elasticIP(typ, attr string) ambiguity {
 	return ambiguity{name: typ + ": " + attr,
 		known: func(t *testing.T) string {
 			prior := with(eipBase(), eipInstance(0, false), eipInstance(1, false))
-			return planOf(t, prior, with(prior, eip(0, "i-0w0"), eip(1, "i-0w1")))
+			return planOf(t, prior, with(prior, eip(0, fmt.Sprintf(bound, 0)), eip(1, fmt.Sprintf(bound, 1))))
 		},
 		ambiguous: func(t *testing.T) string {
 			prior := eipBase()
@@ -1501,6 +1507,10 @@ func referenceCases() []settledCase {
 		{elasticIP("aws_eip", "instance"), "introduced: w-0 -> web -> account-admin (effective)", "aws_eip.e[0]: the instance it addresses is known only after apply"},
 		{elasticIP("aws_eip_association", "instance_id"), "introduced: w-0 -> web -> account-admin (effective)",
 			"aws_eip_association.e[0]: the instance it addresses is known only after apply"},
+		{elasticIP("aws_eip", "network_interface"), "introduced: w-0 -> web -> account-admin (effective)",
+			"aws_eip.e[0]: the network interface it addresses is known only after apply"},
+		{elasticIP("aws_eip_association", "network_interface_id"), "introduced: w-0 -> web -> account-admin (effective)",
+			"aws_eip_association.e[0]: the network interface it addresses is known only after apply"},
 		{routeTable(), web, "aws_route.d[0]: the route table it adds to is known only after apply"},
 		{routeGateway(), web, "aws_route.d[0]: where it leads is known only after apply"},
 		{inlineRoute(), web, "aws_route_table.rt[0]: where a route of it leads is known only after apply"},

@@ -1,6 +1,7 @@
 package terraform
 
 import (
+	"maps"
 	"strings"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/ingestion"
@@ -15,6 +16,27 @@ import (
 // listener rule. Targets come from aws_lb_target_group_attachment; the ones an Auto
 // Scaling group or an ECS service registers are not in the plan - an ECS service's are
 // read from the service, and laid over the account, a target group's live targets stay.
+
+// mappedAsItWas reports whether a load balancer the plan changes in place, as it would
+// leave it, maps the subnets it mapped before (mapped). One it replaces is planned as one it
+// creates, from no mapping before.
+func (p *Plan) mappedAsItWas(v View, r *Resource, mapped []string) bool {
+	was := p.byAddr[Prior][r.Address]
+	if v != Planned || was == nil || contains(r.Actions, "create") {
+		return false
+	}
+	n, _ := p.Count(Prior, was, "subnet_mapping") // settled: the state holds every value
+	before := map[string]bool{}
+	for i := range n {
+		sn, _ := p.Single(Prior, was, "subnet_mapping", i, "subnet_id") // settled: the state holds every value
+		before[sn] = true
+	}
+	now := map[string]bool{}
+	for _, sn := range mapped {
+		now[sn] = true
+	}
+	return maps.Equal(before, now)
+}
 
 func (p *Plan) loadBalancers(v View, b *netBundle) []string {
 	var notes []string
@@ -49,11 +71,13 @@ func (p *Plan) loadBalancers(v View, b *netBundle) []string {
 		groups, groupsSettled := p.All(v, r, "security_groups")
 		rec.SecurityGroups = groups
 		subnets, subnetsSettled := p.All(v, r, "subnets")
+		var mapped []string
 		n, mappingSettled := p.Count(v, r, "subnet_mapping")
 		for i := range n {
 			sn, settled := p.Single(v, r, "subnet_mapping", i, "subnet_id")
 			if sn != "" {
 				subnets = append(subnets, sn)
+				mapped = append(mapped, sn)
 			}
 			if !settled || sn == "" {
 				notes = append(notes, r.Address+": a subnet it is in is known only after apply")
@@ -62,7 +86,12 @@ func (p *Plan) loadBalancers(v View, b *netBundle) []string {
 		for _, sn := range dedupe(subnets) {
 			rec.AvailabilityZones = append(rec.AvailabilityZones, lbZone{SubnetID: sn})
 		}
-		if !subnetsSettled || !mappingSettled {
+		// A mapping written in a dynamic block whose for_each is known only after apply is
+		// planned, for a load balancer changed in place, as the one it has: the provider keeps
+		// a set of blocks it cannot plan as it was, and marks known only after apply the
+		// subnets it derives from it, which a change it can plan never leaves so beside the
+		// mapping it had.
+		if !subnetsSettled || !mappingSettled || (!p.Known(v, r, "subnets") && p.mappedAsItWas(v, r, mapped)) {
 			notes = append(notes, r.Address+": the subnets it is in are known only after apply")
 		}
 		// No group at all, a load balancer takes its VPC's default one, which the plan does
