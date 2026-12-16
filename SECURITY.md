@@ -70,10 +70,11 @@ Please give us a reasonable window to ship a fix before any public disclosure.
 
 ## How a fix is disclosed
 
-Every confirmed vulnerability gets a GitHub Security Advisory with a CVE, whoever found
-it: a reporter, or the maintainers' own review. The advisory names the versions affected
-and the version that fixes it, so an operator can tell whether a deployment is exposed
-without reading the code. They are listed on the
+Every confirmed vulnerability gets a GitHub Security Advisory, whoever found it: a
+reporter, or the maintainers' own review. We request a CVE for an advisory when someone
+needs one: say so in your report, or open an issue once the advisory is public. The
+advisory names the versions affected and the version that fixes it, so an operator can
+tell whether a deployment is exposed without reading the code. They are listed on the
 [advisories page](https://github.com/luiacuaniello/perspectivegraph/security/advisories).
 
 The release that carries a fix says so where each kind of user looks:

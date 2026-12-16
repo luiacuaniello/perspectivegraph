@@ -283,7 +283,11 @@ AWS fills in otherwise, from `aws_iam_role_policy` resources: where the plan cre
 they are known only after apply, as those are, and read as none; where it changes the role in
 place the provider plans them as the ones it has, and they are read so. Write them as
 `aws_iam_role_policy` resources - `inline_policy` is deprecated - or from a `for_each` the plan
-knows. An AWS
+knows. One of the lists above written from a value known only after apply as a whole, on a
+resource where the plan changes nothing else, is planned as the one the resource has, so the
+plan shows the resource unchanged: Terraform applies the plan without touching it, and the list
+changes only with the next plan, which shows the change. A route through it passes only where
+that plan is not gated. An AWS
 managed policy's text is not in the plan: AdministratorAccess, PowerUserAccess and IAMFullAccess
 are read from a copy built into the engine, any other as granting nothing. An instance in a
 subnet the configuration does not describe is judged by its security groups alone, erring toward
