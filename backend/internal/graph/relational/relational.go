@@ -4,7 +4,7 @@
 // PostgreSQL, a managed one included.
 //
 // It is the store GRAPH_STORE=tables runs on (docs/adr/0001-graph-storage.md), and auto
-// where Apache AGE is not installed. It passes the same contract tests as the AGE store
+// unless Apache AGE holds the install's graphs. It passes the same contract tests as the AGE store
 // and runs the same benchmark (make bench-storage), and `perspectivegraph copy-graph` fills
 // it from an AGE graph (Load). It does not find paths in the database (graph.PathStore,
 // ANALYZER_DB_PATHS): the in-process path finder, the default, is the one that runs.

@@ -109,12 +109,16 @@ and risk together. Three layers you can tune:
   surface with `make seed-load` (or `perspectivegraph genload --seeds 64 --width 1000 …`).
 
 > **On Apache AGE (an honest caveat).** AGE is a younger, less battle-tested
-> extension than core Postgres. PerspectiveGraph de-risks leaning on it: node and
-> edge analysis runs over an in-process snapshot by default (the DB is storage,
-> not the query engine, unless you opt into `ANALYZER_DB_PATHS`), the in-memory
-> and AGE stores are held to one shared contract-test suite, and `GRAPH_STRICT`
-> makes a misconfigured DB fail loudly. Because the graph is rebuildable, an AGE
-> issue is an availability concern, not a correctness or data-durability one.
+> extension than core Postgres, and it is deprecated: since 1.44.0 a new install
+> keeps its graph in plain tables, and 2.0.0 removes AGE
+> ([Upgrading](../UPGRADING.md#plain-tables-are-the-default-and-apache-age-is-deprecated)
+> has the move). While an install stays on it, PerspectiveGraph de-risks leaning on
+> it: node and edge analysis runs over an in-process snapshot by default (the DB is
+> storage, not the query engine, unless you opt into `ANALYZER_DB_PATHS`), the
+> in-memory, plain-table and AGE stores are held to one shared contract-test suite,
+> and `GRAPH_STRICT` makes a misconfigured DB fail loudly. Because the graph is
+> rebuildable, an AGE issue is an availability concern, not a correctness or
+> data-durability one.
 
 ## Tracing
 

@@ -113,3 +113,15 @@ groups:
         annotations:
           summary: Audit records are not being written ({{ $labels.backend }}, {{ $labels.outcome }})
           description: perspectivegraph_audit_write_failures_total is increasing, so actions are going unaudited. Check the disk under AUDIT_LOG_PATH or the governance database, and the backend's "audit:" log lines.
+
+      - alert: PerspectiveGraphApacheAGEDeprecated
+        # Nothing is wrong yet. Apache AGE is deprecated since 1.44.0 and 2.0.0 removes it
+        # (docs/adr/0001-graph-storage.md), so a backend still keeping the graph there has to
+        # move it to plain tables before that upgrade. The alert ends when no replica reports
+        # AGE: the move is done.
+        expr: perspectivegraph_graph_store_info{backend="apache-age"} == 1
+        labels:
+          severity: info
+        annotations:
+          summary: Backend {{ $labels.instance }} keeps the graph in Apache AGE, which 2.0.0 removes
+          description: Before upgrading to 2.0.0, stop every replica, copy the graph into plain tables with `perspectivegraph copy-graph -all` and start them with GRAPH_STORE=tables (Helm graph.store). docs/UPGRADING.md, under 1.44.0, has the procedure.

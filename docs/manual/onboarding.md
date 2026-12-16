@@ -905,8 +905,8 @@ store - confirm a path end-to-end, *then* widen the scanners' scope.
 **Deploying it on Kubernetes.** The Helm chart in `deploy/helm/perspectivegraph`
 brings up backend + dashboard + Postgres+AGE + NATS in one command (or point it at an
 external Postgres/NATS with `postgres.enabled=false`/`nats.enabled=false` - see
-[the database matrix](../OPERATIONS.md#3-the-database-postgresql--apache-age) for which
-services can host AGE at all). The
+[the database matrix](../OPERATIONS.md#3-the-database-postgresql--apache-age): any
+PostgreSQL holds the graph in plain tables). The
 default install is *authenticated, with in-memory governance*: the chart won't render
 until the credentials have a source - `--set secrets.generate=true` generates them, or
 `--set auth.apiTokens="$(openssl rand -hex 16):admin"` (bearer auth) with
@@ -932,7 +932,7 @@ comfortably longer than your slowest feed's interval, so one briefly-missed scan
 doesn't evict a still-present asset. Watch it via `status { prunedNodes
 prunedEdges lastPrunedAt }`, the dashboard footer (*“pruned N stale”*), or
 `perspectivegraph_graph_pruned_{nodes,edges}_total`. The graph is **derived**
-state - rebuildable by re-ingesting the feeds - so a lost AGE database is a
+state - rebuildable by re-ingesting the feeds - so a lost graph database is a
 re-seed, not data loss; back Postgres up (`pg_dump`) for history.
 
 ### Manage on trends, not snapshots

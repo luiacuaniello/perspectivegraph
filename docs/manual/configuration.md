@@ -66,7 +66,7 @@ the chart value that sets it.
 
 ## Database: PostgreSQL + Apache AGE
 
-The graph lives in PostgreSQL: in the Apache AGE extension, or in plain tables, which any PostgreSQL can hold - RDS, Aurora, Cloud SQL and AlloyDB included, none of which offers AGE. [Operations](../OPERATIONS.md#3-the-database-postgresql--apache-age) has the matrix, and [Upgrading](../UPGRADING.md) how a graph moves from AGE to plain tables.
+The graph lives in PostgreSQL: in plain tables, which any PostgreSQL can hold - RDS, Aurora, Cloud SQL and AlloyDB included, none of which offers AGE - or in the Apache AGE extension, deprecated since 1.44.0 and removed in 2.0.0. [Operations](../OPERATIONS.md#3-the-database-postgresql--apache-age) has the matrix, and [Upgrading](../UPGRADING.md#plain-tables-are-the-default-and-apache-age-is-deprecated) how a graph moves from AGE to plain tables.
 
 With `postgres.cloudnativepg.enabled`, the chart sets these itself: the host is the
 operator's `-rw` Service, the password comes from the Secret the operator generates, the
@@ -82,8 +82,8 @@ mode is `verify-full`, and libpq's own `PGSSLROOTCERT` points the driver at the 
 | `POSTGRES_DB`<br>Default: `perspectivegraph`<br>Helm: `postgres.auth.database` | The database name. |
 | `POSTGRES_SSLMODE`<br>Default: `disable`<br>Helm: `postgres.sslMode` | libpq `sslmode`. The bundled Postgres has no TLS; for an external one use `require`, or `verify-full` to check the server's certificate too. |
 | `POSTGRES_DSN`<br>Default: built from the keys above<br>Helm: `postgres.dsn` | *Secret.* A full libpq connection string. When set, the six keys above are ignored; use it for what they cannot say, such as `sslrootcert`. |
-| `GRAPH_STORE`<br>Default: `auto`<br>Helm: `graph.store` | Where the graph is kept: `age`, `tables`, or `auto` - Apache AGE where the extension is installed, plain tables where it is not. The backend refuses to open a tenant's graph in one store while the other holds it: copy it over first, with `perspectivegraph copy-graph`. Under `auto` it refuses a graph both stores hold, too, and asks which one is meant. |
-| `AGE_GRAPH_NAME`<br>Default: `perspective`<br>Helm: `postgres.graph` | The graph's name: the AGE graph, created on startup, or the schema `tables_<name>` for plain tables. Another tenant's graph is `<name>_<tenant>`. |
+| `GRAPH_STORE`<br>Default: `auto`<br>Helm: `graph.store` | Where the graph is kept: `tables`, `age` (deprecated: 2.0.0 removes it), or `auto`, which goes by where the install's graphs are - in Apache AGE while AGE holds any of them and the plain tables none, in plain tables otherwise, a new install's included, even where AGE is installed. It decides for the whole install, not tenant by tenant, and refuses to start when both stores hold graphs of it: name the store. The backend refuses to open a tenant's graph in one store while the other holds it: copy it over first, with `perspectivegraph copy-graph`. |
+| `AGE_GRAPH_NAME`<br>Default: `perspective`<br>Helm: `postgres.graph` | The graph's name: the schema `tables_<name>` for plain tables, or the AGE graph; either is created on startup. Another tenant's graph is `<name>_<tenant>`. |
 | `GRAPH_STRICT`<br>Default: `false`<br>Helm: `backend.graphStrict` | Refuse to start when the graph store cannot be opened, instead of falling back to an in-memory graph that a restart loses. `PG_ENV=production` does the same. |
 
 ## Event bus: NATS JetStream
@@ -201,7 +201,7 @@ Suppressions, tickets, red-team verdicts and posture history. Each lives in memo
 | `ANALYZER_MAX_HOPS`<br>Default: `12`<br>Helm: `backend.analyzerMaxHops` | The longest path searched for. |
 | `ANALYZER_WORKERS`<br>Default: `0` (one per CPU)<br>Helm: `backend.analyzerWorkers` | How many cores a pass spreads over: the path searches and the risk simulation. The result is the same either way; only the time changes. Lower it to leave cores to the API while a pass runs. |
 | `ANALYZER_INCREMENTAL`<br>Default: `false`<br>Helm: `backend.analyzerIncremental` | Keeps the graph in memory and reads only what changed each pass: less database load on a large graph, more memory. |
-| `ANALYZER_DB_PATHS`<br>Default: `false`<br>Helm: `backend.analyzerDbPaths` | Computes paths in the database with Cypher instead of in process. Only for graphs known to be small: it enumerates paths. Apache AGE only: with the graph in plain tables the backend refuses to start with it set. |
+| `ANALYZER_DB_PATHS`<br>Default: `false`<br>Helm: `backend.analyzerDbPaths` | Computes paths in the database with Cypher instead of in process. Only for graphs known to be small: it enumerates paths. Apache AGE only, and deprecated with it: with the graph in plain tables the backend refuses to start with it set. |
 | `GRAPH_SWEEP`<br>Default: `true`<br>Helm: `graph.sweep` | A source that describes a scope in full retracts what it no longer lists: a fixed CVE or a terminated instance leaves the graph at the next scan. |
 | `GRAPH_TTL`<br>Default: `0` (off)<br>Helm: `graph.ttl` | Removes what no source has reported within this window, e.g. `168h`. Set it to a few scan cycles. |
 | `COVERAGE_STALE_AFTER`<br>Default: `24h`<br>Helm: `backend.coverageStaleAfter` | How long a source may stay silent before the dashboard reports it as stale, so an empty board is not mistaken for a safe one. |

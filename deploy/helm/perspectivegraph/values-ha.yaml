@@ -21,10 +21,10 @@
 # for the largest tenant it may hold - after a failure any replica can take any tenant
 # (docs/SCALE.md).
 #
-# You still need the database to be HA. Every replica shares one Postgres+AGE, so it is
+# You still need the database to be HA. Every replica shares one PostgreSQL, so it is
 # the single point of failure this overlay does NOT remove - use a managed instance with
-# a replica and automatic failover (docs/OPERATIONS.md §3 covers where AGE is actually
-# available, which is narrower than it looks).
+# a replica and automatic failover (docs/OPERATIONS.md §3: any of them holds the graph in
+# plain tables; Apache AGE, deprecated, is available in far fewer places).
 
 backend:
   replicas: 3

@@ -21,9 +21,9 @@ re-seedable, so nothing sensitive needs to live there long-term.
 ## Multi-tenant isolation & SSO login
 
 This tool is, literally, a map of how to attack each customer - so the one thing
-it must never do is leak across tenants. Every tenant gets its **own** AGE graph
-and search index, and **every** API read funnels through `snapshot(tenantOf(ctx))`,
-so a principal scoped to tenant A can never see tenant B's graph or attack paths.
+it must never do is leak across tenants. Every tenant gets its **own** graph - a
+schema of plain tables, or an AGE graph - and search index, and **every** API read
+funnels through `snapshot(tenantOf(ctx))`, so a principal scoped to tenant A can never see tenant B's graph or attack paths.
 That's the load-bearing security claim, so it's **proven by an end-to-end test**
 (two tenants stay disjoint, the default tenant sees neither, id normalization
 doesn't break the boundary), with per-tenant + per-app + role (viewer/operator/
@@ -153,7 +153,7 @@ Every door is open by default for zero-config local dev - and the backend
   policy of its own on `/graphql`, so the page opened from the dashboard runs under that
   one alone; `scripts/csp-check.py` holds both of the dashboard's nginx configs to it.
 - **Multi-tenancy** - each tenant's assets live in their **own isolated graph**
-  (a separate Apache AGE graph + search index). Ingest routes by the
+  (a schema of plain tables or an Apache AGE graph, and a search index). Ingest routes by the
   authenticated tenant; queries are scoped to it. A tenant can never read or
   write another's data.
 - **Immutable audit log - of *reads*, not just writes.** The tool is a map of how
@@ -381,8 +381,8 @@ Beyond the container surface, the backend itself is built defensively:
   responsible for it. One residual is deliberate: the tenant-wide **calibration and
   precision/recall aggregates** are not scoped, because they measure the engine rather
   than any application and name nothing.
-- **Fail-loud persistence.** `GRAPH_STRICT=true` refuses to start if Apache AGE is
-  unreachable instead of silently falling back to the non-persistent in-memory
+- **Fail-loud persistence.** `GRAPH_STRICT=true` refuses to start if the graph's
+  PostgreSQL is unreachable instead of silently falling back to the non-persistent in-memory
   store. Events that exhaust redelivery go to a **dead-letter stream**, not the void.
 - **Large estates arrive whole.** An event over the bus's message limit (1 MiB on a
   default NATS) is split into chunks, nodes first; a large cluster or account used to be
@@ -404,10 +404,11 @@ Beyond the container surface, the backend itself is built defensively:
 - **Observability built in.** Prometheus metrics at **`GET /metrics`** (ingest /
   normalize / analyzer-pass timing / dead-letters / bus connection + Go runtime), so
   you don't operate it blind.
-- **Throughput.** The AGE store uses a real connection pool (not a single pinned
-  connection), writes each event in **one transaction**, and looks vertices up by id
-  through a per-label index - so an event's cost grows linearly with its size (5,000
-  nodes and edges each in under ten seconds on a laptop; see
+- **Throughput.** Both PostgreSQL stores use a real connection pool (not a single
+  pinned connection) and write each event in **one transaction**; plain tables find
+  each row by its primary key, and AGE looks vertices up by id through a per-label
+  index - so an event's cost grows linearly with its size (on AGE, 5,000 nodes and
+  edges each in under ten seconds on a laptop; see
   [SCALE.md](../SCALE.md#writing-an-event)).
 - **Concurrent replicas converge.** Writes to one tenant's graph take a
   transaction-scoped advisory lock, so two replicas writing the same asset at once

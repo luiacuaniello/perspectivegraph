@@ -60,12 +60,14 @@ every figure below its inputs - one hop at 0.9 read 0.78.) The per-profile break
 commodity"* read a SOC triages on. Priors are operator-tunable via `ATTACKER_PROFILE_PRIORS`; the
 naive `Score` stays as the independent baseline.
 
-**Where the traversal runs.** Node *and edge* properties are stored as **native
-agtype** in Apache AGE, so the graph is genuinely queryable. The per-pass
-critical-path search uses the **in-process Dijkstra by default** - a polynomial,
-bounded algorithm that is the right engine for "all best paths every pass".
+**Where the traversal runs.** Node *and edge* properties are stored typed - `jsonb`
+in plain tables, **native agtype** in Apache AGE - so the graph is genuinely
+queryable. The per-pass critical-path search uses the **in-process Dijkstra by
+default** - a polynomial, bounded algorithm that is the right engine for "all best
+paths every pass".
 
-A DB-side finder is available as an **opt-in** (`ANALYZER_DB_PATHS=true`): a Cypher
+A DB-side finder is available as an **opt-in** (`ANALYZER_DB_PATHS=true`), on Apache
+AGE only and deprecated with it: a Cypher
 variable-length match (`MATCH p=(a)-[*1..N]->(b) WHERE a.internet_exposed AND
 b.crown_jewel`, bounded by `ANALYZER_MAX_HOPS`). It is honestly *not* a perf win
 for the batch - AGE has no weighted shortest-path, so this **enumerates** paths,

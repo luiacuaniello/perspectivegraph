@@ -23,8 +23,8 @@ simulate the risk over the whole graph and publish that. The simulation is most 
   on any replica - the next pass re-reads the whole graph.
 
 Secondary: `ANALYZER_MAX_HOPS` bounds path length (longer = more enumeration),
-`ANALYZER_INTERVAL` sets how often a pass runs, and the store choice (in-memory vs AGE)
-sets the fetch cost.
+`ANALYZER_INTERVAL` sets how often a pass runs, and the store choice (in-memory, plain
+tables or AGE) sets the fetch cost.
 
 ## Measure it
 
@@ -279,9 +279,9 @@ than one tenant. What that means in practice:
   and when one dies its connection drops, its leases are released and the rest take its
   tenants at their next tick. With one tenant, one replica analyses it and the others serve
   it and stand by; with ten tenants and three replicas, each analyses three or four. No
-  external coordinator. This is active when the store backend is `apache-age` and
-  `GOVERNANCE_BACKEND=postgres`; without a governance database there is nowhere to share a
-  pass, and every replica analyses every tenant, as before.
+  external coordinator. This is active when the graph is in PostgreSQL - in plain tables
+  or in AGE - and `GOVERNANCE_BACKEND=postgres`; without a governance database there is
+  nowhere to share a pass, and every replica analyses every tenant, as before.
 - **Every replica serves the holder's passes.** The holder publishes each pass in the
   governance database (`analysis_passes`) in the two steps it is published in: its paths as
   soon as they are known - what the merge gate reads - then the rest once its risk is. The
@@ -303,9 +303,9 @@ than one tenant. What that means in practice:
   their connection: a replica that vanishes without closing it, its node lost, releases its
   locks within about half a minute, rather than the two hours of the Linux default.
 - **The holder sees every write at its next pass.** A pass is skipped while the graph's
-  version has not moved since the last one, and on AGE that version lives in the graph
-  itself: one row, moved by the transaction that changed what an analysis reads - a write,
-  a prune, a sweep - whichever replica ran it. A write that changes nothing, such as a
+  version has not moved since the last one, and in PostgreSQL, in plain tables or in AGE,
+  that version lives in the graph itself: one row, moved by the transaction that changed
+  what an analysis reads - a write, a prune, a sweep - whichever replica ran it. A write that changes nothing, such as a
   connector's unchanged resync, does not move it, so a steady estate costs a version read
   per interval. The forced re-read of the whole graph stays as a safety net against a
   change made behind the engine's back, once an hour at the default 30 s.
@@ -348,9 +348,9 @@ than one tenant. What that means in practice:
   the single-writer one: with `AUDIT_LOG_PATH` and no governance database, keep
   `backend.replicas: 1`.
 
-In practice: with `GOVERNANCE_BACKEND=postgres`, run N replicas against a shared AGE -
-every replica reads the same governance rows and the same passes and appends to the same
-audit chains, the leases give each tenant's analysis and side effects to one replica, and
+In practice: with `GOVERNANCE_BACKEND=postgres`, run N replicas against a shared
+PostgreSQL - every replica reads the same governance rows and the same passes and appends
+to the same audit chains, the leases give each tenant's analysis and side effects to one replica, and
 the leader election the connectors and the audit log's retention and anchors. On the file
 backend, stay at one replica.
 

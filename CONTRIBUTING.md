@@ -31,7 +31,7 @@ backend/                 Go backend (CGO_ENABLED=0 → static binary, pure-Go re
     ai/                  optional Claude / OpenAI-compatible assistant
     broker/              NATS JetStream wrapper (stream/consumer, dead-letter, backoff)
     normalization/       identity resolution (join confidence) → graph upsert
-    graph/               Store interface + memory & Apache AGE backends + per-tenant Manager
+    graph/               Store interface + memory, plain-table & Apache AGE backends + per-tenant Manager
     analyzer/            path traversal, scoring, Monte Carlo risk, k-shortest, what-if,
                          history/MTTR, TTL pruning, leader-gated side effects
     policy/              architectural invariants (forbidden graph shapes)

@@ -13,7 +13,7 @@ Environment-variable names below are the actual configuration keys (see
 
 | Concern | Demo default | Production |
 |---|---|---|
-| Database | bundled Postgres+AGE image | external, encrypted PostgreSQL: a managed one, with the graph in plain tables, or one with AGE (§3) |
+| Database | bundled Postgres+AGE image | external, encrypted PostgreSQL, the graph in plain tables: a managed one will do (§3) |
 | API auth | open | `API_TOKENS` and/or OIDC (`OIDC_*`) required |
 | Ingest auth | open | per-tenant HMAC (`INGEST_HMAC_SECRETS`) + `INGEST_RATE_RPS` |
 | Transport | plaintext | TLS in-app (`TLS_CERT_FILE`/`TLS_KEY_FILE`) or at the ingress; `POSTGRES_SSLMODE`; `NATS_TLS_*` |
@@ -194,16 +194,20 @@ managers add one); nothing else is touched, so a passphrase may begin or end wit
 The graph lives in PostgreSQL, kept one of two ways, which `GRAPH_STORE` picks
 ([ADR 0001](adr/0001-graph-storage.md)):
 
-- **In plain tables**, a schema per graph. Any PostgreSQL holds them, managed or not: no
-  extension, no image of its own, no superuser.
+- **In plain tables**, a schema per graph: the default since 1.44.0. Any PostgreSQL holds
+  them, managed or not: no extension, no image of its own, no superuser.
 - **In the [Apache AGE](https://age.apache.org) extension**, as every install kept it before
-  there was a choice. Few managed services offer AGE, so where the database runs decides
-  whether this way is open to you.
+  there was a choice. **AGE is deprecated, and 2.0.0 removes it.** Few managed services
+  offer it, so where the database runs decided whether this way was open at all.
 
-The default, `auto`, keeps the graph in AGE wherever the extension is installed - the bundled
-image and CloudNativePG install it - and in plain tables where it is not. A graph moves from
-AGE to plain tables with `perspectivegraph copy-graph`
-([UPGRADING](UPGRADING.md#the-graph-in-plain-tables)).
+The default, `auto`, keeps an install where its graphs are: in AGE while AGE holds them and
+the plain tables none, and in plain tables otherwise - a new install among them, even on a
+PostgreSQL with AGE installed, as the bundled image and CloudNativePG are. It decides for the
+whole install, not tenant by tenant, so a tenant new to an install on AGE gets its graph in
+AGE too; and when both stores hold graphs of the install, it refuses to start until
+`GRAPH_STORE` says which one is meant. An install still on AGE says so in a warning at every
+start and on `/metrics` (§6). Its graph moves to plain tables with
+`perspectivegraph copy-graph` ([UPGRADING](UPGRADING.md#the-graph-in-plain-tables)).
 
 ### Where you can actually get one
 
@@ -218,15 +222,17 @@ AGE to plain tables with `perspectivegraph copy-graph`
 
 So on AWS and GCP a managed database is open to you, with the graph in plain tables; AGE
 there means running PostgreSQL yourself - on Kubernetes, under CloudNativePG, which the chart
-sets up. One thing makes either a smaller decision than it looks: the graph is **derived**
+sets up - and with AGE deprecated, only an install whose graph is still in it has a reason
+to. One thing makes either a smaller decision than it looks: the graph is **derived**
 state - every node and edge is reconstructible by re-ingesting the feeds - so a lost database
 is a re-seed rather than a data-loss event (§4). Losing it costs you history, not the map.
 
 ### What the engine needs of it
 
-Tested against **PostgreSQL 17**: with AGE 1.7.0 - the images the chart deploys, bundled and
-under CloudNativePG, and the one the CI integration job runs - and, for plain tables, without
-it, on the image the AGE one is built from. Other combinations are not tested here.
+Tested against **PostgreSQL 17**, both stores on the images the chart deploys - bundled and
+under CloudNativePG, with AGE 1.7.0 installed - which the CI integration job runs too, and
+plain tables without AGE, on the image the AGE one is built from. Other combinations are not
+tested here.
 
 **The role does not need to be a superuser.** For plain tables one grant is enough: the
 backend creates a schema for each tenant's graph, and owns it.
@@ -235,7 +241,7 @@ backend creates a schema for each tenant's graph, and owns it.
 GRANT CONNECT, CREATE ON DATABASE perspectivegraph TO perspective;
 ```
 
-AGE needs two more:
+An install whose graph is still in AGE needs two more:
 
 ```sql
 GRANT USAGE ON SCHEMA ag_catalog TO perspective;
@@ -266,6 +272,9 @@ administrator pre-creates the graph, hand it over with `ALTER SCHEMA <graph> OWN
 
 ### Azure Database for PostgreSQL
 
+Plain tables need nothing here but the grant above. The steps below turn AGE on, which only
+an install whose graph is still in it needs:
+
 1. On the server's **Parameters** blade, add `AGE` to **`azure.extensions`** and to
    **`shared_preload_libraries`**, and save. The server restarts to load the library.
 2. Connect to the database and run `CREATE EXTENSION IF NOT EXISTS age CASCADE;`.
@@ -279,12 +288,13 @@ succeed, it fails with a privilege error.
 On Kubernetes, the chart can hand the database to the CloudNativePG operator, which takes
 most of the list below off you - see
 [A production database: CloudNativePG](manual/kubernetes.md#a-production-database-cloudnativepg).
-Otherwise run `ghcr.io/luiacuaniello/perspectivegraph-postgres` (or `apache/age`, or your own
-build of the extension) as a StatefulSet, under another PostgreSQL operator, or on a VM. Whatever you pick, the list of things you
-have just taken on is the same, and none of it is optional for production: backups with a
-tested restore (§4), a replica and a failover path, patching for both PostgreSQL and AGE,
-TLS, and monitoring. §4 covers backup and restore; the demo image is not a starting point
-for any of it.
+Otherwise run PostgreSQL - any image, for the graph in plain tables; for a graph still in
+AGE, `ghcr.io/luiacuaniello/perspectivegraph-postgres`, `apache/age` or your own build of
+the extension - as a StatefulSet, under another PostgreSQL operator, or on a VM. Whatever
+you pick, the list of things you have just taken on is the same, and none of it is optional
+for production: backups with a tested restore (§4), a replica and a failover path, patching
+for PostgreSQL (and AGE, while you keep it), TLS, and monitoring. §4 covers backup and
+restore; the demo image is not a starting point for any of it.
 
 ### Pointing the backend at it
 
@@ -387,6 +397,9 @@ Pin to a signed, digest-referenced image and verify it before rollout (see
   written as they were: `tombstoned` (a stand-in kept who did what in the chain) or `lost`
   (nothing was written - a full disk, a database down or not keeping up). Any increase is
   an action that went unaudited, and the shipped rules alert on the first one.
+  `perspectivegraph_graph_store_info{backend}` names the store each replica keeps the graph
+  in: `postgres-tables`, `apache-age` or `memory-degraded`. Apache AGE is deprecated, and the
+  shipped rules raise an `info` alert while any replica reports it (§3).
 - Suggested SLOs to alert on: ingest error rate, every tenant checked
   (`perspectivegraph_analyzer_checks_total`, summed over the replicas), analyzer pass
   duration vs `ANALYZER_INTERVAL`, connector `last_error`, and `auth.deny` spikes (possible
@@ -501,9 +514,9 @@ and no operator action. The locks are session-scoped, so the backend needs a con
 session mode: not through a PgBouncer in transaction mode.
 
 Size each replica for the largest tenant it may hold: after a failure, any replica may take
-any tenant ([SCALE.md](SCALE.md#scaling-out-replicas)). On Apache AGE the graph's version
-lives in the database, so a write made through any replica is seen by the tenant's holder
-at its next pass, one analyzer interval later at most.
+any tenant ([SCALE.md](SCALE.md#scaling-out-replicas)). In PostgreSQL, in plain tables or
+in AGE, the graph's version lives in the database, so a write made through any replica is
+seen by the tenant's holder at its next pass, one analyzer interval later at most.
 `perspectivegraph_analyzer_tenants` says how many tenants a replica analyses, 0 on one that
 stands by.
 
@@ -542,8 +555,8 @@ file you can archive.
 Two single points of failure it does **not** remove, and neither is hidden:
 
 - **The database.** Every replica shares one PostgreSQL. Use a managed instance with a
-  replica and automatic failover - with the graph in plain tables, any of them; §3 covers
-  where AGE is actually available, which is narrower than it looks.
+  replica and automatic failover - with the graph in plain tables, the default, any of them
+  will do (§3).
 - **The event bus.** The bundled NATS is one replica whose JetStream store lives on an
   `emptyDir`, so rescheduling the pod drops in-flight events (the backend recreates the
   stream on reconnecting, so ingest resumes on its own). The HA overlay therefore
@@ -687,9 +700,10 @@ error:
 The two images and the chart are the whole dependency set. The engine ingests what you POST
 to it, so no scanner needs outbound access either - only a route to the ingest port.
 
-**The database is the exception worth planning for.** Apache AGE has to come from
-somewhere: mirror the bundled database image, or have your DBA team build
-the extension for your managed instance (§3).
+**The database is the exception worth planning for.** With the graph in plain tables, the
+default, it needs nothing beyond PostgreSQL. An install whose graph is still in Apache AGE
+needs the extension from somewhere: mirror the bundled database image, or have your DBA team
+build it for your managed instance (§3).
 
 ## 9. Continuous delivery (Argo CD, Flux)
 
@@ -734,9 +748,9 @@ capability to gain.
       `INGEST_HMAC_ACCEPT_V1` left at its default `false`, so a captured ingest request
       cannot be replayed.
 - [ ] TLS everywhere (`TLS_*`, `POSTGRES_SSLMODE=verify-full`, `NATS_TLS_*`).
-- [ ] External PostgreSQL chosen with §3 open (any managed one with the graph in plain tables;
-      AGE managed on Azure only), its role non-superuser, and the demo image out of the
-      deployment.
+- [ ] External PostgreSQL chosen with §3 open (any managed one, with the graph in plain
+      tables), its role non-superuser, and the demo image out of the deployment. A graph
+      still in Apache AGE copied into plain tables before 2.0.0, which removes AGE.
 - [ ] Secrets in a manager/mounted files, not inline in compose/Helm values.
 - [ ] Connector role is read-only and reviewed; `GITHUB_TOKEN` scoped to one repo, and
       `REPO_ALLOWLIST` names the repositories it may write to (empty = no writes).

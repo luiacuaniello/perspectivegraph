@@ -136,10 +136,11 @@ service:
   ingestPort: 8081
   frontendPort: 80
 
-# In-cluster PostgreSQL + Apache AGE (graph core). To bring your own managed
-# Postgres set enabled=false and point externalHost/externalPort at it - the
-# instance must have the Apache AGE extension and the graph created (see
-# deploy/postgres/init-age.sql). auth.* is used for the external instance too.
+# In-cluster PostgreSQL (graph core), on an image that also carries Apache AGE, deprecated,
+# for a graph still kept there. To bring your own PostgreSQL set enabled=false and point
+# externalHost/externalPort at it - any will do: the backend keeps the graph in plain
+# tables and creates them itself. A graph still in AGE needs the extension and the graph
+# created (see deploy/postgres/init-age.sql). auth.* is used for the external instance too.
 postgres:
   enabled: true
   # Full libpq DSN; when set it bypasses host/port/user/password/db/sslMode.
@@ -179,8 +180,8 @@ postgres:
   # cluster: a primary with streaming replicas and automatic failover, TLS the backend
   # verifies (sslmode verify-full against the operator's CA), and - with the Barman Cloud
   # plugin - continuous backups to object storage with point-in-time recovery. It is what
-  # the bundled pod above is not, and the answer on AWS and GCP, whose managed PostgreSQL
-  # services do not offer Apache AGE.
+  # the bundled pod above is not, and on AWS and GCP the way to keep a graph still in
+  # Apache AGE, which their managed PostgreSQL services do not offer.
   #
   # Install the operator first, once per cluster (https://cloudnative-pg.io); the chart
   # creates a Cluster resource and refuses to render without the API to receive it. When
@@ -565,11 +566,14 @@ graph:
   # no longer lists, and an element nobody asserts any more leaves the graph. false
   # keeps everything until ttl, as before 1.23.
   sweep: true
-  # Where the graph is kept (GRAPH_STORE). auto keeps it in Apache AGE where the extension
-  # is installed - the chart's own Postgres, CloudNativePG - and in plain tables where it
-  # is not, as on RDS, Aurora, Cloud SQL or AlloyDB; age or tables names one. A graph moves
-  # from AGE to plain tables with `perspectivegraph copy-graph -all`, with the backend
-  # scaled to 0 (docs/UPGRADING.md).
+  # Where the graph is kept (GRAPH_STORE). auto goes by where the install's graphs are:
+  # in Apache AGE while AGE holds any of them and the plain tables none, in plain tables
+  # otherwise - a new install's too, on the chart's own Postgres and CloudNativePG, which
+  # carry AGE, as on RDS, Aurora, Cloud SQL or AlloyDB, which do not. It decides for the
+  # whole install, and refuses to start when both stores hold graphs of it. tables or age
+  # names one; AGE is deprecated, and 2.0.0 removes it. A graph moves from AGE to plain
+  # tables with `perspectivegraph copy-graph -all`, with the backend scaled to 0
+  # (docs/UPGRADING.md, 1.44.0).
   store: auto
 
 # NetworkPolicy: the bundled Postgres and NATS accept connections from the backend only.
