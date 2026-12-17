@@ -41,6 +41,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -88,9 +89,13 @@ type bundle struct {
 		} `json:"IamInstanceProfile"`
 		// The addresses the internet can reach it on. describe-instances always carries
 		// PrivateIpAddress, so its presence says the rest would be there if it existed.
-		PrivateIPAddress  string `json:"PrivateIpAddress"`
-		PublicIPAddress   string `json:"PublicIpAddress"`
-		IPv6Address       string `json:"Ipv6Address"`
+		PrivateIPAddress string `json:"PrivateIpAddress"`
+		PublicIPAddress  string `json:"PublicIpAddress"`
+		IPv6Address      string `json:"Ipv6Address"`
+		// Its network interfaces. One whose groups the feed writes is reached on its own -
+		// through its subnet and its groups, on its addresses, with PrivateIpAddress saying
+		// they were read, as for an instance; the addresses of one whose groups it does not
+		// write are the instance's.
 		NetworkInterfaces []struct {
 			Association *struct {
 				PublicIP string `json:"PublicIp"`
@@ -98,6 +103,11 @@ type bundle struct {
 			IPv6Addresses []struct {
 				IPv6Address string `json:"Ipv6Address"`
 			} `json:"Ipv6Addresses"`
+			SubnetID string `json:"SubnetId"`
+			Groups   []struct {
+				GroupID string `json:"GroupId"`
+			} `json:"Groups"`
+			PrivateIPAddress string `json:"PrivateIpAddress"`
 		} `json:"NetworkInterfaces"`
 		MetadataOptions *struct {
 			HTTPTokens string `json:"HttpTokens"`
@@ -375,10 +385,39 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 		// port through. Without that data, the SG alone stands.
 		addr := addresses{known: inst.PrivateIPAddress != "", v4: inst.PublicIPAddress != "", v6: inst.IPv6Address != ""}
 		for _, ni := range inst.NetworkInterfaces {
+			if ni.Groups != nil {
+				continue
+			}
 			addr.v4 = addr.v4 || (ni.Association != nil && ni.Association.PublicIP != "")
 			addr.v6 = addr.v6 || len(ni.IPv6Addresses) > 0
 		}
 		exposed, note := internetExposure(open, inst.SubnetID, addr, net)
+		notes := []string{}
+		if note != "" {
+			notes = append(notes, note)
+		}
+		// An interface reached on its own adds what reaches it, and its groups are the
+		// instance's too.
+		for _, ni := range inst.NetworkInterfaces {
+			if ni.Groups == nil {
+				continue
+			}
+			var through familyPorts
+			for _, sg := range ni.Groups {
+				if !slices.Contains(instancesBySG[sg.GroupID], id) {
+					instancesBySG[sg.GroupID] = append(instancesBySG[sg.GroupID], id)
+				}
+				through.v4 = through.v4.Union(sgInternet[sg.GroupID].v4)
+				through.v6 = through.v6.Union(sgInternet[sg.GroupID].v6)
+			}
+			at := addresses{known: ni.PrivateIPAddress != "", v4: ni.Association != nil && ni.Association.PublicIP != "", v6: len(ni.IPv6Addresses) > 0}
+			reached, why := internetExposure(through, ni.SubnetID, at, net)
+			exposed = exposed.Union(reached)
+			if why != "" && !slices.Contains(notes, why) {
+				notes = append(notes, why)
+			}
+		}
+		note = strings.Join(notes, "; ")
 		// The verdict is written either way, and so are the ports, empty when nothing is
 		// reached: properties accumulate across ingests, and one written only when true is
 		// never retracted - closing a security group used to leave the instance exposed.

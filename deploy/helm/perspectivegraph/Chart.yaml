@@ -68,12 +68,19 @@ annotations:
         - name: Upgrade notes
           url: https://docs.a3thinker.it/upgrading/#plain-tables-are-the-default-and-apache-age-is-deprecated
     - kind: security
-      description: A Terraform plan opening a route through an Elastic IP bound to an instance's network interface other than the one AWS creates with it - one attached to it, or one it is launched with - no longer passes the merge gate; the instance has the address, reached through that interface's security groups, and an interface the plan does not describe, or an attachment it does not settle, is listed as unknown
+      description: A Terraform plan opening a route through an Elastic IP bound to a network interface attached to an instance, other than the one AWS creates with it, now blocks the merge gate, which could pass it; the instance has the address, reached through that interface's subnet and security groups. An instance a plan launches with interfaces created apart from it, unknown on 1.43.3 and 1.43.4, is judged by them, and an Elastic IP on an interface the plan does not describe, or on one attached to an instance it does not manage, is listed as unknown
       links:
         - name: GHSA-h7f8-7rrf-7p5g
           url: https://github.com/luiacuaniello/perspectivegraph/security/advisories/GHSA-h7f8-7rrf-7p5g
         - name: Upgrade notes
           url: https://docs.a3thinker.it/upgrading/#the-merge-gate-an-elastic-ip-on-any-of-an-instances-network-interfaces
+    - kind: security
+      description: A Terraform plan opening a route through a security group an aws_network_interface_sg_attachment adds to an instance's network interface, or that the plan gives the interface an instance was launched with, through an IPv6 address of a network interface attached to an instance, or through the public address an aws_network_interface data source shows of one, no longer passes the merge gate
+      links:
+        - name: GHSA-h7f8-7rrf-7p5g
+          url: https://github.com/luiacuaniello/perspectivegraph/security/advisories/GHSA-h7f8-7rrf-7p5g
+        - name: Upgrade notes
+          url: https://docs.a3thinker.it/upgrading/#the-merge-gate-the-security-groups-and-ipv6-addresses-of-an-instances-network-interfaces
     - kind: security
       description: The dashboard image runs nginx 1.31.11, which fixes six flaws in the worker process of nginx 1.31.10; the configuration the image and the chart ship uses none of the features they need - TLS, HTTP/3, FastCGI, subrequests, a variable root, mp4
       links:

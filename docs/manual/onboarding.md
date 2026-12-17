@@ -432,7 +432,10 @@ public address to arrive at, a route to an internet gateway for their family and
 that lets them through, first match by rule number - so an open SG on a private-subnet
 instance, on one with no public IP, or behind an ACL that allows only 443 is no longer a
 false positive, and ICMP alone is never an entry point. Omit them and the SG alone
-decides (backward-compatible). The verdict is re-evaluated on every ingest: close a
+decides (backward-compatible). Each of an instance's `NetworkInterfaces` listed with its
+`Groups`, as `describe-instances` returns them, is reached on its own, through its `SubnetId`
+and its groups, on its own addresses (`Association.PublicIp`, `Ipv6Addresses`); listed
+without, its addresses are the instance's. The verdict is re-evaluated on every ingest: close a
 security group and the next ingest retracts the exposure.
 
 **ECS services** (awsvpc mode) are workloads too: add them as `ecs_services`, one per

@@ -8,8 +8,9 @@ import "slices"
 // primary_network_interface), whose subnet and groups it then has: the provider refuses
 // either written on the instance beside them. More are attached to it after, by an
 // aws_network_interface_attachment or by an interface's own attachment block. An Elastic IP
-// bound to any of them gives the instance a public address, and the internet reaches it
-// through that interface's groups.
+// bound to any of them gives the instance a public address, and so does an IPv6 address of
+// any of them; the internet reaches it through that interface's subnet and groups, among
+// which those an aws_network_interface_sg_attachment adds to it.
 
 // ifaces are a view's network interfaces as the instances they are attached to have them.
 type ifaces struct {
@@ -24,11 +25,34 @@ type ifaces struct {
 	launched map[string][]string
 	blind    map[string]bool
 	// described are the interfaces the plan describes - one it manages or reads - by id;
-	// instances are the instances it describes.
+	// instances are the instances it describes, primary each one's own interface, and of the
+	// interfaces attached to each, its own among them, in the order the plan holds them.
 	described map[string]*Resource
 	instances map[string]bool
-	// loose are the attachments the plan does not settle.
+	primary   map[string]string
+	of        map[string][]string
+	// groups are, by interface, the security groups an aws_network_interface_sg_attachment
+	// adds to it, and grouped the attachments that add them.
+	groups  map[string][]string
+	grouped []groupTarget
+	// attachments are the aws_network_interface_attachments the plan settles.
+	attachments []attachment
+	// loose are the attachments the plan does not settle, and notes the group attachments
+	// it does not settle.
 	loose []looseAttachment
+	notes []string
+}
+
+// groupTarget is an aws_network_interface_sg_attachment, the interface it adds its group
+// to, and the group.
+type groupTarget struct {
+	address, iface, group string
+}
+
+// attachment is an aws_network_interface_attachment, the interface it attaches and the
+// instance.
+type attachment struct {
+	address, iface, instance string
 }
 
 // looseAttachment is an attachment the plan does not settle: the interface it attaches, ""
@@ -40,10 +64,12 @@ type looseAttachment struct {
 // interfaces reads which instance each network interface of a view is attached to.
 func (p *Plan) interfaces(v View) ifaces {
 	ix := ifaces{attached: map[string][]string{}, own: map[string]bool{}, launched: map[string][]string{},
-		blind: map[string]bool{}, described: map[string]*Resource{}, instances: map[string]bool{}}
+		blind: map[string]bool{}, described: map[string]*Resource{}, instances: map[string]bool{},
+		primary: map[string]string{}, of: map[string][]string{}, groups: map[string][]string{}}
 	attach := func(iface, inst string) {
 		if iface != "" && inst != "" && !slices.Contains(ix.attached[iface], inst) {
 			ix.attached[iface] = append(ix.attached[iface], inst)
+			ix.of[inst] = append(ix.of[inst], iface)
 		}
 	}
 	for _, r := range p.Resources(v, "aws_network_interface") {
@@ -78,6 +104,8 @@ func (p *Plan) interfaces(v View) ifaces {
 		inst, instSettled := p.Single(v, r, "instance_id")
 		if !ifaceSettled || !instSettled {
 			ix.loose = append(ix.loose, looseAttachment{iface, r.Address + ": the network interface it attaches, or the instance, is known only after apply"})
+		} else if iface != "" && inst != "" {
+			ix.attachments = append(ix.attachments, attachment{r.Address, iface, inst})
 		}
 		attach(iface, inst)
 	}
@@ -92,14 +120,13 @@ func (p *Plan) interfaces(v View) ifaces {
 			own = p.placeholder(v, r, "primary_network_interface_id")
 		}
 		ix.own[own] = true
+		ix.primary[id] = own
 		attach(own, id)
 		if !r.Managed() {
 			continue
 		}
-		// Launched with interfaces of its own. The planned values of network_interface, a
-		// set, are ordered by Terraform and not as the configuration writes the blocks, so
-		// the block an unknown id is read from need not be its device's: an instance has
-		// all of them, whichever is its primary.
+		// Launched with interfaces of its own: an instance has all of them, whichever is its
+		// primary.
 		for _, block := range []string{"network_interface", "primary_network_interface"} {
 			n, settled := p.Count(v, r, block)
 			ix.blind[id] = ix.blind[id] || !settled
@@ -112,6 +139,26 @@ func (p *Plan) interfaces(v View) ifaces {
 				}
 			}
 		}
+	}
+	// Security groups added to an interface apart from it. One written by count.index or
+	// each.key to an instance's own interface names the whole instance, and reads as its
+	// identifier: the group is its own interface's.
+	for _, r := range p.Resources(v, "aws_network_interface_sg_attachment") {
+		iface, ifaceSettled := p.Single(v, r, "network_interface_id")
+		group, groupSettled := p.Single(v, r, "security_group_id")
+		if !ifaceSettled || !groupSettled {
+			ix.notes = append(ix.notes, r.Address+": the network interface it adds a security group to, or the group, is known only after apply")
+		}
+		if ix.instances[iface] {
+			iface = ix.primary[iface]
+		}
+		if iface == "" || group == "" {
+			continue
+		}
+		if !slices.Contains(ix.groups[iface], group) {
+			ix.groups[iface] = append(ix.groups[iface], group)
+		}
+		ix.grouped = append(ix.grouped, groupTarget{r.Address, iface, group})
 	}
 	return ix
 }

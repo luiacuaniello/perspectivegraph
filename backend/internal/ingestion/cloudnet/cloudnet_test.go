@@ -124,6 +124,75 @@ func TestRouteTargetClassificationAndIPv6(t *testing.T) {
 	}
 }
 
+// An interface whose groups the feed writes is reached on its own: through its subnet and
+// its groups, on its own addresses. One whose groups it does not write lends the instance
+// its addresses, as the live read's do. Its groups are the instance's for lateral reach.
+func TestInterfacesWithTheirGroupsAreReachedOnTheirOwn(t *testing.T) {
+	const bundle = `{
+	  "provider": "aws",
+	  "security_groups": [
+	    { "GroupId": "sg-open", "IpPermissions": [ { "IpProtocol": "tcp", "FromPort": 22, "ToPort": 22, "IpRanges": [ { "CidrIp": "0.0.0.0/0" } ], "Ipv6Ranges": [ { "CidrIpv6": "::/0" } ] } ] },
+	    { "GroupId": "sg-closed", "IpPermissions": [] },
+	    { "GroupId": "sg-db", "IpPermissions": [ { "IpProtocol": "tcp", "FromPort": 5432, "ToPort": 5432, "UserIdGroupPairs": [ { "GroupId": "sg-open" } ] } ] }
+	  ],
+	  "instances": [
+	    { "InstanceId": "i-through", "SubnetId": "subnet-priv", "SecurityGroups": [ { "GroupId": "sg-closed" } ], "PrivateIpAddress": "10.0.0.1", "PublicIpAddress": "203.0.113.1",
+	      "NetworkInterfaces": [ { "SubnetId": "subnet-pub", "Groups": [ { "GroupId": "sg-open" } ], "PrivateIpAddress": "10.0.1.1", "Association": { "PublicIp": "198.51.100.1" } } ] },
+	    { "InstanceId": "i-apart", "SubnetId": "subnet-pub", "SecurityGroups": [ { "GroupId": "sg-open" } ], "PrivateIpAddress": "10.0.1.2",
+	      "NetworkInterfaces": [ { "SubnetId": "subnet-pub", "Groups": [ { "GroupId": "sg-closed" } ], "PrivateIpAddress": "10.0.1.3", "Association": { "PublicIp": "198.51.100.2" } } ] },
+	    { "InstanceId": "i-private", "SubnetId": "subnet-pub", "SecurityGroups": [ { "GroupId": "sg-closed" } ], "PrivateIpAddress": "10.0.1.4",
+	      "NetworkInterfaces": [ { "SubnetId": "subnet-priv", "Groups": [ { "GroupId": "sg-open" } ], "PrivateIpAddress": "10.0.0.4", "Association": { "PublicIp": "198.51.100.4" } } ] },
+	    { "InstanceId": "i-v6", "SubnetId": "subnet-priv", "SecurityGroups": [ { "GroupId": "sg-closed" } ], "PrivateIpAddress": "10.0.0.5",
+	      "NetworkInterfaces": [ { "SubnetId": "subnet-pub", "Groups": [ { "GroupId": "sg-open" } ], "PrivateIpAddress": "10.0.1.5", "Ipv6Addresses": [ { "Ipv6Address": "2001:db8::5" } ] } ] },
+	    { "InstanceId": "i-unread", "SubnetId": "subnet-priv", "SecurityGroups": [ { "GroupId": "sg-closed" } ], "PrivateIpAddress": "10.0.0.6",
+	      "NetworkInterfaces": [ { "Groups": [ { "GroupId": "sg-open" } ] } ] },
+	    { "InstanceId": "i-live", "SubnetId": "subnet-pub", "SecurityGroups": [ { "GroupId": "sg-open" } ], "PrivateIpAddress": "10.0.1.7",
+	      "NetworkInterfaces": [ { "Association": { "PublicIp": "198.51.100.7" } } ] },
+	    { "InstanceId": "i-db", "SubnetId": "subnet-priv", "SecurityGroups": [ { "GroupId": "sg-db" } ], "PrivateIpAddress": "10.0.0.8" }
+	  ],
+	  "subnets": [
+	    { "SubnetId": "subnet-pub",  "RouteTableId": "rt-pub"  },
+	    { "SubnetId": "subnet-priv", "RouteTableId": "rt-priv" }
+	  ],
+	  "route_tables": [
+	    { "RouteTableId": "rt-pub",  "Routes": [ { "DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "igw-1" }, { "DestinationIpv6CidrBlock": "::/0", "GatewayId": "igw-1" } ] },
+	    { "RouteTableId": "rt-priv", "Routes": [ { "DestinationCidrBlock": "10.0.0.0/16", "GatewayId": "local" } ] }
+	  ]
+	}`
+	events, err := New().Parse(strings.NewReader(bundle), ingestion.Options{})
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	exposed := map[string]bool{}
+	for _, n := range events[0].Nodes {
+		if n.Label == ontology.LabelVirtualMachine {
+			exposed[n.Name] = n.Bool(ontology.PropInternetExposed)
+		}
+	}
+	for name, want := range map[string]bool{
+		"i-through": true,  // its own subnet is private; the interface in the public one is open
+		"i-apart":   false, // its open group has no address; the interface with one is closed
+		"i-private": false, // the open interface is in a private subnet
+		"i-v6":      true,  // an IPv6 address of an open interface in a routed subnet
+		"i-unread":  true,  // an interface whose subnet and addresses are not read: its groups decide
+		"i-live":    true,  // an interface without groups lends the instance its address
+		"i-db":      false,
+	} {
+		if exposed[name] != want {
+			t.Errorf("%s: exposed %v, want %v", name, exposed[name], want)
+		}
+	}
+	through := ontology.NewID(ontology.LabelVirtualMachine, "i-through")
+	db := ontology.NewID(ontology.LabelVirtualMachine, "i-db")
+	lateral := false
+	for _, e := range events[0].Edges {
+		lateral = lateral || (e.Type == ontology.EdgeConnectsTo && e.From == through && e.To == db)
+	}
+	if !lateral {
+		t.Error("i-through reaches i-db through the group of its interface: want the lateral edge")
+	}
+}
+
 // NACLs are stateless and evaluated in ascending rule-number order, first match wins.
 // The bundle may list entries out of order, and rules on narrower (non-internet) CIDRs
 // must be skipped when deciding whether the internet is admitted.
