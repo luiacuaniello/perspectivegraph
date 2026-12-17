@@ -70,6 +70,8 @@ annotations:
     - kind: security
       description: A Terraform plan opening a route through an Elastic IP bound to an instance's network interface other than the one AWS creates with it - one attached to it, or one it is launched with - no longer passes the merge gate; the instance has the address, reached through that interface's security groups, and an interface the plan does not describe, or an attachment it does not settle, is listed as unknown
       links:
+        - name: GHSA-h7f8-7rrf-7p5g
+          url: https://github.com/luiacuaniello/perspectivegraph/security/advisories/GHSA-h7f8-7rrf-7p5g
         - name: Upgrade notes
           url: https://docs.a3thinker.it/upgrading/#the-merge-gate-an-elastic-ip-on-any-of-an-instances-network-interfaces
     - kind: security
