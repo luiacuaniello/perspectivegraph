@@ -1,6 +1,7 @@
 package terraform_test
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -348,10 +349,12 @@ func TestALiveReadSettlesWhatTheAccountHolds(t *testing.T) {
 		planOf(t, closedBase(), with(closedBase(), eipInterface(0, true, nil), eipOnInterface(0, nil))),
 		planOf(t, closedBase(), with(closedBase(), creates("aws_eip.e", vals{"domain": "vpc", "network_interface": "eni-0123456789abcdef0"},
 			vals{"id": true, "public_ip": true}, nil))),
+		planOf(t, with(closedBase(), closedInstance(0, false), eipInterface(0, false, nil)),
+			with(closedBase(), closedInstance(0, false), eipInterface(0, false, nil), attachedTo(0, "i-0w0"))),
 	} {
 		notes = append(notes, outsideNotes(t, plan)...)
 	}
-	if len(notes) < 3 {
+	if len(notes) < 4 {
 		t.Fatalf("only %d note(s) on interfaces: %q", len(notes), notes)
 	}
 	for _, note := range notes {
@@ -401,4 +404,146 @@ func outsideNotes(t *testing.T, plan string) []string {
 		t.Fatal(err)
 	}
 	return ch.Outside
+}
+
+// attachedTo is an attachment of interface n[i] to the instance given.
+func attachedTo(i int, inst string) res {
+	return creates(fmt.Sprintf("aws_network_interface_attachment.a[%d]", i), vals{"network_interface_id": fmt.Sprintf("eni-0n%d", i),
+		"instance_id": inst, "device_index": 1}, vals{"id": true}, nil)
+}
+
+// An interface there before the plan may carry an address bound to it outside the plan - an
+// Elastic IP - which the resource does not show. Attached to an instance of the plan, given a
+// group the internet reaches it through, or attached to one beyond which the plan changes
+// what lies, where such an address leads is not known: it is noted. A data source read while
+// planning shows the address, or that there is none, and the interface the plan creates has
+// none but the plan's; one in a subnet the internet reaches nothing in, or in groups that let
+// nothing in from it, leads nowhere from it; and one left as it was is not noted.
+func TestAnInterfaceThereBeforeThePlanMayHaveAnAddressItDoesNotShow(t *testing.T) {
+	const (
+		noted = "aws_network_interface.n[0]: it was there before the plan, which does not show an address bound to it outside the plan, " +
+			"such as an Elastic IP, so where such an address leads through aws_instance.w[0] is not known"
+		again = noted + ", and the plan changes where a route through it leads"
+		route = "introduced: w-0 -> web -> account-admin (effective)"
+	)
+	inline := []any{vals{"instance": "i-0w0", "device_index": 1, "attachment_id": "eni-attach-0"}}
+	open, closed := eipInterface(0, false, nil), eipInterfaceIn("n", "sg-0c1", 0, false, nil)
+	openInline, closedInline := eipInterface(0, false, inline), eipInterfaceIn("n", "sg-0c1", 0, false, inline)
+	attaching := eipInterface(0, false, inline)
+	attaching.actions = []string{"update"}
+	opening := eipInterface(0, false, inline)
+	opening.actions = []string{"update"}
+	created := eipInterface(0, true, inline)
+	created.values["attachment"] = []any{vals{"instance": "i-0w0", "device_index": 1}}
+	shown := func(association ...any) res {
+		return exists("data.aws_network_interface.n", vals{"id": "eni-0n0", "subnet_id": "subnet-0a1", "security_groups": []any{"sg-0a1"},
+			"association": association})
+	}
+	admin := adminAttach("aws_iam_role_policy_attachment.admin", "web")
+	// Its subnet's route table leads nowhere on the internet.
+	unrouted := slices.Clone(closedBase())
+	for i, r := range unrouted {
+		if r.addr == "aws_route_table.main" {
+			unrouted[i] = exists(r.addr, vals{"id": "rtb-0a1", "route": []any{vals{"cidr_block": "10.0.0.0/16", "gateway_id": "local"}}})
+		}
+	}
+	// Its subnet's route table is outside the plan.
+	elsewhere := slices.Clone(closedBase())
+	for i, r := range elsewhere {
+		if r.addr == "aws_route_table_association.web" {
+			elsewhere[i] = exists(r.addr, vals{"id": "rtbassoc-1", "subnet_id": "subnet-0a1", "route_table_id": "rtb-0123456789abcdef0"})
+		}
+	}
+	in := func(groups ...any) res {
+		r := eipInterface(0, false, nil)
+		r.values["security_groups"] = groups
+		return r
+	}
+	added := creates("aws_network_interface_sg_attachment.g", vals{"security_group_id": "sg-0a1", "network_interface_id": "eni-0n0"}, vals{"id": true}, nil)
+	w := closedInstance(0, false)
+	for _, c := range []struct {
+		name           string
+		prior, planned []res
+		want, route    string
+	}{
+		{"attached", with(closedBase(), w, open), with(closedBase(), w, open, attachedTo(0, "i-0w0")), noted, ""},
+		{"in a subnet whose route table is outside the plan", with(elsewhere, w, open), with(elsewhere, w, open, attachedTo(0, "i-0w0")), noted, ""},
+		{"in a group outside the plan", with(closedBase(), w, in("sg-0123456789abcdef0")), with(closedBase(), w, in("sg-0123456789abcdef0"), attachedTo(0, "i-0w0")), noted, ""},
+		{"in its VPC's default group", with(closedBase(), w, in()), with(closedBase(), w, in(), attachedTo(0, "i-0w0")), noted, ""},
+		{"given a group open to the internet apart from it", with(closedBase(), w, closedInline), with(closedBase(), w, closedInline, added), noted, ""},
+		{"attached by its own block", with(closedBase(), w, open), with(closedBase(), w, attaching), noted, ""},
+		{"given a group open to the internet", with(closedBase(), w, closedInline), with(closedBase(), w, opening), noted, ""},
+		{"attached to an instance given more", with(noAdmin(), w, openInline), with(noAdmin(), w, openInline, admin), again, ""},
+		{"shown with no address", with(closedBase(), w, open, shown()), with(closedBase(), w, open, shown(), attachedTo(0, "i-0w0")), "", ""},
+		{"shown with an address", with(closedBase(), w, open, shown(vals{"public_ip": "198.51.100.40"})),
+			with(closedBase(), w, open, shown(vals{"public_ip": "198.51.100.40"}), attachedTo(0, "i-0w0")), "", route},
+		{"created by the plan", with(closedBase(), w), with(closedBase(), w, created), "", ""},
+		{"in a subnet the internet reaches nothing in", with(unrouted, w, open), with(unrouted, w, open, attachedTo(0, "i-0w0")), "", ""},
+		{"in groups that let nothing in from the internet", with(closedBase(), w, closed), with(closedBase(), w, closed, attachedTo(0, "i-0w0")), "", ""},
+		{"left as it was", with(closedBase(), w, openInline), with(closedBase(), w, openInline), "", ""},
+	} {
+		r := verdict(t, planOf(t, c.prior, c.planned))
+		if (c.want == "") != (r.Incomplete == "") || !strings.Contains(r.Incomplete, c.want) || (c.want == noted && strings.Contains(r.Incomplete, again)) {
+			t.Errorf("%s: incomplete %q: want %q", c.name, r.Incomplete, c.want)
+		}
+		if got := routes(r); (c.route == "") != (len(got) == 0) || (c.route != "" && !has(got, c.route)) {
+			t.Errorf("%s: routes %v: want %q", c.name, got, c.route)
+		}
+	}
+}
+
+// Interfaces with no address, attached by count.index - which the plan records as the whole
+// resource - each to one of the instances it creates, in a group the instance the internet
+// reaches is let into: which instance each is attached to is not known, and with it whether
+// the one holding role web is reached through them. Settled, it is.
+func TestAnInterfaceAttachedToAnInstanceThePlanDoesNotSettleIsReachedThroughItsGroups(t *testing.T) {
+	front := creates("aws_instance.front", vals{"subnet_id": "subnet-0a1", "vpc_security_group_ids": []any{"sg-0a1"}, "associate_public_ip_address": true,
+		"tags": vals{"Name": "front"}}, vals{"id": true, "public_ip": true, "private_ip": true}, nil)
+	lateral := exists("aws_security_group.lateral", vals{"id": "sg-0l1", "name": "lateral", "ingress": []any{vals{"from_port": 22, "to_port": 22,
+		"protocol": "tcp", "cidr_blocks": []any{}, "ipv6_cidr_blocks": []any{}, "security_groups": []any{"sg-0a1"}, "self": false}}})
+	prior := with(closedBase(), lateral)
+	for _, c := range []struct {
+		name     string
+		instance func(i int) []string
+		want     string
+		route    string
+	}{
+		{"by count.index", func(int) []string { return byCount("aws_instance.w") },
+			"aws_network_interface_attachment.a[0]: the network interface it attaches, or the instance, is known only after apply", ""},
+		{"by its index", func(i int) []string { return refTo(fmt.Sprintf("aws_instance.w[%d]", i), "id") },
+			"", "introduced: front -> w-0 -> web -> account-admin (effective)"},
+	} {
+		planned := with(prior, front, closedInstance(0, true), closedInstance(1, true))
+		for i := range 2 {
+			planned = with(planned, eipInterfaceIn("n", "sg-0l1", i, true, nil),
+				creates(fmt.Sprintf("aws_network_interface_attachment.a[%d]", i), vals{"device_index": 1}, vals{"id": true, "instance_id": true, "network_interface_id": true},
+					refs{"instance_id": c.instance(i), "network_interface_id": refTo(fmt.Sprintf("aws_network_interface.n[%d]", i), "id")}))
+		}
+		r := verdict(t, planOf(t, prior, planned))
+		if (c.want == "") != (r.Incomplete == "") || !strings.Contains(r.Incomplete, c.want) {
+			t.Errorf("%s: incomplete %q: want %q", c.name, r.Incomplete, c.want)
+		}
+		if got := routes(r); (c.route == "") != (len(got) == 0) || (c.route != "" && !has(got, c.route)) {
+			t.Errorf("%s: routes %v: want %q", c.name, got, c.route)
+		}
+	}
+}
+
+// An instance launched with interfaces whose number is known only after apply - blocks the
+// configuration writes, beside which a dynamic block can stand - has groups the plan cannot
+// say: those of the interfaces it is launched with. Not written, its interfaces are the
+// provider's to read back: its own, in the groups it names.
+func TestAnInstanceLaunchedWithInterfacesThePlanDoesNotCountHasGroupsItCannotSay(t *testing.T) {
+	const want = "aws_instance.w[0]: its security groups are known only after apply"
+	launched := closedInstance(0, true)
+	launched.unknown["network_interface"] = true
+	prior := with(closedBase(), eipInterface(0, false, nil))
+	plan := planOf(t, prior, with(prior, launched))
+	if r := verdict(t, plan); r.Incomplete != "" || len(r.Blocking) != 0 {
+		t.Errorf("not written: routes %v, incomplete %q: want neither", routes(r), r.Incomplete)
+	}
+	plan = configBlocks(t, plan, "aws_instance.w", "network_interface", vals{"device_index": vals{"constant_value": 0}, "network_interface_id": vals{"constant_value": "eni-0n0"}})
+	if r := verdict(t, plan); !strings.Contains(r.Incomplete, want) {
+		t.Errorf("written: routes %v, incomplete %q: want %q", routes(r), r.Incomplete, want)
+	}
 }

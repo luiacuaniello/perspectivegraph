@@ -31,6 +31,12 @@ The reader missed some of the routes these open, and a plan that opened one coul
 - an Elastic IP or a network interface of the plan that reaches an instance the plan does not
   manage can be listed as outside the plan, and so can a network interface the plan manages that
   has a public or IPv6 address and that it attaches to no instance;
+- a network interface the plan manages that was there before the plan, attached to one of its
+  instances where the internet may reach it, can be listed as outside the plan too: an address
+  bound to it outside the plan does not show in the plan, and a data source read while planning
+  shows it;
+- an attachment of a network interface that the plan does not settle - one written with
+  `count.index`, say - is listed as known only after apply whatever addresses the interface has;
 - what lies outside the plan can be listed again where the plan changes what lies beyond the
   instance a route through it reaches - what that instance's role may do, say - though the route
   itself is as it was.

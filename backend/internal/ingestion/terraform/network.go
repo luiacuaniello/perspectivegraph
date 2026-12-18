@@ -590,6 +590,31 @@ func (p *Plan) network(v View) (netBundle, []string) {
 		}
 		return strings.Join(all, ",")
 	}
+	// Whether the internet may reach an interface the plan describes through its groups: one
+	// of them lets it in, as the network feed reads them, or what one of them lets in - or
+	// which they are - is not known here. Where none may, no address it has opens a route
+	// from the internet.
+	internetIn := func(iface string) bool {
+		ids, settled := p.All(v, ifs.described[iface], "security_groups")
+		ids = append(slices.Clone(ids), ifs.groups[iface]...)
+		if !settled || len(ids) == 0 { // none, it is in its VPC's default group
+			return true
+		}
+		for _, id := range ids {
+			g := groups[id]
+			if g == nil {
+				return true
+			}
+			for _, perm := range g.IpPermissions {
+				for _, c := range perm.IpRanges {
+					if c.CidrIp == "0.0.0.0/0" {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
 	// What the configuration binds an Elastic IP or an association to is what AWS binds;
 	// what the provider reads back beside it follows that binding. Beside an interface the
 	// plan does not describe, the instance read back is read as well, as the one the address
@@ -722,13 +747,16 @@ func (p *Plan) network(v View) (netBundle, []string) {
 	// is attached to an instance outside the plan, whose address it then is (outside). Its
 	// IPv6 address is read there alone; one attached to an instance of the plan is read with
 	// that instance, below.
-	public := map[string]bool{}
+	// A data source read while planning - the state the plan starts from holds it - tells
+	// the addresses of the interface it reads, whatever else describes it (told).
+	public, told := map[string]bool{}, map[string]bool{}
 	for _, r := range p.Resources(v, "aws_network_interface") {
 		id := p.id(v, r)
 		if !r.Managed() {
 			if ip, settled := p.Single(v, r, "association", 0, "public_ip"); ip != "" || !settled {
 				public[id], addressing[id] = true, true
 			}
+			told[id] = told[id] || p.byAddr[Prior][r.Address] != nil
 		}
 		inst := outsider(id)
 		if len(ifs.loose) == 0 && inst == "" {
@@ -777,16 +805,34 @@ func (p *Plan) network(v View) (netBundle, []string) {
 			}
 		}
 	}
-	// An interface giving an address that an attachment the plan does not settle may attach -
-	// whatever it was attached to before - or one the plan does not describe, which may give
-	// any: the address, and the groups it is reached through, are then an instance's that
-	// cannot be told.
+	// An attachment the plan does not settle may attach an interface - whatever it was
+	// attached to before - to an instance that cannot be told, one outside the plan among
+	// them: whatever addresses the interface has, shown or not, and whatever its groups let
+	// in and out, are then that instance's. How the configuration writes the attachment does
+	// not say which instance: the plan drops a constant written beside a reference.
 	noted := map[string]bool{}
 	for _, l := range ifs.loose {
-		foreign := l.iface != "" && ifs.described[l.iface] == nil && !IsPlaceholder(l.iface)
-		if (addressing[l.iface] || foreign || (l.iface == "" && len(unattached) > 0)) && !noted[l.note] {
+		if !noted[l.note] {
 			noted[l.note] = true
 			notes = append(notes, l.note)
+		}
+	}
+	// Subnets the internet reaches no address in, as the network feed reads them: the route
+	// table they use, which the plan describes, has no default route through an internet
+	// gateway. Any other may be reached.
+	unrouted := map[string]bool{}
+	tableIGW, tableKnown := map[string]bool{}, map[string]bool{}
+	for _, t := range b.RouteTables {
+		tableKnown[t.RouteTableID] = true
+		for _, rr := range t.Routes {
+			if strings.HasPrefix(rr.GatewayID, "igw-") && rr.DestinationCidrBlock == "0.0.0.0/0" {
+				tableIGW[t.RouteTableID] = true
+			}
+		}
+	}
+	for _, sn := range b.Subnets {
+		if t := sn.RouteTableID; t != "" && tableKnown[t] && !tableIGW[t] {
+			unrouted[sn.SubnetID] = true
 		}
 	}
 	// Groups named, as an instance outside a VPC names them, by name: the one configured,
@@ -965,6 +1011,15 @@ func (p *Plan) network(v View) (netBundle, []string) {
 			ni := eniRecord{SubnetID: sn, Groups: &pairs, PrivateIPAddress: placeholderAddress}
 			if v4 {
 				ni.Association = &assocRecord{placeholderAddress}
+			}
+			// One there before the plan may carry an address bound to it outside the plan - an
+			// Elastic IP - which the resource does not show, and a data source read while
+			// planning does (told): where the internet may reach it through its subnet and
+			// groups, and the plan attaches it to the instance, changes its groups or what lies
+			// beyond the instance, where that address leads is not known (outside). One the
+			// plan creates has no address but the plan's.
+			if e.Managed() && !v4 && !told[iface] && (v == Prior || !contains(e.Actions, "create")) && !unrouted[sn] && internetIn(iface) {
+				beyond(&b.foreignInst, e.Address+"\x00"+iface+"\x00"+r.Address+"\x00before\x00"+ifaceGroups(iface), id)
 			}
 			if v6 {
 				ni.IPv6Addresses = []v6Record{{placeholderAddress}}

@@ -209,7 +209,11 @@ Elastic IP to, or that a network interface is attached to which the plan describ
 Elastic IP to or adds a security group to, or which has an IPv6 address or a public address a data
 source shows: where the address, the group or the interface leads is not the plan's to say. So is
 a network interface the plan manages that has a public or IPv6 address and that it attaches to no
-instance: where the address leads, if anywhere, is not the plan's to say either. Each can be
+instance: where the address leads, if anywhere, is not the plan's to say either. So is a network
+interface the plan manages that was there before the plan, attached to one of its instances, in a
+subnet and groups through which the internet may reach it: an address bound to it outside the
+plan, such as an Elastic IP, does not show on the resource, so where such an address leads is not
+the plan's to say - a data source read while planning shows it, or that there is none. Each can be
 listed where the plan brings it, or changes what reaches through it - the rules of a group added
 to it, the groups of an interface the plan describes - or changes what lies beyond the instance a
 route through it reaches, or beyond any instance already running where the plan does not say
@@ -262,7 +266,8 @@ balancer the internet reaches on any port reaches every target it forwards to.
 Some of a plan is known only after apply: a bucket policy that names its own bucket's ARN, when
 the plan creates the bucket; or a reference by `count.index` or `each.key` to a resource the
 same plan creates several of - a rule that lets in `aws_security_group.app[count.index].id`, a
-route table association of `aws_subnet.public[count.index].id` - which Terraform writes as the
+route table association of `aws_subnet.public[count.index].id`, a network interface attached to
+`aws_instance.web[count.index].id`, whatever addresses it has - which Terraform writes as the
 whole resource, so that the reader can tell it is one of them but not which; or a list that
 restricts - the subnets a network ACL covers, a role's managed policies, the roles a policy is
 attached to - built from references that do not name its members one at a time, and can stand
