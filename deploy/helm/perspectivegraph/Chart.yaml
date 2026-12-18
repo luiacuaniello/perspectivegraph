@@ -68,14 +68,14 @@ annotations:
         - name: Upgrade notes
           url: https://docs.a3thinker.it/upgrading/#plain-tables-are-the-default-and-apache-age-is-deprecated
     - kind: security
-      description: A Terraform plan opening a route through an Elastic IP bound to a network interface attached to an instance, other than the one AWS creates with it, now blocks the merge gate, which could pass it; the instance has the address, reached through that interface's subnet and security groups. An instance a plan launches with interfaces created apart from it, unknown on 1.43.3 and 1.43.4, is judged by them, and an Elastic IP on an interface the plan does not describe, or on one attached to an instance it does not manage, is listed as unknown
+      description: A Terraform plan opening a route through an Elastic IP bound to a network interface attached to an instance, other than the one AWS creates with it, can now block the merge gate, which could pass it; the instance has the address, reached through that interface's subnet and security groups. An instance a plan launches with interfaces created apart from it, unknown on 1.43.3 and 1.43.4, is judged by them, and an Elastic IP on an interface the plan does not describe, or on one attached to an instance it does not manage, can be listed as unknown
       links:
         - name: GHSA-h7f8-7rrf-7p5g
           url: https://github.com/luiacuaniello/perspectivegraph/security/advisories/GHSA-h7f8-7rrf-7p5g
         - name: Upgrade notes
           url: https://docs.a3thinker.it/upgrading/#the-merge-gate-an-elastic-ip-on-any-of-an-instances-network-interfaces
     - kind: security
-      description: A Terraform plan opening a route through a security group an aws_network_interface_sg_attachment adds to an instance's network interface, or that the plan gives the interface an instance was launched with, through an IPv6 address of a network interface attached to an instance, or through the public address an aws_network_interface data source shows of one, no longer passes the merge gate
+      description: A Terraform plan opening a route through a security group an aws_network_interface_sg_attachment adds to an instance's network interface, or that the plan gives the interface an instance was launched with, through an IPv6 address of a network interface attached to an instance, or through the public address an aws_network_interface data source shows of one, can now block the merge gate, which could pass it
       links:
         - name: GHSA-h7f8-7rrf-7p5g
           url: https://github.com/luiacuaniello/perspectivegraph/security/advisories/GHSA-h7f8-7rrf-7p5g
