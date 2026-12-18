@@ -626,8 +626,9 @@ func TestAnElasticIPOnAnInterfaceReadAsADataSourceAddressesItsInstance(t *testin
 // SSH - api-1 in its VPC's default group, which the plan does not hold, and so notes - and so does
 // app-1's second interface, which has an Elastic IP of its own; v6-1's second interface,
 // which has an IPv6 address, joins a group open to SSH on IPv6. db-1's second interface
-// gains the open group with no address of its own, nov6-1's joins the IPv6 one with none,
-// and ops-1's own interface had the open group already: none of them is reached anew. In the
+// gains the open group with no address the plan shows - one bound to it outside the plan
+// would lead to db-1, and so notes - nov6-1's joins the IPv6 one with none, and ops-1's
+// own interface had the open group already: none of them is reached anew. In the
 // second the plan creates everything: web-1's, api-1's and app-1's second interfaces have
 // an IPv6 address - asked for by a count, attached by an aws_network_interface_attachment
 // or by the interface's own block, or given by its subnet on creation - and so does the one
@@ -639,7 +640,8 @@ func TestAnInstanceHasItsInterfacesGroupsAndIPv6Addresses(t *testing.T) {
 		plan, incomplete string
 		want             []string
 	}{
-		{"eni-sg-v6-existing.json", "outside the plan - aws_instance.api: its security group sg-0d0d0d0d0d0d0d0d0 has rules the configuration does not hold",
+		{"eni-sg-v6-existing.json", "outside the plan - aws_instance.api: its security group sg-0d0d0d0d0d0d0d0d0 has rules the configuration does not hold; " +
+			"aws_network_interface.db_sec: it was there before the plan, which does not show an address bound to it outside the plan, such as an Elastic IP, so where such an address leads through aws_instance.db is not known",
 			[]string{"web-1", "api-1", "app-1", "v6-1"}},
 		{"eni-sg-v6-create.json", "", []string{"web-1", "api-1", "app-1", "job-1", "dev-1"}},
 	} {
@@ -686,21 +688,47 @@ func TestAnInterfaceOutsideThePlanAttachedOrGivenAGroupIsNoted(t *testing.T) {
 
 // A group added to an interface that gives its instance no address opens nothing on the
 // instance, which the internet reaches through the groups of the interface its address is
-// on; attached by an attachment the plan does not settle, such an interface leaves nothing
-// the plan cannot say.
+// on - where the plan can tell it gives none. One there before the plan may carry an address
+// bound to it outside the plan, an Elastic IP, which the resource does not show and a data
+// source read while planning does: without one, where such an address leads is not known
+// (outside). And attached by an attachment the plan does not settle, such an interface is
+// an instance's that cannot be told, which other instances reach through its groups.
 func TestAGroupOnAnInterfaceWithNoAddressOpensNothing(t *testing.T) {
-	prior := with(closedBase(), eipInterfaceIn("c", "sg-0c1", 0, false, nil), eipInterfaceIn("c", "sg-0c1", 1, false, nil))
+	interfaces := []res{eipInterfaceIn("c", "sg-0c1", 0, false, nil), eipInterfaceIn("c", "sg-0c1", 1, false, nil)}
 	group := func(i int) res {
 		return creates(fmt.Sprintf("aws_network_interface_sg_attachment.g[%d]", i),
 			vals{"security_group_id": "sg-0a1", "network_interface_id": fmt.Sprintf("eni-0c%d", i)}, vals{"id": true}, nil)
 	}
-	attach := func(i int) res {
-		return creates(fmt.Sprintf("aws_network_interface_attachment.a[%d]", i), vals{"network_interface_id": fmt.Sprintf("eni-0c%d", i), "device_index": 1},
-			vals{"id": true, "instance_id": true}, refs{"instance_id": byCount("aws_instance.w")})
+	shown := func(i int) res {
+		return exists(fmt.Sprintf("data.aws_network_interface.c[%d]", i), vals{"id": fmt.Sprintf("eni-0c%d", i), "subnet_id": "subnet-0a1",
+			"security_groups": []any{"sg-0c1"}, "association": []any{}})
 	}
-	r := verdict(t, planOf(t, prior, with(prior, closedInstance(0, true), closedInstance(1, true), group(0), group(1), attach(0), attach(1))))
-	if len(r.Blocking) != 0 || r.Incomplete != "" {
-		t.Errorf("routes %v, incomplete %q: want neither", routes(r), r.Incomplete)
+	byIndex := func(int) []string { return byCount("aws_instance.w") }
+	byID := func(i int) []string { return refTo(fmt.Sprintf("aws_instance.w[%d]", i), "id") }
+	for _, c := range []struct {
+		name     string
+		instance func(i int) []string
+		read     bool
+		want     string
+	}{
+		{"attached, read while planning", byID, true, ""},
+		{"attached", byID, false, "aws_network_interface.c[0]: it was there before the plan, which does not show an address bound to it outside the plan, " +
+			"such as an Elastic IP, so where such an address leads through aws_instance.w[0] is not known"},
+		{"by count.index, read while planning", byIndex, true, "aws_network_interface_attachment.a[0]: the network interface it attaches, or the instance, is known only after apply"},
+	} {
+		prior := with(closedBase(), interfaces...)
+		if c.read {
+			prior = with(prior, shown(0), shown(1))
+		}
+		planned := with(prior, closedInstance(0, true), closedInstance(1, true), group(0), group(1))
+		for i := range 2 {
+			planned = with(planned, creates(fmt.Sprintf("aws_network_interface_attachment.a[%d]", i), vals{"network_interface_id": fmt.Sprintf("eni-0c%d", i), "device_index": 1},
+				vals{"id": true, "instance_id": true}, refs{"instance_id": c.instance(i)}))
+		}
+		r := verdict(t, planOf(t, prior, planned))
+		if len(r.Blocking) != 0 || (c.want == "") != (r.Incomplete == "") || !strings.Contains(r.Incomplete, c.want) {
+			t.Errorf("%s: routes %v, incomplete %q: want none, and %q", c.name, routes(r), r.Incomplete, c.want)
+		}
 	}
 }
 

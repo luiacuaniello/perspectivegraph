@@ -58,7 +58,7 @@ annotations:
   artifacthub.io/containsSecurityUpdates: "true"
   artifacthub.io/changes: |
     - kind: security
-      description: A Terraform plan opening a route through an Elastic IP or a network interface can now block the merge gate, or come back unknown, where it could pass - more of how they reach an instance is read, more of what they reach outside the plan is listed, and listed again where the plan changes only what lies beyond the instance such a route reaches
+      description: A Terraform plan opening a route through an Elastic IP or a network interface can now block the merge gate, or come back unknown, where it could pass - more of how they reach an instance is read, more of what they reach outside the plan, or only after apply, is listed, and listed again where the plan changes only what lies beyond the instance such a route reaches
       links:
         - name: Upgrade notes
           url: https://docs.a3thinker.it/upgrading/#the-merge-gate-more-of-what-a-plans-elastic-ips-and-network-interfaces-reach

@@ -748,7 +748,9 @@ func outside(prior, planned bundles, live *liveState, behind func(instance strin
 	// it is attached to, the groups it is reached through and any address it has are not the
 	// plan's to say. And an interface attached to an instance outside the plan, which an
 	// Elastic IP or a group the plan adds, or an address of its own, reaches that one through:
-	// where that leads is not the plan's to say. Each is noted where it is new, or where what
+	// where that leads is not the plan's to say. And an interface there before the plan,
+	// attached to an instance of it: an address bound to it outside the plan, which the plan
+	// does not show, may lead there. Each is noted where it is new, or where what
 	// it is reached with changed, or where the plan changes what lies beyond the instance a
 	// route through it reaches (behind) - beyond any instance already running, where which one
 	// it reaches is not known.
@@ -809,6 +811,8 @@ func outside(prior, planned bundles, live *liveState, behind func(instance strin
 			notes = append(notes, parts[0]+": it binds an Elastic IP to the instance "+parts[2]+", which is outside the plan, so where the address leads is not known"+more)
 		case parts[3] == "joined":
 			notes = append(notes, parts[0]+": it is attached to the instance "+parts[2]+", which is outside the plan, so what reaches that instance through it is not known"+more)
+		case parts[3] == "before":
+			notes = append(notes, parts[0]+": it was there before the plan, which does not show an address bound to it outside the plan, such as an Elastic IP, so where such an address leads through "+parts[2]+" is not known"+more)
 		case parts[3] == "alone":
 			notes = append(notes, parts[0]+": it has a public or IPv6 address and the plan attaches it to no instance, so where the address leads, if anywhere, is not known"+more)
 		default:
