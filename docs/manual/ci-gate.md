@@ -200,9 +200,15 @@ read - the plan alone, an `estate` file, or server mode, none of which hold them
 there to meet. What the plan opens of a group, subnet, route table, network ACL, load balancer or
 API it did not create, and the rules of a group it uses but does not hold, are then listed as
 outside the plan, and a run that finds no route is `unknown` rather than clean. So, with a live
-read or without - it holds no network interface by its identifier - is a network interface the
-plan does not describe that an Elastic IP is bound to, or that an instance is launched with: the
-instance the address is of, or the groups it is reached through, are not the plan's to say.
+read or without, is a network interface the plan does not describe that an Elastic IP is bound to
+or a security group is added to, or that the plan attaches to an instance - one it manages or
+not - or launches one with: the instance the address or the group is of, or the addresses and
+groups the interface gives an instance, are not the plan's to say. So is a network interface
+attached to an instance the plan does not manage - or forgets with a `removed` block, which leaves
+it running - that the plan binds an Elastic IP to or adds a security group to, or that has an IPv6
+address or a public address a data source shows: where the address or the group leads is not the
+plan's to say. Each is listed where the plan brings it, or changes what reaches through it - the
+rules of a group added to it among them.
 
 Nothing in the plan is judged by rules of its own. Each state is written in the shapes the AWS
 API returns and read by the collectors that read a live account, so a planned instance is judged
@@ -225,11 +231,17 @@ one, though the plan says nothing of it. An instance has the network interface A
 (`primary_network_interface_id`), any attached to it after - by an `aws_network_interface_attachment`
 or by the interface's own `attachment` block - and any it is launched with, created apart from it
 (`network_interface`, `primary_network_interface`), whose subnet and security groups it then has.
-An Elastic IP bound to the instance, or to any of these, gives the instance its address, reached
-through that interface's security groups; an instance is judged by the groups of all the interfaces
-it is reached through, and where those are in subnets apart, by its groups alone. One launched with
-an interface the plan does not create may already have an address the plan does not show, and is
-judged by its groups alone as well.
+An interface's security groups are the ones it is created with and any an
+`aws_network_interface_sg_attachment` adds to it. An Elastic IP bound to the instance, or to any of
+these, gives the instance its address, and so do an IPv6 address of any of them - one it asks for,
+or, for one the plan creates asking for none, one its subnet gives on creation - and the public
+address an `aws_network_interface` data source shows of one. Each interface attached to an instance
+is reached on its own, through its subnet and its security groups, as AWS reaches it: from the
+internet where it gives the instance an address, and from other instances in any case. The
+interfaces an instance the plan launches is launched with are read together as its own - their
+subnet and their groups, or, in subnets apart or with one the plan does not describe, their groups
+alone; one that exists already is read as the provider reads it back, with the groups and IPv6
+addresses the plan gives the interface it was launched with.
 Which listener forwards to which target group is not read - here as from a live account, a load
 balancer the internet reaches on any port reaches every target it forwards to.
 
@@ -245,7 +257,8 @@ could close a route that stays open; or a list of members - the groups of an ins
 groups or subnets of a load balancer or a service, the groups a rule lets in, and the lists that
 restrict as well - with a reference the reader cannot follow to what it will hold, so that the
 list can hold members the reader does not see; or the groups of an instance launched in none,
-which are its VPC's default one; or any other value the reader needs that the
+or of a network interface created in none, which are its VPC's default one; or any other value
+the reader needs that the
 configuration writes - from references, or from a function such as `uuid()` - a route table's
 routes, an ECS service's network configuration, a listener's actions, a target group's target
 type or port, a security group rule's type, a bucket's canned ACL or the grants of its access

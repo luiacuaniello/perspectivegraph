@@ -69,36 +69,103 @@ as it was, the way back, until you drop it.
 **Affects you if** the gate reads Terraform plans with instances that have network interfaces
 besides the one AWS creates with them - attached by an `aws_network_interface_attachment` or by an
 `aws_network_interface`'s `attachment` block, or created apart and launched with the instance
-(`network_interface`, `primary_network_interface`) - or that bind an Elastic IP to one of them
-(`aws_eip`'s `network_interface`, `aws_eip_association`'s `network_interface_id`).
+(`network_interface`, `primary_network_interface`) - or that bind an Elastic IP to a network
+interface (`aws_eip`'s `network_interface`, `aws_eip_association`'s `network_interface_id`),
+whether the plan describes the interface or not.
 
 The reader read only the interface AWS creates with an instance:
 
-- an Elastic IP bound to an interface attached to an instance gave the instance no public address,
-  and a plan that opened a route through it could pass. The instance now has the address, reached
-  through that interface's security groups; where its interfaces are in subnets apart, its groups
-  alone decide, as for an instance in a subnet the plan does not describe;
-- an instance the plan launches with interfaces created apart from it was always `unknown`: its own
-  security groups, which the provider refuses beside them, are known only after apply. It is now
-  judged by those interfaces' subnet and groups, with the address an Elastic IP bound to one of
-  them gives it. Where one of them already exists, the address it may already have is not in the
-  plan, and the instance's groups alone decide;
+- an Elastic IP bound to an interface attached to an instance was not reached through that
+  interface: it gave the instance no public address, or one reached through the groups of the
+  interface AWS creates with the instance, so a plan that opened a route through it could pass,
+  and one that opened none could block. The instance now has the address, reached through that
+  interface's subnet and security groups, as AWS reaches it;
+- an instance the plan launches with interfaces created apart from it names no security group of
+  its own - the provider refuses them beside such interfaces - so 1.43.3 and 1.43.4 listed its
+  groups in `incomplete`, and earlier releases read it as in no group, so that a route through it
+  went unseen. It is now judged by those interfaces' subnet and groups, read together as its own,
+  with the address an Elastic IP bound to one of them gives it; launched with interfaces in more
+  than one subnet, by their groups alone;
 - an Elastic IP bound to an interface the plan does not describe, and an instance the plan launches
-  with one, are listed as outside the plan, with or without `aws-region`, whose live read holds no
-  interface by its identifier. An attachment the plan does not settle - written by `count.index`
-  among several, say - is listed in `incomplete` where it may attach the interface an Elastic IP is
+  with one, are listed as outside the plan, with or without `aws-region`; and so is an Elastic IP
+  bound to an interface attached to an instance the plan does not manage, or forgets with a
+  `removed` block. An attachment the plan does not settle - written by `count.index` among
+  several, say - is listed in `incomplete` where it may attach the interface an Elastic IP is
   bound to.
 
-An instance is judged by one set of security groups, those of all the interfaces it is reached
-through: an Elastic IP on an interface whose groups let nothing in, on an instance whose own groups
-are open, can block.
-
-A plan that passed can now block, or come back `unknown`; one that came back `unknown` can pass.
+A plan that passed can now block, or come back `unknown`; one that blocked, or came back
+`unknown`, can pass.
 
 What to do: nothing, if `unknown` failing the build is what you want. Otherwise describe the
-interface in the plan - as a resource, or as an `aws_network_interface` data source read while
-planning - and write each attachment's interface and instance so that the plan says which they
-are, not by `count.index` or `each.key` among several; or set `allow-unknown`.
+interface with an `aws_network_interface` data source read while planning, in the plan that
+manages the instance it is attached to; name the security groups of each interface
+the plan creates; and write each attachment's interface and instance, and each interface an
+instance is launched with, so that the plan says which they are, not by `count.index` or
+`each.key` among several; or set `allow-unknown`.
+
+### The merge gate: the security groups and IPv6 addresses of an instance's network interfaces
+
+**Affects you if** the gate reads Terraform plans that add a security group to a network interface
+with an `aws_network_interface_sg_attachment`, or change the groups of an interface an instance
+was launched with; that give an IPv6 address to a network interface attached to an instance -
+`ipv6_address_count`, `ipv6_addresses`, `ipv6_address_list`, `ipv6_prefixes` or
+`ipv6_prefix_count` on an `aws_network_interface`, or a subnet that gives one on creation
+(`assign_ipv6_address_on_creation`); or that read an interface's public address from an
+`aws_network_interface` data source.
+
+The reader read none of them:
+
+- a security group an `aws_network_interface_sg_attachment` adds to an instance's network
+  interface was not among the groups the instance is reached through, and a plan that opened a
+  route through it could pass. It now is, for the interface AWS creates with the instance and for
+  any other attached to it, reached from the internet and from other instances. An attachment the
+  plan does not settle - one that
+  names its interface by `count.index` among several instances, say - is listed in `incomplete`;
+  one that adds a group to an interface the plan does not describe, or to one attached to an
+  instance the plan does not manage, is listed as outside the plan;
+- an IPv6 address of an interface attached to an instance gave the instance no address, and a plan
+  that opened a route through it could pass. The instance now has the address, reached through
+  that interface's subnet and security groups. An interface the plan creates asking for none has
+  the one its subnet gives on creation, as an instance does. An interface whose IPv6 settings are
+  known only after apply is listed in `incomplete`, and so is an attachment the plan does not
+  settle where it may attach an interface with an IPv6 address; one attached to an instance the
+  plan does not manage is listed as outside the plan;
+- the public address an `aws_network_interface` data source shows of an interface attached to an
+  instance gave the instance no address; it now does, reached through that interface's subnet and
+  security groups, and one the plan attaches to an instance it does not manage is listed as outside
+  the plan;
+- an instance the plan launches with interfaces created apart from it read as taking an IPv6
+  address from a subnet it does not name; it now has the addresses of those interfaces, and no
+  other;
+- the security groups and IPv6 addresses a plan gives the interface an instance in the account was
+  launched with were not read - the provider reads back on the instance what they were. They now
+  are, and groups known only after apply, or none, are listed in `incomplete`;
+- an interface the plan does not describe and attaches to an instance, one it manages or not, is
+  listed as outside the plan, with or without `aws-region`: the addresses it gives the instance
+  are not in the plan. It is listed again where the plan changes the rules of a security group
+  added to it, and an Elastic IP bound to it reaches the instance through the groups added to it.
+
+A plan that passed can now block, or come back `unknown`.
+
+What to do: nothing, if `unknown` failing the build is what you want. Otherwise describe the
+interface with an `aws_network_interface` data source read while planning, in the plan that
+manages the instance it is attached to, and write each attachment's interface and
+instance so that the plan says which they are, not by `count.index` or `each.key` among several;
+or set `allow-unknown`.
+
+### Network data: an instance's network interfaces with their security groups
+
+**Affects you if** you post cloudnet bundles whose instances list their `NetworkInterfaces` with
+their `Groups`, as `describe-instances` returns them. The AWS connector sends none, and is
+unchanged.
+
+An interface listed with its groups is now reached on its own: through its `SubnetId` and its
+groups, on its own addresses (`Association.PublicIp`, `Ipv6Addresses`), with its
+`PrivateIpAddress` saying they were read. Its groups are the instance's too, for reachability
+between instances. Before, its addresses were the instance's, reached through the instance's
+groups alone. An instance with an interface in groups of its own can now be exposed where it was
+not, or the other way round, and reach other instances, or be reached by them, through that
+interface's groups.
 
 ---
 
