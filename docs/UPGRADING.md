@@ -87,9 +87,9 @@ The reader read only the interface AWS creates with an instance:
   with the address an Elastic IP bound to one of them gives it; launched with interfaces in more
   than one subnet, by their groups alone;
 - an Elastic IP bound to an interface the plan does not describe, and an instance the plan launches
-  with one, are listed as outside the plan, with or without `aws-region`; and so is an Elastic IP
-  bound to an interface attached to an instance the plan does not manage, or forgets with a
-  `removed` block. An attachment the plan does not settle - written by `count.index` among
+  with one, can be listed as outside the plan, with or without `aws-region`; and so can an
+  Elastic IP bound to an interface attached to an instance the plan does not manage, or forgets
+  with a `removed` block. An attachment the plan does not settle - written by `count.index` among
   several, say - is listed in `incomplete` where it may attach the interface an Elastic IP is
   bound to.
 
@@ -122,27 +122,27 @@ The reader read none of them:
   plan does not settle - one that
   names its interface by `count.index` among several instances, say - is listed in `incomplete`;
   one that adds a group to an interface the plan does not describe, or to one attached to an
-  instance the plan does not manage, is listed as outside the plan;
+  instance the plan does not manage, can be listed as outside the plan;
 - an IPv6 address of an interface attached to an instance gave the instance no address, and a plan
   that opened a route through it could pass. The instance now has the address, reached through
   that interface's subnet and security groups. An interface the plan creates asking for none has
   the one its subnet gives on creation, as an instance does. An interface whose IPv6 settings are
   known only after apply is listed in `incomplete`, and so is an attachment the plan does not
   settle where it may attach an interface with an IPv6 address; one attached to an instance the
-  plan does not manage is listed as outside the plan;
+  plan does not manage can be listed as outside the plan;
 - the public address an `aws_network_interface` data source shows of an interface attached to an
   instance gave the instance no address; it now does, reached through that interface's subnet and
-  security groups, and one the plan attaches to an instance it does not manage is listed as outside
-  the plan;
+  security groups, and one the plan attaches to an instance it does not manage can be listed as
+  outside the plan;
 - an instance the plan launches with interfaces created apart from it read as taking an IPv6
   address from a subnet it does not name; it now has the addresses of those interfaces, and no
   other;
 - the security groups and IPv6 addresses a plan gives the interface an instance in the account was
   launched with were not read - the provider reads back on the instance what they were. They now
   are, and groups known only after apply, or none, are listed in `incomplete`;
-- an interface the plan does not describe and attaches to an instance, one it manages or not, is
-  listed as outside the plan, with or without `aws-region`: the addresses it gives the instance
-  are not in the plan. It is listed again where the plan changes the rules of a security group
+- an interface the plan does not describe and attaches to an instance, one it manages or not, can
+  be listed as outside the plan, with or without `aws-region`: the addresses it gives the instance
+  are not in the plan. It can be listed again where the plan changes the rules of a security group
   added to it, and an Elastic IP bound to it reaches the instance through the groups added to it.
 
 A plan that passed can now block, or come back `unknown`.

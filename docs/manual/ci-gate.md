@@ -207,8 +207,8 @@ groups the interface gives an instance, are not the plan's to say. So is a netwo
 attached to an instance the plan does not manage - or forgets with a `removed` block, which leaves
 it running - that the plan binds an Elastic IP to or adds a security group to, or that has an IPv6
 address or a public address a data source shows: where the address or the group leads is not the
-plan's to say. Each is listed where the plan brings it, or changes what reaches through it - the
-rules of a group added to it among them.
+plan's to say. Each can be listed where the plan brings it, or changes what reaches through it -
+the rules of a group added to it among them.
 
 Nothing in the plan is judged by rules of its own. Each state is written in the shapes the AWS
 API returns and read by the collectors that read a live account, so a planned instance is judged
