@@ -35,8 +35,11 @@ type ifaces struct {
 	// adds to it, and grouped the attachments that add them.
 	groups  map[string][]string
 	grouped []groupTarget
-	// attachments are the aws_network_interface_attachments the plan settles.
-	attachments []attachment
+	// attachments are the aws_network_interface_attachments the plan settles, and
+	// byAttachment the interface each attaches, by the attachment's id: a reference to an
+	// attachment by count.index or each.key names the whole resource, and reads as its id.
+	attachments  []attachment
+	byAttachment map[string]string
 	// loose are the attachments the plan does not settle, and notes the group attachments
 	// it does not settle.
 	loose []looseAttachment
@@ -61,19 +64,39 @@ type looseAttachment struct {
 	iface, note string
 }
 
+// named is the network interface an identifier read for one names: the interface an
+// attachment attaches, for an attachment's own.
+func (ix ifaces) named(id string) string {
+	if iface, ok := ix.byAttachment[id]; ok {
+		return iface
+	}
+	return id
+}
+
 // interfaces reads which instance each network interface of a view is attached to.
 func (p *Plan) interfaces(v View) ifaces {
 	ix := ifaces{attached: map[string][]string{}, own: map[string]bool{}, launched: map[string][]string{},
 		blind: map[string]bool{}, described: map[string]*Resource{}, instances: map[string]bool{},
-		primary: map[string]string{}, of: map[string][]string{}, groups: map[string][]string{}}
+		primary: map[string]string{}, of: map[string][]string{}, groups: map[string][]string{}, byAttachment: map[string]string{}}
 	attach := func(iface, inst string) {
 		if iface != "" && inst != "" && !slices.Contains(ix.attached[iface], inst) {
 			ix.attached[iface] = append(ix.attached[iface], inst)
 			ix.of[inst] = append(ix.of[inst], iface)
 		}
 	}
+	// One the configuration manages is described by what the plan does to it: a data source
+	// for it shows it as it was before.
+	managedIface := map[string]bool{}
+	for _, r := range p.Resources(v, "aws_network_interface") {
+		if r.Managed() {
+			managedIface[p.id(v, r)] = true
+		}
+	}
 	for _, r := range p.Resources(v, "aws_network_interface") {
 		id := p.id(v, r)
+		if !r.Managed() && managedIface[id] {
+			continue
+		}
 		ix.described[id] = r
 		// Its attachment as the plan holds it: one the configuration writes, or one the
 		// provider reads back - made as an instance was launched with it, or by an
@@ -106,6 +129,9 @@ func (p *Plan) interfaces(v View) ifaces {
 			ix.loose = append(ix.loose, looseAttachment{iface, r.Address + ": the network interface it attaches, or the instance, is known only after apply"})
 		} else if iface != "" && inst != "" {
 			ix.attachments = append(ix.attachments, attachment{r.Address, iface, inst})
+		}
+		if ifaceSettled && iface != "" {
+			ix.byAttachment[p.id(v, r)] = iface
 		}
 		attach(iface, inst)
 	}
@@ -152,6 +178,7 @@ func (p *Plan) interfaces(v View) ifaces {
 		if ix.instances[iface] {
 			iface = ix.primary[iface]
 		}
+		iface = ix.named(iface)
 		if iface == "" || group == "" {
 			continue
 		}

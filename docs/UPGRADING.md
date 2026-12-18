@@ -17,6 +17,38 @@ digest, take the backup, stage it.
 
 ---
 
+## 1.44.1
+
+### The merge gate: more of what a plan's Elastic IPs and network interfaces reach
+
+**Affects you if** the gate reads Terraform plans with Elastic IPs or network interfaces, above
+all ones that reach an instance the plan does not manage.
+
+The reader missed some of the routes these open, and a plan that opened one could pass:
+
+- more of how a plan's Elastic IPs and network interfaces reach its instances is read as the
+  plan leaves them;
+- an Elastic IP or a network interface of the plan that reaches an instance the plan does not
+  manage can be listed as outside the plan, and so can a network interface the plan manages that
+  has a public or IPv6 address and that it attaches to no instance;
+- what lies outside the plan can be listed again where the plan changes what lies beyond the
+  instance a route through it reaches - what that instance's role may do, say - though the route
+  itself is as it was.
+
+A plan that passed can now block, or come back `unknown`.
+
+The advice an `unknown` verdict gives goes by what it lists. It named `aws-region` for all of it,
+though a live read settles neither a network interface the plan does not describe nor an instance
+outside the plan, and named it where the account had been read already. It now names
+`aws-region` only where a live read would settle something listed and the run did not read the
+account, and, for the rest, the configuration.
+
+What to do: nothing, if `unknown` failing the build is what you want. Otherwise settle what the
+verdict lists as [the manual](manual/ci-gate.md#the-merge-gate-github-action-cli-and-trivy-plugin)
+says, or set `allow-unknown`.
+
+---
+
 ## 1.44.0
 
 ### Plain tables are the default, and Apache AGE is deprecated

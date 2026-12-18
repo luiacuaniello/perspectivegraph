@@ -40,15 +40,22 @@ type netBundle struct {
 	// what the instance is reached with through it - the groups added to that interface and
 	// its instance profile), foreignEIP and foreignSG the Elastic IPs (address and interface)
 	// and the group attachments (address, interface and group) bound to one it neither
-	// describes nor attaches, and foreignInst what gives an interface attached to an instance
-	// outside the plan an address or a group (address, interface, instance, what it is, and
-	// what it gives).
+	// describes nor attaches, and foreignInst what reaches an instance outside the plan - an
+	// Elastic IP bound to it, a group, an address or an interface it is attached to - or an
+	// interface of the plan with an address that it attaches to none (address, interface,
+	// instance, what it is, and what it gives). behind is, for each of those but the last,
+	// the instance a route through it reaches, where the plan says which: "" where it may be
+	// any instance already running. quiet are those of foreignInst that another says - an
+	// interface of the plan attached to an instance outside it, noted with the address it
+	// gives - kept to compare the views by.
 	looseGroups  []tgRecord
 	unknownTask  []string
 	foreignIface []string
 	foreignEIP   []string
 	foreignSG    []string
 	foreignInst  []string
+	quiet        []string
+	behind       map[string]string
 }
 
 // naclRecord is a network ACL as describe-network-acls returns it.
@@ -231,7 +238,7 @@ const placeholderAddress = "(assigned on apply)"
 
 // network builds the network feed of a view.
 func (p *Plan) network(v View) (netBundle, []string) {
-	b := netBundle{described: map[string]bool{}, address: map[string]string{}}
+	b := netBundle{described: map[string]bool{}, address: map[string]string{}, behind: map[string]string{}}
 	var notes []string
 	groups := map[string]*sgRecord{}
 	var order []string
@@ -548,6 +555,11 @@ func (p *Plan) network(v View) (netBundle, []string) {
 		}
 		return ""
 	}
+	// What the plan does not describe, kept with the instance a route through it reaches.
+	beyond := func(list *[]string, key, inst string) {
+		*list = append(*list, key)
+		b.behind[key] = inst
+	}
 	// A group, with what it lets in where the plan holds its rules, in one comparable string.
 	rulesOf := func(id string) string {
 		g := groups[id]
@@ -619,20 +631,27 @@ func (p *Plan) network(v View) (netBundle, []string) {
 			if !settled && r.Managed() {
 				notes = append(notes, r.Address+": the "+bind.what+" it addresses is known only after apply")
 			}
+			to = ifs.named(to)
 			switch {
 			case to == "":
 			case bind.what == "instance" || ifs.instances[to]:
 				// An instance's interface written by count.index or each.key: the plan records
 				// the whole instance, which reads as its identifier.
 				eip[to] = true
+				// Bound to an instance outside the plan, the address is that one's (outside).
+				// One the plan creates is among those it manages.
+				if !managed[to] && r.Managed() {
+					beyond(&b.foreignInst, r.Address+"\x00\x00"+to+"\x00direct\x00", to)
+				}
 			default:
 				addressing[to] = true
 				if len(ifs.attached[to]) == 0 {
 					unattached[to] = true
 					// One the plan does not describe may be attached to an instance outside it,
-					// or to one of its own (outside).
+					// or to one of its own (outside): the one read back beside it, where it is.
 					if ifs.described[to] == nil && !IsPlaceholder(to) && r.Managed() {
-						b.foreignEIP = append(b.foreignEIP, r.Address+"\x00"+to)
+						inst, _ := p.Single(v, r, bind.other) // unsettled: "", any instance
+						beyond(&b.foreignEIP, r.Address+"\x00"+to, inst)
 					}
 				}
 				for _, inst := range ifs.attached[to] {
@@ -641,7 +660,7 @@ func (p *Plan) network(v View) (netBundle, []string) {
 						// Attached to an instance outside the plan, the address is that one's
 						// (outside).
 						if r.Managed() {
-							b.foreignInst = append(b.foreignInst, r.Address+"\x00"+to+"\x00"+inst+"\x00bound\x00"+ifaceGroups(to))
+							beyond(&b.foreignInst, r.Address+"\x00"+to+"\x00"+inst+"\x00bound\x00"+ifaceGroups(to), inst)
 						}
 					case ifs.own[to]:
 						eip[inst] = true
@@ -658,17 +677,17 @@ func (p *Plan) network(v View) (netBundle, []string) {
 	notes = append(notes, ifs.notes...)
 	for _, g := range ifs.grouped {
 		if len(ifs.attached[g.iface]) == 0 && ifs.described[g.iface] == nil && !IsPlaceholder(g.iface) {
-			b.foreignSG = append(b.foreignSG, g.address+"\x00"+g.iface+"\x00"+rulesOf(g.group))
+			beyond(&b.foreignSG, g.address+"\x00"+g.iface+"\x00"+rulesOf(g.group), "")
 		}
 		if inst := outsider(g.iface); inst != "" {
-			b.foreignInst = append(b.foreignInst, g.address+"\x00"+g.iface+"\x00"+inst+"\x00grouped\x00"+rulesOf(g.group))
+			beyond(&b.foreignInst, g.address+"\x00"+g.iface+"\x00"+inst+"\x00grouped\x00"+rulesOf(g.group), inst)
 		}
 	}
 	// And an interface the plan does not describe that it attaches to an instance outside it:
 	// what that interface gives the instance is not the plan's to say (outside).
 	for _, a := range ifs.attachments {
 		if ifs.described[a.iface] == nil && !managed[a.instance] {
-			b.foreignInst = append(b.foreignInst, a.address+"\x00"+a.iface+"\x00"+a.instance+"\x00attached\x00"+ifaceGroups(a.iface))
+			beyond(&b.foreignInst, a.address+"\x00"+a.iface+"\x00"+a.instance+"\x00attached\x00"+ifaceGroups(a.iface), a.instance)
 		}
 	}
 	// Whether an interface has an IPv6 address: one it asks for - a count above 0, addresses,
@@ -727,7 +746,35 @@ func (p *Plan) network(v View) (netBundle, []string) {
 			if !v6 {
 				what = "public"
 			}
-			b.foreignInst = append(b.foreignInst, r.Address+"\x00"+id+"\x00"+inst+"\x00"+what+"\x00"+ifaceGroups(id))
+			beyond(&b.foreignInst, r.Address+"\x00"+id+"\x00"+inst+"\x00"+what+"\x00"+ifaceGroups(id), inst)
+		}
+	}
+	// An interface the plan describes, attached to an instance outside it, giving no address:
+	// what reaches that instance through it, from the instances of the plan, is not the
+	// plan's to say (outside). One giving an address is noted above, with that address. And
+	// one the plan manages, giving an address, that it attaches to no instance: what the
+	// address leads to, if anything, is not the plan's to say either. It is noted where it is
+	// new, or where its groups change: attached to nothing, nothing lies beyond it. One that an
+	// attachment the plan does not settle may attach is noted with that attachment, below.
+	for _, r := range p.Resources(v, "aws_network_interface") {
+		id := p.id(v, r)
+		if ifs.described[id] != r {
+			continue
+		}
+		for _, inst := range ifs.attached[id] {
+			switch key := r.Address + "\x00" + id + "\x00" + inst + "\x00joined\x00" + ifaceGroups(id); {
+			case managed[inst]:
+			case addressing[id]:
+				b.quiet = append(b.quiet, key)
+			default:
+				beyond(&b.foreignInst, key, inst)
+			}
+		}
+		if r.Managed() && len(ifs.attached[id]) == 0 && (addressing[id] || ifaceV6(id, r)) {
+			addressing[id], unattached[id] = true, true
+			if !slices.ContainsFunc(ifs.loose, func(l looseAttachment) bool { return l.iface == id || l.iface == "" }) {
+				b.foreignInst = append(b.foreignInst, r.Address+"\x00"+id+"\x00\x00alone\x00"+ifaceGroups(id))
+			}
 		}
 	}
 	// An interface giving an address that an attachment the plan does not settle may attach -
@@ -954,7 +1001,7 @@ func (p *Plan) network(v View) (netBundle, []string) {
 			profile = rec.IamInstanceProfile.Arn
 		}
 		for _, f := range foreign {
-			b.foreignIface = append(b.foreignIface, r.Address+"\x00"+f.iface+"\x00"+f.how+"\x00"+ifaceGroups(f.iface)+"\x00"+profile)
+			beyond(&b.foreignIface, r.Address+"\x00"+f.iface+"\x00"+f.how+"\x00"+ifaceGroups(f.iface)+"\x00"+profile, id)
 		}
 		// Addresses: what the instance has, when AWS already gave it; otherwise what it
 		// will get - a public address when it asks for one, when an Elastic IP is bound
@@ -971,6 +1018,13 @@ func (p *Plan) network(v View) (netBundle, []string) {
 				held = true
 			}
 		}
+		// Changed in place, it keeps an address it has: the provider marks it known only after
+		// apply on a change that stops the instance, and an Elastic IP bound to it - wherever
+		// that was made - stays bound.
+		kept := ""
+		if was := p.byAddr[Prior][r.Address]; !pubKnown && v == Planned && was != nil && !contains(r.Actions, "create") {
+			kept, _ = p.Assigned(Prior, was, "public_ip") // settled in the state the plan starts from
+		}
 		addressed := true
 		switch {
 		case eip[id] || leadEIP || (assocKnown && assoc):
@@ -979,6 +1033,8 @@ func (p *Plan) network(v View) (netBundle, []string) {
 			// AWS already said: an address, or none.
 		case !assocSettled || held:
 			addressed = false
+		case kept != "":
+			pub = kept
 		case assocKnown && !assoc:
 			pub = ""
 		case subnetKnown[rec.SubnetID] && publicOnLaunch[rec.SubnetID]:

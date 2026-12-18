@@ -105,7 +105,6 @@ func (p *Plan) change(opts ingestion.Options) (ingestion.Change, error) {
 	if p.overBudget() { // before building feeds from a state the plan does not describe
 		return ingestion.Change{}, p.refusal()
 	}
-	beyond := outside(prior, planned, live)
 	// What the estate decides better than the plan. An instance whose exposure the plan
 	// does not touch - same subnet and routes, same groups and rules, same addresses - is
 	// exposed or not as the estate says: the plan may not describe its subnet's routing,
@@ -133,6 +132,22 @@ func (p *Plan) change(opts ingestion.Options) (ingestion.Change, error) {
 	}
 	// Compared before finish leaves anything to the estate, which it does on both sides.
 	changed := changedNodes(was, now)
+	// A route the plan does not describe is noted again, though it is as it was, where the
+	// plan changes what lies beyond the instance it reaches - beyond any instance already
+	// running, where which one it reaches is not known.
+	dirty := changedBehind(was, now)
+	running := false
+	for _, ev := range was {
+		for _, n := range ev.Nodes {
+			running = running || n.Label == ontology.LabelVirtualMachine && dirty[n.ID]
+		}
+	}
+	beyond := outside(prior, planned, live, func(inst string) bool {
+		if inst == "" {
+			return running
+		}
+		return dirty[ontology.ScopedID(ontology.LabelVirtualMachine, p.Account, inst)]
+	})
 	before := p.finish(was, prior, ingestion.Options{}, settled, nil)
 	after := p.finish(now, planned, opts, settled, changed)
 	if p.overBudget() { // laid over the live feeds, the plan is read again

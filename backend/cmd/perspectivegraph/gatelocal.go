@@ -253,6 +253,7 @@ func localVerdict(ctx context.Context, o localOpts) (gateVerdict, error) {
 	v := buildVerdict(snap, paths, o.slug, o.sha)
 	v.Attribution = "commit"
 	v.Incomplete = joinReasons(est.partial, impact.IncompleteReason(reports.unknown, reports.outside))
+	v.outside, v.readLive = reports.outside, o.awsRegion != "" || o.collectAWSFn != nil
 	return v, nil
 }
 
@@ -328,6 +329,7 @@ func (o localOpts) diffVerdict(ctx context.Context, norm *normalization.Normaliz
 	}
 	v := verdictFromImpact(res)
 	v.Incomplete = joinReasons(est.partial, res.Incomplete)
+	v.outside, v.readLive = reports.outside, o.awsRegion != "" || o.collectAWSFn != nil
 	return v, nil
 }
 

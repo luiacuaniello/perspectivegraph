@@ -17,6 +17,7 @@ import (
 
 	"github.com/luiacuaniello/perspectivegraph/internal/auth"
 	"github.com/luiacuaniello/perspectivegraph/internal/ingestion"
+	"github.com/luiacuaniello/perspectivegraph/internal/ingestion/terraform"
 )
 
 // The exit codes are the whole interface: a CI runner reads them, not the prose.
@@ -61,6 +62,11 @@ type gateVerdict struct {
 	// still a real path, so BLOCKED survives - but "no path" on partial data is not
 	// clean, it is unknown, and it is reported as such.
 	Incomplete string `json:"incomplete,omitempty"`
+
+	// What the advice on an unknown verdict goes by in local mode, which knows it: the
+	// notes outside the plan, all of them, and whether the account was read live.
+	outside  []string
+	readLive bool
 }
 
 type gatePath struct {
@@ -391,6 +397,23 @@ func reportAndExit(v gateVerdict, slug, sha string, maxCritical int, allowUnknow
 	os.Exit(gateExitClean)
 }
 
+// shownOutside are the notes outside the plan that a verdict's reason shows, and whether
+// it holds more than it shows (impact.IncompleteReason).
+func shownOutside(reason string) (notes []string, more bool) {
+	_, rest, ok := strings.Cut(reason, "outside the plan - ")
+	if !ok {
+		return nil, false
+	}
+	for _, n := range strings.Split(rest, "; ") {
+		if strings.HasPrefix(n, "and ") && strings.HasSuffix(n, " more") {
+			more = true
+			continue
+		}
+		notes = append(notes, n)
+	}
+	return notes, more
+}
+
 func shortSHA(sha string) string {
 	if len(sha) > 8 {
 		return sha[:8]
@@ -609,10 +632,32 @@ func printGateVerdict(w io.Writer, v gateVerdict, slug, sha string, maxCritical 
 		fmt.Fprintf(w, "  Part of the change is %s, so \"no attack path\" cannot be trusted.\n", v.Incomplete)
 		var fixes []string
 		if beyond {
-			fixes = append(fixes, "read the account as well (-aws-region), so the plan meets the network it does not describe")
+			// A live read settles what the account holds, not a network interface the plan
+			// does not describe or an instance outside it: those are listed either way.
+			notes, more := v.outside, false
+			if notes == nil { // server mode: the notes its reason shows
+				notes, more = shownOutside(v.Incomplete)
+			}
+			live, stays := more, false
+			for _, n := range notes {
+				if terraform.LiveReadSettles(n) {
+					live = true
+				} else {
+					stays = true
+				}
+			}
+			if live && !v.readLive {
+				fixes = append(fixes, "read the account as well (-aws-region), so the plan meets the network it does not describe")
+			}
+			if stays {
+				fixes = append(fixes, "a live read settles neither the network interfaces nor the instances listed above: describe the interfaces with a data source read while planning, and manage the instances in the configuration")
+			}
 		}
 		if afterApply {
 			fixes = append(fixes, "plan again once what it refers to exists")
+		}
+		if len(fixes) == 0 {
+			fixes = append(fixes, "check by hand what is listed above")
 		}
 		fixes[0] = strings.ToUpper(fixes[0][:1]) + fixes[0][1:]
 		fmt.Fprintf(w, "  This is NOT a clean result. %s, or pass -allow-unknown.\n", strings.Join(fixes, "; "))
