@@ -9,6 +9,20 @@ When a release needs you to **do** something - set a new variable, change a requ
 send - that is in [docs/UPGRADING.md](docs/UPGRADING.md). Read it before upgrading; a
 version absent from it needs no action.
 
+## [1.44.0](https://github.com/luiacuaniello/perspectivegraph/compare/v1.43.4...v1.44.0) (2026-12-18)
+
+
+### Features
+
+* keep new graphs in plain tables, deprecate Apache AGE ([#489](https://github.com/luiacuaniello/perspectivegraph/issues/489)) ([b176201](https://github.com/luiacuaniello/perspectivegraph/commit/b176201425bc75f468750c67aed760ce90338d17))
+
+
+### Bug Fixes
+
+* **deps:** serve the dashboard with nginx 1.31.11 for six nginx CVEs ([03a8940](https://github.com/luiacuaniello/perspectivegraph/commit/03a8940a606e09d12923614337eda21fc93a24d2))
+* **gate:** read more of an instance's network interfaces ([#516](https://github.com/luiacuaniello/perspectivegraph/issues/516)) ([93694ef](https://github.com/luiacuaniello/perspectivegraph/commit/93694efcf1f29b61f9880cb568a8b2d997a294a6))
+* **gate:** read more of what a Terraform plan gives an instance ([#514](https://github.com/luiacuaniello/perspectivegraph/issues/514)) ([9f994e5](https://github.com/luiacuaniello/perspectivegraph/commit/9f994e50893ea56460699985a60807dcf7153851))
+
 ## [1.43.4](https://github.com/luiacuaniello/perspectivegraph/compare/v1.43.3...v1.43.4) (2026-12-16)
 
 
