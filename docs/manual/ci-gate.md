@@ -203,12 +203,26 @@ outside the plan, and a run that finds no route is `unknown` rather than clean. 
 read or without, is a network interface the plan does not describe that an Elastic IP is bound to
 or a security group is added to, or that the plan attaches to an instance - one it manages or
 not - or launches one with: the instance the address or the group is of, or the addresses and
-groups the interface gives an instance, are not the plan's to say. So is a network interface
-attached to an instance the plan does not manage - or forgets with a `removed` block, which leaves
-it running - that the plan binds an Elastic IP to or adds a security group to, or that has an IPv6
-address or a public address a data source shows: where the address or the group leads is not the
-plan's to say. Each can be listed where the plan brings it, or changes what reaches through it -
-the rules of a group added to it among them.
+groups the interface gives an instance, are not the plan's to say. So is an instance the plan does
+not manage - or forgets with a `removed` block, which leaves it running - that the plan binds an
+Elastic IP to, or that a network interface is attached to which the plan describes, binds an
+Elastic IP to or adds a security group to, or which has an IPv6 address or a public address a data
+source shows: where the address, the group or the interface leads is not the plan's to say. So is
+a network interface the plan manages that has a public or IPv6 address and that it attaches to no
+instance: where the address leads, if anywhere, is not the plan's to say either. Each can be
+listed where the plan brings it, or changes what reaches through it - the rules of a group added
+to it, the groups of an interface the plan describes - or changes what lies beyond the instance a
+route through it reaches, or beyond any instance already running where the plan does not say
+which: what that instance's role may do, the profile it holds, a store it reaches now marked as one
+to keep.
+
+An `unknown` verdict says what settles what it lists. A live read settles what the account holds,
+so it names `aws-region` where the run did not read the account. A live read settles neither a
+network interface the plan does not describe nor an instance outside the plan: describe the
+interface in the configuration - an `aws_network_interface` data source read while planning - and
+manage the instance there, in the configuration that binds or attaches what reaches it; attach
+there, to an instance it manages, an interface the plan gives an address. What is left once the
+account is read, it says to check by hand. `allow-unknown` passes the build either way.
 
 Nothing in the plan is judged by rules of its own. Each state is written in the shapes the AWS
 API returns and read by the collectors that read a live account, so a planned instance is judged

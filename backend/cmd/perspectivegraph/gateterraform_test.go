@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
 
+	"github.com/luiacuaniello/perspectivegraph/internal/impact"
 	"github.com/luiacuaniello/perspectivegraph/internal/ingestion"
 	"github.com/luiacuaniello/perspectivegraph/internal/ingestion/cloudnet"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
@@ -227,5 +229,129 @@ func TestTheLiveNetworkIsThePlansAccounts(t *testing.T) {
 	two := localOpts{liveFeeds: map[string]map[string][]byte{"111122223333": feeds("a"), "444455556666": feeds("b")}}
 	if string(two.feedsFor("444455556666")["cloudnet"]) != "b" || two.feedsFor("") != nil {
 		t.Error("with several accounts read, only the plan's own")
+	}
+}
+
+// The advice on an unknown verdict names what settles what is outside the plan: a live read
+// (-aws-region) for what the account holds, where the account was not read already; describing
+// them in the configuration for a network interface the plan does not describe, or an instance
+// outside it, which a live read does not settle. Server mode has only the notes its reason
+// shows to go by, and those beyond them may be either.
+func TestTheAdviceOnAnUnknownVerdictNamesWhatSettlesIt(t *testing.T) {
+	const (
+		group    = "security group sg-0a1 is opened to the internet on tcp/22, and what the plan does not describe - an instance, a load balancer - may use it"
+		iface    = "aws_eip.e: the network interface eni-0123456789abcdef0 it is bound to is outside the plan, so the instance it is an address of, if any, is not known"
+		live     = "ead the account as well (-aws-region)"
+		describe = " live read settles neither the network interfaces nor the instances listed above: describe the interfaces with a data source read while planning, and manage the instances in the configuration"
+		byHand   = "Check by hand what is listed above"
+	)
+	for _, c := range []struct {
+		name      string
+		notes     []string
+		readLive  bool
+		server    string // the reason alone, as server mode has it
+		want, not []string
+	}{
+		{name: "a group", notes: []string{group}, want: []string{"R" + live}, not: []string{describe}},
+		{name: "an interface", notes: []string{iface}, want: []string{"A" + describe}, not: []string{live}},
+		{name: "both", notes: []string{iface, group}, want: []string{"R" + live, "; a" + describe}},
+		{name: "a group, the account read", notes: []string{group}, readLive: true, want: []string{byHand}, not: []string{live, describe}},
+		{name: "an interface, the account read", notes: []string{iface}, readLive: true, want: []string{"A" + describe}, not: []string{live}},
+		{name: "server mode, an interface", server: "outside the plan - " + iface, want: []string{"A" + describe}, not: []string{live}},
+		{name: "server mode, more than it shows", server: "outside the plan - " + iface + "; " + iface + "; " + iface + "; and 2 more",
+			want: []string{"R" + live, "; a" + describe}},
+	} {
+		v := gateVerdict{Analysed: true, Incomplete: c.server, outside: c.notes, readLive: c.readLive}
+		if c.server == "" {
+			v.Incomplete = impact.IncompleteReason(nil, c.notes)
+		}
+		var buf bytes.Buffer
+		printGateVerdict(&buf, v, localSlug, localSHA, 0)
+		for _, w := range c.want {
+			if !strings.Contains(buf.String(), w) {
+				t.Errorf("%s: want %q in\n%s", c.name, w, buf.String())
+			}
+		}
+		for _, n := range c.not {
+			if strings.Contains(buf.String(), n) {
+				t.Errorf("%s: want no %q in\n%s", c.name, n, buf.String())
+			}
+		}
+	}
+
+	// And local mode goes by all the notes, not the three of each kind its reason shows, and
+	// by whether it read the account - by either path it takes (-attribution). Four Elastic
+	// IPs, each bound to a network interface the plan does not describe: a live read settles
+	// none of them, whether it ran or not. A rule added to a group the plan does not describe,
+	// which the account read does not hold either: read already, there is nothing to add.
+	role := `{"address": "aws_iam_role.web", "mode": "managed", "type": "aws_iam_role", "name": "web",
+	   "values": {"name": "web", "path": "/", "arn": "arn:aws:iam::111122223333:role/web", "assume_role_policy": "{\"Statement\":[]}"}}`
+	var eips, changes []string
+	for i := 1; i <= 4; i++ {
+		eips = append(eips, fmt.Sprintf(`{"address": "aws_eip.e%d", "mode": "managed", "type": "aws_eip", "name": "e%d",
+		  "values": {"domain": "vpc", "network_interface": "eni-0%016d"}}`, i, i, i))
+		changes = append(changes, fmt.Sprintf(`{"address": "aws_eip.e%d", "change": {"actions": ["create"], "after_unknown": {"id": true, "public_ip": true}}}`, i))
+	}
+	rule := `{"address": "aws_security_group_rule.ssh", "mode": "managed", "type": "aws_security_group_rule", "name": "ssh",
+	   "values": {"type": "ingress", "security_group_id": "sg-0live", "from_port": 22, "to_port": 22, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"]}}`
+	planOf := func(resources, changes []string) string {
+		path := t.TempDir() + "/plan.json"
+		plan := `{"format_version": "1.2",
+		 "prior_state": {"values": {"root_module": {"resources": [` + role + `]}}},
+		 "planned_values": {"root_module": {"resources": [` + strings.Join(append([]string{role}, resources...), ",") + `]}},
+		 "resource_changes": [` + strings.Join(changes, ",") + `],
+		 "configuration": {"root_module": {"resources": []}}}`
+		if err := os.WriteFile(path, []byte(plan), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	network := []byte(`{"provider": "aws", "security_groups": [{"GroupId": "sg-0other", "GroupName": "other", "IpPermissions": []}]}`)
+	events, err := cloudnet.New().Parse(bytes.NewReader(network), ingestion.Options{Account: "111122223333"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name      string
+		path      string
+		read      bool
+		want, not []string
+	}{
+		{"four interfaces", planOf(eips, changes), false, []string{"and 1 more", "A" + describe}, []string{live}},
+		{"four interfaces, the account read", planOf(eips, changes), true, []string{"and 1 more", "A" + describe}, []string{live}},
+		{"a group", planOf([]string{rule}, []string{`{"address": "aws_security_group_rule.ssh", "change": {"actions": ["create"], "after_unknown": {"id": true}}}`}),
+			false, []string{"sg-0live", "R" + live}, []string{describe}},
+		{"a group the account read does not hold", planOf([]string{rule}, []string{`{"address": "aws_security_group_rule.ssh", "change": {"actions": ["create"], "after_unknown": {"id": true}}}`}),
+			true, []string{"sg-0live", byHand}, []string{live, describe}},
+	} {
+		for _, attribution := range []string{"diff", "commit"} {
+			o := localOpts{slug: localSlug, sha: localSHA, repository: localSlug, attribution: attribution, account: "111122223333",
+				reports: []reportSpec{{source: "terraform", path: c.path}}}
+			if c.read {
+				o.collectAWSFn = func(context.Context) (liveRead, error) {
+					return liveRead{events: events, feeds: map[string]map[string][]byte{"111122223333": {"cloudnet": network}}}, nil
+				}
+			}
+			v, err := localVerdict(context.Background(), o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var buf bytes.Buffer
+			printGateVerdict(&buf, v, localSlug, localSHA, 0)
+			out := buf.String()
+			if !strings.Contains(out, "UNKNOWN") {
+				t.Errorf("%s, %s: want UNKNOWN in\n%s", c.name, attribution, out)
+			}
+			for _, w := range c.want {
+				if !strings.Contains(out, w) {
+					t.Errorf("%s, %s: want %q in\n%s", c.name, attribution, w, out)
+				}
+			}
+			for _, n := range c.not {
+				if strings.Contains(out, n) {
+					t.Errorf("%s, %s: want no %q in\n%s", c.name, attribution, n, out)
+				}
+			}
+		}
 	}
 }

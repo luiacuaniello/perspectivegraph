@@ -57,35 +57,16 @@ annotations:
   artifacthub.io/license: Apache-2.0
   artifacthub.io/containsSecurityUpdates: "true"
   artifacthub.io/changes: |
-    - kind: changed
-      description: A new install keeps its graph in plain PostgreSQL tables, even where Apache AGE is installed; an install whose graph is in AGE stays there, with nothing to do at the upgrade
-      links:
-        - name: Upgrade notes
-          url: https://docs.a3thinker.it/upgrading/#plain-tables-are-the-default-and-apache-age-is-deprecated
-    - kind: deprecated
-      description: Apache AGE as the graph store, and ANALYZER_DB_PATHS with it. 2.0.0 removes them; perspectivegraph copy-graph -all moves a graph to plain tables, and a backend still on AGE says so at every start, on /metrics and in an info alert
-      links:
-        - name: Upgrade notes
-          url: https://docs.a3thinker.it/upgrading/#plain-tables-are-the-default-and-apache-age-is-deprecated
     - kind: security
-      description: A Terraform plan opening a route through an Elastic IP bound to a network interface attached to an instance, other than the one AWS creates with it, can now block the merge gate, which could pass it; the instance has the address, reached through that interface's subnet and security groups. An instance a plan launches with interfaces created apart from it, unknown on 1.43.3 and 1.43.4, is judged by them, and an Elastic IP on an interface the plan does not describe, or on one attached to an instance it does not manage, can be listed as unknown
+      description: A Terraform plan opening a route through an Elastic IP or a network interface can now block the merge gate, or come back unknown, where it could pass - more of how they reach an instance is read, more of what they reach outside the plan is listed, and listed again where the plan changes only what lies beyond the instance such a route reaches
       links:
-        - name: GHSA-h7f8-7rrf-7p5g
-          url: https://github.com/luiacuaniello/perspectivegraph/security/advisories/GHSA-h7f8-7rrf-7p5g
         - name: Upgrade notes
-          url: https://docs.a3thinker.it/upgrading/#the-merge-gate-an-elastic-ip-on-any-of-an-instances-network-interfaces
-    - kind: security
-      description: A Terraform plan opening a route through a security group an aws_network_interface_sg_attachment adds to an instance's network interface, or that the plan gives the interface an instance was launched with, through an IPv6 address of a network interface attached to an instance, or through the public address an aws_network_interface data source shows of one, can now block the merge gate, which could pass it
+          url: https://docs.a3thinker.it/upgrading/#the-merge-gate-more-of-what-a-plans-elastic-ips-and-network-interfaces-reach
+    - kind: fixed
+      description: An unknown verdict names aws-region only where a live read would settle what it lists and the run did not read the account; a network interface the plan does not describe and an instance outside the plan, which a live read does not settle, it leaves to the configuration
       links:
-        - name: GHSA-h7f8-7rrf-7p5g
-          url: https://github.com/luiacuaniello/perspectivegraph/security/advisories/GHSA-h7f8-7rrf-7p5g
         - name: Upgrade notes
-          url: https://docs.a3thinker.it/upgrading/#the-merge-gate-the-security-groups-and-ipv6-addresses-of-an-instances-network-interfaces
-    - kind: security
-      description: The dashboard image runs nginx 1.31.11, which fixes six flaws in the worker process of nginx 1.31.10; the configuration the image and the chart ship uses none of the features they need - TLS, HTTP/3, FastCGI, subrequests, a variable root, mp4
-      links:
-        - name: nginx 1.31.11 changes
-          url: https://nginx.org/en/CHANGES
+          url: https://docs.a3thinker.it/upgrading/#the-merge-gate-more-of-what-a-plans-elastic-ips-and-network-interfaces-reach
   artifacthub.io/images: |
     - name: backend
       image: ghcr.io/luiacuaniello/perspectivegraph:v1.44.0 # x-release-please-version

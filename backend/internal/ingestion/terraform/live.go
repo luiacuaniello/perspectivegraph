@@ -560,7 +560,7 @@ func admitted(b netBundle) map[string]admits {
 //
 // What the live read holds is not listed: laid over the account, the plan meets it there.
 // Only what the plan changes counts, so a plan that leaves these as they were lists nothing.
-func outside(prior, planned bundles, live *liveState) []string {
+func outside(prior, planned bundles, live *liveState, behind func(instance string) bool) []string {
 	inLive := map[string]bool{}
 	if live != nil && live.net != nil {
 		for _, g := range live.net.SecurityGroups {
@@ -746,53 +746,73 @@ func outside(prior, planned bundles, live *liveState) []string {
 	// A network interface the plan does not describe, which an instance is launched with, an
 	// Elastic IP is bound to, a group is added to, or the plan attaches to an instance: what
 	// it is attached to, the groups it is reached through and any address it has are not the
-	// plan's to say, and the account read live does not say either. And an interface attached
-	// to an instance outside the plan, which an Elastic IP or a group the plan adds, or an
-	// address of its own, reaches that one through: where that leads is not the plan's to
-	// say. Each is noted where it is new, or where what it is reached with changed.
+	// plan's to say. And an interface attached to an instance outside the plan, which an
+	// Elastic IP or a group the plan adds, or an address of its own, reaches that one through:
+	// where that leads is not the plan's to say. Each is noted where it is new, or where what
+	// it is reached with changed, or where the plan changes what lies beyond the instance a
+	// route through it reaches (behind) - beyond any instance already running, where which one
+	// it reaches is not known.
 	wasIface := map[string]bool{}
-	for _, f := range slices.Concat(was.foreignIface, was.foreignEIP, was.foreignSG, was.foreignInst) {
+	for _, f := range slices.Concat(was.foreignIface, was.foreignEIP, was.foreignSG, was.foreignInst, was.quiet) {
 		wasIface[f] = true
+	}
+	due := func(f string) (bool, string) {
+		inst, reaches := now.behind[f]
+		switch {
+		case !wasIface[f]:
+			return true, ""
+		case reaches && behind != nil && behind(inst):
+			return true, ", and the plan changes where a route through it leads"
+		}
+		return false, ""
 	}
 	for _, f := range now.foreignIface {
 		parts := strings.SplitN(f, "\x00", 4)
+		ok, more := due(f)
 		switch {
-		case wasIface[f] || len(parts) < 4:
+		case !ok || len(parts) < 4:
 		case parts[2] == "launched":
-			notes = append(notes, parts[0]+": it is launched with the network interface "+parts[1]+", which is outside the plan, so the security groups it is reached through are not known")
+			notes = append(notes, parts[0]+": it is launched with the network interface "+parts[1]+", which is outside the plan, so the security groups it is reached through are not known"+more)
 		case parts[2] == "bound":
-			notes = append(notes, parts[0]+": its network interface "+parts[1]+", which an Elastic IP is bound to, is outside the plan, so the security groups the address is reached through are not known")
+			notes = append(notes, parts[0]+": its network interface "+parts[1]+", which an Elastic IP is bound to, is outside the plan, so the security groups the address is reached through are not known"+more)
 		default:
-			notes = append(notes, parts[0]+": its network interface "+parts[1]+" is outside the plan, so the addresses it gives the instance, and the security groups they are reached through, are not known")
+			notes = append(notes, parts[0]+": its network interface "+parts[1]+" is outside the plan, so the addresses it gives the instance, and the security groups they are reached through, are not known"+more)
 		}
 	}
 	for _, f := range now.foreignEIP {
 		eip, iface, _ := strings.Cut(f, "\x00")
-		if !wasIface[f] {
-			notes = append(notes, eip+": the network interface "+iface+" it is bound to is outside the plan, so the instance it is an address of, if any, is not known")
+		if ok, more := due(f); ok {
+			notes = append(notes, eip+": the network interface "+iface+" it is bound to is outside the plan, so the instance it is an address of, if any, is not known"+more)
 		}
 	}
 	for _, f := range now.foreignSG {
 		attachment, rest, _ := strings.Cut(f, "\x00")
 		iface, _, _ := strings.Cut(rest, "\x00")
-		if !wasIface[f] {
-			notes = append(notes, attachment+": the network interface "+iface+" it adds a security group to is outside the plan, so the instance it is attached to, if any, is not known")
+		if ok, more := due(f); ok {
+			notes = append(notes, attachment+": the network interface "+iface+" it adds a security group to is outside the plan, so the instance it is attached to, if any, is not known"+more)
 		}
 	}
 	for _, f := range now.foreignInst {
 		parts := strings.SplitN(f, "\x00", 5)
+		ok, more := due(f)
 		switch {
-		case wasIface[f] || len(parts) < 5:
+		case !ok || len(parts) < 5:
 		case parts[3] == "bound":
-			notes = append(notes, parts[0]+": the network interface "+parts[1]+" it is bound to is attached to the instance "+parts[2]+", which is outside the plan, so where the address leads is not known")
+			notes = append(notes, parts[0]+": the network interface "+parts[1]+" it is bound to is attached to the instance "+parts[2]+", which is outside the plan, so where the address leads is not known"+more)
 		case parts[3] == "grouped":
-			notes = append(notes, parts[0]+": the network interface "+parts[1]+" it adds a security group to is attached to the instance "+parts[2]+", which is outside the plan, so where the group leads is not known")
+			notes = append(notes, parts[0]+": the network interface "+parts[1]+" it adds a security group to is attached to the instance "+parts[2]+", which is outside the plan, so where the group leads is not known"+more)
 		case parts[3] == "public":
-			notes = append(notes, parts[0]+": it has a public address and is attached to the instance "+parts[2]+", which is outside the plan, so where the address leads is not known")
+			notes = append(notes, parts[0]+": it has a public address and is attached to the instance "+parts[2]+", which is outside the plan, so where the address leads is not known"+more)
 		case parts[3] == "attached":
-			notes = append(notes, parts[0]+": it attaches the network interface "+parts[1]+", which is outside the plan, to the instance "+parts[2]+", which is outside it too, so what reaches that instance through it is not known")
+			notes = append(notes, parts[0]+": it attaches the network interface "+parts[1]+", which is outside the plan, to the instance "+parts[2]+", which is outside it too, so what reaches that instance through it is not known"+more)
+		case parts[3] == "direct":
+			notes = append(notes, parts[0]+": it binds an Elastic IP to the instance "+parts[2]+", which is outside the plan, so where the address leads is not known"+more)
+		case parts[3] == "joined":
+			notes = append(notes, parts[0]+": it is attached to the instance "+parts[2]+", which is outside the plan, so what reaches that instance through it is not known"+more)
+		case parts[3] == "alone":
+			notes = append(notes, parts[0]+": it has a public or IPv6 address and the plan attaches it to no instance, so where the address leads, if anywhere, is not known"+more)
 		default:
-			notes = append(notes, parts[0]+": it has an IPv6 address and is attached to the instance "+parts[2]+", which is outside the plan, so where the address leads is not known")
+			notes = append(notes, parts[0]+": it has an IPv6 address and is attached to the instance "+parts[2]+", which is outside the plan, so where the address leads is not known"+more)
 		}
 	}
 	wasLoose := map[string]bool{}
@@ -823,6 +843,24 @@ func outside(prior, planned bundles, live *liveState) []string {
 	}
 	return dedupe(notes)
 }
+
+// LiveReadSettles says whether a note outside the plan (ingestion.Change.Outside) is one a
+// live read of the account can settle: what the account holds and the plan does not
+// describe - a security group, subnet, route table, network ACL, load balancer, target
+// group or API, and the rules of a group or the task definition one of its resources uses.
+// A network interface the plan does not describe, and an instance outside it that one is
+// attached to, are listed with a live read or without.
+func LiveReadSettles(note string) bool {
+	for _, kind := range liveKinds {
+		if strings.HasPrefix(note, kind+" ") {
+			return true
+		}
+	}
+	return strings.Contains(note, ": its security group ") || strings.Contains(note, ": its task definition ")
+}
+
+// liveKinds are what the notes a live read can settle name first (outside's whyAs).
+var liveKinds = []string{"security group", "route table", "subnet", "network ACL", "load balancer", "target group", "API"}
 
 // openRoutes lists the routes of a state's APIs that ask for nothing, as (API, route).
 func openRoutes(b apiBundle) [][2]string {
@@ -895,6 +933,80 @@ func changedNodes(before, after []ontology.Event) map[string]bool {
 			if networkEdge[e.Type] && !edges[string(e.Type)+"\x00"+e.From+"\x00"+e.To] {
 				out[e.To] = true
 			}
+		}
+	}
+	return out
+}
+
+// changedBehind are the assets beyond which a plan changes something: those from which, in
+// the state it leads to, an asset it adds or changes is reached, or an edge it adds or
+// changes - a role an instance takes, what that role may do, a store now marked as one to
+// keep. A route the plan does not describe, which reaches one of them, leads somewhere new
+// though the route itself is as it was. What reaches an asset - its exposure - and its name
+// are left out: they change what leads to it, not what lies beyond it. What the plan takes
+// away is left out too: a route ends sooner, not elsewhere.
+func changedBehind(before, after []ontology.Event) map[string]bool {
+	read := func(evs []ontology.Event) (nodes, edges map[string]string) {
+		props := map[string]map[string]any{}
+		all := map[string][]string{}
+		for _, ev := range evs {
+			for _, n := range ev.Nodes {
+				m := props[n.ID]
+				if m == nil {
+					m = map[string]any{}
+					props[n.ID] = m
+				}
+				for k, v := range n.Properties {
+					m[k] = v
+				}
+				m["\x00label"] = n.Label
+			}
+			for _, e := range ev.Edges {
+				k := string(e.Type) + "\x00" + e.From + "\x00" + e.To
+				all[k] = append(all[k], fingerprint(e))
+			}
+		}
+		nodes, edges = map[string]string{}, map[string]string{}
+		for id, m := range props {
+			for _, k := range exposureProps {
+				delete(m, k)
+			}
+			nodes[id] = fingerprint(m)
+		}
+		for k, fps := range all {
+			slices.Sort(fps)
+			edges[k] = strings.Join(fps, "\n")
+		}
+		return nodes, edges
+	}
+	wasNodes, wasEdges := read(before)
+	nowNodes, nowEdges := read(after)
+	out := map[string]bool{}
+	var queue []string
+	mark := func(id string) {
+		if !out[id] {
+			out[id] = true
+			queue = append(queue, id)
+		}
+	}
+	for id, fp := range nowNodes {
+		if was, ok := wasNodes[id]; !ok || was != fp {
+			mark(id)
+		}
+	}
+	into := map[string][]string{}
+	for k, fp := range nowEdges {
+		parts := strings.SplitN(k, "\x00", 3)
+		into[parts[2]] = append(into[parts[2]], parts[1])
+		if was, ok := wasEdges[k]; !ok || was != fp {
+			mark(parts[1])
+		}
+	}
+	for len(queue) > 0 {
+		id := queue[0]
+		queue = queue[1:]
+		for _, from := range into[id] {
+			mark(from)
 		}
 	}
 	return out
