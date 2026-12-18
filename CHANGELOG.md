@@ -9,6 +9,14 @@ When a release needs you to **do** something - set a new variable, change a requ
 send - that is in [docs/UPGRADING.md](docs/UPGRADING.md). Read it before upgrading; a
 version absent from it needs no action.
 
+## [1.44.1](https://github.com/luiacuaniello/perspectivegraph/compare/v1.44.0...v1.44.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* **gate:** list interfaces whose addresses a plan does not show ([#520](https://github.com/luiacuaniello/perspectivegraph/issues/520)) ([74d3430](https://github.com/luiacuaniello/perspectivegraph/commit/74d34302522cfe8684df42518e7745c9a5d9d143))
+* **gate:** read more of what a plan's Elastic IPs and interfaces reach ([#518](https://github.com/luiacuaniello/perspectivegraph/issues/518)) ([37f279c](https://github.com/luiacuaniello/perspectivegraph/commit/37f279c0daff086033d2ef89f4225b35b5bdf9f1))
+
 ## [1.44.0](https://github.com/luiacuaniello/perspectivegraph/compare/v1.43.4...v1.44.0) (2026-12-18)
 
 
