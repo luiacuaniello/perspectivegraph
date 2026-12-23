@@ -427,10 +427,12 @@ Two changes close that:
 - **`PG_ENV=production` now refuses to start** when the graph store is unavailable, instead of
   falling back. Set `PG_ENV=demo` if you genuinely want the in-memory store, or
   `GRAPH_STRICT=true` to get the same refusal outside production.
-- When the fallback *does* engage (demo profiles), `/healthz` reports 503 with the reason,
-  so nothing downstream mistakes it for a working deployment. A deployment that runs
-  in-memory **by design** stays healthy - that is the demo working as intended, not a
-  failure.
+- When the fallback *does* engage in any other environment you name (`PG_ENV=staging`,
+  say), `/healthz` reports 503 with the reason, so nothing downstream mistakes it for a
+  working deployment. With `PG_ENV=demo`, the default, it keeps answering 200: running
+  without a database is what that profile is for, not a failure. There, only the
+  `graph store UNAVAILABLE` warning in the log and the `perspectivegraph_graph_store_info`
+  metric say that the graph is in memory.
 
 `/healthz` does **not** fail while the event bus is down, on purpose: the API still
 serves the graph it has, and taking every replica out of rotation for a NATS restart

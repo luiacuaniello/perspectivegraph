@@ -1,0 +1,30 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_api_gateway_stage.prod", "mode": "managed", "type": "aws_api_gateway_stage", "name": "prod", "values": {"rest_api_id": "r1e2s3t4a5", "stage_name": "prod", "deployment_id": "dep0a1", "region": "eu-north-1", "id": "ags-r1e2s3t4a5-prod"}},
+      {"address": "aws_api_gateway_integration.orders", "mode": "managed", "type": "aws_api_gateway_integration", "name": "orders", "values": {"rest_api_id": "r1e2s3t4a5", "resource_id": "res0orders", "http_method": "GET", "type": "AWS_PROXY", "integration_http_method": "POST", "uri": "arn:aws:apigateway:eu-north-1:lambda:path/2015-03-31/functions/arn:aws:lambda:eu-north-1:111122223333:function:catalog/invocations", "connection_type": "INTERNET", "connection_id": "", "region": "eu-north-1", "id": "agi-r1e2s3t4a5-res0orders-GET"}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_api_gateway_stage.prod", "mode": "managed", "type": "aws_api_gateway_stage", "name": "prod", "values": {"rest_api_id": "r1e2s3t4a5", "stage_name": "prod", "deployment_id": "dep0a1", "region": "eu-north-1", "id": "ags-r1e2s3t4a5-prod"}},
+      {"address": "aws_api_gateway_integration.orders", "mode": "managed", "type": "aws_api_gateway_integration", "name": "orders", "values": {"rest_api_id": "r1e2s3t4a5", "resource_id": "res0orders", "http_method": "GET", "type": "AWS_PROXY", "integration_http_method": "POST", "uri": "arn:aws:apigateway:eu-north-1:lambda:path/2015-03-31/functions/arn:aws:lambda:eu-north-1:111122223333:function:orders/invocations", "connection_type": "INTERNET", "connection_id": "", "region": "eu-north-1", "id": "agi-r1e2s3t4a5-res0orders-GET"}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_api_gateway_stage.prod", "change": {"actions": ["no-op"]}},
+    {"address": "aws_api_gateway_integration.orders", "change": {"actions": ["update"]}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_api_gateway_stage.prod", "mode": "managed", "type": "aws_api_gateway_stage", "name": "prod", "expressions": {}},
+        {"address": "aws_api_gateway_integration.orders", "mode": "managed", "type": "aws_api_gateway_integration", "name": "orders", "expressions": {}}
+      ]
+    }
+  }
+}

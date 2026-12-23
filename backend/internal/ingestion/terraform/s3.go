@@ -1,6 +1,11 @@
 package terraform
 
-import "strings"
+import (
+	"sort"
+	"strings"
+
+	"github.com/luiacuaniello/perspectivegraph/internal/ingestion"
+)
 
 // S3, in the shape of a Cloud Custodian export, which is how the engine reads buckets: per
 // bucket its tags, its policy, its Block Public Access settings and its ACL, and the
@@ -38,11 +43,22 @@ func (p *Plan) s3(v View) (custodianBundle, []string) {
 		order = append(order, name)
 		return r
 	}
+	// What a resource of either view writes of a bucket: its policy, its ACL.
+	written := map[[2]string]bool{}
+	for _, view := range []View{Prior, Planned} {
+		for _, r := range p.Resources(view, "aws_s3_bucket_policy", "aws_s3_bucket_acl") {
+			if r.Managed() {
+				name, _ := p.Single(view, r, "bucket") // unsettled: noted below
+				written[[2]string{r.Type, name}] = true
+			}
+		}
+	}
 	for _, r := range p.Resources(v, "aws_s3_bucket") {
 		if !r.Managed() {
 			continue
 		}
-		res := bucket(p.nameOf(v, r))
+		name := p.nameOf(v, r)
+		res := bucket(name)
 		tags, settled := p.Tags(v, r)
 		if tags != nil {
 			res["Tags"] = tagList(tags)
@@ -50,16 +66,33 @@ func (p *Plan) s3(v View) (custodianBundle, []string) {
 		if !settled {
 			notes = append(notes, r.Address+": its tags are known only after apply")
 		}
-		// The bucket's own policy attribute, from the provider versions that wrote it
-		// there; aws_s3_bucket_policy below wins when both are set.
-		if cfg := p.configOf(r); cfg != nil {
-			if _, configured := cfg.Expressions["policy"]; configured {
-				if s, settled := p.Single(v, r, "policy"); s != "" {
-					res["Policy"] = s
-				} else if !settled {
-					notes = append(notes, r.Address+": its policy is known only after apply")
-				}
+		// The bucket's own attributes: from the provider versions that wrote a policy and an
+		// ACL there, or, where the configuration writes none, the policy and the grants the
+		// bucket had when the plan was made. Of what an aws_s3_bucket_policy or an
+		// aws_s3_bucket_acl writes, that resource says what it will be.
+		if p.configured(r, "policy") || !written[[2]string{"aws_s3_bucket_policy", name}] {
+			if s, settled := p.Single(v, r, "policy"); s != "" {
+				res["Policy"] = s
+			} else if !settled {
+				notes = append(notes, r.Address+": its policy is known only after apply")
 			}
+		}
+		var grants []any
+		if p.configured(r, "acl") {
+			acl, settled := p.Single(v, r, "acl")
+			if !settled {
+				notes = append(notes, r.Address+": the canned ACL it sets is known only after apply")
+			}
+			grants = cannedGrants(acl)
+		} else if p.configured(r, "grant") || !written[[2]string{"aws_s3_bucket_acl", name}] {
+			g, settled := p.ownGrants(v, r)
+			if !settled {
+				notes = append(notes, r.Address+": the grants it sets are known only after apply")
+			}
+			grants = g
+		}
+		if len(grants) > 0 {
+			res["Acl"] = map[string]any{"Grants": grants}
 		}
 	}
 	for _, r := range p.Resources(v, "aws_s3_bucket_policy") {
@@ -82,19 +115,13 @@ func (p *Plan) s3(v View) (custodianBundle, []string) {
 		if !r.Managed() {
 			continue
 		}
-		// Block Public Access only takes away: one whose bucket, or a setting, is unsettled
-		// is read as not there, or the setting as off, which errs toward reporting.
+		// Block Public Access only takes away: one whose bucket is unsettled is read as not
+		// there, which errs toward reporting.
 		name, _ := p.Single(v, r, "bucket") // unsettled: dropped
 		if name == "" {
 			continue
 		}
-		res := bucket(name)
-		cfg := map[string]any{}
-		for tf, aws := range blockKeys {
-			on, _, _ := p.Flag(v, r, tf) // unsettled: off
-			cfg[aws] = on
-		}
-		res["c7n:PublicAccessBlock"] = cfg
+		bucket(name)["c7n:PublicAccessBlock"] = p.publicAccess(v, r)
 	}
 	for _, r := range p.Resources(v, "aws_s3_bucket_acl") {
 		if !r.Managed() {
@@ -105,23 +132,14 @@ func (p *Plan) s3(v View) (custodianBundle, []string) {
 			notes = append(notes, r.Address+": the bucket it applies to is known only after apply")
 			continue
 		}
-		var grants []any
 		acl, settled := p.Single(v, r, "acl")
 		if !settled {
 			notes = append(notes, r.Address+": the canned ACL it sets is known only after apply")
 		}
-		switch acl {
-		case "public-read":
-			grants = append(grants, grant(allUsers, "READ"))
-		case "public-read-write":
-			grants = append(grants, grant(allUsers, "READ"), grant(allUsers, "WRITE"))
-		case "authenticated-read":
-			grants = append(grants, grant(authenticatedUsers, "READ"))
-		case "":
-			if settled {
-				g, gNotes := p.aclGrants(v, r)
-				grants, notes = append(grants, g...), append(notes, gNotes...)
-			}
+		grants := cannedGrants(acl)
+		if acl == "" && settled {
+			g, gNotes := p.aclGrants(v, r)
+			grants, notes = append(grants, g...), append(notes, gNotes...)
 		}
 		if len(grants) > 0 {
 			bucket(name)["Acl"] = map[string]any{"Grants": grants}
@@ -147,15 +165,21 @@ func (p *Plan) s3(v View) (custodianBundle, []string) {
 		if acct == "" {
 			acct = p.Account // not written: the provider's own account
 		}
-		cfg := map[string]any{}
-		for tf, aws := range blockKeys {
-			on, _, _ := p.Flag(v, r, tf) // unsettled: off
-			cfg[aws] = on
-		}
 		b.Policies = append(b.Policies, custodianPart{Policy: "terraform-plan-account", Resource: "aws.account",
-			Resources: []map[string]any{{"account_id": acct, "c7n:s3-public-block": cfg}}})
+			Resources: []map[string]any{{"account_id": acct, "c7n:s3-public-block": p.publicAccess(v, r)}}})
 	}
 	return b, notes
+}
+
+// publicAccess are the settings of a Block Public Access. One unsettled is read as off,
+// which errs toward reporting.
+func (p *Plan) publicAccess(v View, r *Resource) map[string]any {
+	cfg := map[string]any{}
+	for tf, aws := range blockKeys {
+		on, _, _ := p.Flag(v, r, tf) // unsettled: off
+		cfg[aws] = on
+	}
+	return cfg
 }
 
 // The groups a grant makes a bucket public to: anyone, and any AWS account in the world.
@@ -169,6 +193,99 @@ func grant(uri, permission string) map[string]any {
 		"Grantee":    map[string]any{"Type": "Group", "URI": uri},
 		"Permission": permission,
 	}
+}
+
+// cannedGrants are the grants of a canned ACL that make a bucket public.
+func cannedGrants(acl string) []any {
+	switch acl {
+	case "public-read":
+		return []any{grant(allUsers, "READ")}
+	case "public-read-write":
+		return []any{grant(allUsers, "READ"), grant(allUsers, "WRITE")}
+	case "authenticated-read":
+		return []any{grant(authenticatedUsers, "READ")}
+	}
+	return nil
+}
+
+// ownGrants are the grants on a bucket's own attribute that make it public, and whether the
+// plan settles them. One whose permissions it does not gives everything.
+func (p *Plan) ownGrants(v View, r *Resource) (grants []any, settled bool) {
+	n, settled := p.Count(v, r, "grant")
+	for i := range n {
+		uri, ok := p.Single(v, r, "grant", i, "uri")
+		settled = settled && ok
+		if !strings.HasSuffix(uri, "/AllUsers") && !strings.HasSuffix(uri, "/AuthenticatedUsers") {
+			continue
+		}
+		perms, _ := p.All(v, r, "grant", i, "permissions") // unsettled: everything
+		if len(perms) == 0 {
+			perms = []string{"FULL_CONTROL"}
+		}
+		for _, perm := range perms {
+			grants = append(grants, grant(uri, perm))
+		}
+	}
+	return grants, settled
+}
+
+// letIn is a session of a role that a bucket's policy lets read or write the bucket.
+type letIn struct{ bucket, session string }
+
+// sessions are those the policies of the buckets let in.
+func (b custodianBundle) sessions() []letIn {
+	var out []letIn
+	for _, part := range b.Policies {
+		for _, r := range part.Resources {
+			name, _ := r["Name"].(string)
+			pol, err := ingestion.ParseResourcePolicy(r["Policy"])
+			if err != nil {
+				continue // which the feed refuses too
+			}
+			for _, session := range pol.Sessions("s3:GetObject", "s3:PutObject") {
+				out = append(out, letIn{name, session})
+			}
+		}
+	}
+	return out
+}
+
+// blocked are the settings of Block Public Access that keep strangers out of what is public
+// already, by whom they protect: the account, or a bucket. The other two only refuse what
+// would be made so.
+func (b custodianBundle) blocked() (accounts, buckets map[string]map[string]bool) {
+	accounts, buckets = map[string]map[string]bool{}, map[string]map[string]bool{}
+	for _, part := range b.Policies {
+		for _, r := range part.Resources {
+			of, name, key := buckets, r["Name"], "c7n:PublicAccessBlock"
+			if part.Resource == "aws.account" {
+				of, name, key = accounts, r["account_id"], "c7n:s3-public-block"
+			}
+			id, _ := name.(string)
+			cfg, held := r[key].(map[string]any)
+			if !held {
+				continue
+			}
+			on := map[string]bool{}
+			for _, k := range []string{"IgnorePublicAcls", "RestrictPublicBuckets"} {
+				on[k], _ = cfg[k].(bool)
+			}
+			of[id] = on
+		}
+	}
+	return accounts, buckets
+}
+
+// lifted are the settings on before that are not after.
+func lifted(before, after map[string]bool) []string {
+	var out []string
+	for k, on := range before {
+		if on && !after[k] {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // aclGrants are the grants of an aws_s3_bucket_acl that sets no canned ACL, to the groups

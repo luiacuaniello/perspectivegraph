@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"math"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -240,32 +241,9 @@ func FindCriticalPaths(snap graph.Snapshot) []AttackPath {
 	// One result bucket per seed, filled in place so the flattened order matches
 	// the original sequential nested loop (and thus the post-sort output) exactly.
 	perSeed := make([][]AttackPath, len(seeds))
-	if workers := resolvedWorkers(len(seeds)); workers <= 1 {
-		sc := getScratch()
-		defer putScratch(sc)
-		for i, seed := range seeds {
-			perSeed[i] = pathsFromSeed(seed, jewels, adj, nodes, sc)
-		}
-	} else {
-		var wg sync.WaitGroup
-		work := make(chan int)
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				sc := getScratch() // per-worker: sharing one would race
-				defer putScratch(sc)
-				for i := range work {
-					perSeed[i] = pathsFromSeed(seeds[i], jewels, adj, nodes, sc)
-				}
-			}()
-		}
-		for i := range seeds {
-			work <- i
-		}
-		close(work)
-		wg.Wait()
-	}
+	eachOf(len(seeds), func(i int, sc *scratch) {
+		perSeed[i] = pathsFromSeed(seeds[i], jewels, adj, nodes, sc)
+	})
 
 	paths := direct
 	for _, ps := range perSeed {
@@ -280,6 +258,38 @@ func FindCriticalPaths(snap graph.Snapshot) []AttackPath {
 		return paths[i].Score > paths[j].Score
 	})
 	return paths
+}
+
+// eachOf runs do for every index below n over the pool of workers, each with a scratch of
+// its own.
+func eachOf(n int, do func(i int, sc *scratch)) {
+	workers := resolvedWorkers(n)
+	if workers <= 1 {
+		sc := getScratch()
+		defer putScratch(sc)
+		for i := range n {
+			do(i, sc)
+		}
+		return
+	}
+	var wg sync.WaitGroup
+	work := make(chan int)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sc := getScratch() // per-worker: sharing one would race
+			defer putScratch(sc)
+			for i := range work {
+				do(i, sc)
+			}
+		}()
+	}
+	for i := range n {
+		work <- i
+	}
+	close(work)
+	wg.Wait()
 }
 
 // pathsFromSeed runs one seed's Dijkstra and reconstructs the best route to every
@@ -797,18 +807,20 @@ func dijkstra(src string, adj map[string][]outEdge, sc *scratch) (dist map[strin
 	return dist, prev
 }
 
-func reconstruct(seed, jewel string, prev map[string]Step, nodes map[string]ontology.Node) AttackPath {
-	var steps []Step
-	for at := jewel; at != seed; {
+// stepsTo appends to steps the hops from seed to a node its search reached, in order.
+func stepsTo(steps []Step, seed, node string, prev map[string]Step) []Step {
+	first := len(steps)
+	for at := node; at != seed; {
 		st := prev[at]
 		steps = append(steps, st)
 		at = st.From
 	}
-	// steps are jewel→seed; reverse to seed→jewel.
-	for i, j := 0, len(steps)-1; i < j; i, j = i+1, j-1 {
-		steps[i], steps[j] = steps[j], steps[i]
-	}
+	slices.Reverse(steps[first:]) // found from the node back to the seed
+	return steps
+}
 
+func reconstruct(seed, jewel string, prev map[string]Step, nodes map[string]ontology.Node) AttackPath {
+	steps := stepsTo(nil, seed, jewel, prev)
 	pathNodes := make([]ontology.Node, 0, len(steps)+1)
 	pathNodes = append(pathNodes, nodes[seed])
 	for _, st := range steps {

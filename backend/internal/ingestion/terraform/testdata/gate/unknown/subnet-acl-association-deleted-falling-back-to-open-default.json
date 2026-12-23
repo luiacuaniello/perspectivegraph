@@ -1,0 +1,36 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_default_network_acl.acl_0def", "mode": "managed", "type": "aws_default_network_acl", "name": "acl_0def", "values": {"id": "acl-0def", "vpc_id": "vpc-0live", "ingress": [{"rule_no": 100, "action": "allow", "protocol": "-1", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "from_port": 0, "to_port": 0, "icmp_type": 0, "icmp_code": 0}], "egress": [{"rule_no": 100, "action": "allow", "protocol": "-1", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "from_port": 0, "to_port": 0, "icmp_type": 0, "icmp_code": 0}], "subnet_ids": ["subnet-01"], "default_network_acl_id": "acl-0def"}},
+      {"address": "aws_network_acl.acl_0x", "mode": "managed", "type": "aws_network_acl", "name": "acl_0x", "values": {"id": "acl-0x", "vpc_id": "vpc-0live", "ingress": [{"rule_no": 100, "action": "allow", "protocol": "6", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "from_port": 443, "to_port": 443, "icmp_type": 0, "icmp_code": 0}, {"rule_no": 110, "action": "allow", "protocol": "6", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "from_port": 8080, "to_port": 8080, "icmp_type": 0, "icmp_code": 0}], "egress": [{"rule_no": 100, "action": "allow", "protocol": "-1", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "from_port": 0, "to_port": 0, "icmp_type": 0, "icmp_code": 0}], "subnet_ids": ["subnet-02"]}},
+      {"address": "aws_network_acl_association.aa_subnet_02", "mode": "managed", "type": "aws_network_acl_association", "name": "aa_subnet_02", "values": {"id": "aclassoc-aa-subnet-02", "network_acl_id": "acl-0x", "subnet_id": "subnet-02"}},
+      {"address": "aws_apigatewayv2_integration.ig", "mode": "managed", "type": "aws_apigatewayv2_integration", "name": "ig", "values": {"id": "int1", "api_id": "http1", "integration_type": "AWS_PROXY", "integration_uri": "arn:aws:lambda:eu-north-1:111122223333:function:orders", "connection_type": "INTERNET"}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_default_network_acl.acl_0def", "mode": "managed", "type": "aws_default_network_acl", "name": "acl_0def", "values": {"id": "acl-0def", "vpc_id": "vpc-0live", "ingress": [{"rule_no": 100, "action": "allow", "protocol": "-1", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "from_port": 0, "to_port": 0, "icmp_type": 0, "icmp_code": 0}], "egress": [{"rule_no": 100, "action": "allow", "protocol": "-1", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "from_port": 0, "to_port": 0, "icmp_type": 0, "icmp_code": 0}], "subnet_ids": ["subnet-01"], "default_network_acl_id": "acl-0def"}},
+      {"address": "aws_network_acl.acl_0x", "mode": "managed", "type": "aws_network_acl", "name": "acl_0x", "values": {"id": "acl-0x", "vpc_id": "vpc-0live", "ingress": [{"rule_no": 100, "action": "allow", "protocol": "6", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "from_port": 443, "to_port": 443, "icmp_type": 0, "icmp_code": 0}, {"rule_no": 110, "action": "allow", "protocol": "6", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "from_port": 8080, "to_port": 8080, "icmp_type": 0, "icmp_code": 0}], "egress": [{"rule_no": 100, "action": "allow", "protocol": "-1", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "from_port": 0, "to_port": 0, "icmp_type": 0, "icmp_code": 0}], "subnet_ids": ["subnet-02"]}},
+      {"address": "aws_apigatewayv2_integration.ig", "mode": "managed", "type": "aws_apigatewayv2_integration", "name": "ig", "values": {"id": "int1", "api_id": "http1", "integration_type": "AWS_PROXY", "integration_uri": "arn:aws:lambda:eu-north-1:111122223333:function:orders", "connection_type": "INTERNET"}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_default_network_acl.acl_0def", "change": {"actions": ["no-op"]}},
+    {"address": "aws_network_acl.acl_0x", "change": {"actions": ["no-op"]}},
+    {"address": "aws_apigatewayv2_integration.ig", "change": {"actions": ["no-op"]}},
+    {"address": "aws_network_acl_association.aa_subnet_02", "change": {"actions": ["delete"]}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_default_network_acl.acl_0def", "mode": "managed", "type": "aws_default_network_acl", "name": "acl_0def", "expressions": {"ingress": {"constant_value": [{"rule_no": 100, "action": "allow", "protocol": "-1", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "from_port": 0, "to_port": 0, "icmp_type": 0, "icmp_code": 0}]}, "egress": {"constant_value": [{"rule_no": 100, "action": "allow", "protocol": "-1", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "from_port": 0, "to_port": 0, "icmp_type": 0, "icmp_code": 0}]}}},
+        {"address": "aws_network_acl.acl_0x", "mode": "managed", "type": "aws_network_acl", "name": "acl_0x", "expressions": {}},
+        {"address": "aws_apigatewayv2_integration.ig", "mode": "managed", "type": "aws_apigatewayv2_integration", "name": "ig", "expressions": {}}
+      ]
+    }
+  }
+}

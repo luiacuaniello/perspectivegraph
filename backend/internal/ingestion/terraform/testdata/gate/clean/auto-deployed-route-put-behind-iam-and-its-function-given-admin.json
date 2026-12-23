@@ -1,0 +1,37 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_apigatewayv2_api.h", "mode": "managed", "type": "aws_apigatewayv2_api", "name": "h", "values": {"id": "http1", "name": "h", "protocol_type": "HTTP", "disable_execute_api_endpoint": false, "api_endpoint": "https://http1.execute-api.eu-north-1.amazonaws.com"}},
+      {"address": "aws_apigatewayv2_stage.d", "mode": "managed", "type": "aws_apigatewayv2_stage", "name": "d", "values": {"id": "prod", "name": "prod", "api_id": "http1", "auto_deploy": true, "deployment_id": "dep9"}},
+      {"address": "aws_apigatewayv2_route.r", "mode": "managed", "type": "aws_apigatewayv2_route", "name": "r", "values": {"id": "rt1", "api_id": "http1", "route_key": "GET /x", "authorization_type": "NONE", "api_key_required": false, "target": "integrations/int1"}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_apigatewayv2_api.h", "mode": "managed", "type": "aws_apigatewayv2_api", "name": "h", "values": {"id": "http1", "name": "h", "protocol_type": "HTTP", "disable_execute_api_endpoint": false, "api_endpoint": "https://http1.execute-api.eu-north-1.amazonaws.com"}},
+      {"address": "aws_apigatewayv2_stage.d", "mode": "managed", "type": "aws_apigatewayv2_stage", "name": "d", "values": {"id": "prod", "name": "prod", "api_id": "http1", "auto_deploy": true, "deployment_id": "dep9"}},
+      {"address": "aws_apigatewayv2_route.r", "mode": "managed", "type": "aws_apigatewayv2_route", "name": "r", "values": {"id": "rt1", "api_id": "http1", "route_key": "GET /x", "authorization_type": "AWS_IAM", "api_key_required": false, "target": "integrations/int1"}},
+      {"address": "aws_iam_role_policy_attachment.more", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "more", "values": {"role": "web", "policy_arn": "arn:aws:iam::aws:policy/AdministratorAccess"}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_apigatewayv2_api.h", "change": {"actions": ["no-op"]}},
+    {"address": "aws_apigatewayv2_stage.d", "change": {"actions": ["no-op"]}},
+    {"address": "aws_apigatewayv2_route.r", "change": {"actions": ["update"]}},
+    {"address": "aws_iam_role_policy_attachment.more", "change": {"actions": ["create"], "after_unknown": {"id": true}}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_apigatewayv2_api.h", "mode": "managed", "type": "aws_apigatewayv2_api", "name": "h", "expressions": {}},
+        {"address": "aws_apigatewayv2_stage.d", "mode": "managed", "type": "aws_apigatewayv2_stage", "name": "d", "expressions": {}},
+        {"address": "aws_apigatewayv2_route.r", "mode": "managed", "type": "aws_apigatewayv2_route", "name": "r", "expressions": {}},
+        {"address": "aws_iam_role_policy_attachment.more", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "more", "expressions": {}}
+      ]
+    }
+  }
+}

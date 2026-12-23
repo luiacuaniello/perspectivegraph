@@ -1,0 +1,41 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_iam_role.task", "mode": "managed", "type": "aws_iam_role", "name": "task", "values": {"name": "task", "path": "/", "arn": "arn:aws:iam::111122223333:role/task", "assume_role_policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"ecs-tasks.amazonaws.com\"},\"Action\":\"sts:AssumeRole\"}]}"}},
+      {"address": "aws_subnet.live", "mode": "managed", "type": "aws_subnet", "name": "live", "values": {"id": "subnet-0live", "vpc_id": "vpc-0live", "map_public_ip_on_launch": false}},
+      {"address": "aws_security_group.dflt", "mode": "managed", "type": "aws_security_group", "name": "dflt", "values": {"id": "sg-0dflt", "name": "dflt", "vpc_id": "vpc-0live", "ingress": []}},
+      {"address": "aws_ecs_service.api", "mode": "managed", "type": "aws_ecs_service", "name": "api", "values": {"id": "arn:aws:ecs:eu-north-1:111122223333:service/main/api", "arn": "arn:aws:ecs:eu-north-1:111122223333:service/main/api", "name": "api", "cluster": "arn:aws:ecs:eu-north-1:111122223333:cluster/main", "task_definition": "arn:aws:ecs:eu-north-1:111122223333:task-definition/app:5", "desired_count": 2, "launch_type": "FARGATE", "network_configuration": [{"assign_public_ip": true, "security_groups": [], "subnets": ["subnet-0live"]}], "load_balancer": []}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_iam_role.task", "mode": "managed", "type": "aws_iam_role", "name": "task", "values": {"name": "task", "path": "/", "arn": "arn:aws:iam::111122223333:role/task", "assume_role_policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"ecs-tasks.amazonaws.com\"},\"Action\":\"sts:AssumeRole\"}]}"}},
+      {"address": "aws_iam_role_policy_attachment.admin", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "admin", "values": {"role": "task", "policy_arn": "arn:aws:iam::aws:policy/AdministratorAccess"}},
+      {"address": "aws_subnet.live", "mode": "managed", "type": "aws_subnet", "name": "live", "values": {"id": "subnet-0live", "vpc_id": "vpc-0live", "map_public_ip_on_launch": false}},
+      {"address": "aws_security_group.dflt", "mode": "managed", "type": "aws_security_group", "name": "dflt", "values": {"id": "sg-0dflt", "name": "dflt", "vpc_id": "vpc-0live", "ingress": []}},
+      {"address": "aws_ecs_service.api", "mode": "managed", "type": "aws_ecs_service", "name": "api", "values": {"id": "arn:aws:ecs:eu-north-1:111122223333:service/main/api", "arn": "arn:aws:ecs:eu-north-1:111122223333:service/main/api", "name": "api", "cluster": "arn:aws:ecs:eu-north-1:111122223333:cluster/main", "task_definition": "arn:aws:ecs:eu-north-1:111122223333:task-definition/app:5", "desired_count": 2, "launch_type": "FARGATE", "network_configuration": [{"assign_public_ip": true, "security_groups": [], "subnets": ["subnet-0live"]}], "load_balancer": []}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_iam_role.task", "change": {"actions": ["no-op"]}},
+    {"address": "aws_iam_role_policy_attachment.admin", "change": {"actions": ["create"], "after_unknown": {"id": true}}},
+    {"address": "aws_subnet.live", "change": {"actions": ["no-op"]}},
+    {"address": "aws_security_group.dflt", "change": {"actions": ["no-op"]}},
+    {"address": "aws_ecs_service.api", "change": {"actions": ["no-op"]}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_iam_role.task", "mode": "managed", "type": "aws_iam_role", "name": "task", "expressions": {}},
+        {"address": "aws_iam_role_policy_attachment.admin", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "admin", "expressions": {}},
+        {"address": "aws_subnet.live", "mode": "managed", "type": "aws_subnet", "name": "live", "expressions": {}},
+        {"address": "aws_security_group.dflt", "mode": "managed", "type": "aws_security_group", "name": "dflt", "expressions": {}},
+        {"address": "aws_ecs_service.api", "mode": "managed", "type": "aws_ecs_service", "name": "api", "expressions": {}}
+      ]
+    }
+  }
+}

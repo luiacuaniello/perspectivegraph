@@ -1,0 +1,29 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_apigatewayv2_api.shop", "mode": "managed", "type": "aws_apigatewayv2_api", "name": "shop", "values": {"name": "shop", "protocol_type": "HTTP", "disable_execute_api_endpoint": false, "api_key_selection_expression": "$request.header.x-api-key", "route_selection_expression": "$request.method $request.path", "region": "eu-north-1", "tags": {}, "id": "h1t2t3p4a5", "api_endpoint": "https://h1t2t3p4a5.execute-api.eu-north-1.amazonaws.com", "arn": "arn:aws:apigateway:eu-north-1::/apis/h1t2t3p4a5", "execution_arn": "arn:aws:execute-api:eu-north-1:111122223333:h1t2t3p4a5"}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_apigatewayv2_api.shop", "mode": "managed", "type": "aws_apigatewayv2_api", "name": "shop", "values": {"name": "shop", "protocol_type": "HTTP", "disable_execute_api_endpoint": false, "api_key_selection_expression": "$request.header.x-api-key", "route_selection_expression": "$request.method $request.path", "region": "eu-north-1", "tags": {}, "id": "h1t2t3p4a5", "api_endpoint": "https://h1t2t3p4a5.execute-api.eu-north-1.amazonaws.com", "arn": "arn:aws:apigateway:eu-north-1::/apis/h1t2t3p4a5", "execution_arn": "arn:aws:execute-api:eu-north-1:111122223333:h1t2t3p4a5"}},
+      {"address": "aws_apigatewayv2_route.orders", "mode": "managed", "type": "aws_apigatewayv2_route", "name": "orders", "values": {"api_id": "h1t2t3p4a5", "route_key": "GET /orders", "authorization_type": "NONE", "api_key_required": false, "target": "integrations/int0orders", "region": "eu-north-1"}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_apigatewayv2_api.shop", "change": {"actions": ["no-op"]}},
+    {"address": "aws_apigatewayv2_route.orders", "change": {"actions": ["create"], "after_unknown": {"id": true}}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_apigatewayv2_api.shop", "mode": "managed", "type": "aws_apigatewayv2_api", "name": "shop", "expressions": {}},
+        {"address": "aws_apigatewayv2_route.orders", "mode": "managed", "type": "aws_apigatewayv2_route", "name": "orders", "expressions": {}}
+      ]
+    }
+  }
+}

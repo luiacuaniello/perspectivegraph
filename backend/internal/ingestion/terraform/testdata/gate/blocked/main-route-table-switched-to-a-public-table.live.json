@@ -1,0 +1,174 @@
+{
+  "cloudnet": {
+    "provider": "aws",
+    "security_groups": [
+      {
+        "GroupId": "sg-0own",
+        "GroupName": "own",
+        "IpPermissions": [
+          {
+            "IpProtocol": "tcp",
+            "IpRanges": [
+              {
+                "CidrIp": "0.0.0.0/0"
+              }
+            ],
+            "UserIdGroupPairs": [],
+            "FromPort": 22,
+            "ToPort": 22
+          }
+        ]
+      }
+    ],
+    "instances": [
+      {
+        "InstanceId": "i-0live",
+        "SubnetId": "subnet-0live",
+        "SecurityGroups": [
+          {
+            "GroupId": "sg-0own"
+          }
+        ],
+        "Tags": [
+          {
+            "Key": "Name",
+            "Value": "web-1"
+          }
+        ],
+        "PrivateIpAddress": "10.0.1.10",
+        "IamInstanceProfile": {
+          "Arn": "arn:aws:iam::111122223333:instance-profile/web"
+        },
+        "PublicIpAddress": "203.0.113.10",
+        "NetworkInterfaces": [
+          {
+            "Association": {
+              "PublicIp": "203.0.113.10"
+            }
+          }
+        ]
+      }
+    ],
+    "vpc_peerings": [],
+    "subnets": [
+      {
+        "SubnetId": "subnet-0live",
+        "RouteTableId": "rtb-0priv",
+        "NetworkAclId": "acl-0live",
+        "VpcId": "vpc-0live",
+        "OnMainRouteTable": true
+      }
+    ],
+    "route_tables": [
+      {
+        "RouteTableId": "rtb-0priv",
+        "Routes": [
+          {
+            "DestinationCidrBlock": "10.0.0.0/16",
+            "GatewayId": "local"
+          }
+        ]
+      },
+      {
+        "RouteTableId": "rtb-0pub",
+        "Routes": [
+          {
+            "DestinationCidrBlock": "10.0.0.0/16",
+            "GatewayId": "local"
+          },
+          {
+            "DestinationCidrBlock": "0.0.0.0/0",
+            "GatewayId": "igw-0live"
+          }
+        ]
+      }
+    ],
+    "network_acls": [
+      {
+        "NetworkAclId": "acl-0live",
+        "IsDefault": true,
+        "Entries": [
+          {
+            "RuleNumber": 100,
+            "Protocol": "-1",
+            "RuleAction": "allow",
+            "Egress": false,
+            "CidrBlock": "0.0.0.0/0"
+          },
+          {
+            "RuleNumber": 32767,
+            "Protocol": "-1",
+            "RuleAction": "deny",
+            "Egress": false,
+            "CidrBlock": "0.0.0.0/0"
+          }
+        ]
+      }
+    ],
+    "instance_profiles": [
+      {
+        "Arn": "arn:aws:iam::111122223333:instance-profile/web",
+        "Roles": [
+          {
+            "Arn": "arn:aws:iam::111122223333:role/web",
+            "RoleName": "web"
+          }
+        ]
+      }
+    ]
+  },
+  "iam": {
+    "UserDetailList": [],
+    "GroupDetailList": [],
+    "RoleDetailList": [
+      {
+        "RoleName": "web",
+        "Arn": "arn:aws:iam::111122223333:role/web",
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "ec2.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "AttachedManagedPolicies": [
+          {
+            "PolicyName": "AdministratorAccess",
+            "PolicyArn": "arn:aws:iam::aws:policy/AdministratorAccess"
+          }
+        ],
+        "RolePolicyList": []
+      }
+    ],
+    "Policies": [
+      {
+        "PolicyName": "AdministratorAccess",
+        "Arn": "arn:aws:iam::aws:policy/AdministratorAccess",
+        "DefaultVersionId": "v1",
+        "PolicyVersionList": [
+          {
+            "Document": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "*"
+                  ],
+                  "Resource": "*"
+                }
+              ]
+            },
+            "VersionId": "v1",
+            "IsDefaultVersion": true
+          }
+        ]
+      }
+    ]
+  }
+}

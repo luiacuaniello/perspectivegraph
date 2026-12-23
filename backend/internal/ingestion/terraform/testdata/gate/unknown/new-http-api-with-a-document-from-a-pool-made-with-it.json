@@ -1,0 +1,30 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_cognito_user_pool.users", "mode": "managed", "type": "aws_cognito_user_pool", "name": "users", "values": {"name": "users"}},
+      {"address": "aws_apigatewayv2_api.shop", "mode": "managed", "type": "aws_apigatewayv2_api", "name": "shop", "values": {"name": "shop", "protocol_type": "HTTP", "disable_execute_api_endpoint": false, "api_key_selection_expression": "$request.header.x-api-key", "route_selection_expression": "$request.method $request.path", "region": "eu-north-1", "tags": {}}},
+      {"address": "aws_apigatewayv2_stage.default", "mode": "managed", "type": "aws_apigatewayv2_stage", "name": "default", "values": {"name": "$default", "auto_deploy": true, "region": "eu-north-1", "stage_variables": {"fn": "orders"}}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_cognito_user_pool.users", "change": {"actions": ["create"], "after_unknown": {"id": true, "arn": true}}},
+    {"address": "aws_apigatewayv2_api.shop", "change": {"actions": ["create"], "after_unknown": {"id": true, "arn": true, "api_endpoint": true, "execution_arn": true, "body": true}}},
+    {"address": "aws_apigatewayv2_stage.default", "change": {"actions": ["create"], "after_unknown": {"id": true, "arn": true, "invoke_url": true, "execution_arn": true, "deployment_id": true, "api_id": true}}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_cognito_user_pool.users", "mode": "managed", "type": "aws_cognito_user_pool", "name": "users", "expressions": {}},
+        {"address": "aws_apigatewayv2_api.shop", "mode": "managed", "type": "aws_apigatewayv2_api", "name": "shop", "expressions": {"body": {"references": ["data.aws_lambda_function.orders.invoke_arn", "data.aws_lambda_function.orders", "aws_cognito_user_pool.users.arn", "aws_cognito_user_pool.users"]}}},
+        {"address": "aws_apigatewayv2_stage.default", "mode": "managed", "type": "aws_apigatewayv2_stage", "name": "default", "expressions": {"api_id": {"references": ["aws_apigatewayv2_api.shop.id", "aws_apigatewayv2_api.shop"]}}}
+      ]
+    }
+  }
+}

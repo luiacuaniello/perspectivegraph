@@ -60,13 +60,42 @@ annotations:
     - kind: security
       description: A Terraform plan opening a route through an Elastic IP or a network interface can now block the merge gate, or come back unknown, where it could pass - more of how they reach an instance is read, more of what they reach outside the plan, or only after apply, is listed, and listed again where the plan changes only what lies beyond the instance such a route reaches
       links:
+        - name: GHSA-5j7h-mhcg-6j54
+          url: https://github.com/luiacuaniello/perspectivegraph/security/advisories/GHSA-5j7h-mhcg-6j54
         - name: Upgrade notes
           url: https://docs.a3thinker.it/upgrading/#the-merge-gate-more-of-what-a-plans-elastic-ips-and-network-interfaces-reach
+    - kind: security
+      description: A Terraform plan whose resources use what another configuration manages - a security group, a route table, a load balancer, an API, a role, a policy, a function, a bucket - can now come back unknown, or block the merge gate, where it could pass - what the plan does not hold is taken for the most it could be, more of what it holds is read, and a plan made with -target, or stopped on an error, is no longer read as if it were whole
+      links:
+        - name: GHSA-5j7h-mhcg-6j54
+          url: https://github.com/luiacuaniello/perspectivegraph/security/advisories/GHSA-5j7h-mhcg-6j54
+        - name: Upgrade notes
+          url: https://docs.a3thinker.it/upgrading/#the-merge-gate-what-a-plan-uses-and-another-configuration-manages
     - kind: fixed
-      description: An unknown verdict names aws-region only where a live read would settle what it lists and the run did not read the account; a network interface the plan does not describe and an instance outside the plan, which a live read does not settle, it leaves to the configuration
+      description: An unknown verdict names aws-region only where a live read can settle what it lists and the run did not read the account; a network interface the plan does not describe and an instance outside the plan, which a live read does not settle, it leaves to the configuration
       links:
         - name: Upgrade notes
           url: https://docs.a3thinker.it/upgrading/#the-merge-gate-more-of-what-a-plans-elastic-ips-and-network-interfaces-reach
+    - kind: fixed
+      description: The merge gate no longer blocks a Terraform plan for what let the internet in and the same plan takes away - a security group rule, a route, a network ACL entry, a load balancer's only listener, the only open route of an API it deploys too - with aws-region, or where the group or the table still shows it; in local mode, a plan whose load balancer leads to an instance or a function another configuration manages is judged, and no longer ends in an error
+      links:
+        - name: Upgrade notes
+          url: https://docs.a3thinker.it/upgrading/#the-merge-gate-what-a-plan-uses-and-another-configuration-manages
+    - kind: fixed
+      description: The merge gate judges a Terraform plan in the account its own resources are in, and says so where aws-region read another; a route that a change opens between assets it does not describe blocks, where it came back unknown; and in server mode the command line refuses the other flags only local mode reads, which it ignored
+      links:
+        - name: Upgrade notes
+          url: https://docs.a3thinker.it/upgrading/#the-merge-gate-what-a-plan-uses-and-another-configuration-manages
+    - kind: fixed
+      description: The AWS connector, and the merge gate with aws-region, report a feed they could read only in part - without the instance profiles, the ECS services, the load balancers, a function's tags or the access entries of an EKS cluster, which no longer cost the other clusters - and the connector retracts nothing of it until it is read in full
+      links:
+        - name: Upgrade notes
+          url: https://docs.a3thinker.it/upgrading/#the-aws-connector-a-feed-read-in-part-says-so
+    - kind: fixed
+      description: In the graph, a load balancer or an API leads to more of what it reaches - an instance named by a private address other than its first, or one of its own VPC where two use the same addresses, an ECS service in bridge or host mode, the ECS services behind a Cloud Map service, the function a stage variable names - and an ECS service that names no security group is in its VPC's default one
+      links:
+        - name: Upgrade notes
+          url: https://docs.a3thinker.it/upgrading/#the-graph-more-of-what-a-load-balancer-or-an-api-leads-to
   artifacthub.io/images: |
     - name: backend
       image: ghcr.io/luiacuaniello/perspectivegraph:v1.44.0 # x-release-please-version

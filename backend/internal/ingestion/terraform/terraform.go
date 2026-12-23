@@ -39,10 +39,12 @@ package terraform
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/ingestion"
@@ -88,6 +90,9 @@ func (c *Collector) ParseChangeContext(ctx context.Context, r io.Reader, opts in
 	if err != nil {
 		return ingestion.Change{}, err
 	}
+	if opts.Account == "" {
+		p.landsIn(opts.EstateAccount)
+	}
 	if ctx.Done() != nil { // nil: a context that never ends, nothing to watch
 		p.ctx = ctx
 	}
@@ -97,30 +102,38 @@ func (c *Collector) ParseChangeContext(ctx context.Context, r io.Reader, opts in
 // change is the rest of ParseChange, from the plan once read: a step of its own so that a
 // test can read off the plan what reading it cost (walked).
 func (p *Plan) change(opts ingestion.Options) (ingestion.Change, error) {
-	live, err := readLive(opts.LiveFeeds)
+	feeds := opts.LiveFeeds
+	if opts.LiveAccount != "" && p.Account != "" && opts.LiveAccount != p.Account {
+		feeds = nil // the plan is laid over its own account, never another
+	}
+	live, err := readLive(feeds)
 	if err != nil {
 		return ingestion.Change{}, err
 	}
-	prior, planned := p.bundles(Prior), p.bundles(Planned)
+	p.account = live.identities()
+	if live != nil {
+		p.readIn = opts.LiveRegion
+		if live.api != nil {
+			p.readIn = cmp.Or(p.readIn, live.api.Region)
+		}
+		if p.elsewhereThan(p.readIn, heldLive(live)) {
+			live.api, live.away = nil, true // what the plan has is in a Region nobody read
+		}
+		if live.api != nil {
+			p.apisIn = p.readIn
+			live.api.Region = p.readIn // of a feed that does not say it too
+		}
+	}
+	prior := p.bundles(Prior, nil, live)
+	planned := p.bundles(Planned, &prior, live)
 	if p.overBudget() { // before building feeds from a state the plan does not describe
 		return ingestion.Change{}, p.refusal()
-	}
-	// What the estate decides better than the plan. An instance whose exposure the plan
-	// does not touch - same subnet and routes, same groups and rules, same addresses - is
-	// exposed or not as the estate says: the plan may not describe its subnet's routing,
-	// and then its own verdict rests on the security groups alone. Without an estate,
-	// that verdict is the best there is, erring toward reporting, and it stays.
-	settled := map[string]bool{}
-	if opts.EstateKnown {
-		for _, id := range unchangedExposure(prior.net, planned.net) {
-			settled[ontology.ScopedID(ontology.LabelVirtualMachine, p.Account, id)] = true
-		}
 	}
 	// With the account's network read, each state of the plan is judged laid over it (see
 	// live.go): the instances the plan does not describe are judged with it.
 	if live != nil {
-		p.layOver(&prior, live, nil)
-		p.layOver(&planned, live, p.droppedACLEntries())
+		p.layOver(&prior, live, dropped{})
+		p.layOver(&planned, live, p.droppedFrom(prior, planned))
 	}
 	was, err := p.feeds(prior)
 	if err != nil {
@@ -148,12 +161,120 @@ func (p *Plan) change(opts ingestion.Options) (ingestion.Change, error) {
 		}
 		return dirty[ontology.ScopedID(ontology.LabelVirtualMachine, p.Account, inst)]
 	})
-	before := p.finish(was, prior, ingestion.Options{}, settled, nil)
-	after := p.finish(now, planned, opts, settled, changed)
+	settled, replaced := p.settled(prior, planned, was, now, live), p.replaced()
+	supposed, err := p.suppose(prior, planned, was, now, live, settled, replaced)
+	if err != nil {
+		return ingestion.Change{}, err
+	}
+	sayOnce(supposed, beyond)
+	for i := range beyond {
+		beyond[i] = readable(beyond[i])
+	}
+	for i := range supposed {
+		supposed[i].Why = readable(supposed[i].Why)
+	}
+	before := p.finish(was, prior, ingestion.Options{}, nil)
+	after := p.finish(now, planned, opts, changed)
 	if p.overBudget() { // laid over the live feeds, the plan is read again
 		return ingestion.Change{}, p.refusal()
 	}
-	return ingestion.Change{Before: before, After: after, Unknown: planned.notes, Outside: beyond}, nil
+	return ingestion.Change{Before: before, After: after, Account: p.Account, Unknown: planned.notes, Outside: beyond,
+		Settled: settled, Supposed: supposed, Replaced: replaced}, nil
+}
+
+// replaced are the assets the plan destroys and makes anew at the same address, each by the
+// one that takes its place.
+func (p *Plan) replaced() map[string]string {
+	node := func(v View, r *Resource) string {
+		switch r.Type {
+		case "aws_instance":
+			return p.vm(p.id(v, r))
+		case "aws_lb", "aws_alb":
+			return p.lbNode(p.arnOf(v, r), p.nameOf(v, r))
+		case "aws_ecs_service":
+			return ontology.NewID(ontology.LabelContainer, p.id(v, r))
+		case "aws_lambda_function":
+			return ontology.NewID(ontology.LabelFunction, p.arnOf(v, r))
+		}
+		return p.api(p.id(v, r))
+	}
+	out := map[string]string{}
+	for _, r := range p.Resources(Planned, "aws_instance", "aws_lb", "aws_alb", "aws_ecs_service", "aws_lambda_function",
+		"aws_api_gateway_rest_api", "aws_apigatewayv2_api") {
+		old := p.byAddr[Prior][r.Address]
+		if old == nil || !contains(r.Actions, "delete") || !contains(r.Actions, "create") {
+			continue
+		}
+		if was, now := node(Prior, old), node(Planned, r); was != now {
+			out[now] = was
+		}
+	}
+	return out
+}
+
+// settled are the assets whose reach the plan leaves as it was, which an estate that says
+// it decides better. An instance the plan does not touch - same subnet and routes, same
+// groups and rules, same addresses - is exposed or not as the estate says: the plan may not
+// describe its subnet's routing, and then its own verdict rests on the security groups
+// alone. Of anything else, the plan is left to say that it is open, and the estate decides
+// where the plan reads it as closed before and after: what opens it may be managed
+// elsewhere - a group's rules, a function's URL, an API's stage. Laid over the account's
+// network, or its APIs, the plan already says what the account does, of what that read holds:
+// it is of one Region.
+func (p *Plan) settled(prior, planned bundles, was, now []ontology.Event, live *liveState) []string {
+	shut := func(evs []ontology.Event) map[string]ontology.Label {
+		out := map[string]ontology.Label{}
+		for _, ev := range evs {
+			for _, n := range ev.Nodes {
+				if open, said := n.Properties[ontology.PropNetworkExposed].(bool); said && !open {
+					out[n.ID] = n.Label
+				}
+			}
+		}
+		return out
+	}
+	before, after := shut(was), shut(now)
+	var out []string
+	still := func(id string) {
+		if _, ok := before[id]; ok && after[id] != "" {
+			out = append(out, id)
+		}
+	}
+	inLive := heldLive(live)
+	read := func(subnets []string) bool {
+		return live != nil && live.net != nil && (len(subnets) == 0 || slices.ContainsFunc(subnets, func(sn string) bool { return sn == "" || inLive[sn] }))
+	}
+	unchanged := map[string]bool{}
+	for _, id := range unchangedExposure(prior.net, planned.net) {
+		unchanged[id] = true
+	}
+	for _, inst := range planned.net.Instances {
+		if unchanged[inst.InstanceID] && !read([]string{inst.SubnetID}) {
+			out = append(out, p.vm(inst.InstanceID))
+		}
+	}
+	services, balancers := unchangedFronts(prior.net, planned.net)
+	for _, svc := range planned.net.ECSServices {
+		if services[svc.ServiceArn] && !read(svc.Subnets) {
+			still(ontology.NewID(ontology.LabelContainer, svc.ServiceArn))
+		}
+	}
+	for _, lb := range planned.net.LoadBalancers {
+		var subnets []string
+		for _, z := range lb.AvailabilityZones {
+			subnets = append(subnets, z.SubnetID)
+		}
+		if balancers[lb.LoadBalancerArn] && !read(subnets) {
+			still(p.lbNode(lb.LoadBalancerArn, lb.LoadBalancerName))
+		}
+	}
+	for id, label := range after {
+		if label == ontology.LabelFunction || label == ontology.LabelBucket || (label == ontology.LabelAPI && (live == nil || live.api == nil)) {
+			still(id)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // bundles is one state of the plan in the shapes of the AWS feeds.
@@ -174,9 +295,14 @@ type bundles struct {
 	// holds only what the plan says, so it can say they are open, never that they are
 	// closed.
 	partial map[string]bool
+	// newTask are, laid over the account, the ECS services the plan gives a task definition
+	// defined elsewhere, which the account does not run yet.
+	newTask map[string]bool
 }
 
-func (p *Plan) bundles(v View) bundles {
+// bundles reads a state of the plan; the one it leads to, from the one it starts from, which
+// before is, and which something of may still be so (apiBundle.still).
+func (p *Plan) bundles(v View, before *bundles, live *liveState) bundles {
 	var b bundles
 	var n []string
 	b.net, n = p.network(v)
@@ -189,6 +315,10 @@ func (p *Plan) bundles(v View) bundles {
 	b.s3, n = p.s3(v)
 	b.notes = append(b.notes, n...)
 	b.api, n = p.apis(v)
+	if before != nil {
+		b.api = b.api.still(before.api, live, p.goneARNs("aws_lambda_function"))
+	}
+	b.api.Registered = registered(b.net.ECSServices)
 	b.apiView = b.api
 	b.notes = append(b.notes, n...)
 	b.eks, n = p.eksAccess(v)
@@ -198,12 +328,14 @@ func (p *Plan) bundles(v View) bundles {
 	b.partial = map[string]bool{}
 	managed := map[string]bool{}
 	for _, r := range p.Resources(v, "aws_lambda_function", "aws_s3_bucket") {
-		if r.Managed() {
+		if r.Managed() && r.Type == "aws_lambda_function" {
+			managed[r.Type+"/"+p.arnOf(v, r)] = true // AWS keeps one of a name in each Region
+		} else if r.Managed() {
 			managed[r.Type+"/"+p.nameOf(v, r)] = true
 		}
 	}
 	for _, f := range b.fn.Functions {
-		if !managed["aws_lambda_function/"+f.FunctionName] {
+		if !managed["aws_lambda_function/"+f.FunctionArn] {
 			b.partial[ontology.NewID(ontology.LabelFunction, f.FunctionArn)] = true
 		}
 	}
@@ -227,7 +359,7 @@ func (p *Plan) bundles(v View) bundles {
 	}
 	for _, id := range b.apiIDs() {
 		if !b.api.described[id] {
-			b.partial[ingestion.RegionalID(ontology.LabelAPI, p.Account, p.Region, id)] = true
+			b.partial[p.api(id)] = true
 		}
 	}
 	return b
@@ -243,12 +375,6 @@ func (b bundles) apiIDs() []string {
 		out = append(out, a.APIID)
 	}
 	return out
-}
-
-// exposureProps are what the collectors write about whether the internet reaches an asset.
-var exposureProps = []string{
-	ontology.PropNetworkExposed, ontology.PropInternetExposed, ontology.PropPublicAccess,
-	"exposed_ports", "exposed_management_ports", "net_reachability", "exposure", "public_via", "public_blocked_by", "open_routes",
 }
 
 // feeds turns one state of the plan into the events of the collectors that read each part.
@@ -281,13 +407,13 @@ func (p *Plan) feeds(b bundles) ([]ontology.Event, error) {
 		}
 		out = append(out, evs...)
 	}
-	return out, nil
+	return append(out, append(b.trusts(), b.runs()...)...), nil
 }
 
-// finish leaves to the estate what it decides better (settled, partial) and stamps with the
-// commit the assets the configuration defines or changes, and those whose reachability the
-// change changes.
-func (p *Plan) finish(out []ontology.Event, b bundles, opts ingestion.Options, settled, changed map[string]bool) []ontology.Event {
+// finish leaves to the estate what a state cannot say (partial) and stamps with the commit
+// the assets the configuration defines or changes, and those whose reachability the change
+// changes.
+func (p *Plan) finish(out []ontology.Event, b bundles, opts ingestion.Options, changed map[string]bool) []ontology.Event {
 	stamp := map[string]bool{}
 	for id := range changed {
 		stamp[id] = true
@@ -320,7 +446,7 @@ func (p *Plan) finish(out []ontology.Event, b bundles, opts ingestion.Options, s
 		stamp[ontology.NewID(ontology.LabelContainer, svc.ServiceArn)] = true
 	}
 	for _, id := range b.apiIDs() {
-		stamp[ingestion.RegionalID(ontology.LabelAPI, p.Account, p.Region, id)] = true
+		stamp[p.api(id)] = true
 	}
 	for _, c := range b.eks.Clusters {
 		for _, a := range c.PodIdentityAssociations {
@@ -333,8 +459,8 @@ func (p *Plan) finish(out []ontology.Event, b bundles, opts ingestion.Options, s
 		for j := range out[i].Nodes {
 			nd := &out[i].Nodes[j]
 			open, _ := nd.Properties[ontology.PropNetworkExposed].(bool)
-			if settled[nd.ID] || (b.partial[nd.ID] && !open) {
-				for _, k := range exposureProps {
+			if b.partial[nd.ID] && !open {
+				for _, k := range ingestion.ReachProps {
 					delete(nd.Properties, k)
 				}
 			}
