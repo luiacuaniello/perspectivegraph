@@ -312,7 +312,7 @@ services:
   # ── Optional full-text index: OpenSearch ────────────────────────────
   opensearch:
     <<: *hardening
-    image: opensearchproject/opensearch:3.10.1@sha256:02358b2be62b268a404a54581184d027ac0dfa8f875be15fe4c4fa3f8884f464
+    image: opensearchproject/opensearch:3.10.1@sha256:e4376b22e50c281676aba06a35eefcb28c6481d956ac751c71f2a4551eb4a108
     container_name: perspective-opensearch
     environment:
       - discovery.type=single-node
@@ -336,7 +336,7 @@ services:
   # Dev image/flags (start-dev, in-memory) - for local testing only, not production.
   keycloak:
     <<: *hardening
-    image: quay.io/keycloak/keycloak:26.8@sha256:d4b6ba7b426d96b94d4b47d631d6eaa435c86a4857785491522aec92c51bc222
+    image: quay.io/keycloak/keycloak:26.8@sha256:787cf57bff6f1b363a17e15bb87e08b9807159c67c22dc643cf794b740157504
     container_name: perspective-keycloak
     command: ["start-dev", "--import-realm", "--http-port=8080"]
     environment:
