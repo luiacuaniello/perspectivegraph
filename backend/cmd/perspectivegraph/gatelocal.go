@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -138,10 +140,8 @@ type localOpts struct {
 	// account is the AWS account the reports describe, for those whose identifiers are
 	// unique only within one (a plan's instances); empty, the report's own say.
 	account string
-	// estateKnown is set once an estate has been read: a change report then leaves to it
-	// what it cannot judge better (ingestion.Options.EstateKnown); estateAccount is the
-	// account it was read from, for a change report that names none.
-	estateKnown   bool
+	// estateAccount is the account the estate was read from, for a change report that names
+	// none (ingestion.Options.EstateAccount).
 	estateAccount string
 	// liveFeeds are the feeds a live read fetched, per account and feed: a plan is laid
 	// over them (ingestion.Options.LiveFeeds).
@@ -177,6 +177,8 @@ type estate struct {
 	// downgrades this to a log line reports a clean build for an environment it never
 	// saw, which is the failure this whole tool exists to make visible.
 	partial string
+	// other says that the account read live is not the one the change is to (notOf).
+	other string
 }
 
 // localMaxHops mirrors the server's ANALYZER_MAX_HOPS default. It is passed for
@@ -221,21 +223,31 @@ func localVerdict(ctx context.Context, o localOpts) (gateVerdict, error) {
 		}
 		// A plan of new resources names no account; the account the estate was read from
 		// is the one it lands in.
-		o.estateAccount = estateAccount(est.events)
-		o.estateKnown = true
+		o.estateAccount = est.account()
 		o.liveFeeds = est.feeds
 	}
 	reports, err := o.parseReports(o.reports, true)
 	if err != nil {
 		return gateVerdict{}, err
 	}
-	est.events = append(est.events, reports.before...)
-
+	est.other = est.notOf(reports)
 	if o.attribution != "commit" {
 		return o.diffVerdict(ctx, norm, store, est, reports)
 	}
 
-	if err := applyEvents(ctx, norm, store, append(reports.events, est.events...)); err != nil {
+	// Whatever the rule, what the change leaves unknown is what the comparison says it is:
+	// among it, what the change names that nothing describes and a route may open through.
+	in, err := against(ctx, norm, store, est.events, reports)
+	if err != nil {
+		return gateVerdict{}, err
+	}
+	res, err := o.compare(ctx, in)
+	if err != nil {
+		return gateVerdict{}, err
+	}
+
+	// The change lands on the estate, and on the state it says it starts from.
+	if err := applyEvents(ctx, norm, append(in.BaseChange, in.Change...)); err != nil {
 		return gateVerdict{}, err
 	}
 
@@ -252,15 +264,71 @@ func localVerdict(ctx context.Context, o localOpts) (gateVerdict, error) {
 
 	v := buildVerdict(snap, paths, o.slug, o.sha)
 	v.Attribution = "commit"
-	v.Incomplete = joinReasons(est.partial, impact.IncompleteReason(reports.unknown, reports.outside))
-	v.outside, v.readLive = reports.outside, o.awsRegion != "" || o.collectAWSFn != nil
+	o.leftUnknown(&v, est, res)
 	return v, nil
 }
 
-// estateAccount is the account most of the estate's assets say they belong to, or "".
-func estateAccount(events []ontology.Event) string {
+// leftUnknown says in the verdict what of the estate was not read, and what the change
+// leaves unknown.
+func (o localOpts) leftUnknown(v *gateVerdict, est estate, res impact.Result) {
+	v.unread, v.other = joinReasons(est.partial, est.other), est.other
+	v.Incomplete = joinReasons(v.unread, res.Incomplete)
+	v.local, v.reported, v.outside, v.readLive = true, len(o.reports) > 0, res.Outside, o.awsRegion != "" || o.collectAWSFn != nil
+}
+
+// compare judges the change against the estate. What still waits once the change is in is a
+// reference nothing describes, and the edge that gets dropped may be exactly the one that
+// made the change reachable: an error, never a clean verdict. What the change itself says
+// that nobody describes is not one: the comparison judged the route through it.
+func (o localOpts) compare(ctx context.Context, in impact.Input) (impact.Result, error) {
+	in.Slug, in.SHA = o.slug, o.sha
+	res, err := impact.Evaluate(ctx, in)
+	if err != nil || res.Waiting == 0 {
+		return res, err
+	}
+	e, scan := res.Sample, "-report/-reports"
+	if o.attribution != "commit" {
+		scan += "/-base-reports"
+	}
+	return impact.Result{}, fmt.Errorf(
+		"the estate refers to an asset that nothing else described, so the graph cannot be "+
+			"completed (pass the missing scan with %s, or drop the reference): "+
+			"%d edge(s) wait for an endpoint, e.g. %s %s->%s: %w", scan, res.Waiting, e.Type, e.From, e.To, graph.ErrEndpointsMissing)
+}
+
+// against puts the estate's events in the store and returns the comparison of this change's
+// reports with it.
+func against(ctx context.Context, norm *normalization.Normalizer, store *memory.Store, estate []ontology.Event, reports []ingestion.Change) (impact.Input, error) {
+	if err := applyEvents(ctx, norm, estate); err != nil {
+		return impact.Input{}, err
+	}
+	snap, err := store.Snapshot(ctx)
+	if err != nil {
+		return impact.Input{}, err
+	}
+	// The estate's links to assets only the change describes wait in the store; they go
+	// into the comparison with it, or the change's image would look unreachable.
+	pending, _, err := store.PendingEdges(ctx, -1)
+	if err != nil {
+		return impact.Input{}, err
+	}
+	in := impact.Input{Base: snap, BasePending: pending}
+	in.Take(reports...)
+	return in, nil
+}
+
+// account is the one the estate was read from: the account read live, or the one most of its
+// assets say they belong to. "" where it does not say.
+func (e estate) account() string {
+	if len(e.feeds) == 1 {
+		for read := range e.feeds {
+			if read != "" {
+				return read
+			}
+		}
+	}
 	counts := map[string]int{}
-	for _, ev := range events {
+	for _, ev := range e.events {
 		for _, n := range ev.Nodes {
 			if a, _ := n.Properties[ontology.PropAccount].(string); a != "" {
 				counts[a]++
@@ -274,6 +342,21 @@ func estateAccount(events []ontology.Event) string {
 		}
 	}
 	return best
+}
+
+// notOf says that the account read live is not the one a report changes: what that one holds
+// was not read, whatever the verdict says of the plan. "" where it is, or where either does
+// not say.
+func (e estate) notOf(reports []ingestion.Change) string {
+	if len(e.feeds) == 0 || e.feeds[""] != nil {
+		return ""
+	}
+	for _, ch := range reports {
+		if ch.Account != "" && e.feeds[ch.Account] == nil {
+			return fmt.Sprintf("the account read live is %s, and the plan changes %s", strings.Join(slices.Sorted(maps.Keys(e.feeds)), " and "), ch.Account)
+		}
+	}
+	return ""
 }
 
 // joinReasons puts together the reasons a verdict is incomplete.
@@ -290,46 +373,25 @@ func joinReasons(reasons ...string) string {
 // diffVerdict is local mode's comparison, the same one a server runs (package impact):
 // the estate - with the scans of what runs now, when given - against the estate with
 // this change's reports applied.
-func (o localOpts) diffVerdict(ctx context.Context, norm *normalization.Normalizer, store *memory.Store, est estate, reports parsedReports) (gateVerdict, error) {
+func (o localOpts) diffVerdict(ctx context.Context, norm *normalization.Normalizer, store *memory.Store, est estate, reports []ingestion.Change) (gateVerdict, error) {
 	base, err := o.parseReports(o.baseReports, false)
 	if err != nil {
 		return gateVerdict{}, err
 	}
-	for _, ev := range append(est.events, base.events...) {
-		if err := norm.Handle(ctx, ev); err != nil && !errors.Is(err, graph.ErrEndpointsMissing) {
-			return gateVerdict{}, fmt.Errorf("apply event: %w", err)
-		}
+	now := est.events
+	for _, scan := range base {
+		now = append(now, scan.After...)
 	}
-	snap, err := store.Snapshot(ctx)
+	in, err := against(ctx, norm, store, now, reports)
 	if err != nil {
 		return gateVerdict{}, err
 	}
-	// The estate's links to assets only the change describes wait in the store; they go
-	// into the comparison with it, or the change's image would look unreachable.
-	pending, _, err := store.PendingEdges(ctx, -1)
+	res, err := o.compare(ctx, in)
 	if err != nil {
 		return gateVerdict{}, err
-	}
-	res, err := impact.Evaluate(ctx, impact.Input{
-		Base: snap, BasePending: pending, Change: reports.events, Unknown: reports.unknown, Outside: reports.outside,
-		Slug: o.slug, SHA: o.sha,
-	})
-	if err != nil {
-		return gateVerdict{}, err
-	}
-	// What still waits once the change is in is a reference nothing describes, and the
-	// edge that gets dropped may be exactly the one that made the change reachable: an
-	// error, as it always was here, never a clean verdict.
-	if res.Waiting > 0 {
-		e := res.Sample
-		return gateVerdict{}, fmt.Errorf(
-			"the estate refers to an asset that nothing else described, so the graph cannot be "+
-				"completed (pass the missing scan with -report/-reports/-base-reports, or drop the reference): "+
-				"%d edge(s) wait for an endpoint, e.g. %s %s->%s: %w", res.Waiting, e.Type, e.From, e.To, graph.ErrEndpointsMissing)
 	}
 	v := verdictFromImpact(res)
-	v.Incomplete = joinReasons(est.partial, res.Incomplete)
-	v.outside, v.readLive = reports.outside, o.awsRegion != "" || o.collectAWSFn != nil
+	o.leftUnknown(&v, est, res)
 	return v, nil
 }
 
@@ -421,8 +483,22 @@ func (o localOpts) collectEstate(ctx context.Context) (estate, error) {
 		out.events = append(out.events, live.events...)
 		out.feeds = live.feeds
 		out.partial = partial
+		if partial == "" {
+			live.whole(o.awsRegion)
+		}
 	}
 	return out, nil
+}
+
+// whole gives an API Gateway feed to an account that has none after a read that failed nowhere:
+// the connector writes none for a Region without APIs, and to have none is not the same as
+// not having been read.
+func (r liveRead) whole(region string) {
+	for account, feeds := range r.feeds {
+		if name := string(awsconnector.FeedAPIGateway); feeds[name] == nil {
+			feeds[name] = fmt.Appendf(nil, `{"account": %q, "region": %q}`, account, region)
+		}
+	}
 }
 
 // collect2 separates the two ways a live read goes wrong, which the first version of this
@@ -446,10 +522,10 @@ func (o localOpts) collectAWS(ctx context.Context) (liveRead, error) {
 	read := liveRead{feeds: map[string]map[string][]byte{}}
 	conn, err := awsconnector.NewFromConfig(ctx, awsconnector.Config{
 		Mode: "sdk", Region: o.awsRegion, RoleARN: o.awsRole,
-		// The network and API Gateway feeds as read, besides their events: a plan is laid
-		// over them.
+		// The network, API Gateway and IAM feeds as read, besides their events: a plan is
+		// laid over the first two, and takes from the third what it names and does not define.
 		Tap: func(feed awsconnector.Feed, account string, raw []byte) {
-			if feed != awsconnector.FeedNetwork && feed != awsconnector.FeedAPIGateway {
+			if feed != awsconnector.FeedNetwork && feed != awsconnector.FeedAPIGateway && feed != awsconnector.FeedIAM {
 				return
 			}
 			if read.feeds[account] == nil {
@@ -467,39 +543,38 @@ func (o localOpts) collectAWS(ctx context.Context) (liveRead, error) {
 	return read, err
 }
 
-// feedsFor are the live feeds a plan of the given account is laid over: that account's,
-// or the only one read when either side does not say which account it is.
-func (o localOpts) feedsFor(account string) map[string][]byte {
+// liveFor are the live feeds for a plan of the given account, "" where only the plan can say,
+// and the account they are of: that account's, or the only one read, which the plan is laid
+// over unless it turns out to be of another (ingestion.Options.LiveAccount).
+func (o localOpts) liveFor(account string) (read string, feeds map[string][]byte) {
 	if feeds, ok := o.liveFeeds[account]; ok {
-		return feeds
+		return account, feeds
 	}
 	if len(o.liveFeeds) == 1 {
-		for read, feeds := range o.liveFeeds {
-			if read == "" || account == "" {
-				return feeds
-			}
+		for read, feeds = range o.liveFeeds {
+			return read, feeds
 		}
 	}
-	return nil
+	return "", nil
 }
 
-// parseReports turns scanner output into events. This pull request's are stamped with the
-// commit: the stamp is what makes the change findable in the graph afterwards, and
-// without it every verdict here would be UNKNOWN. The base branch's are not - they are
-// what runs now, not the change.
+// parseReports turns scanner output into events, each report by itself. This pull request's
+// are stamped with the commit: the stamp is what makes the change findable in the graph
+// afterwards, and without it every verdict here would be UNKNOWN. The base branch's are not -
+// they are what runs now, not the change.
 //
-// A change report - a Terraform plan - also says what state it starts from (Before), which
-// joins the estate, and what it leaves unknown until it is applied.
-func (o localOpts) parseReports(specs []reportSpec, stamped bool) (parsedReports, error) {
-	opts := ingestion.Options{Repository: o.repository, Cluster: o.cluster, Account: o.account, EstateKnown: o.estateKnown}
+// A change report - a Terraform plan - also says what state it starts from (Before), and
+// what it leaves unknown until it is applied or does not describe.
+func (o localOpts) parseReports(specs []reportSpec, stamped bool) ([]ingestion.Change, error) {
+	opts := ingestion.Options{Repository: o.repository, Cluster: o.cluster, Account: o.account}
 	if stamped {
 		opts.RepoSlug, opts.CommitSHA, opts.PRNumber = o.slug, o.sha, o.pr
 	}
-	var out parsedReports
+	out := make([]ingestion.Change, 0, len(specs))
 	for _, spec := range specs {
 		c, ok := collectorFor(spec.source)
 		if !ok {
-			return parsedReports{}, fmt.Errorf("no collector for source %q", spec.source)
+			return nil, fmt.Errorf("no collector for source %q", spec.source)
 		}
 		var r io.Reader
 		if spec.path == "-" {
@@ -507,7 +582,7 @@ func (o localOpts) parseReports(specs []reportSpec, stamped bool) (parsedReports
 		} else {
 			f, openErr := os.Open(spec.path) // #nosec G304 G703 -- operator-supplied path to their own scanner output
 			if openErr != nil {
-				return parsedReports{}, fmt.Errorf("open -report %s: %w", spec.path, openErr)
+				return nil, fmt.Errorf("open -report %s: %w", spec.path, openErr)
 			}
 			defer func() { _ = f.Close() }()
 			r = f
@@ -516,35 +591,19 @@ func (o localOpts) parseReports(specs []reportSpec, stamped bool) (parsedReports
 		var err error
 		if cp, isChange := c.(ingestion.ChangeParser); isChange && stamped {
 			copts := opts
-			if copts.Account == "" {
-				copts.Account = o.estateAccount
-			}
-			copts.LiveFeeds = o.feedsFor(copts.Account)
+			copts.EstateAccount = o.estateAccount
+			copts.LiveAccount, copts.LiveFeeds = o.liveFor(copts.Account)
+			copts.LiveRegion = o.awsRegion
 			ch, err = cp.ParseChange(r, copts)
-			out.change = true
 		} else {
 			ch.After, err = c.Parse(r, opts)
 		}
 		if err != nil {
-			return parsedReports{}, fmt.Errorf("parse %s report %s: %w", spec.source, spec.path, err)
+			return nil, fmt.Errorf("parse %s report %s: %w", spec.source, spec.path, err)
 		}
-		out.events = append(out.events, ch.After...)
-		out.before = append(out.before, ch.Before...)
-		out.unknown = append(out.unknown, ch.Unknown...)
-		out.outside = append(out.outside, ch.Outside...)
+		out = append(out, ch)
 	}
 	return out, nil
-}
-
-// parsedReports are reports turned into events.
-type parsedReports struct {
-	events []ontology.Event
-	// before is the state change reports start from; unknown, what they leave unknown
-	// until applied; outside, what they reach but neither they nor the estate describe;
-	// change, whether there was a change report at all.
-	before           []ontology.Event
-	unknown, outside []string
-	change           bool
 }
 
 // applyEvents feeds every event through the normalizer, independently of the order they
@@ -556,26 +615,13 @@ type parsedReports struct {
 // exist yet. The store parks such an edge and lands it when its endpoint arrives
 // (graph.EdgeParker), so the order does not matter and one pass is enough.
 //
-// What is still parked afterwards is a genuine dangling reference: something in the
-// estate points at an asset nothing described, and no ordering would have saved it. That
-// is an error rather than a dropped edge, because the edge that gets dropped is exactly
-// the one that made the commit reachable - and losing it reports a clean build.
-func applyEvents(ctx context.Context, norm *normalization.Normalizer, store graph.EdgeParker, events []ontology.Event) error {
+// What is still parked afterwards is a genuine dangling reference: something points at an
+// asset nothing described, and no ordering would have saved it (compare).
+func applyEvents(ctx context.Context, norm *normalization.Normalizer, events []ontology.Event) error {
 	for _, ev := range events {
-		if err := norm.Handle(ctx, ev); err != nil {
+		if err := norm.Handle(ctx, ev); err != nil && !errors.Is(err, graph.ErrEndpointsMissing) {
 			return fmt.Errorf("apply event: %w", err)
 		}
-	}
-	waiting, n, err := store.PendingEdges(ctx, 1)
-	if err != nil {
-		return err
-	}
-	if n > 0 {
-		e := waiting[0]
-		return fmt.Errorf(
-			"the estate refers to an asset that nothing else described, so the graph cannot be "+
-				"completed (pass the missing scan with -report/-reports, or drop the reference): "+
-				"%d edge(s) wait for an endpoint, e.g. %s %s->%s: %w", n, e.Type, e.From, e.To, graph.ErrEndpointsMissing)
 	}
 	return nil
 }

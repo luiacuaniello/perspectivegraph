@@ -1,0 +1,362 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T14:53:53Z",
+  "applyable": true,
+  "complete": true,
+  "errored": false,
+  "planned_values": {
+    "root_module": {
+      "resources": [
+        {
+          "address": "aws_apigatewayv2_api.shop",
+          "mode": "managed",
+          "type": "aws_apigatewayv2_api",
+          "name": "shop",
+          "values": {
+            "api_key_selection_expression": "$request.header.x-api-key",
+            "cors_configuration": [],
+            "name": "shop",
+            "protocol_type": "HTTP",
+            "region": "eu-north-1",
+            "route_selection_expression": "$request.method $request.path"
+          }
+        },
+        {
+          "address": "aws_apigatewayv2_integration.orders",
+          "mode": "managed",
+          "type": "aws_apigatewayv2_integration",
+          "name": "orders",
+          "values": {
+            "connection_type": "INTERNET",
+            "integration_type": "AWS_PROXY",
+            "payload_format_version": "2.0",
+            "region": "eu-north-1",
+            "response_parameters": [],
+            "tls_config": []
+          }
+        },
+        {
+          "address": "aws_iam_role.web",
+          "mode": "managed",
+          "type": "aws_iam_role",
+          "name": "web",
+          "values": {
+            "assume_role_policy": "{\"Statement\":[{\"Action\":\"sts:AssumeRole\",\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"lambda.amazonaws.com\"}}],\"Version\":\"2012-10-17\"}",
+            "name": "web",
+            "path": "/"
+          }
+        },
+        {
+          "address": "aws_iam_role_policy_attachment.web",
+          "mode": "managed",
+          "type": "aws_iam_role_policy_attachment",
+          "name": "web",
+          "values": {
+            "policy_arn": "arn:aws:iam::aws:policy/AdministratorAccess",
+            "role": "web"
+          }
+        },
+        {
+          "address": "aws_lambda_function.orders",
+          "mode": "managed",
+          "type": "aws_lambda_function",
+          "name": "orders",
+          "values": {
+            "capacity_provider_config": [],
+            "dead_letter_config": [],
+            "durable_config": [],
+            "environment": [],
+            "file_system_config": [],
+            "function_name": "orders",
+            "handler": "index.handler",
+            "image_config": [],
+            "memory_size": 128,
+            "package_type": "Zip",
+            "publish": false,
+            "region": "eu-north-1",
+            "reserved_concurrent_executions": -1,
+            "runtime": "nodejs22.x",
+            "s3_bucket": "acme-artifacts",
+            "s3_key": "orders.zip",
+            "skip_destroy": false,
+            "snap_start": [],
+            "tenancy_config": [],
+            "timeout": 3,
+            "vpc_config": []
+          }
+        },
+        {
+          "address": "aws_lambda_permission.api",
+          "mode": "managed",
+          "type": "aws_lambda_permission",
+          "name": "api",
+          "values": {
+            "action": "lambda:InvokeFunction",
+            "function_name": "orders",
+            "principal": "apigateway.amazonaws.com",
+            "region": "eu-north-1",
+            "statement_id": "api"
+          }
+        }
+      ]
+    }
+  },
+  "resource_changes": [
+    {
+      "address": "aws_apigatewayv2_api.shop",
+      "mode": "managed",
+      "type": "aws_apigatewayv2_api",
+      "name": "shop",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "after_unknown": {
+          "api_endpoint": true,
+          "arn": true,
+          "execution_arn": true,
+          "id": true,
+          "ip_address_type": true
+        }
+      }
+    },
+    {
+      "address": "aws_apigatewayv2_integration.orders",
+      "mode": "managed",
+      "type": "aws_apigatewayv2_integration",
+      "name": "orders",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "after_unknown": {
+          "api_id": true,
+          "id": true,
+          "integration_response_selection_expression": true,
+          "integration_uri": true,
+          "timeout_milliseconds": true
+        }
+      }
+    },
+    {
+      "address": "aws_iam_role.web",
+      "mode": "managed",
+      "type": "aws_iam_role",
+      "name": "web",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "after_unknown": {
+          "arn": true,
+          "id": true,
+          "inline_policy": true,
+          "managed_policy_arns": true,
+          "name_prefix": true
+        }
+      }
+    },
+    {
+      "address": "aws_iam_role_policy_attachment.web",
+      "mode": "managed",
+      "type": "aws_iam_role_policy_attachment",
+      "name": "web",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "after_unknown": {
+          "id": true
+        }
+      }
+    },
+    {
+      "address": "aws_lambda_function.orders",
+      "mode": "managed",
+      "type": "aws_lambda_function",
+      "name": "orders",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "after_unknown": {
+          "architectures": true,
+          "arn": true,
+          "ephemeral_storage": true,
+          "id": true,
+          "invoke_arn": true,
+          "logging_config": true,
+          "response_streaming_invoke_arn": true,
+          "role": true,
+          "tracing_config": true
+        }
+      }
+    },
+    {
+      "address": "aws_lambda_permission.api",
+      "mode": "managed",
+      "type": "aws_lambda_permission",
+      "name": "api",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "after_unknown": {
+          "id": true,
+          "statement_id_prefix": true,
+          "source_arn": true
+        }
+      }
+    }
+  ],
+  "configuration": {
+    "provider_config": {
+      "aws": {
+        "name": "aws",
+        "expressions": {
+          "region": {
+            "constant_value": "eu-north-1"
+          }
+        }
+      }
+    },
+    "root_module": {
+      "resources": [
+        {
+          "address": "aws_apigatewayv2_api.shop",
+          "mode": "managed",
+          "type": "aws_apigatewayv2_api",
+          "name": "shop",
+          "provider_config_key": "aws",
+          "expressions": {
+            "name": {
+              "constant_value": "shop"
+            },
+            "protocol_type": {
+              "constant_value": "HTTP"
+            }
+          }
+        },
+        {
+          "address": "aws_apigatewayv2_integration.orders",
+          "mode": "managed",
+          "type": "aws_apigatewayv2_integration",
+          "name": "orders",
+          "provider_config_key": "aws",
+          "expressions": {
+            "api_id": {
+              "references": [
+                "aws_apigatewayv2_api.shop.id",
+                "aws_apigatewayv2_api.shop"
+              ]
+            },
+            "integration_type": {
+              "constant_value": "AWS_PROXY"
+            },
+            "integration_uri": {
+              "references": [
+                "aws_lambda_function.orders.arn",
+                "aws_lambda_function.orders"
+              ]
+            },
+            "payload_format_version": {
+              "constant_value": "2.0"
+            }
+          }
+        },
+        {
+          "address": "aws_iam_role.web",
+          "mode": "managed",
+          "type": "aws_iam_role",
+          "name": "web",
+          "provider_config_key": "aws",
+          "expressions": {
+            "assume_role_policy": {},
+            "name": {
+              "constant_value": "web"
+            }
+          }
+        },
+        {
+          "address": "aws_iam_role_policy_attachment.web",
+          "mode": "managed",
+          "type": "aws_iam_role_policy_attachment",
+          "name": "web",
+          "provider_config_key": "aws",
+          "expressions": {
+            "policy_arn": {
+              "constant_value": "arn:aws:iam::aws:policy/AdministratorAccess"
+            },
+            "role": {
+              "references": [
+                "aws_iam_role.web.name",
+                "aws_iam_role.web"
+              ]
+            }
+          }
+        },
+        {
+          "address": "aws_lambda_function.orders",
+          "mode": "managed",
+          "type": "aws_lambda_function",
+          "name": "orders",
+          "provider_config_key": "aws",
+          "expressions": {
+            "function_name": {
+              "constant_value": "orders"
+            },
+            "handler": {
+              "constant_value": "index.handler"
+            },
+            "role": {
+              "references": [
+                "aws_iam_role.web.arn",
+                "aws_iam_role.web"
+              ]
+            },
+            "runtime": {
+              "constant_value": "nodejs22.x"
+            },
+            "s3_bucket": {
+              "constant_value": "acme-artifacts"
+            },
+            "s3_key": {
+              "constant_value": "orders.zip"
+            }
+          }
+        },
+        {
+          "address": "aws_lambda_permission.api",
+          "mode": "managed",
+          "type": "aws_lambda_permission",
+          "name": "api",
+          "provider_config_key": "aws",
+          "expressions": {
+            "action": {
+              "constant_value": "lambda:InvokeFunction"
+            },
+            "function_name": {
+              "references": [
+                "aws_lambda_function.orders.function_name",
+                "aws_lambda_function.orders"
+              ]
+            },
+            "principal": {
+              "constant_value": "apigateway.amazonaws.com"
+            },
+            "statement_id": {
+              "constant_value": "api"
+            },
+            "source_arn": {
+              "references": [
+                "aws_apigatewayv2_api.shop.execution_arn",
+                "aws_apigatewayv2_api.shop"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  }
+}

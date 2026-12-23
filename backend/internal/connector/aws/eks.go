@@ -3,8 +3,10 @@ package aws
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/eks"
@@ -49,16 +51,19 @@ type eksAccessPolicy struct {
 	} `json:"accessScope"`
 }
 
-// fetchEKS reads every cluster in the region. Access entries are inside SecurityAudit;
-// Pod Identity is not - it takes eks:ListPodIdentityAssociations and
-// eks:DescribePodIdentityAssociation - so a refusal there is logged and the rest of the
-// cluster still comes back: one missing permission must not hide every access entry.
+// fetchEKS reads every cluster in the region. All of it is inside SecurityAudit, but Pod
+// Identity - eks:ListPodIdentityAssociations and eks:DescribePodIdentityAssociation - only
+// since November 2026 (v95), so a refusal there is logged and the rest of the cluster still
+// comes back: one missing permission must not hide every access entry. Any other failure
+// costs what it hides of that cluster, and comes back beside the feed, which is then read in
+// part.
 func (t *sdkTransport) fetchEKS(ctx context.Context) ([]byte, error) {
 	if t.eks == nil {
 		return nil, nil
 	}
 	var b eksBundle
 	var next *string
+	var unread error
 	for {
 		out, err := t.eks.ListClusters(ctx, &eks.ListClustersInput{NextToken: next})
 		if err != nil {
@@ -67,14 +72,19 @@ func (t *sdkTransport) fetchEKS(ctx context.Context) ([]byte, error) {
 		for _, name := range out.Clusters {
 			cl := eksCluster{Name: name}
 			pods, err := t.podIdentities(ctx, name)
-			if err != nil {
+			var said interface{ ErrorCode() string }
+			if errors.As(err, &said) && strings.HasPrefix(said.ErrorCode(), "AccessDenied") {
 				slog.Warn("aws connector: Pod Identity associations not read; grant eks:ListPodIdentityAssociations "+
 					"and eks:DescribePodIdentityAssociation to see the IAM roles this cluster's pods assume",
 					"cluster", name, "err", err)
+			} else if err != nil {
+				unread = errors.Join(unread, fmt.Errorf("pod identity associations of eks cluster %s: %w", name, err))
 			}
 			cl.PodIdentityAssociations = pods
+			// A cluster that lets in whom its aws-auth ConfigMap says, and no one else, has no
+			// access entries, and answers with an error too: whom it lets in is not read here.
 			if cl.AccessEntries, err = t.accessEntries(ctx, name); err != nil {
-				return nil, fmt.Errorf("access entries of eks cluster %s: %w", name, err)
+				unread = errors.Join(unread, fmt.Errorf("access entries of eks cluster %s: %w", name, err))
 			}
 			b.Clusters = append(b.Clusters, cl)
 		}
@@ -86,7 +96,11 @@ func (t *sdkTransport) fetchEKS(ctx context.Context) ([]byte, error) {
 	if len(b.Clusters) == 0 {
 		return nil, nil // no clusters in this region: nothing to describe, nothing to retract
 	}
-	return json.Marshal(b)
+	raw, err := json.Marshal(b)
+	if err != nil {
+		return nil, err
+	}
+	return raw, unread
 }
 
 func (t *sdkTransport) podIdentities(ctx context.Context, cluster string) ([]eksPodIdentity, error) {

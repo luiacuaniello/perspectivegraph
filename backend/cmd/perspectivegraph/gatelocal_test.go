@@ -258,7 +258,7 @@ func TestLocalModeAgreesWithTheAnalyzerService(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, ev := range append(reports.events, events...) {
+	for _, ev := range append(reports[0].After, events...) {
 		if err := norm.Handle(ctx, ev); err != nil {
 			t.Fatal(err)
 		}
@@ -522,8 +522,11 @@ func TestEventsApplyRegardlessOfOrder(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := applyEvents(ctx, normalization.New(mgr), store, events); err != nil {
+			if err := applyEvents(ctx, normalization.New(mgr), events); err != nil {
 				t.Fatalf("applying in %s order failed: %v", name, err)
+			}
+			if _, n, err := store.PendingEdges(ctx, 1); err != nil || n != 0 {
+				t.Fatalf("%s order left %d edge(s) waiting, err %v", name, n, err)
 			}
 			snap, err := store.Snapshot(ctx)
 			if err != nil {
@@ -541,15 +544,18 @@ func TestEventsApplyRegardlessOfOrder(t *testing.T) {
 // and no ordering would have saved it. It must stop the run: the edge that would be
 // dropped is exactly the one that made the commit reachable, and losing it reports clean.
 func TestATrulyDanglingReferenceStillFails(t *testing.T) {
-	ctx := context.Background()
-	store := memory.New()
-	mgr, err := graph.NewManager(ctx, func(context.Context, string) (graph.Store, error) { return store, nil })
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The estate alone: its edges point at an image no report ever supplies.
-	if err := applyEvents(ctx, normalization.New(mgr), store, estateEvents()); err == nil {
-		t.Fatal("accepted an edge whose endpoint nothing described, silently losing the route")
+	for _, attribution := range []string{"diff", "commit"} {
+		o := baseOpts(t) // the estate alone: its edges point at an image no report supplies
+		o.attribution = attribution
+		v, err := localVerdict(context.Background(), o)
+		if !errors.Is(err, graph.ErrEndpointsMissing) {
+			t.Fatalf("%s: err = %v, verdict %+v: an edge whose endpoint nothing described, and the route with it, was lost", attribution, err, v)
+		}
+		// It names one of the edges, and the flags that bring the scan: a comparison takes one of
+		// what runs now as well.
+		if !strings.Contains(err.Error(), "2 edge(s) wait for an endpoint, e.g. "+string(ontology.EdgeExploits)+" CVE:") || strings.Contains(err.Error(), "-base-reports") != (attribution == "diff") {
+			t.Errorf("%s: the error does not say what is missing, or how to pass it: %v", attribution, err)
+		}
 	}
 }
 
@@ -560,7 +566,7 @@ func parseTrivyForTest(t *testing.T) []ontology.Event {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return reports.events
+	return reports[0].After
 }
 
 // Reading NOTHING from the live account - bad credentials, a wrong region, a denied role

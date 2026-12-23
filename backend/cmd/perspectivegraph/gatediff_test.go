@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/luiacuaniello/perspectivegraph/internal/impact"
 )
 
 // A fake engine: it records which endpoints the gate called, answers /gate/impact with
@@ -90,6 +92,24 @@ func TestTheGateComparesAndWritesNothing(t *testing.T) {
 	}
 	if f.auth != "Bearer t0ken" {
 		t.Errorf("authorization %q", f.auth)
+	}
+}
+
+// An unknown verdict of the engine's on a plan nobody said the account of is worth a word: its
+// resources may be all new, and the engine cannot tell where they land.
+func TestTheGateAsksWhichAccountAPlanIsOf(t *testing.T) {
+	f := &fakeEngine{impact: &gateVerdict{Attribution: "diff", Analysed: true, Incomplete: "outside the plan - security group sg-0a1 is opened to the internet on tcp/22, and what the plan does not describe - an instance, a load balancer - may use it"}}
+	srv := f.server(t)
+	for _, account := range []string{"", "111122223333"} {
+		o := diffOpts(srv)
+		o.account = account
+		v, err := serverVerdict(o, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, advice := v.unsettled(); strings.Contains(advice, "say which account it is of (-account)") != (account == "") {
+			t.Errorf("-account %q: advice %q", account, advice)
+		}
 	}
 }
 
@@ -230,6 +250,29 @@ func TestTheGateSaysWhyEachRouteCounts(t *testing.T) {
 	if !strings.Contains(b.String(), "opens or worsens no critical attack path") || !strings.Contains(b.String(), "can be reached from an attack seed") {
 		t.Errorf("clean, unreachable change reads:\n%s", b.String())
 	}
+
+	// One that -max-critical lets through is said to be there, and named.
+	for attribution, count := range map[string]string{"diff": "this change opens or worsens 1 critical attack path(s)", "commit": "1 critical attack path(s) run through this commit"} {
+		b.Reset()
+		printGateVerdict(&b, gateVerdict{Attribution: attribution, Analysed: true, Reachable: true, CriticalPaths: 1,
+			Paths: []gatePath{{Priority: 81, Change: "introduced", Nodes: []gateNode{{Name: "alb"}, {Name: "ledger"}}}}}, "acme/payments", "c0ffee", 2)
+		if out := b.String(); !strings.HasPrefix(out, "CLEAN ") || !strings.Contains(out, count+", and -max-critical lets 2 through") || !strings.Contains(out, "[P81] new: alb -> ledger") || strings.Contains(out, "no critical") {
+			t.Errorf("a route within -max-critical (attribution %s) reads:\n%s", attribution, out)
+		}
+		// So is one beside what is not known, where the verdict is that it is not known.
+		b.Reset()
+		printGateVerdict(&b, gateVerdict{Attribution: attribution, Analysed: true, Reachable: true, CriticalPaths: 1, Incomplete: impact.IncompleteReason([]string{"aws_iam_policy.p: its text"}, nil, nil),
+			Paths: []gatePath{{Priority: 81, Change: "introduced", Nodes: []gateNode{{Name: "alb"}, {Name: "ledger"}}}}}, "acme/payments", "c0ffee", 2)
+		if out := b.String(); !strings.HasPrefix(out, "UNKNOWN ") || !strings.Contains(out, "Of what is known, "+count+", and -max-critical lets 2 through:\n  [P81] new: alb -> ledger\n  This is NOT a clean result.") {
+			t.Errorf("a route within -max-critical beside what is not known (attribution %s) reads:\n%s", attribution, out)
+		}
+	}
+	// And one that found no route says nothing of the limit.
+	b.Reset()
+	printGateVerdict(&b, gateVerdict{Attribution: "diff", Analysed: true, Reachable: true, Incomplete: impact.IncompleteReason([]string{"aws_iam_policy.p: its text"}, nil, nil)}, "acme/payments", "c0ffee", 2)
+	if out := b.String(); !strings.HasPrefix(out, "UNKNOWN ") || strings.Contains(out, "-max-critical") || strings.Contains(out, "Of what is known") {
+		t.Errorf("an unknown verdict without a route reads:\n%s", out)
+	}
 }
 
 // When the engine already held the commit, the routes count per commit, and the verdict
@@ -242,5 +285,30 @@ func TestARecordedCommitIsNotSaidToOpenRoutes(t *testing.T) {
 	if strings.Contains(out, "opens or worsens") || !strings.Contains(out, "1 critical attack path(s) count against this change") ||
 		!strings.Contains(out, "[P39] through this commit: alb -> vault") || !strings.Contains(out, "already held this commit") {
 		t.Errorf("recorded verdict reads:\n%s", out)
+	}
+}
+
+// A route that was found is a route, whatever else is not known: neither an asset that
+// carries the commit nor the whole estate is needed to have seen it. Only the per-commit rule
+// may list routes that are not this report's, while it waits for the engine to read it.
+func TestARouteFoundIsNotUnknown(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		v    gateVerdict
+		most int
+		want bool
+	}{
+		{"a route between assets that do not carry the commit", gateVerdict{Attribution: "diff", CriticalPaths: 1}, 0, false},
+		{"as many of them as are let through", gateVerdict{Attribution: "diff", CriticalPaths: 1}, 1, true},
+		{"a route, with the estate read in part", gateVerdict{Attribution: "diff", Analysed: true, CriticalPaths: 1, Incomplete: "throttled"}, 0, false},
+		{"the same under the per-commit rule", gateVerdict{Attribution: "commit", Analysed: true, CriticalPaths: 1, Incomplete: "throttled"}, 0, false},
+		{"as many as are let through, with the estate read in part", gateVerdict{Attribution: "diff", Analysed: true, CriticalPaths: 1, Incomplete: "throttled"}, 1, true},
+		{"the routes the engine has of the commit until it reads the report", gateVerdict{Attribution: "commit", CriticalPaths: 1}, 0, true},
+		{"none, and all of it read", gateVerdict{Attribution: "diff", Analysed: true}, 0, false},
+		{"none, and nothing read", gateVerdict{Attribution: "diff"}, 0, true},
+	} {
+		if got := c.v.unknown(c.most); got != c.want {
+			t.Errorf("%s: unknown = %v, want %v", c.name, got, c.want)
+		}
 	}
 }

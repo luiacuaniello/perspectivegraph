@@ -1,0 +1,57 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_iam_instance_profile.web", "mode": "managed", "type": "aws_iam_instance_profile", "name": "web", "values": {"name": "web", "arn": "arn:aws:iam::111122223333:instance-profile/web", "role": "web"}},
+      {"address": "aws_iam_role_policy_attachment.admin", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "admin", "values": {"role": "web", "policy_arn": "arn:aws:iam::aws:policy/AdministratorAccess", "id": "web-x"}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_iam_instance_profile.web", "mode": "managed", "type": "aws_iam_instance_profile", "name": "web", "values": {"name": "web", "arn": "arn:aws:iam::111122223333:instance-profile/web", "role": "web"}},
+      {"address": "aws_iam_role_policy_attachment.admin", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "admin", "values": {"role": "web", "policy_arn": "arn:aws:iam::aws:policy/AdministratorAccess", "id": "web-x"}},
+      {"address": "aws_vpc.main", "mode": "managed", "type": "aws_vpc", "name": "main", "values": {"cidr_block": "10.0.0.0/16"}},
+      {"address": "aws_subnet.pub", "mode": "managed", "type": "aws_subnet", "name": "pub", "values": {"cidr_block": "10.0.1.0/24", "map_public_ip_on_launch": true, "assign_ipv6_address_on_creation": false}},
+      {"address": "aws_subnet.priv", "mode": "managed", "type": "aws_subnet", "name": "priv", "values": {"cidr_block": "10.0.2.0/24", "map_public_ip_on_launch": false, "assign_ipv6_address_on_creation": false}},
+      {"address": "aws_internet_gateway.gw", "mode": "managed", "type": "aws_internet_gateway", "name": "gw", "values": {}},
+      {"address": "aws_route_table.pub", "mode": "managed", "type": "aws_route_table", "name": "pub", "values": {"route": [{"cidr_block": "0.0.0.0/0"}]}},
+      {"address": "aws_route_table_association.pub", "mode": "managed", "type": "aws_route_table_association", "name": "pub", "values": {}},
+      {"address": "aws_security_group.open", "mode": "managed", "type": "aws_security_group", "name": "open", "values": {"name": "open", "ingress": [{"from_port": 443, "to_port": 443, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"], "ipv6_cidr_blocks": [], "prefix_list_ids": [], "security_groups": [], "self": false}]}},
+      {"address": "aws_instance.web", "mode": "managed", "type": "aws_instance", "name": "web", "values": {"associate_public_ip_address": true, "instance_type": "t3.micro", "tags": {"Name": "web-1"}}},
+      {"address": "aws_instance.db", "mode": "managed", "type": "aws_instance", "name": "db", "values": {"associate_public_ip_address": false, "instance_type": "t3.micro", "tags": {"Name": "db-1"}, "iam_instance_profile": "web"}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_iam_instance_profile.web", "change": {"actions": ["no-op"]}},
+    {"address": "aws_iam_role_policy_attachment.admin", "change": {"actions": ["no-op"]}},
+    {"address": "aws_vpc.main", "change": {"actions": ["create"], "after_unknown": {"id": true, "arn": true, "default_security_group_id": true, "main_route_table_id": true, "default_route_table_id": true, "default_network_acl_id": true}}},
+    {"address": "aws_subnet.pub", "change": {"actions": ["create"], "after_unknown": {"id": true, "vpc_id": true, "arn": true}}},
+    {"address": "aws_subnet.priv", "change": {"actions": ["create"], "after_unknown": {"id": true, "vpc_id": true, "arn": true}}},
+    {"address": "aws_internet_gateway.gw", "change": {"actions": ["create"], "after_unknown": {"id": true, "vpc_id": true}}},
+    {"address": "aws_route_table.pub", "change": {"actions": ["create"], "after_unknown": {"id": true, "vpc_id": true, "route": [{"gateway_id": true}]}}},
+    {"address": "aws_route_table_association.pub", "change": {"actions": ["create"], "after_unknown": {"id": true, "subnet_id": true, "route_table_id": true}}},
+    {"address": "aws_security_group.open", "change": {"actions": ["create"], "after_unknown": {"id": true, "arn": true, "vpc_id": true}}},
+    {"address": "aws_instance.web", "change": {"actions": ["create"], "after_unknown": {"id": true, "public_ip": true, "private_ip": true, "primary_network_interface_id": true, "vpc_security_group_ids": true, "security_groups": true, "subnet_id": true}}},
+    {"address": "aws_instance.db", "change": {"actions": ["create"], "after_unknown": {"id": true, "public_ip": true, "private_ip": true, "primary_network_interface_id": true, "vpc_security_group_ids": true, "security_groups": true, "subnet_id": true}}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_iam_instance_profile.web", "mode": "managed", "type": "aws_iam_instance_profile", "name": "web", "expressions": {}},
+        {"address": "aws_iam_role_policy_attachment.admin", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "admin", "expressions": {}},
+        {"address": "aws_vpc.main", "mode": "managed", "type": "aws_vpc", "name": "main", "expressions": {}},
+        {"address": "aws_subnet.pub", "mode": "managed", "type": "aws_subnet", "name": "pub", "expressions": {"vpc_id": {"references": ["aws_vpc.main.id", "aws_vpc.main"]}}},
+        {"address": "aws_subnet.priv", "mode": "managed", "type": "aws_subnet", "name": "priv", "expressions": {"vpc_id": {"references": ["aws_vpc.main.id", "aws_vpc.main"]}}},
+        {"address": "aws_internet_gateway.gw", "mode": "managed", "type": "aws_internet_gateway", "name": "gw", "expressions": {"vpc_id": {"references": ["aws_vpc.main.id", "aws_vpc.main"]}}},
+        {"address": "aws_route_table.pub", "mode": "managed", "type": "aws_route_table", "name": "pub", "expressions": {"vpc_id": {"references": ["aws_vpc.main.id", "aws_vpc.main"]}, "route": [{"cidr_block": {"constant_value": "0.0.0.0/0"}, "gateway_id": {"references": ["aws_internet_gateway.gw.id", "aws_internet_gateway.gw"]}}]}},
+        {"address": "aws_route_table_association.pub", "mode": "managed", "type": "aws_route_table_association", "name": "pub", "expressions": {"subnet_id": {"references": ["aws_subnet.pub.id", "aws_subnet.pub"]}, "route_table_id": {"references": ["aws_route_table.pub.id", "aws_route_table.pub"]}}},
+        {"address": "aws_security_group.open", "mode": "managed", "type": "aws_security_group", "name": "open", "expressions": {"vpc_id": {"references": ["aws_vpc.main.id", "aws_vpc.main"]}}},
+        {"address": "aws_instance.web", "mode": "managed", "type": "aws_instance", "name": "web", "expressions": {"vpc_security_group_ids": {"references": ["aws_security_group.open.id", "aws_security_group.open", "aws_vpc.main.default_security_group_id", "aws_vpc.main"]}, "subnet_id": {"references": ["aws_subnet.pub.id", "aws_subnet.pub"]}}},
+        {"address": "aws_instance.db", "mode": "managed", "type": "aws_instance", "name": "db", "expressions": {"vpc_security_group_ids": {"references": ["aws_vpc.main.default_security_group_id", "aws_vpc.main"]}, "subnet_id": {"references": ["aws_subnet.priv.id", "aws_subnet.priv"]}}}
+      ]
+    }
+  }
+}

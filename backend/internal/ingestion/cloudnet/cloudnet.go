@@ -41,6 +41,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/netip"
 	"slices"
 	"sort"
 	"strings"
@@ -75,6 +76,7 @@ type bundle struct {
 	Instances []struct {
 		InstanceID     string `json:"InstanceId"`
 		SubnetID       string `json:"SubnetId"` // optional: enables route/NACL-aware exposure
+		VpcID          string `json:"VpcId"`    // optional: tells apart two that have the same address
 		SecurityGroups []struct {
 			GroupID string `json:"GroupId"`
 		} `json:"SecurityGroups"`
@@ -104,10 +106,17 @@ type bundle struct {
 				IPv6Address string `json:"Ipv6Address"`
 			} `json:"Ipv6Addresses"`
 			SubnetID string `json:"SubnetId"`
+			VpcID    string `json:"VpcId"` // the instance's, where it is not said
 			Groups   []struct {
 				GroupID string `json:"GroupId"`
 			} `json:"Groups"`
 			PrivateIPAddress string `json:"PrivateIpAddress"`
+			// PrivateIPAddresses are all it has, secondary ones among them: a load balancer
+			// leads to the instance by any, but for its containers' (ClusterNode, TaskInterface).
+			PrivateIPAddresses []struct {
+				PrivateIPAddress string `json:"PrivateIpAddress"`
+			} `json:"PrivateIpAddresses"`
+			Description string `json:"Description"`
 		} `json:"NetworkInterfaces"`
 		MetadataOptions *struct {
 			HTTPTokens string `json:"HttpTokens"`
@@ -128,6 +137,8 @@ type bundle struct {
 		SubnetID     string `json:"SubnetId"`
 		RouteTableID string `json:"RouteTableId"`
 		NetworkACLID string `json:"NetworkAclId"`
+		VpcID        string `json:"VpcId"`     // with the next, which addresses are of
+		CidrBlock    string `json:"CidrBlock"` // which VPC (Hosts)
 	} `json:"subnets"`
 	RouteTables []struct {
 		RouteTableID string `json:"RouteTableId"`
@@ -158,10 +169,11 @@ type bundle struct {
 			} `json:"PortRange"`
 		} `json:"Entries"`
 	} `json:"network_acls"`
-	// Optional: ECS services running in awsvpc mode, flattened from describe-services and
-	// describe-task-definition. A service is a workload with security groups, subnets and,
-	// maybe, a public address - exposed the way an instance is - and a task role its
-	// containers fetch from the task metadata endpoint.
+	// Optional: ECS services, flattened from describe-services and describe-task-definition.
+	// In awsvpc mode a service is a workload with security groups, subnets and, maybe, a
+	// public address - exposed the way an instance is; in bridge or host mode it has none of
+	// these, and is reached through the load balancers it registers with. In either, it holds
+	// a task role its containers fetch from the task metadata endpoint.
 	ECSServices []struct {
 		ServiceArn     string   `json:"serviceArn"`
 		ServiceName    string   `json:"serviceName"`
@@ -198,6 +210,7 @@ type bundle struct {
 			TargetType     string `json:"TargetType"` // instance | ip | lambda | alb
 			Protocol       string `json:"Protocol"`
 			Port           *int   `json:"Port"`
+			VpcID          string `json:"VpcId"`
 			Targets        []struct {
 				ID   string `json:"Id"`
 				Port *int   `json:"Port"`
@@ -219,10 +232,88 @@ type bundle struct {
 // iam collector, which ids roles by ARN) and the name labels it.
 type roleRef struct{ arn, name string }
 
-type Collector struct{}
+// Collector reads the feed. Reached, where set, is told the ports the internet gets to each
+// instance, service and load balancer on, by its node.
+type Collector struct {
+	Reached func(node string, ports ingestion.PortSet)
+}
 
 func New() *Collector             { return &Collector{} }
 func (*Collector) Source() string { return "cloudnet" }
+
+// ClusterNode says, by the tags a cluster needs on it, that an instance is a node of a
+// Kubernetes cluster. Its private addresses but the first are then its pods': a load
+// balancer that names one leads to a pod, not to the node.
+func ClusterNode(tags map[string]string) bool {
+	for k := range tags {
+		if strings.HasPrefix(k, "kubernetes.io/cluster/") || strings.HasPrefix(k, "eks:") || strings.HasPrefix(k, "aws:eks:") {
+			return true
+		}
+	}
+	return false
+}
+
+// TaskInterface says, by the description Amazon ECS gives it, that a network interface of an
+// instance is that of a task ECS runs there: what leads to its addresses leads to the task.
+func TaskInterface(description string) bool {
+	return strings.HasPrefix(description, "arn:") && strings.Contains(description, ":ecs:")
+}
+
+// Hosts are the instances that have a private address, for the target groups that name one.
+type Hosts struct {
+	subnets    map[string][]netip.Prefix // of a VPC
+	own, other map[string][]host         // by an address they have as their first, or as another
+}
+
+type host struct{ id, vpc string }
+
+// Subnet adds a subnet of a VPC, whose addresses are that VPC's.
+func (h *Hosts) Subnet(vpc, cidr string) {
+	if p, err := netip.ParsePrefix(cidr); err == nil && vpc != "" {
+		if h.subnets == nil {
+			h.subnets = map[string][]netip.Prefix{}
+		}
+		h.subnets[vpc] = append(h.subnets[vpc], p)
+	}
+}
+
+// Instance adds an instance, in a VPC, by its first private address.
+func (h *Hosts) Instance(id, vpc, ip string) { put(&h.own, id, vpc, ip) }
+
+// Other adds another private address of an instance.
+func (h *Hosts) Other(id, vpc, ip string) { put(&h.other, id, vpc, ip) }
+
+func put(to *map[string][]host, id, vpc, ip string) {
+	if ip == "" {
+		return
+	}
+	if *to == nil {
+		*to = map[string][]host{}
+	}
+	(*to)[ip] = append((*to)[ip], host{id, vpc})
+}
+
+// At are the instances a target group of a VPC leads to by an address. Two VPCs can hand out
+// the same one: it leads to the instance of its own that has it and, by an address no subnet
+// of its VPC holds, to one of another. A VPC that is not said may be either.
+func (h *Hosts) At(vpc, ip string) []string {
+	addr, err := netip.ParseAddr(ip)
+	theirs := err == nil && slices.ContainsFunc(h.subnets[vpc], func(p netip.Prefix) bool { return p.Contains(addr) })
+	for _, elsewhere := range []bool{false, true} {
+		for _, hosts := range [][]host{h.own[ip], h.other[ip]} {
+			var ids []string
+			for _, x := range hosts {
+				if vpc == "" || x.vpc == "" || x.vpc == vpc || elsewhere && !theirs {
+					ids = append(ids, x.id)
+				}
+			}
+			if len(ids) > 0 {
+				return ids
+			}
+		}
+	}
+	return nil
+}
 
 func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event, error) {
 	var b bundle
@@ -353,8 +444,12 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 
 	g := &builder{nodes: map[string]ontology.Node{}, account: opts.Account}
 	instancesBySG := map[string][]string{} // sg -> [instance node id…]
-	vmByIP := map[string]string{}          // private address -> instance node id, for IP targets
 	servicesByTG := map[string][]string{}  // target group ARN -> ECS service node ids
+
+	var hosts Hosts // private address -> instance node id, for IP targets
+	for _, sn := range b.Subnets {
+		hosts.Subnet(sn.VpcID, sn.CidrBlock)
+	}
 
 	for _, inst := range b.Instances {
 		if inst.InstanceID == "" {
@@ -363,9 +458,7 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 		// Account-scoped: two accounts can hand out the same instance id, and merging
 		// them would invent a machine that spans both - and the paths through it.
 		id := ontology.ScopedID(ontology.LabelVirtualMachine, opts.Account, inst.InstanceID)
-		if inst.PrivateIPAddress != "" {
-			vmByIP[inst.PrivateIPAddress] = id
-		}
+		hosts.Instance(id, inst.VpcID, inst.PrivateIPAddress)
 		props := map[string]any{}
 		if opts.Account != "" {
 			props[ontology.PropAccount] = opts.Account
@@ -373,6 +466,15 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 		tags := map[string]string{}
 		for _, t := range inst.Tags {
 			tags[t.Key] = t.Value
+		}
+		if !ClusterNode(tags) {
+			for _, ni := range inst.NetworkInterfaces {
+				for _, a := range ni.PrivateIPAddresses {
+					if !TaskInterface(ni.Description) {
+						hosts.Other(id, cmp.Or(ni.VpcID, inst.VpcID), a.PrivateIPAddress)
+					}
+				}
+			}
 		}
 		var open familyPorts
 		for _, sg := range inst.SecurityGroups {
@@ -418,6 +520,7 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 			}
 		}
 		note = strings.Join(notes, "; ")
+		c.reached(id, exposed)
 		// The verdict is written either way, and so are the ports, empty when nothing is
 		// reached: properties accumulate across ingests, and one written only when true is
 		// never retracted - closing a security group used to leave the instance exposed.
@@ -482,6 +585,9 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 			subnets = []string{""}
 		}
 		exposed, notes := ingestion.PortSet{}, map[string]bool{}
+		if len(svc.Subnets)+len(svc.SecurityGroups) == 0 && svc.AssignPublicIP == "" {
+			notes["bridge or host networking: its tasks answer at the addresses of the instances they run on, which this does not say"] = true
+		}
 		for _, subnet := range subnets {
 			e, note := internetExposure(open, subnet, addr, net)
 			exposed = exposed.Union(e)
@@ -489,6 +595,7 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 				notes[note] = true
 			}
 		}
+		c.reached(id, exposed)
 		props[ontology.PropNetworkExposed] = exposed.Transport()
 		props[propExposedPorts], props[propExposedManagement] = "", ""
 		if exposed.Transport() {
@@ -555,6 +662,7 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 			listened = listened.Union(listenerPorts(l.Protocol, l.Port))
 		}
 		exposed, note := lbExposure(lb.Scheme, lb.Type, lb.IPAddressType, lb.SecurityGroups, subnets, listened, sgInternet, net)
+		c.reached(id, exposed)
 		props[ontology.PropNetworkExposed] = exposed.Transport()
 		props[propExposedPorts], props[propExposedManagement] = "", ""
 		if exposed.Transport() {
@@ -579,17 +687,21 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 			routed[to] = routed[to].Union(ports)
 		}
 		for _, tg := range lb.TargetGroups {
+			// A service registers its tasks by address, or, in bridge or host mode, the
+			// instances they run on.
+			for _, svc := range servicesByTG[tg.TargetGroupArn] {
+				route(svc, targetPorts(tg.Protocol, tg.Port, nil))
+			}
 			switch strings.ToLower(tg.TargetType) {
 			case "instance":
 				for _, t := range tg.Targets {
 					route(ontology.ScopedID(ontology.LabelVirtualMachine, opts.Account, t.ID), targetPorts(tg.Protocol, tg.Port, t.Port))
 				}
 			case "ip":
-				for _, svc := range servicesByTG[tg.TargetGroupArn] {
-					route(svc, targetPorts(tg.Protocol, tg.Port, nil))
-				}
 				for _, t := range tg.Targets {
-					route(vmByIP[t.ID], targetPorts(tg.Protocol, tg.Port, t.Port))
+					for _, vm := range hosts.At(tg.VpcID, t.ID) {
+						route(vm, targetPorts(tg.Protocol, tg.Port, t.Port))
+					}
 				}
 			case "lambda":
 				for _, t := range tg.Targets {
@@ -664,6 +776,12 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 		Nodes:      g.nodeSlice(),
 		Edges:      g.edges,
 	}}, nil
+}
+
+func (c *Collector) reached(node string, ports ingestion.PortSet) {
+	if c.Reached != nil {
+		c.Reached(node, ports)
+	}
 }
 
 // ecsTaskRoleProb is code running in a task becoming its task role: the credentials are

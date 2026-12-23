@@ -46,12 +46,164 @@ A plan that passed can now block, or come back `unknown`.
 The advice an `unknown` verdict gives goes by what it lists. It named `aws-region` for all of it,
 though a live read settles neither a network interface the plan does not describe nor an instance
 outside the plan, and named it where the account had been read already. It now names
-`aws-region` only where a live read would settle something listed and the run did not read the
-account, and, for the rest, the configuration.
+`aws-region` only where a live read can settle something listed and the run did not read the
+account, and, for the rest, the configuration or a check by hand. Server mode, which reads no
+account, sends to local mode for it. The GitHub Action, whose summary said of every such verdict
+that the estate had been read only in part, now says what is not known and prints the advice;
+`gate -json` carries it as `advice`.
 
 What to do: nothing, if `unknown` failing the build is what you want. Otherwise settle what the
 verdict lists as [the manual](manual/ci-gate.md#the-merge-gate-github-action-cli-and-trivy-plugin)
 says, or set `allow-unknown`.
+
+### The merge gate: what a plan uses and another configuration manages
+
+**Affects you if** the gate reads Terraform plans - above all plans whose resources use something the
+plan does not hold (a security group, a route table, a network ACL, a load balancer, an API, a role,
+a policy, a function or a bucket that another configuration, or the console, manages), or made with
+`-target`, but also plans that hold everything, as the list below says - or if it runs in server mode
+or with an `estate` file, whatever the report.
+
+The reader took much of what a plan names and does not hold for nothing: a security group without
+rules, a route table without routes, a role that may do nothing. A plan that opened a route through
+one could pass. The gate now judges the change a second time with each of these taken for the most
+it could be, and a route that opens only then makes the run `unknown`: what the route rests on is
+listed as outside the plan. It never blocks on one.
+[The manual](manual/ci-gate.md#the-merge-gate-github-action-cli-and-trivy-plugin) says what is judged
+so, and what settles it.
+
+More of what the plan does hold is read as it will be, too:
+
+- **Network**: a VPC's default security group, main route table and default network ACL, whether the
+  plan adopts them, names them through the VPC, or takes them out of the configuration, which leaves
+  them as they are; the table and the ACL a subnet falls back to when it loses its own, or the plan
+  destroys it, for IPv4 and for IPv6 each; an ACL the plan holds in part, where an entry it does not
+  hold may come before one that denies, or before one the plan gives another number; a subnet the
+  configuration also reads as a data source; the entries of a managed prefix list, and one the plan
+  adds to a list it does not hold.
+- **Load balancers and ECS services**: a target registered by any private address of an instance, in
+  the target group's own VPC where two use the same addresses; an ECS service in `bridge` or `host`
+  mode that a load balancer or a Cloud Map service leads to, and one that names no security group,
+  which gets its VPC's default one; and the task definition revision a service runs. Where the plan
+  registers a revision and leaves the service on the one it has, the new one's role is no longer read
+  as the service's: a route through it is `unknown`. A revision the plan does not hold is still read
+  with the role of the one the state holds, and can now be listed as outside the plan.
+- **APIs and functions**: a function URL created with `authorization_type = "NONE"`, which the AWS
+  provider opens to everyone by itself; each of a function's URLs; functions of one name in more than
+  one Region; a REST API whose resource policy is removed; the function an integration names through a
+  stage variable; the ECS services behind a private integration with Cloud Map; the functions and load
+  balancers an OpenAPI document names, also one given by `aws_api_gateway_rest_api_put`; the function a
+  new API calls, where the plan does not say its Region, which the provider takes from a variable or
+  from the environment; a permission that lets an API call a function, where no route the plan holds is
+  known to lead there; and what an API goes on serving: AWS serves it as last deployed, so a route the
+  plan takes away, or puts behind an authorizer, stays open until the API is deployed again.
+- **Identity**: an inline policy the plan edits or deletes; the managed policies a role's state shows
+  it has; the role of an instance profile read as a data source, or given by a launch template; a role
+  under a path, named by its name; a permissions boundary, an inline denial, or a policy of the
+  configuration's own that denies, taken off a role the plan holds, to which a policy it does not hold
+  is attached; `AdministratorAccess`, `PowerUserAccess` and `IAMFullAccess` in the `aws-us-gov` and
+  `aws-cn` partitions; `AWSDenyAll`, which takes everything away. A trust or a bucket policy that lets
+  in one session of a role (`arn:aws:sts::111122223333:assumed-role/ROLE/SESSION`) is no longer read as
+  letting in nobody: who can take that session is not the plan's to say, so it can be listed.
+- **Buckets**: a policy, or ACL grants, from elsewhere that the bucket's state shows, whatever the plan
+  changes - Block Public Access taken off, or the bucket tagged as one to protect - and the bucket's
+  own `acl` and `grant` arguments.
+- **The plan as a whole**: what `-target` leaves out, and what a `removed` block takes out of the
+  state, is read as it is, not as gone; what a replacement leaves behind is not read in the resource's
+  place. A plan Terraform stopped making on an error is refused: the gate reports an error, and server
+  mode answers 400. A plan is judged in the account its own resources are in, by their ARNs or by their
+  provider, not in the one its policies name most, or the estate holds most of; where `aws-region` read
+  another account, the run is `unknown` and says so. Where a plan holds only what others are reached
+  through - a route, a rule of somebody else's group - and something of it is listed, the `unknown`
+  says what; and of one that holds nothing the gate places in the graph it says that, and no longer
+  that the report never reached the engine.
+- **With `aws-region`**: what the plan adds to, or takes away from, a security group, a route table, a
+  network ACL, a load balancer or an API the account holds counts for what the plan holds as well. A
+  plan that takes away what let the internet in - a rule, a route, a network ACL entry, a load
+  balancer's only listener, the only open route of an API the plan also deploys, or whose stage deploys
+  by itself - and gives more to what sat behind it is no longer blocked for it, nor, with or without
+  the account, where the group or the table still shows the rule or the route. One that takes away a
+  target, a target group or a listener rule, a rule that lets in another group, or one of several open
+  routes of an API still can be. A plan that names no account is read as one of the account read,
+  though an `estate` file given beside it is mostly about another. And what the plan uses in another
+  Region than the one read is judged as without a live read.
+- **With an `estate` file, or in server mode**: an asset the estate says is open is no longer read as
+  closed for what the plan holds of it, and one the estate does not hold is judged by the plan. What a
+  role may do is taken from the estate where it holds the role's policies, and not where it only names
+  the role, as a list of roles from Cloud Custodian does.
+- **Whatever the report**: a route the change opens between assets it does not describe - a role let
+  into an EKS cluster, both of them the estate's - blocks: it came back `unknown`, which
+  `allow-unknown` passes. And a run with a route in it that `max-critical` lets through names the
+  route, also where it is `unknown` for something else: it said that the change opened none.
+- **In local mode**: a plan that leads a load balancer to an instance or a function it does not hold
+  no longer ends in an error that asks for a missing scan. It is judged like the rest.
+- **In server mode**: the engine's graph can hold a link to an asset it does not hold itself, such as
+  one that only an event you posted names. Where the change makes such a link matter, a run that finds
+  no route is `unknown`, and says which link. And the command line refuses `-aws-region`, `-aws-role`,
+  `-estate` and `-reports`, which only local mode reads and which were ignored, as it already refused
+  `-base-reports`; the GitHub Action leaves them out, and warns.
+- **With `attribution: commit`, in local mode**: a route a plan opens by changing something already
+  there - a rule added to the group of a running instance - blocks; it came back `unknown`.
+
+A plan that passed can now block, or come back `unknown`. One that blocked can pass, or come back
+`unknown`, where the route went through something the plan leaves as it was, or does not hold.
+
+What to do:
+
+- Nothing, if `unknown` failing the build is what you want. Otherwise settle what the verdict lists:
+  `aws-region` settles most of it. Or set `allow-unknown`.
+- Collect an `estate` file again, and let the engine's AWS connector run once: one collected before
+  1.44.1 does not say of which roles it holds the policies, so what they may do stays `unknown`.
+- Take local mode's flags out of a command that runs in server mode.
+
+### The AWS connector: a feed read in part says so
+
+**Affects you if** the AWS connector, or the merge gate with `aws-region`, runs with a role narrower
+than `SecurityAudit`: one without `iam:ListInstanceProfiles`, the `ecs` or `elasticloadbalancing`
+reads, or `lambda:ListTags`.
+
+Where the connector could not read the instance profiles, the ECS services or the load balancers, it
+logged a warning at most and took the rest for all there was, so what an earlier read had found of
+them was retracted from the graph as if it were gone. Where it could not read a function's tags it
+said nothing, and a function a tag marks as one to protect was not marked. It still publishes the
+rest, and now reports the error: `GET /connectors` shows it in `lastError`, the run counts as `error`
+in `perspectivegraph_connector_runs_total`, for which the bundled Prometheus rules have an alert, and
+nothing that feed no longer lists is retracted until it is read in full. The merge gate with
+`aws-region` says it too: whatever the report - a plan, a scan, manifests - a run that finds no route
+is then `unknown`.
+
+An EKS cluster whose access entries cannot be read no longer costs what the others hold: the rest are
+read, and the failure is reported the same way. So is one to read EKS Pod Identity, but for a role
+that is not given the two permissions it takes, `eks:ListPodIdentityAssociations` and
+`eks:DescribePodIdentityAssociation`: `SecurityAudit` has them only since November 2026, so that stays
+a warning in the log.
+
+What to do: give the role the permission the error names; all are inside `SecurityAudit`.
+
+### The graph: more of what a load balancer or an API leads to
+
+**Affects you if** the AWS connector reads load balancers, API Gateway APIs or ECS services, or you
+send the engine the feeds that describe them.
+
+These led nowhere in the graph, or to the wrong place, and now lead to what they reach, so a route
+through one can appear:
+
+- a target group of type `ip` that names an instance by a private address other than its first; and,
+  where two VPCs use the same addresses, the instance of the target group's own;
+- an ECS service in `bridge` or `host` mode that a load balancer or a Cloud Map service leads to, which
+  was not in the graph;
+- an HTTP API's private integration with a Cloud Map service: it leads to the ECS services registered
+  there;
+- an API's integration that names a function through a stage variable: it leads to the one each stage
+  names.
+
+An ECS service that names no security group was read as reached by nothing. It is now read as in its
+VPC's default group, where ECS puts it.
+
+A container's addresses are not the instance's: what names another address of a Kubernetes node, or
+the interface of an ECS task, still leads to no instance.
+
+What to do: nothing.
 
 ---
 

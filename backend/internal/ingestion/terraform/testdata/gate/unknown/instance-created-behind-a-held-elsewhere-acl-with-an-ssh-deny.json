@@ -1,0 +1,37 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_security_group.own", "mode": "managed", "type": "aws_security_group", "name": "own", "values": {"id": "sg-0own", "name": "own", "vpc_id": "vpc-0live", "ingress": [{"from_port": 22, "to_port": 22, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"], "ipv6_cidr_blocks": [], "prefix_list_ids": [], "security_groups": [], "self": false}]}},
+      {"address": "aws_network_acl_association.live", "mode": "managed", "type": "aws_network_acl_association", "name": "live", "values": {"id": "aclassoc-0live", "network_acl_id": "acl-0ext", "subnet_id": "subnet-0live"}},
+      {"address": "aws_network_acl_rule.deny_ssh", "mode": "managed", "type": "aws_network_acl_rule", "name": "deny_ssh", "values": {"id": "nacl-deny_ssh", "network_acl_id": "acl-0ext", "rule_number": 10, "rule_action": "deny", "protocol": "6", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "egress": false, "from_port": 22, "to_port": 22}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_security_group.own", "mode": "managed", "type": "aws_security_group", "name": "own", "values": {"id": "sg-0own", "name": "own", "vpc_id": "vpc-0live", "ingress": [{"from_port": 22, "to_port": 22, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"], "ipv6_cidr_blocks": [], "prefix_list_ids": [], "security_groups": [], "self": false}]}},
+      {"address": "aws_network_acl_association.live", "mode": "managed", "type": "aws_network_acl_association", "name": "live", "values": {"id": "aclassoc-0live", "network_acl_id": "acl-0ext", "subnet_id": "subnet-0live"}},
+      {"address": "aws_network_acl_rule.deny_ssh", "mode": "managed", "type": "aws_network_acl_rule", "name": "deny_ssh", "values": {"id": "nacl-deny_ssh", "network_acl_id": "acl-0ext", "rule_number": 10, "rule_action": "deny", "protocol": "6", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "egress": false, "from_port": 22, "to_port": 22}},
+      {"address": "aws_instance.web", "mode": "managed", "type": "aws_instance", "name": "web", "values": {"subnet_id": "subnet-0live", "vpc_security_group_ids": ["sg-0own"], "associate_public_ip_address": true, "instance_type": "t3.micro", "iam_instance_profile": "web", "tags": {"Name": "web-1"}}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_security_group.own", "change": {"actions": ["no-op"]}},
+    {"address": "aws_network_acl_association.live", "change": {"actions": ["no-op"]}},
+    {"address": "aws_network_acl_rule.deny_ssh", "change": {"actions": ["no-op"]}},
+    {"address": "aws_instance.web", "change": {"actions": ["create"], "after_unknown": {"id": true, "public_ip": true, "private_ip": true, "primary_network_interface_id": true}}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_security_group.own", "mode": "managed", "type": "aws_security_group", "name": "own", "expressions": {}},
+        {"address": "aws_network_acl_association.live", "mode": "managed", "type": "aws_network_acl_association", "name": "live", "expressions": {}},
+        {"address": "aws_network_acl_rule.deny_ssh", "mode": "managed", "type": "aws_network_acl_rule", "name": "deny_ssh", "expressions": {}},
+        {"address": "aws_instance.web", "mode": "managed", "type": "aws_instance", "name": "web", "expressions": {}}
+      ]
+    }
+  }
+}

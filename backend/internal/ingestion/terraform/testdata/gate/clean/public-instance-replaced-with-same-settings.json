@@ -1,0 +1,30 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_security_group.web", "mode": "managed", "type": "aws_security_group", "name": "web", "values": {"id": "sg-0web", "name": "web", "vpc_id": "vpc-0live", "ingress": [{"from_port": 22, "to_port": 22, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"], "ipv6_cidr_blocks": [], "prefix_list_ids": [], "security_groups": [], "self": false}]}},
+      {"address": "aws_instance.web", "mode": "managed", "type": "aws_instance", "name": "web", "values": {"id": "i-0live", "subnet_id": "subnet-0live", "vpc_security_group_ids": ["sg-0web"], "private_ip": "10.0.1.10", "public_ip": "203.0.113.10", "associate_public_ip_address": true, "instance_type": "t3.micro", "iam_instance_profile": "ops", "tags": {"Name": "web-1"}}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_security_group.web", "mode": "managed", "type": "aws_security_group", "name": "web", "values": {"id": "sg-0web", "name": "web", "vpc_id": "vpc-0live", "ingress": [{"from_port": 22, "to_port": 22, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"], "ipv6_cidr_blocks": [], "prefix_list_ids": [], "security_groups": [], "self": false}]}},
+      {"address": "aws_instance.web", "mode": "managed", "type": "aws_instance", "name": "web", "values": {"subnet_id": "subnet-0live", "vpc_security_group_ids": ["sg-0web"], "associate_public_ip_address": true, "instance_type": "t3.micro", "iam_instance_profile": "ops", "tags": {"Name": "web-1"}}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_security_group.web", "change": {"actions": ["no-op"]}},
+    {"address": "aws_instance.web", "change": {"actions": ["delete", "create"], "after_unknown": {"id": true, "public_ip": true, "private_ip": true, "primary_network_interface_id": true}}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_security_group.web", "mode": "managed", "type": "aws_security_group", "name": "web", "expressions": {}},
+        {"address": "aws_instance.web", "mode": "managed", "type": "aws_instance", "name": "web", "expressions": {}}
+      ]
+    }
+  }
+}

@@ -1,0 +1,44 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_security_group.own", "mode": "managed", "type": "aws_security_group", "name": "own", "values": {"id": "sg-0own", "name": "own", "vpc_id": "vpc-0live", "ingress": [{"from_port": 22, "to_port": 22, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"], "ipv6_cidr_blocks": [], "prefix_list_ids": [], "security_groups": [], "self": false}]}},
+      {"address": "aws_vpc.main", "mode": "managed", "type": "aws_vpc", "name": "main", "values": {"id": "vpc-0live", "cidr_block": "10.0.0.0/16", "main_route_table_id": "rtb-0main", "default_route_table_id": "rtb-0main", "default_network_acl_id": "acl-0def", "default_security_group_id": "sg-0default"}},
+      {"address": "aws_default_network_acl.main", "mode": "managed", "type": "aws_default_network_acl", "name": "main", "values": {"id": "acl-0def", "default_network_acl_id": "acl-0def", "vpc_id": "vpc-0live", "subnet_ids": [], "ingress": [], "egress": []}},
+      {"address": "aws_network_acl.db", "mode": "managed", "type": "aws_network_acl", "name": "db", "values": {"id": "acl-0db", "vpc_id": "vpc-0live", "subnet_ids": ["subnet-0live"], "ingress": [{"rule_no": 100, "action": "allow", "from_port": 443, "to_port": 443, "protocol": "6", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "icmp_code": 0, "icmp_type": 0}], "egress": [{"rule_no": 100, "action": "allow", "from_port": 0, "to_port": 0, "protocol": "-1", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "icmp_code": 0, "icmp_type": 0}]}},
+      {"address": "aws_network_acl_association.live", "mode": "managed", "type": "aws_network_acl_association", "name": "live", "values": {"id": "aclassoc-0live", "network_acl_id": "acl-0db", "subnet_id": "subnet-0live"}},
+      {"address": "aws_instance.web", "mode": "managed", "type": "aws_instance", "name": "web", "values": {"id": "i-0live", "subnet_id": "subnet-0live", "vpc_security_group_ids": ["sg-0own"], "private_ip": "10.0.1.10", "public_ip": "203.0.113.10", "associate_public_ip_address": true, "instance_type": "t3.micro", "iam_instance_profile": "web", "tags": {"Name": "web-1"}}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_security_group.own", "mode": "managed", "type": "aws_security_group", "name": "own", "values": {"id": "sg-0own", "name": "own", "vpc_id": "vpc-0live", "ingress": [{"from_port": 22, "to_port": 22, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"], "ipv6_cidr_blocks": [], "prefix_list_ids": [], "security_groups": [], "self": false}]}},
+      {"address": "aws_vpc.main", "mode": "managed", "type": "aws_vpc", "name": "main", "values": {"id": "vpc-0live", "cidr_block": "10.0.0.0/16", "main_route_table_id": "rtb-0main", "default_route_table_id": "rtb-0main", "default_network_acl_id": "acl-0def", "default_security_group_id": "sg-0default"}},
+      {"address": "aws_default_network_acl.main", "mode": "managed", "type": "aws_default_network_acl", "name": "main", "values": {"id": "acl-0def", "default_network_acl_id": "acl-0def", "vpc_id": "vpc-0live", "subnet_ids": [], "ingress": [], "egress": []}},
+      {"address": "aws_network_acl.db", "mode": "managed", "type": "aws_network_acl", "name": "db", "values": {"id": "acl-0db", "vpc_id": "vpc-0live", "subnet_ids": ["subnet-0live"], "ingress": [{"rule_no": 100, "action": "allow", "from_port": 443, "to_port": 443, "protocol": "6", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "icmp_code": 0, "icmp_type": 0}], "egress": [{"rule_no": 100, "action": "allow", "from_port": 0, "to_port": 0, "protocol": "-1", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "icmp_code": 0, "icmp_type": 0}]}},
+      {"address": "aws_instance.web", "mode": "managed", "type": "aws_instance", "name": "web", "values": {"id": "i-0live", "subnet_id": "subnet-0live", "vpc_security_group_ids": ["sg-0own"], "private_ip": "10.0.1.10", "public_ip": "203.0.113.10", "associate_public_ip_address": true, "instance_type": "t3.micro", "iam_instance_profile": "web", "tags": {"Name": "web-1"}}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_security_group.own", "change": {"actions": ["no-op"]}},
+    {"address": "aws_vpc.main", "change": {"actions": ["no-op"]}},
+    {"address": "aws_default_network_acl.main", "change": {"actions": ["no-op"]}},
+    {"address": "aws_network_acl.db", "change": {"actions": ["no-op"]}},
+    {"address": "aws_instance.web", "change": {"actions": ["no-op"]}},
+    {"address": "aws_network_acl_association.live", "change": {"actions": ["delete"]}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_security_group.own", "mode": "managed", "type": "aws_security_group", "name": "own", "expressions": {}},
+        {"address": "aws_vpc.main", "mode": "managed", "type": "aws_vpc", "name": "main", "expressions": {}},
+        {"address": "aws_default_network_acl.main", "mode": "managed", "type": "aws_default_network_acl", "name": "main", "expressions": {}},
+        {"address": "aws_network_acl.db", "mode": "managed", "type": "aws_network_acl", "name": "db", "expressions": {}},
+        {"address": "aws_instance.web", "mode": "managed", "type": "aws_instance", "name": "web", "expressions": {}}
+      ]
+    }
+  }
+}

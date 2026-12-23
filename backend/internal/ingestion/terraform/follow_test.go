@@ -91,7 +91,7 @@ func allocatedReading(t *testing.T, raw []byte) float64 {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.change(ingestion.Options{EstateKnown: true}); err != nil {
+	if _, err := p.change(ingestion.Options{}); err != nil {
 		t.Fatalf("%v (%d steps against a budget of %d)", err, p.cost, p.budget)
 	}
 	runtime.ReadMemStats(&after)
@@ -127,7 +127,7 @@ func TestAPlanWhoseReferencesCostTheSquareIsRefused(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			var before, after runtime.MemStats
 			runtime.ReadMemStats(&before)
-			_, err := New().ParseChange(bytes.NewReader(c.plan), ingestion.Options{EstateKnown: true})
+			_, err := New().ParseChange(bytes.NewReader(c.plan), ingestion.Options{})
 			runtime.ReadMemStats(&after)
 			if !errors.Is(err, errTooCostly) {
 				t.Fatalf("a plan whose references lead to a million values was read: %v", err)
@@ -139,6 +139,30 @@ func TestAPlanWhoseReferencesCostTheSquareIsRefused(t *testing.T) {
 					len(c.plan)/1024, refusing/(1<<20), len(dense)/1024, reading/(1<<20))
 			}
 		})
+	}
+}
+
+// The square Terraform writes, each instance in its own group of a block by count.index, is
+// followed once: followed again for each thing that asks what a group is used by, a plan of
+// a third the size the manual gives was refused.
+func TestAListWrittenByIndexIsFollowedOnce(t *testing.T) {
+	const n = 400
+	var root planParts
+	for i := 0; i < n; i++ {
+		root.add("", "aws_security_group", "tier", i, map[string]any{"name": fmt.Sprintf("tier-%d", i), "vpc_id": "vpc-0a1", "ingress": []any{}}, map[string]any{"id": true})
+		root.add("", "aws_instance", "web", i, map[string]any{"vpc_security_group_ids": []any{nil}}, map[string]any{"id": true, "vpc_security_group_ids": []any{true}})
+	}
+	root.declare("aws_security_group", "tier", map[string]any{})
+	root.declare("aws_instance", "web", map[string]any{"vpc_security_group_ids": byIndex("aws_security_group.tier", "count.index")})
+	p, err := Read(bytes.NewReader(testPlanJSON(t, root, "", planParts{})), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.change(ingestion.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if p.cost < n*n || p.cost > n*n*5/4 {
+		t.Errorf("%d instances, each in its own group: %d steps, where naming every group for each takes %d", n, p.cost, n*n)
 	}
 }
 
@@ -177,7 +201,7 @@ func TestLaidOverTheAccountNothingIsFollowedAgain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := alone.change(ingestion.Options{EstateKnown: true}); err != nil {
+	if _, err := alone.change(ingestion.Options{}); err != nil {
 		t.Fatal(err)
 	}
 	p, err := Read(strings.NewReader(plan), "", "")
@@ -186,7 +210,7 @@ func TestLaidOverTheAccountNothingIsFollowedAgain(t *testing.T) {
 	}
 	p.budget = alone.cost // what reading the plan alone costs, and not a step more
 	live := map[string][]byte{"cloudnet": []byte(`{"provider": "aws"}`)}
-	if _, err := p.change(ingestion.Options{EstateKnown: true, LiveFeeds: live}); err != nil {
+	if _, err := p.change(ingestion.Options{LiveFeeds: live}); err != nil {
 		t.Fatalf("within its budget alone, the plan was not read laid over the account: %v (%d steps against a budget of %d)", err, p.cost, p.budget)
 	}
 	if p.cost != alone.cost {

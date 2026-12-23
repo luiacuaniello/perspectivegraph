@@ -1,0 +1,30 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_apigatewayv2_route.r", "mode": "managed", "type": "aws_apigatewayv2_route", "name": "r", "values": {"id": "rt1", "api_id": "http1", "route_key": "GET /x", "authorization_type": "NONE", "api_key_required": false, "target": "integrations/int1"}},
+      {"address": "aws_apigatewayv2_integration.two", "mode": "managed", "type": "aws_apigatewayv2_integration", "name": "two", "values": {"id": "int2", "api_id": "http1", "integration_type": "AWS_PROXY", "integration_uri": "arn:aws:lambda:eu-north-1:111122223333:function:admin", "connection_type": "INTERNET"}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_apigatewayv2_route.r", "mode": "managed", "type": "aws_apigatewayv2_route", "name": "r", "values": {"id": "rt1", "api_id": "http1", "route_key": "GET /x", "authorization_type": "NONE", "api_key_required": false, "target": "integrations/int2"}},
+      {"address": "aws_apigatewayv2_integration.two", "mode": "managed", "type": "aws_apigatewayv2_integration", "name": "two", "values": {"id": "int2", "api_id": "http1", "integration_type": "AWS_PROXY", "integration_uri": "arn:aws:lambda:eu-north-1:111122223333:function:admin", "connection_type": "INTERNET"}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_apigatewayv2_route.r", "change": {"actions": ["update"]}},
+    {"address": "aws_apigatewayv2_integration.two", "change": {"actions": ["no-op"]}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_apigatewayv2_route.r", "mode": "managed", "type": "aws_apigatewayv2_route", "name": "r", "expressions": {}},
+        {"address": "aws_apigatewayv2_integration.two", "mode": "managed", "type": "aws_apigatewayv2_integration", "name": "two", "expressions": {}}
+      ]
+    }
+  }
+}

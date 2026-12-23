@@ -3,8 +3,11 @@ package aws
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"sort"
 	"sync"
 
@@ -22,6 +25,8 @@ import (
 	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
+
+	"github.com/luiacuaniello/perspectivegraph/internal/ingestion/cloudnet"
 )
 
 // ec2API and iamAPI are the narrow slices of aws-sdk-go-v2 the transport needs.
@@ -174,7 +179,7 @@ func (t *sdkTransport) fetchNetwork(ctx context.Context) ([]byte, error) {
 			return nil, fmt.Errorf("describe security groups: %w", err)
 		}
 		for _, sg := range out.SecurityGroups {
-			g := sgJSON{GroupID: aws.ToString(sg.GroupId), GroupName: aws.ToString(sg.GroupName)}
+			g := sgJSON{GroupID: aws.ToString(sg.GroupId), GroupName: aws.ToString(sg.GroupName), VpcID: aws.ToString(sg.VpcId)}
 			for _, perm := range sg.IpPermissions {
 				// The protocol and ports decide what an open rule exposes: SSH to the world
 				// and HTTPS to the world are not the same finding.
@@ -212,7 +217,7 @@ func (t *sdkTransport) fetchNetwork(ctx context.Context) ([]byte, error) {
 				if st := inst.State; st != nil && (st.Name == ec2types.InstanceStateNameTerminated || st.Name == ec2types.InstanceStateNameShuttingDown) {
 					continue
 				}
-				i := instJSON{InstanceID: aws.ToString(inst.InstanceId), SubnetID: aws.ToString(inst.SubnetId),
+				i := instJSON{InstanceID: aws.ToString(inst.InstanceId), SubnetID: aws.ToString(inst.SubnetId), VpcID: aws.ToString(inst.VpcId),
 					// An instance without a public address is not reachable from the internet,
 					// whatever its security groups say; the private one tells the collector the
 					// addressing was read.
@@ -220,13 +225,23 @@ func (t *sdkTransport) fetchNetwork(ctx context.Context) ([]byte, error) {
 					IPv6Address: aws.ToString(inst.Ipv6Address)}
 				for _, ni := range inst.NetworkInterfaces {
 					n := niJSON{}
+					if vpc := aws.ToString(ni.VpcId); vpc != i.VpcID {
+						n.VpcID = vpc
+					}
 					if a := ni.Association; a != nil && aws.ToString(a.PublicIp) != "" {
 						n.Association = &niAssocJSON{PublicIP: aws.ToString(a.PublicIp)}
 					}
 					for _, v6 := range ni.Ipv6Addresses {
 						n.IPv6Addresses = append(n.IPv6Addresses, niIPv6JSON{IPv6Address: aws.ToString(v6.Ipv6Address)})
 					}
-					if n.Association != nil || len(n.IPv6Addresses) > 0 {
+					// What a target group that names an address leads to, besides the first one: the
+					// instance, unless the interface is a task's.
+					for _, a := range ni.PrivateIpAddresses {
+						if ip := aws.ToString(a.PrivateIpAddress); ip != "" && ip != i.PrivateIPAddress && !cloudnet.TaskInterface(aws.ToString(ni.Description)) {
+							n.PrivateIPAddresses = append(n.PrivateIPAddresses, niPrivateIPJSON{PrivateIPAddress: ip})
+						}
+					}
+					if n.Association != nil || len(n.IPv6Addresses) > 0 || len(n.PrivateIPAddresses) > 0 {
 						i.NetworkInterfaces = append(i.NetworkInterfaces, n)
 					}
 				}
@@ -281,7 +296,14 @@ func (t *sdkTransport) fetchNetwork(ctx context.Context) ([]byte, error) {
 
 	// Route tables: emit each table's routes, and index which route table each subnet
 	// uses (an explicit association wins; a subnet with none uses its VPC's main table).
-	subnetRT, mainRTByVPC := map[string]string{}, map[string]string{}
+	subnetRT := map[string]string{}
+	vpcs := map[string]*vpcJSON{}
+	vpc := func(id string) *vpcJSON {
+		if vpcs[id] == nil {
+			vpcs[id] = &vpcJSON{VpcID: id}
+		}
+		return vpcs[id]
+	}
 	var rtTok *string
 	for {
 		out, err := t.ec2.DescribeRouteTables(ctx, &ec2.DescribeRouteTablesInput{NextToken: rtTok})
@@ -309,7 +331,7 @@ func (t *sdkTransport) fetchNetwork(ctx context.Context) ([]byte, error) {
 			b.RouteTables = append(b.RouteTables, r)
 			for _, a := range rt.Associations {
 				if aws.ToBool(a.Main) {
-					mainRTByVPC[aws.ToString(rt.VpcId)] = rtID
+					vpc(aws.ToString(rt.VpcId)).MainRouteTableID = rtID
 				} else if sid := aws.ToString(a.SubnetId); sid != "" {
 					subnetRT[sid] = rtID
 				}
@@ -347,6 +369,9 @@ func (t *sdkTransport) fetchNetwork(ctx context.Context) ([]byte, error) {
 				n.Entries = append(n.Entries, entry)
 			}
 			b.NetworkACLs = append(b.NetworkACLs, n)
+			if aws.ToBool(acl.IsDefault) {
+				vpc(aws.ToString(acl.VpcId)).DefaultNetworkACLID = aclID
+			}
 			for _, a := range acl.Associations {
 				if sid := aws.ToString(a.SubnetId); sid != "" {
 					subnetNacl[sid] = aclID
@@ -368,12 +393,14 @@ func (t *sdkTransport) fetchNetwork(ctx context.Context) ([]byte, error) {
 			return nil, fmt.Errorf("describe subnets: %w", err)
 		}
 		for _, s := range out.Subnets {
-			sid := aws.ToString(s.SubnetId)
+			sid, vpcID := aws.ToString(s.SubnetId), aws.ToString(s.VpcId)
 			rt := subnetRT[sid]
-			if rt == "" {
-				rt = mainRTByVPC[aws.ToString(s.VpcId)]
+			onMain := rt == ""
+			if onMain {
+				rt = vpc(vpcID).MainRouteTableID
 			}
-			b.Subnets = append(b.Subnets, subnetJSON{SubnetID: sid, RouteTableID: rt, NetworkACLID: subnetNacl[sid]})
+			b.Subnets = append(b.Subnets, subnetJSON{SubnetID: sid, RouteTableID: rt, NetworkACLID: subnetNacl[sid], VpcID: vpcID,
+				CidrBlock: aws.ToString(s.CidrBlock), OnMainTable: onMain})
 		}
 		if out.NextToken == nil {
 			break
@@ -381,16 +408,29 @@ func (t *sdkTransport) fetchNetwork(ctx context.Context) ([]byte, error) {
 		subTok = out.NextToken
 	}
 
+	// What each VPC gives a subnet that names nothing of its own, which the merge gate reads:
+	// a plan can take a subnet off its route table, or out of its network ACL, and leave it
+	// to these.
+	for _, id := range slices.Sorted(maps.Keys(vpcs)) {
+		b.VPCs = append(b.VPCs, *vpcs[id])
+	}
+
 	// Instance profiles: EC2 hands out only the *profile* ARN, so resolve each to the
 	// role it carries. This is what lets the collector draw instance --ASSUMES--> role,
 	// joining the network graph to the identity graph. Deliberately NON-fatal: if the
 	// grant lacks iam:ListInstanceProfiles we emit no profile map (and therefore no
 	// ASSUMES edges) rather than sinking the whole network feed over one permission.
+	//
+	// The same goes for the two reads after it. What each costs comes back as an error
+	// beside the feed, which is then read in part: the merge gate must not take what is
+	// missing from it for what is not there.
+	var missing []error
 	var ipTok *string
 	for {
 		out, err := t.iam.ListInstanceProfiles(ctx, &iam.ListInstanceProfilesInput{Marker: ipTok})
 		if err != nil {
 			b.InstanceProfiles = nil
+			missing = append(missing, fmt.Errorf("instance profiles not read: %w", err))
 			break
 		}
 		for _, p := range out.InstanceProfiles {
@@ -408,21 +448,23 @@ func (t *sdkTransport) fetchNetwork(ctx context.Context) ([]byte, error) {
 
 	// ECS services are workloads on the same network. A failure here costs the services,
 	// not the instances already read.
-	svcs, err := t.ecsServices(ctx)
-	if err != nil {
-		slog.Warn("aws connector: ECS services not read", "err", err)
+	var err error
+	if b.ECSServices, err = t.ecsServices(ctx); err != nil {
+		missing = append(missing, fmt.Errorf("ECS services not read: %w", err))
 	}
-	b.ECSServices = svcs
+	b.defaultGroups()
 
 	// Load balancers are how the internet reaches most of what sits in private subnets. A
-	// failure here costs the load balancers, and is logged, not the rest of the network.
-	lbs, err := t.loadBalancers(ctx)
-	if err != nil {
-		slog.Warn("aws connector: load balancers not read", "err", err)
+	// failure here costs the load balancers, not the rest of the network.
+	if b.LoadBalancers, b.TargetGroups, err = t.loadBalancers(ctx); err != nil {
+		missing = append(missing, fmt.Errorf("load balancers not read: %w", err))
 	}
-	b.LoadBalancers = lbs
 
-	return json.Marshal(b)
+	raw, err := json.Marshal(b)
+	if err != nil {
+		return nil, err
+	}
+	return raw, errors.Join(missing...)
 }
 
 type networkBundle struct {
@@ -436,6 +478,17 @@ type networkBundle struct {
 	InstanceProfiles []instanceProfileJSON `json:"instance_profiles,omitempty"`
 	ECSServices      []ecsServiceJSON      `json:"ecs_services,omitempty"`
 	LoadBalancers    []loadBalancerJSON    `json:"load_balancers,omitempty"`
+	// TargetGroups are those no load balancer forwards to yet: a plan can point one at them.
+	TargetGroups []targetGroupJSON `json:"target_groups,omitempty"`
+	VPCs         []vpcJSON         `json:"vpcs,omitempty"`
+}
+
+// vpcJSON is what a VPC gives the subnets that name nothing of their own: its main route
+// table and its default network ACL.
+type vpcJSON struct {
+	VpcID               string `json:"VpcId"`
+	MainRouteTableID    string `json:"MainRouteTableId,omitempty"`
+	DefaultNetworkACLID string `json:"DefaultNetworkAclId,omitempty"`
 }
 
 // instanceProfileJSON mirrors iam list-instance-profiles: a profile and the role(s) it
@@ -465,6 +518,7 @@ type metadataOptsJSON struct {
 type sgJSON struct {
 	GroupID       string     `json:"GroupId"`
 	GroupName     string     `json:"GroupName"`
+	VpcID         string     `json:"VpcId,omitempty"`
 	IPPermissions []permJSON `json:"IpPermissions"`
 }
 
@@ -492,6 +546,7 @@ type sgRefJSON struct {
 type instJSON struct {
 	InstanceID         string            `json:"InstanceId"`
 	SubnetID           string            `json:"SubnetId,omitempty"`
+	VpcID              string            `json:"VpcId,omitempty"`
 	SecurityGroups     []sgRefJSON       `json:"SecurityGroups"`
 	Tags               []tagJSON         `json:"Tags"`
 	IamInstanceProfile *profileRefJSON   `json:"IamInstanceProfile,omitempty"`
@@ -503,8 +558,14 @@ type instJSON struct {
 }
 
 type niJSON struct {
-	Association   *niAssocJSON `json:"Association,omitempty"`
-	IPv6Addresses []niIPv6JSON `json:"Ipv6Addresses,omitempty"`
+	VpcID              string            `json:"VpcId,omitempty"` // where it is not the instance's
+	Association        *niAssocJSON      `json:"Association,omitempty"`
+	IPv6Addresses      []niIPv6JSON      `json:"Ipv6Addresses,omitempty"`
+	PrivateIPAddresses []niPrivateIPJSON `json:"PrivateIpAddresses,omitempty"`
+}
+
+type niPrivateIPJSON struct {
+	PrivateIPAddress string `json:"PrivateIpAddress"`
 }
 
 type niAssocJSON struct {
@@ -519,6 +580,11 @@ type subnetJSON struct {
 	SubnetID     string `json:"SubnetId"`
 	RouteTableID string `json:"RouteTableId,omitempty"`
 	NetworkACLID string `json:"NetworkAclId,omitempty"`
+	VpcID        string `json:"VpcId,omitempty"`
+	CidrBlock    string `json:"CidrBlock,omitempty"`
+	// OnMainTable says that the route table is its VPC's main one, which it uses for want of
+	// an association of its own.
+	OnMainTable bool `json:"OnMainRouteTable,omitempty"`
 }
 
 type routeTableJSON struct {

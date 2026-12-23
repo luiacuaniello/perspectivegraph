@@ -1,0 +1,4 @@
+{
+  "cloudnet": {"provider": "aws", "security_groups": [], "instances": [], "vpc_peerings": [], "subnets": [], "route_tables": [], "network_acls": [], "instance_profiles": [], "ecs_services": []},
+  "iam": {"UserDetailList": [], "GroupDetailList": [], "RoleDetailList": [{"RoleName": "platform2", "Arn": "arn:aws:iam::111122223333:role/platform2", "AssumeRolePolicyDocument": {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"Service": "ecs-tasks.amazonaws.com"}, "Action": "sts:AssumeRole"}]}, "AttachedManagedPolicies": [], "RolePolicyList": []}], "Policies": []}
+}

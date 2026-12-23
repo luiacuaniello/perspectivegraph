@@ -2,7 +2,6 @@ package aws
 
 import (
 	"context"
-	"errors"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -13,9 +12,17 @@ import (
 )
 
 // fakeEKS is one cluster with a Pod Identity association and two access entries. With
-// denyPodIdentity it answers the Pod Identity calls as an account that granted only
-// SecurityAudit does: access denied.
+// denyPodIdentity it answers the Pod Identity calls as AWS does a role that lacks them:
+// access denied.
 type fakeEKS struct{ denyPodIdentity bool }
+
+// refusal is what AWS answers a call with that the role may not make.
+type refusal struct{}
+
+func (refusal) Error() string {
+	return "AccessDeniedException: not authorized to perform eks:ListPodIdentityAssociations"
+}
+func (refusal) ErrorCode() string { return "AccessDeniedException" }
 
 func (fakeEKS) ListClusters(context.Context, *eks.ListClustersInput, ...func(*eks.Options)) (*eks.ListClustersOutput, error) {
 	return &eks.ListClustersOutput{Clusters: []string{"prod-eu"}}, nil
@@ -23,7 +30,7 @@ func (fakeEKS) ListClusters(context.Context, *eks.ListClustersInput, ...func(*ek
 
 func (f fakeEKS) ListPodIdentityAssociations(context.Context, *eks.ListPodIdentityAssociationsInput, ...func(*eks.Options)) (*eks.ListPodIdentityAssociationsOutput, error) {
 	if f.denyPodIdentity {
-		return nil, errors.New("AccessDeniedException: not authorized to perform eks:ListPodIdentityAssociations")
+		return nil, refusal{}
 	}
 	return &eks.ListPodIdentityAssociationsOutput{Associations: []ekstypes.PodIdentityAssociationSummary{
 		{AssociationId: aws.String("a-1"), Namespace: aws.String("prod"), ServiceAccount: aws.String("payments")},
@@ -51,7 +58,7 @@ func (fakeEKS) ListAssociatedAccessPolicies(_ context.Context, in *eks.ListAssoc
 }
 
 // The connector reads each cluster's Pod Identity associations and access entries, and a
-// refusal of the Pod Identity calls - outside SecurityAudit - costs only those.
+// refusal of the Pod Identity calls costs only those.
 func TestSDKReadsEKSAccess(t *testing.T) {
 	for _, deny := range []bool{false, true} {
 		events, err := New(&sdkTransport{ec2: fakeEC2{}, iam: fakeIAM{}, eks: fakeEKS{denyPodIdentity: deny}}).Collect(context.Background())

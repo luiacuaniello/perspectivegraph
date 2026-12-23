@@ -1,0 +1,38 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "data.aws_lambda_function.orders", "mode": "data", "type": "aws_lambda_function", "name": "orders", "values": {"function_name": "orders", "role": "arn:aws:iam::111122223333:role/fn", "arn": "arn:aws:lambda:eu-north-1:111122223333:function:orders", "invoke_arn": "arn:aws:apigateway:eu-north-1:lambda:path/2015-03-31/functions/arn:aws:lambda:eu-north-1:111122223333:function:orders/invocations", "runtime": "python3.13", "handler": "app.handler", "memory_size": 128, "timeout": 3, "id": "orders", "region": "eu-north-1", "tags": {}, "vpc_config": []}},
+      {"address": "aws_apigatewayv2_stage.default", "mode": "managed", "type": "aws_apigatewayv2_stage", "name": "default", "values": {"api_id": "h1t2t3p4a5", "name": "$default", "auto_deploy": true, "region": "eu-north-1", "id": "$default"}},
+      {"address": "aws_apigatewayv2_integration.orders", "mode": "managed", "type": "aws_apigatewayv2_integration", "name": "orders", "values": {"api_id": "h1t2t3p4a5", "integration_type": "AWS_PROXY", "integration_uri": "arn:aws:lambda:eu-north-1:111122223333:function:orders", "integration_method": "POST", "connection_type": "INTERNET", "payload_format_version": "2.0", "region": "eu-north-1", "id": "int0orders"}},
+      {"address": "aws_apigatewayv2_route.orders", "mode": "managed", "type": "aws_apigatewayv2_route", "name": "orders", "values": {"api_id": "h1t2t3p4a5", "route_key": "GET /orders", "authorization_type": "NONE", "api_key_required": false, "target": "integrations/int0orders", "region": "eu-north-1", "id": "rtorders"}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_apigatewayv2_stage.default", "mode": "managed", "type": "aws_apigatewayv2_stage", "name": "default", "values": {"api_id": "h1t2t3p4a5", "name": "$default", "auto_deploy": true, "region": "eu-north-1", "id": "$default"}},
+      {"address": "aws_apigatewayv2_integration.orders", "mode": "managed", "type": "aws_apigatewayv2_integration", "name": "orders", "values": {"api_id": "h1t2t3p4a5", "integration_type": "AWS_PROXY", "integration_uri": "arn:aws:lambda:eu-north-1:111122223333:function:orders", "integration_method": "POST", "connection_type": "INTERNET", "payload_format_version": "2.0", "region": "eu-north-1", "id": "int0orders"}},
+      {"address": "aws_apigatewayv2_route.orders", "mode": "managed", "type": "aws_apigatewayv2_route", "name": "orders", "values": {"api_id": "h1t2t3p4a5", "route_key": "GET /orders", "authorization_type": "NONE", "api_key_required": false, "target": "integrations/int0orders", "region": "eu-north-1", "id": "rtorders"}},
+      {"address": "aws_iam_role_policy_attachment.admin", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "admin", "values": {"role": "fn", "policy_arn": "arn:aws:iam::aws:policy/AdministratorAccess"}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_apigatewayv2_stage.default", "change": {"actions": ["no-op"]}},
+    {"address": "aws_apigatewayv2_integration.orders", "change": {"actions": ["no-op"]}},
+    {"address": "aws_apigatewayv2_route.orders", "change": {"actions": ["no-op"]}},
+    {"address": "aws_iam_role_policy_attachment.admin", "change": {"actions": ["create"], "after_unknown": {"id": true}}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_apigatewayv2_stage.default", "mode": "managed", "type": "aws_apigatewayv2_stage", "name": "default", "expressions": {}},
+        {"address": "aws_apigatewayv2_integration.orders", "mode": "managed", "type": "aws_apigatewayv2_integration", "name": "orders", "expressions": {}},
+        {"address": "aws_apigatewayv2_route.orders", "mode": "managed", "type": "aws_apigatewayv2_route", "name": "orders", "expressions": {}},
+        {"address": "aws_iam_role_policy_attachment.admin", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "admin", "expressions": {}}
+      ]
+    }
+  }
+}
