@@ -1,0 +1,33 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_vpc.main", "mode": "managed", "type": "aws_vpc", "name": "main", "values": {"cidr_block": "10.44.0.0/16"}},
+      {"address": "aws_subnet.app", "mode": "managed", "type": "aws_subnet", "name": "app", "values": {"cidr_block": "10.44.1.0/24", "map_public_ip_on_launch": false, "assign_ipv6_address_on_creation": false}},
+      {"address": "aws_security_group.app", "mode": "managed", "type": "aws_security_group", "name": "app", "values": {"name": "app", "ingress": [{"from_port": 22, "to_port": 22, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"], "ipv6_cidr_blocks": [], "prefix_list_ids": [], "security_groups": [], "self": false}]}},
+      {"address": "aws_instance.app", "mode": "managed", "type": "aws_instance", "name": "app", "values": {"associate_public_ip_address": true, "instance_type": "t3.micro", "iam_instance_profile": "web", "tags": {"Name": "web-1"}}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_vpc.main", "change": {"actions": ["create"], "after_unknown": {"id": true, "arn": true, "main_route_table_id": true, "default_route_table_id": true, "default_network_acl_id": true, "default_security_group_id": true, "dhcp_options_id": true}}},
+    {"address": "aws_subnet.app", "change": {"actions": ["create"], "after_unknown": {"id": true, "vpc_id": true}}},
+    {"address": "aws_security_group.app", "change": {"actions": ["create"], "after_unknown": {"id": true, "vpc_id": true}}},
+    {"address": "aws_instance.app", "change": {"actions": ["create"], "after_unknown": {"id": true, "public_ip": true, "private_ip": true, "subnet_id": true, "vpc_security_group_ids": true, "primary_network_interface_id": true}}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_vpc.main", "mode": "managed", "type": "aws_vpc", "name": "main", "expressions": {}},
+        {"address": "aws_subnet.app", "mode": "managed", "type": "aws_subnet", "name": "app", "expressions": {"vpc_id": {"references": ["aws_vpc.main.id", "aws_vpc.main"]}}},
+        {"address": "aws_security_group.app", "mode": "managed", "type": "aws_security_group", "name": "app", "expressions": {"vpc_id": {"references": ["aws_vpc.main.id", "aws_vpc.main"]}}},
+        {"address": "aws_instance.app", "mode": "managed", "type": "aws_instance", "name": "app", "expressions": {"subnet_id": {"references": ["aws_subnet.app.id", "aws_subnet.app"]}, "vpc_security_group_ids": {"references": ["aws_security_group.app.id", "aws_security_group.app"]}}}
+      ]
+    }
+  }
+}

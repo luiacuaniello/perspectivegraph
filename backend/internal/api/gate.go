@@ -101,8 +101,7 @@ func (a *API) handleGateImpact(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "slug and sha are required: they identify the change the report belongs to")
 		return
 	}
-	opts := ingestion.Options{Repository: q.Get("repo"), RepoSlug: slug, CommitSHA: sha, Account: q.Get("account"), Cluster: q.Get("cluster"),
-		EstateKnown: true}
+	opts := ingestion.Options{Repository: q.Get("repo"), RepoSlug: slug, CommitSHA: sha, Account: q.Get("account"), Cluster: q.Get("cluster")}
 	if n, err := strconv.Atoi(q.Get("pr")); err == nil {
 		opts.PRNumber = n
 	}
@@ -130,7 +129,11 @@ func (a *API) handleGateImpact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ch := v.(ingestion.Change)
-	for _, ev := range append(append([]ontology.Event(nil), ch.Before...), ch.After...) {
+	events := append(append([]ontology.Event(nil), ch.Before...), ch.After...)
+	for _, s := range ch.Supposed {
+		events = append(events, ontology.Event{Nodes: s.Before.Nodes, Edges: s.Before.Edges}, ontology.Event{Nodes: s.After.Nodes, Edges: s.After.Edges})
+	}
+	for _, ev := range events {
 		if err := ontology.ValidateVocabulary(ev); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "outside the ontology: "+err.Error())
 			return
@@ -140,14 +143,21 @@ func (a *API) handleGateImpact(w http.ResponseWriter, r *http.Request) {
 	// The whole tenant graph, not the caller's applications: a route from an asset the
 	// caller may not see to one it may is still a route the change opens, and leaving it
 	// out would answer clean. The routes it may not see are counted and not named.
+	// The edges first: one that lands between the two reads is then in both, not in neither.
+	pending, err := a.pendingEdges(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "could not read the graph")
+		return
+	}
 	snap, err := a.rawSnapshot(r.Context())
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "could not read the graph")
 		return
 	}
 	v, err = a.heavy(r.Context(), "gate|"+source+"|"+slug+"|"+sha, func(ctx context.Context) (any, error) {
-		return impact.Evaluate(ctx, impact.Input{Base: snap, Change: ch.After, BaseChange: ch.Before, Unknown: ch.Unknown,
-			Outside: ch.Outside, Slug: slug, SHA: sha, Normalizer: a.gateNormalizer})
+		in := impact.Input{Base: snap, BasePending: pending, Slug: slug, SHA: sha, Normalizer: a.gateNormalizer}
+		in.Take(ch)
+		return impact.Evaluate(ctx, in)
 	})
 	if err != nil {
 		if !gateHeavyFailed(w, "the change could not be evaluated", err) {
@@ -182,6 +192,21 @@ func (a *API) handleGateImpact(w http.ResponseWriter, r *http.Request) {
 	out.CriticalPaths = len(out.Paths)
 	a.auditView(r.Context(), "gate.impact", map[string]any{"slug": slug, "sha": sha, "paths": out.CriticalPaths})
 	writeJSON(w, http.StatusOK, out)
+}
+
+// pendingEdges are the edges of the tenant's graph that wait for an asset no feed has
+// described yet: the change may bring it, and complete a route.
+func (a *API) pendingEdges(ctx context.Context) ([]ontology.Edge, error) {
+	store, ok := a.manager.Lookup(tenantOf(ctx))
+	if !ok {
+		return nil, nil // never written
+	}
+	parker, ok := graph.As[graph.EdgeParker](store)
+	if !ok {
+		return nil, nil
+	}
+	edges, _, err := parker.PendingEdges(ctx, -1)
+	return edges, err
 }
 
 // gateHeavyFailed answers a step of the gate - reading the report, comparing - that the

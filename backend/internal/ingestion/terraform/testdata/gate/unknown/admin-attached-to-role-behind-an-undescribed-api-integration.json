@@ -1,0 +1,41 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_iam_role.fn", "mode": "managed", "type": "aws_iam_role", "name": "fn", "values": {"id": "fn", "name": "fn", "path": "/", "arn": "arn:aws:iam::111122223333:role/fn", "assume_role_policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Action\":\"sts:AssumeRole\",\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"lambda.amazonaws.com\"}}]}", "tags": {}}},
+      {"address": "aws_lambda_permission.api", "mode": "managed", "type": "aws_lambda_permission", "name": "api", "values": {"function_name": "orders", "principal": "apigateway.amazonaws.com", "action": "lambda:InvokeFunction", "statement_id": "api", "source_arn": "arn:aws:execute-api:eu-north-1:111122223333:h1t2t3p4a5/*/*", "region": "eu-north-1", "id": "api", "statement_id_prefix": ""}},
+      {"address": "aws_apigatewayv2_api.shop", "mode": "managed", "type": "aws_apigatewayv2_api", "name": "shop", "values": {"name": "shop", "protocol_type": "HTTP", "disable_execute_api_endpoint": false, "api_key_selection_expression": "$request.header.x-api-key", "route_selection_expression": "$request.method $request.path", "region": "eu-north-1", "tags": {}, "id": "h1t2t3p4a5", "api_endpoint": "https://h1t2t3p4a5.execute-api.eu-north-1.amazonaws.com", "arn": "arn:aws:apigateway:eu-north-1::/apis/h1t2t3p4a5", "execution_arn": "arn:aws:execute-api:eu-north-1:111122223333:h1t2t3p4a5"}},
+      {"address": "aws_apigatewayv2_route.orders", "mode": "managed", "type": "aws_apigatewayv2_route", "name": "orders", "values": {"api_id": "h1t2t3p4a5", "route_key": "GET /orders", "authorization_type": "NONE", "api_key_required": false, "target": "integrations/int0orders", "region": "eu-north-1", "id": "rtorders"}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_iam_role.fn", "mode": "managed", "type": "aws_iam_role", "name": "fn", "values": {"id": "fn", "name": "fn", "path": "/", "arn": "arn:aws:iam::111122223333:role/fn", "assume_role_policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Action\":\"sts:AssumeRole\",\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"lambda.amazonaws.com\"}}]}", "tags": {}}},
+      {"address": "aws_lambda_permission.api", "mode": "managed", "type": "aws_lambda_permission", "name": "api", "values": {"function_name": "orders", "principal": "apigateway.amazonaws.com", "action": "lambda:InvokeFunction", "statement_id": "api", "source_arn": "arn:aws:execute-api:eu-north-1:111122223333:h1t2t3p4a5/*/*", "region": "eu-north-1", "id": "api", "statement_id_prefix": ""}},
+      {"address": "aws_apigatewayv2_api.shop", "mode": "managed", "type": "aws_apigatewayv2_api", "name": "shop", "values": {"name": "shop", "protocol_type": "HTTP", "disable_execute_api_endpoint": false, "api_key_selection_expression": "$request.header.x-api-key", "route_selection_expression": "$request.method $request.path", "region": "eu-north-1", "tags": {}, "id": "h1t2t3p4a5", "api_endpoint": "https://h1t2t3p4a5.execute-api.eu-north-1.amazonaws.com", "arn": "arn:aws:apigateway:eu-north-1::/apis/h1t2t3p4a5", "execution_arn": "arn:aws:execute-api:eu-north-1:111122223333:h1t2t3p4a5"}},
+      {"address": "aws_apigatewayv2_route.orders", "mode": "managed", "type": "aws_apigatewayv2_route", "name": "orders", "values": {"api_id": "h1t2t3p4a5", "route_key": "GET /orders", "authorization_type": "NONE", "api_key_required": false, "target": "integrations/int0orders", "region": "eu-north-1", "id": "rtorders"}},
+      {"address": "aws_iam_role_policy_attachment.admin", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "admin", "values": {"role": "fn", "policy_arn": "arn:aws:iam::aws:policy/AdministratorAccess"}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_iam_role.fn", "change": {"actions": ["no-op"]}},
+    {"address": "aws_lambda_permission.api", "change": {"actions": ["no-op"]}},
+    {"address": "aws_apigatewayv2_api.shop", "change": {"actions": ["no-op"]}},
+    {"address": "aws_apigatewayv2_route.orders", "change": {"actions": ["no-op"]}},
+    {"address": "aws_iam_role_policy_attachment.admin", "change": {"actions": ["create"], "after_unknown": {"id": true}}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_iam_role.fn", "mode": "managed", "type": "aws_iam_role", "name": "fn", "expressions": {}},
+        {"address": "aws_lambda_permission.api", "mode": "managed", "type": "aws_lambda_permission", "name": "api", "expressions": {}},
+        {"address": "aws_apigatewayv2_api.shop", "mode": "managed", "type": "aws_apigatewayv2_api", "name": "shop", "expressions": {}},
+        {"address": "aws_apigatewayv2_route.orders", "mode": "managed", "type": "aws_apigatewayv2_route", "name": "orders", "expressions": {}},
+        {"address": "aws_iam_role_policy_attachment.admin", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "admin", "expressions": {}}
+      ]
+    }
+  }
+}

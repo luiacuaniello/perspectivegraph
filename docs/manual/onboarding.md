@@ -438,26 +438,29 @@ and its groups, on its own addresses (`Association.PublicIp`, `Ipv6Addresses`); 
 without, its addresses are the instance's. The verdict is re-evaluated on every ingest: close a
 security group and the next ingest retracts the exposure.
 
-**ECS services** (awsvpc mode) are workloads too: add them as `ecs_services`, one per
-service with its `serviceArn`, `taskRoleArn`, `assignPublicIp` and the `securityGroups` and
-`subnets` of its network configuration (flattened from `describe-services` and
-`describe-task-definition`; the AWS connector does this). A service is exposed by the same
-rules as an instance - a public address only when it assigns one - takes part in SG-to-SG
-reachability, and assumes its task role, which any of its containers can fetch. Add the
-`targetGroups` it registers in (`loadBalancers[].targetGroupArn` in `describe-services`), and a
-load balancer reaches it.
+**ECS services** are workloads too: add them as `ecs_services`, one per service with its
+`serviceArn`, `taskRoleArn`, `assignPublicIp` and the `securityGroups` and `subnets` of its
+network configuration (flattened from `describe-services` and `describe-task-definition`; the
+AWS connector does this). A service is exposed by the same rules as an instance - a public
+address only when it assigns one - takes part in SG-to-SG reachability, and assumes its task
+role, which any of its containers can fetch. Add the `targetGroups` it registers in
+(`loadBalancers[].targetGroupArn` in `describe-services`), and a load balancer reaches it. One
+in bridge or host mode has no network configuration: it is reached through its target groups,
+or through the Cloud Map service it registers in.
 
 **Load balancers** go under `load_balancers`, one per `describe-load-balancers` entry
 (`LoadBalancerArn`, `LoadBalancerName`, `Type`, `Scheme`, `IpAddressType`, `SecurityGroups`,
 `AvailabilityZones[].SubnetId`) with its `Listeners` (`Protocol`, `Port`) and `TargetGroups`
 (`TargetGroupArn`, `TargetType`, `Protocol`, `Port`, and `Targets` from
-`describe-target-health`: `Id`, `Port`) folded in; the AWS connector assembles this. An
-internet-facing one is an entry point on the ports its listeners serve that its groups admit,
-from subnets routed to an internet gateway; an internal one is not. It `ROUTES_TO` its
-targets - an instance, an ECS service, a Lambda function, another load balancer - so the
-instance in a private subnet behind a public load balancer, which the rules above rightly call
-unexposed, is reached through it. The node is keyed as Cloud Custodian's `aws.app-elb` report of the same
-load balancer, so the two meet.
+`describe-target-health`: `Id`, `Port`) folded in; the AWS connector assembles this. Where two
+VPCs use the same addresses, the `VpcId` of each target group, instance and subnet, with the
+subnet's `CidrBlock`, says which instance an address is of. An internet-facing one is an entry
+point on the ports its listeners serve that its groups admit, from subnets routed to an
+internet gateway; an internal one is not. It `ROUTES_TO` its targets - an instance, an ECS
+service, a Lambda function, another load balancer - so the instance in a private subnet behind
+a public load balancer, which the rules above rightly call unexposed, is reached through it.
+The node is keyed as Cloud Custodian's `aws.app-elb` report of the same load balancer, so the
+two meet.
 
 ```bash
 # Assemble a bundle from: aws ec2 describe-security-groups / describe-instances /
@@ -565,10 +568,13 @@ and WebSocket API as an `API` node, and it is an entry point when all of these h
 
 Only the open routes lead anywhere: the API `ROUTES_TO` the Lambda function each one
 integrates with, keyed by the function's plain ARN as the lambda collector keys it, or to the
-load balancer behind a private (VPC link) integration. A route behind an authorizer draws no
-edge, since an attacker has no token for it. The node lists the open routes (`open_routes`)
-and says why it is or is not a way in (`exposure`). The verdict is written either way, so an
-API whose last open route gains an authorizer is retracted on the next pull.
+load balancer or, for an HTTP API, the ECS services registered with the Cloud Map service,
+behind a private (VPC link) integration. A function named through a stage variable takes the API's
+`stageVariables`, by stage, and a Cloud Map service the bundle's `registered`: the ARNs of the
+ECS services in each. A route behind an authorizer draws no edge, since an attacker has no
+token for it. The node lists the open routes (`open_routes`) and says why it is or is not a
+way in (`exposure`). The verdict is written either way, so an API whose last open route gains
+an authorizer is retracted on the next pull.
 
 ```bash
 # Per API, what get-rest-apis, get-resources --embed methods and get-stages return, or

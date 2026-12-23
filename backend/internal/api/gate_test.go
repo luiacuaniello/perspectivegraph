@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -155,10 +154,13 @@ func TestTheGateRefusesAnonymousAndMalformedCalls(t *testing.T) {
 }
 
 // changeFixture stands in for a change report - a Terraform plan: the state it starts
-// from, the state it leads to, stamped, and what it leaves unknown.
+// from, the state it leads to, stamped, what it leaves unknown and what it supposes.
 type changeFixture struct {
 	before, after []ontology.Event
 	unknown       []string
+	settled       []string
+	supposed      []ingestion.Supposition
+	replaced      map[string]string
 }
 
 func (changeFixture) Source() string { return "plan" }
@@ -173,12 +175,8 @@ func (f changeFixture) ParseChangeContext(_ context.Context, r io.Reader, opts i
 }
 
 func (f changeFixture) ParseChange(r io.Reader, opts ingestion.Options) (ingestion.Change, error) {
-	// The engine's graph is an estate: a change report read against it is told so.
-	if !opts.EstateKnown {
-		return ingestion.Change{}, errors.New("the server must say it holds an estate")
-	}
 	after, err := fixture{events: f.after}.Parse(r, opts)
-	return ingestion.Change{Before: f.before, After: after, Unknown: f.unknown}, err
+	return ingestion.Change{Before: f.before, After: after, Unknown: f.unknown, Settled: f.settled, Supposed: f.supposed, Replaced: f.replaced}, err
 }
 
 // A route the plan's starting state already has: a plan describes its resources as they
@@ -210,5 +208,100 @@ func TestTheGateStartsFromWhatAChangeReportSaysIsThere(t *testing.T) {
 	_, v = postGate(t, a, "gate", "source=plan&slug=acme/infra&sha=c0ffee")
 	if !strings.Contains(v.Incomplete, "known only after apply") || !strings.Contains(v.Incomplete, "exports") {
 		t.Errorf("incomplete = %q", v.Incomplete)
+	}
+}
+
+// What a plan names and does not describe, the server's graph may: it settles what it
+// describes, and the rest is listed - no route is counted for it.
+func TestTheGateJudgesWhatAChangeReportSupposes(t *testing.T) {
+	jewel := ontology.Node{ID: "db", Label: ontology.LabelDatabase, Name: "orders", Properties: map[string]any{ontology.PropCrownJewel: true}}
+	vm := func(id string, open bool) ontology.Node {
+		return ontology.Node{ID: id, Label: ontology.LabelVirtualMachine, Name: "web-1", Properties: map[string]any{ontology.PropNetworkExposed: open, ontology.PropInternetExposed: open}}
+	}
+	state := func(id string) []ontology.Event {
+		return []ontology.Event{{Source: "plan", Kind: ontology.KindRelationship, Nodes: []ontology.Node{vm(id, false), jewel},
+			Edges: []ontology.Edge{{Type: ontology.EdgeConnectsTo, From: id, To: "db", ExploitProbability: 0.8}}}}
+	}
+	open := func(id string) ingestion.Part { return ingestion.Part{Nodes: []ontology.Node{vm(id, true)}} }
+	const why = "web-1: its security group is defined outside the plan"
+	for _, c := range []struct {
+		name   string
+		change changeFixture
+		listed bool
+	}{
+		{"what nothing describes", changeFixture{before: state("vm"), after: state("vm"), supposed: []ingestion.Supposition{{Why: why, After: open("vm")}}}, true},
+		{"so before the plan", changeFixture{before: state("vm"), after: state("vm"), supposed: []ingestion.Supposition{{Why: why, Before: open("vm"), After: open("vm")}}}, false},
+		{"what the graph describes", changeFixture{before: state("vm"), after: state("vm"),
+			supposed: []ingestion.Supposition{{Why: why, Node: "svc", Of: ingestion.Content, After: open("vm")}}}, false},
+		{"so before the plan of the one it makes anew", changeFixture{before: state("vm"), after: state("vm-2"), replaced: map[string]string{"vm-2": "vm"},
+			supposed: []ingestion.Supposition{{Why: why, Before: open("vm"), After: open("vm-2")}}}, false},
+	} {
+		a := seededAPI(t).WithGate([]ingestion.Collector{c.change}, nil).WithAuth(auth.NewTokenStore("gate:viewer"), nil)
+		code, v := postGate(t, a, "gate", "source=plan&slug=acme/infra&sha=c0ffee")
+		if code != http.StatusOK || len(v.Paths) != 0 || strings.Contains(v.Incomplete, why) != c.listed || (v.Incomplete != "") != c.listed {
+			t.Errorf("%s: status %d, %d paths, incomplete %q: listed, want %v", c.name, code, len(v.Paths), v.Incomplete, c.listed)
+		}
+	}
+	// What is supposed is of the vocabulary like the rest.
+	bad := changeFixture{after: state("vm"), supposed: []ingestion.Supposition{{Why: why, After: ingestion.Part{Nodes: []ontology.Node{{ID: "x", Label: "Nonsense"}}}}}}
+	a := seededAPI(t).WithGate([]ingestion.Collector{bad}, nil).WithAuth(auth.NewTokenStore("gate:viewer"), nil)
+	if code, _ := postGate(t, a, "gate", "source=plan&slug=acme/infra&sha=c0ffee"); code != http.StatusBadRequest {
+		t.Errorf("a supposition outside the ontology: status %d, want 400", code)
+	}
+}
+
+// The graph says the internet does not get to an asset the plan leaves as it was: that is
+// believed over the plan's own reading of it, which rests on what it describes.
+func TestTheGateLeavesToTheGraphWhatAPlanDoesNotTouch(t *testing.T) {
+	vm := func(props map[string]any) ontology.Node {
+		return ontology.Node{ID: "vm", Label: ontology.LabelVirtualMachine, Name: "web-1", Properties: props}
+	}
+	plan := func(edges ...ontology.Edge) []ontology.Event {
+		return []ontology.Event{{Source: "plan", Kind: ontology.KindRelationship, Edges: edges, Nodes: []ontology.Node{
+			vm(map[string]any{ontology.PropNetworkExposed: true, ontology.PropInternetExposed: true}),
+			{ID: "db", Label: ontology.LabelDatabase, Name: "orders", Properties: map[string]any{ontology.PropCrownJewel: true}}}}}
+	}
+	change := changeFixture{before: plan(), after: plan(ontology.Edge{Type: ontology.EdgeConnectsTo, From: "vm", To: "db", ExploitProbability: 0.8}), settled: []string{"vm"}}
+	for _, c := range []struct {
+		name  string
+		graph []ontology.Node
+		paths int
+	}{
+		{"closed in the graph", []ontology.Node{vm(map[string]any{ontology.PropNetworkExposed: false, ontology.PropInternetExposed: false})}, 0},
+		{"not in the graph", nil, 1},
+	} {
+		a := seededAPI(t).WithGate([]ingestion.Collector{change}, nil).WithAuth(auth.NewTokenStore("gate:viewer"), nil)
+		store, ok := a.manager.Lookup(graph.DefaultTenant)
+		if !ok {
+			t.Fatal("no graph for the default tenant")
+		}
+		if err := store.UpsertBatch(context.Background(), c.graph, nil); err != nil {
+			t.Fatal(err)
+		}
+		if code, v := postGate(t, a, "gate", "source=plan&slug=acme/infra&sha=c0ffee"); code != http.StatusOK || len(v.Paths) != c.paths {
+			t.Errorf("%s: status %d, %d paths, want %d", c.name, code, len(v.Paths), c.paths)
+		}
+	}
+}
+
+// An edge of the graph that waits for an asset no feed has described lands with the change
+// that brings it, and the route it completes is the change's.
+func TestTheGateLandsTheEdgesThatWaitForWhatAChangeBrings(t *testing.T) {
+	change := changeFixture{after: []ontology.Event{{Source: "plan", Kind: ontology.KindRelationship,
+		Nodes: []ontology.Node{{ID: "ledger", Label: ontology.LabelBucket, Name: "ledger", Properties: map[string]any{ontology.PropCrownJewel: true}}}}}}
+	for _, waits := range []bool{false, true} {
+		a := seededAPI(t).WithGate([]ingestion.Collector{change}, nil).WithAuth(auth.NewTokenStore("gate:viewer"), nil)
+		if waits {
+			store, ok := a.manager.Lookup(graph.DefaultTenant)
+			if !ok {
+				t.Fatal("no graph for the default tenant")
+			}
+			if err := store.UpsertBatch(context.Background(), nil, []ontology.Edge{{Type: ontology.EdgeHasPermission, From: "svc", To: "ledger", ExploitProbability: 0.7}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if code, v := postGate(t, a, "gate", "source=plan&slug=acme/infra&sha=c0ffee"); code != http.StatusOK || (len(v.Paths) == 1) != waits {
+			t.Errorf("an edge waits: %v: status %d, %d paths", waits, code, len(v.Paths))
+		}
 	}
 }

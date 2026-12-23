@@ -78,7 +78,8 @@ inputs:
       without one there are no attack paths, only a flat list of findings. A Terraform plan
       is the exception: it carries the state it changes, so it can be judged on its own -
       though what it opens of a security group, subnet or route table it did not create is
-      then unknown, until `aws-region` lays it over the account's network.
+      then unknown, and so can be what it uses of one that is managed elsewhere, until
+      `aws-region` lays it over the account's network.
     required: false
     default: server
   attribution:
@@ -119,7 +120,8 @@ inputs:
       Local mode: read the estate live from this AWS region. Read-only - it describes
       resources and writes nothing. Give the job an OIDC role with SecurityAudit. A
       Terraform plan's network is laid over the account's, so a rule it adds to a group
-      reaches the instances elsewhere that use it.
+      reaches the instances elsewhere that use it. One region is read: an estate file of
+      the others can stand beside it.
     required: false
     default: ""
   aws-role:
@@ -137,7 +139,9 @@ inputs:
     description: >-
       Local mode: additional scanner reports, one `source=path` per line (e.g.
       "semgrep=semgrep.json"). With no server accumulating scans, whatever this run is
-      given is the whole picture.
+      given is the whole picture. Each Terraform plan is read by itself: what one names and
+      only another holds counts as outside it, so gate plans that build on each other one at
+      a time, each made once the one before is applied.
     required: false
     default: ""
   token:
@@ -178,9 +182,11 @@ inputs:
   account:
     description: >-
       The AWS account the report describes, for reports whose identifiers are unique only
-      within one account - a Terraform plan's instances. A plan names its account through
-      the ARNs it holds; set this for one that names none, so its instances meet the
-      estate's.
+      within one account - a Terraform plan's instances. A plan is of the account its
+      resources are in, by their ARNs, or by the role its provider assumes or the
+      aws_caller_identity it reads; set this for one that shows none of these, its resources
+      all new, so its instances meet the estate's. Local mode else takes such a plan to be
+      of the account read, or of the estate's.
     required: false
     default: ""
   max-critical:
@@ -513,6 +519,9 @@ runs:
             echo "::error::this report is to be ingested (attribution commit, persist, or a release older than 1.22), but no ingest URL was given"
             exit 1
           fi
+          # The gate refuses in server mode what only local mode reads, so it is not passed on.
+          unused="${AWS_REGION_IN:+ aws-region}${AWS_ROLE:+ aws-role}${ESTATE:+ estate}${REPORTS:+ reports}${BASE_REPORTS:+ base-reports}"
+          [ -n "$unused" ] && echo "::warning::server mode compares with the estate the engine holds, so it does not use:${unused}. These inputs are for mode: local."
           args+=(-api "$API")
           [ -n "$INGEST" ] && args+=(-ingest "$INGEST")
           [ "$PERSIST" = "true" ] && [ "$KNOWS_ATTRIBUTION" = "yes" ] && args+=(-persist)
@@ -533,6 +542,8 @@ runs:
         paths="$(jq -r '.criticalPaths // 0' verdict.json 2>/dev/null || echo 0)"
         analysed="$(jq -r '.analysed // false' verdict.json 2>/dev/null || echo false)"
         incomplete="$(jq -r '.incomplete // ""' verdict.json 2>/dev/null || echo "")"
+        # What settles an unknown verdict, from 1.44.1 on.
+        advice="$(jq -r '.advice // ""' verdict.json 2>/dev/null || echo "")"
         # An engine or binary older than 1.22 says nothing about the rule: it was per commit.
         attribution="$(jq -r '.attribution // "commit"' verdict.json 2>/dev/null || echo commit)"
         [ -z "$attribution" ] && attribution=commit
@@ -561,6 +572,18 @@ runs:
           echo "preexisting=${preexisting}"
         } >> "$GITHUB_OUTPUT"
 
+        routes() {
+          echo
+          echo '```'
+          jq -r '.paths[]? | "[P" + (.priority | floor | tostring) + "] "
+            + (if .change == "introduced" then "new: "
+               elif .change == "worsened" then "worse, " + ((.previousScore * 100) | floor | tostring) + "% -> " + ((.score * 100) | floor | tostring) + "%: "
+               elif .change == "recorded" then "through this commit: "
+               else "" end)
+            + (if .redacted then "a route outside the applications this token may read" else ([.nodes[]?.name] | join(" -> ")) end)' verdict.json
+          echo '```'
+        }
+
         # Rendered once, into both the job log and the run summary: an engineer reading a
         # red build should not have to open an artifact to find out what it blocked on.
         {
@@ -568,7 +591,10 @@ runs:
           echo
           case "$verdict" in
             clean)
-              if [ "$attribution" = "diff" ]; then
+              if [ "$paths" != "0" ]; then
+                echo "**Clean.** \`${SHA}\` was analysed. ${paths} critical attack path(s) count against it, and \`max-critical\` lets ${MAX_CRITICAL} through."
+                routes
+              elif [ "$attribution" = "diff" ]; then
                 echo "**Clean.** \`${SHA}\` was analysed. It opens or worsens no critical attack path."
                 if [ "$preexisting" != "0" ]; then
                   echo
@@ -591,34 +617,46 @@ runs:
               else
                 echo "**Blocked.** ${paths} critical attack path(s) run through \`${SHA}\`."
               fi
-              echo
-              echo '```'
-              jq -r '.paths[]? | "[P" + (.priority | floor | tostring) + "] "
-                + (if .change == "introduced" then "new: "
-                   elif .change == "worsened" then "worse, " + ((.previousScore * 100) | floor | tostring) + "% -> " + ((.score * 100) | floor | tostring) + "%: "
-                   elif .change == "recorded" then "through this commit: "
-                   else "" end)
-                + (if .redacted then "a route outside the applications this token may read" else ([.nodes[]?.name] | join(" -> ")) end)' verdict.json
-              echo '```'
+              routes
               if [ "$recorded" = "true" ]; then
                 echo
                 echo "The engine already held this commit, so routes through it count as the per-commit gate counts them."
               fi
               ;;
             unknown)
+              case "$incomplete" in
+                "")
+                  if [ "$MODE" = "local" ] && [ -z "${REPORT}${REPORTS}" ]; then
+                    echo "**Unknown.** No report was given, so there was nothing to judge."
+                  elif [ "$MODE" = "local" ] || [ "$attribution" = "diff" ]; then
+                    echo "**Unknown.** The report holds nothing the gate places in the graph, so there was nothing to judge."
+                  else
+                    echo "**Unknown.** Nothing carrying \`${SHA}\` reached the engine, so nobody analysed it."
+                    : "${advice:=Check that the scan ran, and that the ingest URL, the HMAC secret and the commit SHA are the ones this engine expects}"
+                  fi
+                  ;;
+                *"outside the plan - "*|*"known only after apply - "*|*"described by no feed - "*)
+                  echo "**Unknown.** Part of the change, or of what it reaches, is not known, so \"no attack path\""
+                  echo "cannot be trusted: a route through what is listed here looks exactly like no route at all."
+                  ;;
+                *)
+                  echo "**Unknown.** The estate was read only in part, so \"no attack path\" cannot be trusted -"
+                  echo "a route through the part that failed to read looks exactly like no route at all."
+                  ;;
+              esac
               if [ -n "$incomplete" ]; then
-                echo "**Unknown.** The estate was read only in part, so \"no attack path\" cannot be trusted -"
-                echo "a route through the part that failed to read looks exactly like no route at all."
                 echo
                 echo '```'
                 echo "$incomplete"
                 echo '```'
-              else
-                echo "**Unknown.** Nothing carrying \`${SHA}\` reached the engine, so nobody analysed it."
-                echo
-                echo "This is not a clean result. Check that the scan ran, and that the ingest URL, the"
-                echo "HMAC secret and the commit SHA are the ones this engine expects."
               fi
+              if [ "$paths" != "0" ]; then
+                echo
+                echo "Of what is known, ${paths} critical attack path(s) count against \`${SHA}\`, and \`max-critical\` lets ${MAX_CRITICAL} through:"
+                routes
+              fi
+              echo
+              echo "This is not a clean result.${advice:+ ${advice}.}"
               if [ "$ALLOW_UNKNOWN" = "true" ]; then
                 echo
                 echo "**The build was passed anyway** because \`allow-unknown\` is set. This check is"

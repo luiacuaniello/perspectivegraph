@@ -1,7 +1,10 @@
 package terraform
 
 import (
+	"cmp"
 	"maps"
+	"math"
+	"strconv"
 	"strings"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/ingestion"
@@ -186,6 +189,9 @@ func (p *Plan) loadBalancers(v View, b *netBundle) []string {
 		}
 		t := tg(p.arnOf(v, r))
 		typed[t.TargetGroupArn] = true
+		if v == Planned && contains(r.Actions, "create") {
+			b.described[t.TargetGroupArn] = true
+		}
 		if tt, settled := p.Single(v, r, "target_type"); tt != "" {
 			t.TargetType = tt
 		} else if !settled {
@@ -200,6 +206,9 @@ func (p *Plan) loadBalancers(v View, b *netBundle) []string {
 		}
 		if !protoSettled || !portSettled {
 			notes = append(notes, r.Address+": the port its targets are reached on is known only after apply")
+		}
+		if vpc, _ := p.Single(v, r, "vpc_id"); !b.adopted[vpc] { // unsettled: any
+			t.VpcID = vpc
 		}
 	}
 	for _, r := range p.Resources(v, "aws_lb_target_group_attachment", "aws_alb_target_group_attachment") {
@@ -245,7 +254,13 @@ func (p *Plan) loadBalancers(v View, b *netBundle) []string {
 		if !attached[arn] && len(tgs[arn].Targets) > 0 {
 			b.looseGroups = append(b.looseGroups, *tgs[arn])
 		}
+		// A group the configuration defines holds what it registers there: what else may, one
+		// it registers nothing in, such as an Auto Scaling group, it does not say.
+		if typed[arn] && len(tgs[arn].Targets) > 0 {
+			b.described[arn] = true
+		}
 	}
+	b.targetGroups = typed
 	return notes
 }
 
@@ -277,56 +292,130 @@ func (p *Plan) forwardTargets(v View, r *Resource, block string) (out []string, 
 	return out, settled
 }
 
-func (p *Plan) ecsServices(v View, b *netBundle) []string {
-	var notes []string
-	type taskRole struct {
-		arn     string
-		settled bool // false: the plan cannot say which role it is
-	}
-	roles := map[string]taskRole{} // task definition ARN, and family, -> task role
+// taskRole is the role a task definition gives its tasks.
+type taskRole struct {
+	arn     string
+	settled bool // false: the plan cannot say which role it is
+}
+
+// nextTask is a service that keeps the task definition it runs while the plan registers
+// another revision of it.
+type nextTask struct {
+	address, service, runs string
+	role                   taskRole // of the one the plan registers
+}
+
+// taskRoles are the roles the task definitions of a state give: a definition is named by its
+// ARN, by family and revision, or by its family alone, which runs the latest. held are the
+// ARNs of those the configuration holds, by family, and latest the last revision of each.
+func (p *Plan) taskRoles(v View) (roles map[string]taskRole, held map[string][]string, latest map[string]int) {
+	roles, held, latest = map[string]taskRole{}, map[string][]string{}, map[string]int{}
 	for _, r := range p.Resources(v, "aws_ecs_task_definition") {
-		if !r.Managed() {
-			continue
-		}
 		arn, settled := p.Single(v, r, "task_role_arn")
 		role := taskRole{arn, settled}
-		roles[p.arnOf(v, r)] = role
 		// Unsettled, the definition is not found by its family: a service that names it so is
 		// noted as one whose definition is outside the plan (unknownTask).
-		if family, _ := p.Single(v, r, "family"); family != "" {
-			roles[family] = role
+		family, _ := p.Single(v, r, "family")
+		// Unsettled, it is the revision the plan registers, which is the latest.
+		rev, known, _ := p.Number(v, r, "revision")
+		if !known && r.Managed() {
+			rev = math.MaxInt
 		}
+		if _, taken := roles[p.arnOf(v, r)]; !taken || r.Managed() {
+			roles[p.arnOf(v, r)] = role
+		}
+		if family == "" {
+			continue
+		}
+		if known {
+			roles[family+":"+strconv.Itoa(rev)] = role
+		}
+		if r.Managed() {
+			held[family] = append(held[family], p.arnOf(v, r))
+		}
+		if was, seen := latest[family]; !seen || rev > was {
+			latest[family], roles[family] = rev, role
+		}
+	}
+	return roles, held, latest
+}
+
+// ran is the task definition a service named by its family ran before the plan, where that is
+// a later revision than any the configuration holds: ECS runs the latest, which is that one
+// still.
+func (p *Plan) ran(r *Resource, family string, latest map[string]int) string {
+	was := p.byAddr[Prior][r.Address]
+	last, holds := latest[family]
+	if was == nil || !holds {
+		return ""
+	}
+	td, _ := p.Single(Prior, was, "task_definition") // settled: the state holds every value
+	of, revision, _ := strings.Cut(td[strings.LastIndex(td, "/")+1:], ":")
+	if n, err := strconv.Atoi(revision); err != nil || of != family || n <= last {
+		return ""
+	}
+	return td
+}
+
+func (p *Plan) ecsServices(v View, b *netBundle) []string {
+	var notes []string
+	roles, held, latest := p.taskRoles(v)
+	was := roles
+	if v == Planned {
+		was, _, _ = p.taskRoles(Prior)
+	}
+	for _, role := range roles {
+		b.taskRoles[role.arn] = true
 	}
 	for _, r := range p.Resources(v, "aws_ecs_service") {
 		if !r.Managed() {
 			continue
 		}
-		if n, settled := p.Count(v, r, "network_configuration"); n == 0 {
-			if !settled {
-				notes = append(notes, r.Address+": its network configuration is known only after apply")
-			}
-			continue // bridge or host networking: no security groups of its own
+		blocks, settled := p.Count(v, r, "network_configuration")
+		if blocks == 0 && !settled {
+			notes = append(notes, r.Address+": its network configuration is known only after apply")
 		}
+		own := blocks > 0 // none in bridge or host mode: reached where its tasks register, on the instances they run on
 		// Shown only, settled or not: the cluster a service runs in names it, and decides
 		// nothing.
 		cluster, _ := p.Single(v, r, "cluster")
 		if cluster != "" && !strings.HasPrefix(cluster, "arn:") {
-			cluster = "arn:aws:ecs:" + p.regionOf(r) + ":" + p.accountOr() + ":cluster/" + cluster
+			region := p.regionOf(r)
+			cluster = "arn:" + partitionOf(region) + ":ecs:" + region + ":" + p.accountOr() + ":cluster/" + cluster
 		}
-		groups, groupsSettled := p.All(v, r, "network_configuration", 0, "security_groups")
-		subnets, subnetsSettled := p.All(v, r, "network_configuration", 0, "subnets")
-		svc := ecsRecord{ServiceArn: p.id(v, r), ServiceName: p.nameOf(v, r), ClusterArn: cluster,
-			SecurityGroups: groups, Subnets: subnets, AssignPublicIP: "DISABLED"}
-		if pub, _, settled := p.Flag(v, r, "network_configuration", 0, "assign_public_ip"); pub {
-			svc.AssignPublicIP = "ENABLED"
-		} else if !settled {
-			notes = append(notes, r.Address+": whether its tasks get a public address is known only after apply")
+		svc := ecsRecord{ServiceArn: p.id(v, r), ServiceName: p.nameOf(v, r), ClusterArn: cluster}
+		if own {
+			var groupsSettled, subnetsSettled bool
+			svc.SecurityGroups, groupsSettled = p.All(v, r, "network_configuration", 0, "security_groups")
+			svc.Subnets, subnetsSettled = p.All(v, r, "network_configuration", 0, "subnets")
+			svc.AssignPublicIP = "DISABLED"
+			if pub, _, settled := p.Flag(v, r, "network_configuration", 0, "assign_public_ip"); pub {
+				svc.AssignPublicIP = "ENABLED"
+			} else if !settled {
+				notes = append(notes, r.Address+": whether its tasks get a public address is known only after apply")
+			}
+			if !groupsSettled {
+				notes = append(notes, r.Address+": its security groups are known only after apply")
+			}
+			if !subnetsSettled {
+				notes = append(notes, r.Address+": the subnets it is in are known only after apply")
+			}
+			if groupsSettled && len(svc.SecurityGroups) == 0 {
+				svc.SecurityGroups, b.unnamed[svc.ServiceArn] = []string{p.defaultGroup(v, b, svc.Subnets)}, true
+			}
 		}
-		if !groupsSettled {
-			notes = append(notes, r.Address+": its security groups are known only after apply")
+		registries, settled := p.Count(v, r, "service_registries")
+		if !settled {
+			notes = append(notes, r.Address+": the Cloud Map services it registers in are known only after apply")
 		}
-		if !subnetsSettled {
-			notes = append(notes, r.Address+": the subnets it is in are known only after apply")
+		for i := range registries {
+			arn, settled := p.Single(v, r, "service_registries", i, "registry_arn")
+			if arn != "" {
+				svc.Registries = append(svc.Registries, arn)
+			}
+			if !settled {
+				notes = append(notes, r.Address+": a Cloud Map service it registers in is known only after apply")
+			}
 		}
 		lbBlocks, settled := p.Count(v, r, "load_balancer")
 		if !settled {
@@ -336,18 +425,42 @@ func (p *Plan) ecsServices(v View, b *netBundle) []string {
 			g, settled := p.Single(v, r, "load_balancer", i, "target_group_arn")
 			if g != "" {
 				svc.TargetGroups = append(svc.TargetGroups, g)
+				b.described[g] = b.described[g] || b.targetGroups[g]
+				if own && !b.targetGroups[g] {
+					b.byAddress(g)
+				}
 			}
 			if !settled {
 				notes = append(notes, r.Address+": a target group it registers in is known only after apply")
 			}
 		}
+		if !own && len(svc.TargetGroups)+len(svc.Registries) == 0 {
+			continue // nothing leads to it but the instances its tasks run on
+		}
 		td, settled := p.Single(v, r, "task_definition")
 		if !settled {
 			notes = append(notes, r.Address+": its task definition is known only after apply")
 		}
+		name := td[strings.LastIndex(td, "/")+1:]
+		family, _, pinned := strings.Cut(name, ":")
+		if ran := p.ran(r, family, latest); ran != "" && !pinned {
+			td, name, pinned = ran, ran[strings.LastIndex(ran, "/")+1:], true
+		}
 		role, found := roles[td]
 		if !found {
-			role, found = roles[taskFamily(td)]
+			role, found = roles[name]
+		}
+		if !found && pinned {
+			// A service keeps running a revision the plan takes away, until it is given another.
+			if role, found = was[td]; !found {
+				role, found = was[name]
+			}
+		}
+		if !found && pinned {
+			// A pipeline registers others, most often with the role of the one the state holds:
+			// taken to be that one's, and listed as not known (unknownTask).
+			role = was[family]
+			b.guessedTask[svc.ServiceArn] = role.arn != ""
 		}
 		svc.TaskRoleArn = role.arn
 		if found && !role.settled {
@@ -356,20 +469,44 @@ func (p *Plan) ecsServices(v View, b *netBundle) []string {
 		if !found && td != "" {
 			b.unknownTask = append(b.unknownTask, r.Address+"\x00"+svc.ServiceArn+"\x00"+td)
 		}
+		for _, arn := range held[family] {
+			if _, there := was[arn]; pinned && settled && !there && td != arn {
+				b.nextTask = append(b.nextTask, nextTask{r.Address, svc.ServiceArn, td, roles[arn]})
+			}
+		}
 		b.ECSServices = append(b.ECSServices, svc)
 	}
 	return notes
 }
 
-// taskFamily is the family of a task definition named by ARN, family:revision or family.
-func taskFamily(td string) string {
-	if i := strings.LastIndex(td, "task-definition/"); i >= 0 {
-		td = td[i+len("task-definition/"):]
+// defaultGroup is the security group of what names none: the default one of the VPC of its
+// subnets, by its identifier or, where the plan does not say that, by one nothing holds.
+func (p *Plan) defaultGroup(v View, b *netBundle, subnets []string) string {
+	vpc := ""
+	for _, sn := range subnets {
+		vpc = cmp.Or(vpc, b.vpcOf[sn])
 	}
-	if i := strings.LastIndex(td, ":"); i >= 0 {
-		td = td[:i]
+	if vpc == "" {
+		return vpcDefault + "subnet " + strings.Join(subnets, ", ") + ")"
 	}
-	return td
+	return cmp.Or(b.defaults[vpc], p.cameWith(v, 0)[vpc], vpcDefault+vpc+")")
+}
+
+// vpcDefault begins what stands for a default security group the plan does not say the
+// identifier of, as a note names it.
+const vpcDefault = "VPC's default security group ("
+
+// byAddress has the load balancers that forward to a target group the configuration does not
+// hold reach its targets by address: AWS lets a service whose tasks have network interfaces
+// of their own register in no other.
+func (b *netBundle) byAddress(group string) {
+	for _, lb := range b.LoadBalancers {
+		for i := range lb.TargetGroups {
+			if lb.TargetGroups[i].TargetGroupArn == group {
+				lb.TargetGroups[i].TargetType = "ip"
+			}
+		}
+	}
 }
 
 // lbTypeOf reads a load balancer's type out of its ARN.

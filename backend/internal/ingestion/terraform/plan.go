@@ -1,6 +1,7 @@
 package terraform
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -13,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/luiacuaniello/perspectivegraph/internal/ingestion"
 )
 
 // The plan as `terraform show -json` writes it - the documented machine-readable format
@@ -35,6 +38,8 @@ type planJSON struct {
 	Variables map[string]struct {
 		Value any `json:"value"`
 	} `json:"variables"`
+	// Errored says that Terraform stopped before it had planned everything.
+	Errored bool `json:"errored"`
 }
 
 // relevantAttr is an attribute the plan's changes are built from: a resource instance's
@@ -66,6 +71,8 @@ type valuesResource struct {
 	Index        any            `json:"index"`
 	ProviderName string         `json:"provider_name"`
 	Values       map[string]any `json:"values"`
+	// DeposedKey marks an object the resource has left behind, still to be destroyed.
+	DeposedKey string `json:"deposed_key"`
 }
 
 type resourceChange struct {
@@ -75,7 +82,10 @@ type resourceChange struct {
 	Type          string `json:"type"`
 	Name          string `json:"name"`
 	Index         any    `json:"index"`
-	Change        struct {
+	// Deposed marks a change to an object the resource has left behind, not to the one it
+	// has now.
+	Deposed string `json:"deposed"`
+	Change  struct {
 		Actions      []string       `json:"actions"`
 		AfterUnknown map[string]any `json:"after_unknown"`
 	} `json:"change"`
@@ -156,8 +166,11 @@ type Resource struct {
 	Values  map[string]any
 	Unknown map[string]any
 	// Actions are what the plan does to it (planned view): create, update, delete,
-	// no-op, read.
+	// no-op, read, forget.
 	Actions []string
+	// asItWas marks one the plan leads to as it was, without saying so (leave): what the
+	// configuration writes of it now is not what it will be.
+	asItWas bool
 }
 
 // Managed reports whether the configuration manages it, as opposed to reading it.
@@ -179,6 +192,7 @@ type Plan struct {
 	// Account and Region are what the plan's resources say about where they live, unless
 	// the caller said so first (see Read).
 	Account, Region string
+	readIn, apisIn  string // the Region the account was read in, and the one its APIs were, where they were
 
 	views  map[View][]*Resource
 	byAddr map[View]map[string]*Resource
@@ -190,8 +204,14 @@ type Plan struct {
 	config  map[string]*configModule // by module path without instance keys
 	calls   map[string]*moduleCall   // the call that instantiates a module path
 	actions map[string][]string
-	// roles is each view's roles by name, built on first use (roleARN).
-	roles map[View]map[string]string
+	// roles is each view's roles by name, and defaultGroups the security group each of its
+	// VPCs came with, built on first use (roleARN, adopted).
+	roles, defaultGroups map[View]map[string]string
+	// account is what a live read of the account says of the identities the plan names and
+	// does not define; inPlan the ARNs the plan itself writes such ones by, built on first
+	// use (inFull).
+	account *identities
+	inPlan  map[string]string
 	// nameIndexes is, by view, type and attribute, the names the plan gives and one it
 	// leaves unsettled, built on first use (mayName).
 	nameIndexes map[namedKey]*nameIndex
@@ -231,6 +251,8 @@ type Plan struct {
 	// providers are the expressions of each provider configuration, by its key
 	// (defaultTags).
 	providers map[string]map[string]json.RawMessage
+	regions   map[string]string     // the Region each is known to be set to (saidRegion)
+	hidden    map[followKey]unshown // what a reference may name that the plan does not show (notShown)
 	// wholes is whether a reference has been followed to all it stands for, by where it was
 	// written and how deep (wholeOne): worked out once for every list that names it; and
 	// wholeExprs, whether an expression's references all are (wholeAt), once for its block.
@@ -264,33 +286,39 @@ func Read(r io.Reader, account, region string) (*Plan, error) {
 	if raw.PlannedValues == nil && raw.ResourceChanges == nil {
 		return nil, fmt.Errorf("not a terraform plan: no planned_values or resource_changes (expected the output of `terraform show -json <planfile>`)")
 	}
+	if raw.Errored {
+		return nil, fmt.Errorf("terraform stopped with an error before it had planned everything, so this plan does not say all it would change: solve that error and plan again")
+	}
 	p := &Plan{
-		views:       map[View][]*Resource{},
-		byAddr:      map[View]map[string]*Resource{Prior: {}, Planned: {}},
-		byType:      map[View]map[string][]*Resource{Prior: {}, Planned: {}},
-		byRef:       map[View]map[string][]*Resource{Prior: {}, Planned: {}},
-		byKey:       map[View]map[string][]*Resource{Prior: {}, Planned: {}},
-		roles:       map[View]map[string]string{},
-		nameIndexes: map[namedKey]*nameIndex{},
-		config:      map[string]*configModule{},
-		calls:       map[string]*moduleCall{},
-		actions:     map[string][]string{},
-		declared:    map[declKey]*configResource{},
-		instances:   map[View]map[string][]string{},
-		blocks:      map[exprKey]blockList{},
-		specifics:   map[exprKey]parsedRefs{},
-		targets:     map[*configResource][]string{},
-		referents:   map[string]referent{},
-		followed:    map[followKey][]any{},
-		resolved:    map[resolvedKey][]any{},
-		vars:        map[string]any{},
-		constants:   map[exprKey]constVal{},
-		providers:   map[string]map[string]json.RawMessage{},
-		wholes:      map[wholeKey]bool{},
-		wholeExprs:  map[resolvedKey]wholeExpr{},
-		knowns:      map[wholeKey]bool{},
-		kept:        map[keptKey]bool{},
-		budget:      followBudget(dec.InputOffset()),
+		views:         map[View][]*Resource{},
+		byAddr:        map[View]map[string]*Resource{Prior: {}, Planned: {}},
+		byType:        map[View]map[string][]*Resource{Prior: {}, Planned: {}},
+		byRef:         map[View]map[string][]*Resource{Prior: {}, Planned: {}},
+		byKey:         map[View]map[string][]*Resource{Prior: {}, Planned: {}},
+		roles:         map[View]map[string]string{},
+		defaultGroups: map[View]map[string]string{},
+		nameIndexes:   map[namedKey]*nameIndex{},
+		config:        map[string]*configModule{},
+		calls:         map[string]*moduleCall{},
+		actions:       map[string][]string{},
+		declared:      map[declKey]*configResource{},
+		instances:     map[View]map[string][]string{},
+		blocks:        map[exprKey]blockList{},
+		specifics:     map[exprKey]parsedRefs{},
+		targets:       map[*configResource][]string{},
+		referents:     map[string]referent{},
+		followed:      map[followKey][]any{},
+		resolved:      map[resolvedKey][]any{},
+		vars:          map[string]any{},
+		constants:     map[exprKey]constVal{},
+		providers:     map[string]map[string]json.RawMessage{},
+		regions:       map[string]string{},
+		hidden:        map[followKey]unshown{},
+		wholes:        map[wholeKey]bool{},
+		wholeExprs:    map[resolvedKey]wholeExpr{},
+		knowns:        map[wholeKey]bool{},
+		kept:          map[keptKey]bool{},
+		budget:        followBudget(dec.InputOffset()),
 	}
 	for name, v := range raw.Variables {
 		p.vars[name] = v.Value
@@ -300,6 +328,9 @@ func Read(r io.Reader, account, region string) (*Plan, error) {
 	}
 	unknown := map[string]map[string]any{}
 	for _, rc := range raw.ResourceChanges {
+		if rc.Deposed != "" {
+			continue
+		}
 		p.actions[rc.Address] = rc.Change.Actions
 		unknown[rc.Address] = rc.Change.AfterUnknown
 	}
@@ -308,6 +339,9 @@ func Read(r io.Reader, account, region string) (*Plan, error) {
 	var data []*Resource
 	if raw.PriorState != nil && raw.PriorState.Values != nil {
 		walkValues(&raw.PriorState.Values.RootModule, func(m string, vr valuesResource) {
+			if vr.DeposedKey != "" {
+				return
+			}
 			res := newResource(m, vr)
 			if res.Mode == "data" {
 				data = append(data, res)
@@ -327,6 +361,7 @@ func Read(r io.Reader, account, region string) (*Plan, error) {
 			p.add(Planned, res)
 		})
 	}
+	p.leave()
 	for _, d := range data {
 		p.add(Prior, d)
 		cp := *d
@@ -344,14 +379,6 @@ func Read(r io.Reader, account, region string) (*Plan, error) {
 		for key, pc := range raw.Configuration.ProviderConfig {
 			p.providers[key] = pc.Expressions
 		}
-		if pc, ok := raw.Configuration.ProviderConfig["aws"]; ok {
-			if e, ok := pc.Expressions["region"]; ok {
-				var x expression
-				if json.Unmarshal(e, &x) == nil {
-					p.Region, _ = x.ConstantValue.(string)
-				}
-			}
-		}
 	}
 	p.relevant = raw.RelevantAttributes
 	p.relevantSaid = raw.RelevantAttributes != nil || writesRelevant(raw.TerraformVersion)
@@ -360,13 +387,50 @@ func Read(r io.Reader, account, region string) (*Plan, error) {
 	if p.Account == "" {
 		p.Account = p.inferAccount()
 	}
-	if region != "" {
-		p.Region = region
+	set, known := p.regionSet("aws")
+	if !known && region == "" {
+		set = cmp.Or(p.inferRegion(), set)
 	}
-	if p.Region == "" {
-		p.Region = p.inferRegion()
-	}
+	p.Region = cmp.Or(region, set)
 	return p, nil
+}
+
+// leave adds to the state the plan leads to what it leaves as it was and does not show there:
+// the resources it says nothing about, as a plan made for some targets says nothing of the
+// others, and those it forgets, or cannot destroy, which stay in the account.
+func (p *Plan) leave() {
+	for _, r := range p.views[Prior] {
+		actions, said := p.actions[r.Address]
+		forgets, shown := contains(actions, "forget") || contains(actions, "delete") && outlives(r), p.byAddr[Planned][r.Address] != nil
+		if !forgets && (said || shown) {
+			continue
+		}
+		cp := *r
+		cp.asItWas = true
+		if !forgets {
+			cp.Actions = []string{"no-op"}
+			p.add(Planned, &cp)
+			continue
+		}
+		// The configuration names it no longer, and may already have another of its address.
+		cp.Actions = []string{"forget"}
+		p.views[Planned] = append(p.views[Planned], &cp)
+		p.byType[Planned][cp.Type] = append(p.byType[Planned][cp.Type], &cp)
+	}
+}
+
+// outlives reports whether a resource stays in the account, as it is, when Terraform destroys
+// it: what AWS makes with a VPC cannot be deleted, and the provider only stops managing it. So
+// it does with the default VPC and its subnets, unless they are to go too (force_destroy).
+func outlives(r *Resource) bool {
+	switch r.Type {
+	case "aws_default_security_group", "aws_default_route_table", "aws_default_network_acl":
+		return true
+	case "aws_default_vpc", "aws_default_subnet":
+		force, _ := r.Values["force_destroy"].(bool)
+		return !force
+	}
+	return false
 }
 
 func newResource(module string, vr valuesResource) *Resource {
@@ -426,9 +490,10 @@ func (p *Plan) indexConfig(path string, m *configModule) {
 	}
 }
 
-// Resources returns the view's resources of the given types, in address order. It reads
-// only the resources of those types, so a reader asking for one type is not made to walk
-// the whole plan each time.
+// Resources returns the view's resources of the given types, in address order, those the
+// plan forgets before the others: where two write the same thing, the last one read wins. It
+// reads only the resources of those types, so a reader asking for one type is not made to
+// walk the whole plan each time.
 func (p *Plan) Resources(v View, types ...string) []*Resource {
 	var out []*Resource
 	if len(types) == 0 {
@@ -441,7 +506,15 @@ func (p *Plan) Resources(v View, types ...string) []*Resource {
 			out = append(out, p.byType[v][t]...)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Address < out[j].Address })
+	forgotten := func(r *Resource) int {
+		if v == Planned && slices.Equal(r.Actions, []string{"forget"}) {
+			return 0
+		}
+		return 1
+	}
+	slices.SortStableFunc(out, func(a, b *Resource) int {
+		return cmp.Or(forgotten(a)-forgotten(b), cmp.Compare(a.Address, b.Address))
+	})
 	p.walked += len(out)
 	return out
 }
@@ -466,6 +539,9 @@ func keyless(path string) string { return instanceKey.ReplaceAllString(path, "")
 
 // configOf is the configuration block a resource instance was declared by.
 func (p *Plan) configOf(r *Resource) *configResource {
+	if r.asItWas {
+		return nil
+	}
 	want := r.Type + "." + r.Name
 	if r.Mode == "data" {
 		want = "data." + want
@@ -635,12 +711,13 @@ var identifierAttr = map[string]bool{
 	"route_table_id": true, "gateway_id": true, "nat_gateway_id": true, "transit_gateway_id": true,
 	"vpc_peering_connection_id": true, "egress_only_gateway_id": true, "network_interface_id": true, "network_interface": true,
 	"instance": true, "instance_id": true, "roles": true, "users": true, "allocation_id": true, "iam_instance_profile": true,
-	"policy_arn": true, "permissions_boundary": true, "managed_policy_arns": true,
+	"policy_arn": true, "permissions_boundary": true, "managed_policy_arns": true, "source_arn": true,
+	"registry_arn":           true,
 	"default_route_table_id": true, "main_route_table_id": true, "default_security_group_id": true, "default_network_acl_id": true,
 	"network_acl_id": true, "subnet_ids": true, "subnets": true,
 	"load_balancer_arn": true, "listener_arn": true, "target_group_arn": true, "target_id": true,
 	"cluster": true, "task_definition": true, "task_role_arn": true,
-	"rest_api_id": true, "resource_id": true, "parent_id": true, "api_id": true, "uri": true, "integration_uri": true, "target": true,
+	"rest_api_id": true, "resource_id": true, "parent_id": true, "api_id": true, "uri": true, "integration_uri": true, "authorizer_uri": true, "target": true,
 	"cluster_name": true, "role_arn": true, "principal_arn": true,
 }
 
@@ -686,7 +763,9 @@ var attrTypes = map[string][]string{
 	"parent_id":                    {"aws_api_gateway_resource", "aws_api_gateway_rest_api"},
 	"api_id":                       {"aws_apigatewayv2_api"},
 	"uri":                          {"aws_lambda_function"},
-	"integration_uri":              {"aws_lambda_function", "aws_lb_listener", "aws_alb_listener"},
+	"integration_uri":              {"aws_lambda_function", "aws_lb_listener", "aws_alb_listener", "aws_service_discovery_service"},
+	"authorizer_uri":               {"aws_lambda_function"},
+	"registry_arn":                 {"aws_service_discovery_service"},
 	"target":                       {"aws_lambda_function"},
 	"cluster_name":                 {"aws_eks_cluster"},
 	"role_arn":                     {"aws_iam_role"},
@@ -732,7 +811,9 @@ func fitting(refs []string, attr string) []string {
 // through its VPC, is the VPC's main table, not the VPC.
 var heldAttr = map[string]map[string]string{
 	"uri":                          {"aws_lambda_function": "invoke_arn"},
-	"integration_uri":              {"aws_lambda_function": "invoke_arn"},
+	"integration_uri":              {"aws_lambda_function": "invoke_arn", "aws_service_discovery_service": "arn"},
+	"authorizer_uri":               {"aws_lambda_function": "invoke_arn"},
+	"registry_arn":                 {"aws_service_discovery_service": "arn"},
 	"target":                       {"aws_lambda_function": "arn"},
 	"target_id":                    {"aws_lambda_function": "arn"},
 	"task_role_arn":                {"aws_iam_role": "arn"},
@@ -2254,19 +2335,146 @@ func isList(values map[string]any, path ...any) bool {
 
 var accountInARN = regexp.MustCompile(`arn:aws[a-z-]*:[a-z0-9-]+:[a-z0-9-]*:(\d{12}):`)
 var regionInARN = regexp.MustCompile(`arn:aws[a-z-]*:[a-z0-9-]+:([a-z]{2}(?:-[a-z]+)+-\d):`)
+var regionName = regexp.MustCompile(`^[a-z]{2}(?:-[a-z]+)+-\d$`)
 
-// inferAccount takes the account most of the plan's ARNs name, or the one a
-// aws_caller_identity data source read. A plan whose resources are all new names none,
-// and the caller has to say.
+// inferAccount takes an account the plan has resources in, or, where nothing says it of them
+// all, the one most of the ARNs written in the plan name: the caller, who may know better, can
+// say.
 func (p *Plan) inferAccount() string {
-	for _, r := range p.views[Prior] {
-		if r.Mode == "data" && r.Type == "aws_caller_identity" {
-			if a, _ := r.Values["account_id"].(string); a != "" {
-				return a
+	if own, byARN, silent := p.ownAccounts(); len(own) > 0 && (byARN || !silent) {
+		return own[0]
+	}
+	return mostCommon(p, accountInARN)
+}
+
+// ownAccounts are the accounts the plan's resources are in, going by the ARNs AWS gave them,
+// the one with most of them first, and then those of the credentials they are planned with:
+// that of the role a provider configuration assumes, or that an aws_caller_identity reads
+// through it. The credentials of another are of an account the plan only looks things up in,
+// or starts from. Any other ARN in a plan may be of anyone's: of a partner a policy lets in,
+// or of AWS, which delivers logs from its own. byARN says that the first is told by an ARN,
+// and silent that nothing tells the account of some of these credentials, which may be any.
+func (p *Plan) ownAccounts() (own []string, byARN, silent bool) {
+	counts, assumed, callers := map[string]int{}, map[string]int{}, map[string]int{}
+	told := map[string]bool{} // the credentials resources are planned with, and whether something tells their account
+	for _, v := range []View{Prior, Planned} {
+		for _, r := range p.views[v] {
+			if !r.Managed() || r.asItWas || !strings.HasPrefix(r.Type, "aws_") {
+				continue
+			}
+			arn, _ := r.Values["arn"].(string)
+			m := accountInARN.FindStringSubmatch(arn)
+			if v != Prior {
+				m = nil
+			}
+			if m != nil {
+				counts[m[1]]++
+			}
+			if p.configOf(r) == nil {
+				continue // the configuration it was planned with is gone
+			}
+			key := p.providerOf(r)
+			role, with := p.assumedAccount(key), p.credentialsOf(key)
+			if role != "" {
+				assumed[role]++
+			}
+			told[with] = told[with] || m != nil || role != ""
+		}
+	}
+	for _, r := range p.byType[Prior]["aws_caller_identity"] {
+		with := p.credentialsOf(p.providerOf(r))
+		_, used := told[with]
+		if a, _ := r.Values["account_id"].(string); a != "" && (len(told) == 0 || used) {
+			callers[a]++
+			told[with] = true
+		}
+	}
+	for _, said := range told {
+		silent = silent || !said
+	}
+	own = byCount(counts)
+	byARN = len(own) > 0
+	for _, more := range [][]string{byCount(assumed), byCount(callers)} {
+		for _, a := range more {
+			if !contains(own, a) {
+				own = append(own, a)
 			}
 		}
 	}
-	return mostCommon(p, accountInARN)
+	return own, byARN, silent
+}
+
+// assumedAccount is the account of the role a provider configuration assumes, "" where it
+// assumes none, or one the plan does not show. Of several it is the last one's: each is
+// assumed with the credentials of the one before.
+func (p *Plan) assumedAccount(key string) string {
+	for _, block := range []string{"assume_role", "assume_role_with_web_identity"} {
+		raw, held := p.providers[key][block]
+		if !held {
+			continue
+		}
+		var roles []struct {
+			ARN expression `json:"role_arn"`
+		}
+		if json.Unmarshal(raw, &roles) != nil || len(roles) == 0 {
+			return ""
+		}
+		arn, _ := roles[len(roles)-1].ARN.ConstantValue.(string)
+		if m := accountInARN.FindStringSubmatch(arn); m != nil {
+			return m[1]
+		}
+		return ""
+	}
+	return ""
+}
+
+// credentialsOf is what a provider configuration says of the credentials it uses. Two that say
+// the same, as those for two Regions do, are of one account.
+func (p *Plan) credentialsOf(key string) string {
+	out := ""
+	for _, attr := range []string{"access_key", "assume_role", "assume_role_with_web_identity", "profile", "shared_config_files", "shared_credentials_files"} {
+		if raw, held := p.providers[key][attr]; held {
+			out += attr + string(raw)
+		}
+	}
+	if module, _, own := strings.Cut(key, ":"); own && out != "" {
+		return module + out // written with the module's variables
+	}
+	return out
+}
+
+// landsIn takes the account of the estate the plan is compared with for the plan's own, unless
+// all that the plan says of its resources is that they are in others.
+func (p *Plan) landsIn(estate string) {
+	if own, _, silent := p.ownAccounts(); estate != "" && (silent || len(own) == 0 || contains(own, estate)) {
+		p.Account = estate
+	}
+}
+
+// elsewhereThan reports whether the plan has nothing in the Region an account was read in: it
+// names nothing the read holds, and every resource of it is in another.
+func (p *Plan) elsewhereThan(region string, held map[string]bool) bool {
+	in := map[string]bool{}
+	for _, v := range []View{Prior, Planned} {
+		for _, r := range p.views[v] {
+			if r.Managed() && strings.HasPrefix(r.Type, "aws_") {
+				in[p.regionOf(r)] = true
+			}
+		}
+	}
+	if len(in) == 0 {
+		in[p.Region] = true
+	}
+	names := false
+	p.eachString(func(_, s string) { names = names || held[s] })
+	return region != "" && !in[region] && !in[""] && !names
+}
+
+// wasRead reports whether what an ARN names is in the Region the account was read in, as what
+// does not say its own is taken to be.
+func (p *Plan) wasRead(arn string) bool {
+	in := ingestion.RegionFromARN(arn)
+	return in == "" || p.readIn == "" || in == p.readIn
 }
 
 func (p *Plan) inferRegion() string {
@@ -2277,38 +2485,90 @@ func (p *Plan) inferRegion() string {
 			}
 		}
 	}
-	return mostCommon(p, regionInARN)
+	if most := mostCommon(p, regionInARN); most != "" {
+		return most
+	}
+	for _, r := range p.views[Prior] {
+		if s, _ := r.Values["id"].(string); r.Mode == "data" && r.Type == "aws_region" {
+			return s // the one the provider is set to
+		}
+	}
+	return ""
 }
 
-func mostCommon(p *Plan, re *regexp.Regexp) string {
-	counts := map[string]int{}
-	var walk func(any)
-	walk = func(v any) {
+// regionSet is the Region a provider configuration is set to, "" where the plan does not show
+// one, and whether it is known to be: a constant, or the value of the one variable it is
+// written with. Written with more, a Region one of them holds may be of a condition that
+// chose another: the plan shows what an expression names, not what it writes out.
+func (p *Plan) regionSet(key string) (region string, known bool) {
+	e, set := p.providers[key]["region"]
+	if !set {
+		return "", false
+	}
+	var x expression
+	if json.Unmarshal(e, &x) == nil {
+		if s, _ := x.ConstantValue.(string); s != "" {
+			return s, true
+		}
+	}
+	refs, ok := refsIn(e)
+	if !ok || strings.Contains(key, ":") { // of a module's own provider, the module's variables
+		return "", false
+	}
+	refs = mostSpecific(refs)
+	for _, x := range p.resolveAll(Planned, "", refs, 0) {
+		s, _ := x.(string)
+		if !regionName.MatchString(s) {
+			continue
+		}
+		if region != "" {
+			return "", false
+		}
+		region = s
+	}
+	return region, region != "" && len(refs) == 1
+}
+
+// eachString hands over every string the plan's resources hold, in both views.
+func (p *Plan) eachString(see func(attr, s string)) {
+	var walk func(string, any)
+	walk = func(attr string, v any) {
 		switch t := v.(type) {
 		case string:
-			for _, m := range re.FindAllStringSubmatch(t, -1) {
-				counts[m[1]]++
-			}
+			see(attr, t)
 		case []any:
 			for _, e := range t {
-				walk(e)
+				walk(attr, e)
 			}
 		case map[string]any:
-			for _, e := range t {
-				walk(e)
+			for k, e := range t {
+				walk(k, e)
 			}
 		}
 	}
 	for _, v := range []View{Prior, Planned} {
 		for _, r := range p.views[v] {
-			walk(r.Values)
+			walk("", r.Values)
 		}
 	}
-	best, n := "", 0
-	for k, c := range counts {
-		if c > n || (c == n && k < best) {
-			best, n = k, c
+}
+
+func mostCommon(p *Plan, re *regexp.Regexp) string {
+	counts := map[string]int{}
+	p.eachString(func(_, s string) {
+		for _, m := range re.FindAllStringSubmatch(s, -1) {
+			counts[m[1]]++
 		}
+	})
+	if most := byCount(counts); len(most) > 0 {
+		return most[0]
 	}
-	return best
+	return ""
+}
+
+// byCount are the keys of a count, the highest first and equals in order.
+func byCount(counts map[string]int) []string {
+	out := slices.Sorted(maps.Keys(counts))
+	slices.SortStableFunc(out, func(a, b string) int { return counts[b] - counts[a] })
+	return out
 }

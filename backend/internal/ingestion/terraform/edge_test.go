@@ -320,27 +320,25 @@ func TestAnECSServiceInASharedGroup(t *testing.T) {
 	if r := verdict(t, plan); !strings.Contains(r.Incomplete, "aws_ecs_service.api: its task definition legacy:3 is outside the plan") {
 		t.Errorf("incomplete = %q", r.Incomplete)
 	}
-	// The account runs the service already, and knows the role its tasks hold.
+	// The account runs the service already, and knows the role its tasks hold - as long as the
+	// plan leaves the service the definition it runs. The plan gives it a public address.
 	svcARN := "arn:aws:ecs:eu-north-1:" + account + ":service/main/api"
 	live := sharedWebMap([]any{perm(8080, "0.0.0.0/0")}, true)
 	live["ecs_services"] = []any{map[string]any{"serviceArn": svcARN, "serviceName": "api", "clusterArn": "arn:aws:ecs:eu-north-1:" + account + ":cluster/main",
-		"taskRoleArn": "arn:aws:iam::" + account + ":role/web", "assignPublicIp": "ENABLED", "securityGroups": []any{"sg-0live"}, "subnets": []any{"subnet-0live"}}}
-	if r := verdictLive(t, plan, marshal(t, live)); r.Incomplete != "" {
-		t.Errorf("incomplete = %q: the account holds the service", r.Incomplete)
+		"taskRoleArn": "arn:aws:iam::" + account + ":role/web", "assignPublicIp": "DISABLED", "securityGroups": []any{"sg-0live"}, "subnets": []any{"subnet-0live"}}}
+	running := func(definition string, public bool, actions ...string) res {
+		return res{addr: "aws_ecs_service.api", actions: actions, values: map[string]any{"id": svcARN, "name": "api",
+			"cluster": "arn:aws:ecs:eu-north-1:" + account + ":cluster/main", "task_definition": definition,
+			"network_configuration": []any{map[string]any{"subnets": []any{"subnet-0live"}, "security_groups": []any{"sg-0live"}, "assign_public_ip": public}}}}
 	}
-	ch, err := terraform.New().ParseChange(strings.NewReader(plan), ingestion.Options{Account: account, EstateKnown: true,
-		LiveFeeds: map[string][]byte{"cloudnet": marshal(t, live)}})
-	if err != nil {
-		t.Fatal(err)
+	prior := with(adminRole(), running("legacy:3", false))
+	plan = planOf(t, prior, with(adminRole(), running("legacy:3", true, "update")))
+	if r := verdictLive(t, plan, marshal(t, live)); !has(routes(r), route) || r.Incomplete != "" {
+		t.Errorf("a service the account runs, given a public address: routes %v, incomplete %q", routes(r), r.Incomplete)
 	}
-	holds := false
-	for _, ev := range ch.After {
-		for _, e := range ev.Edges {
-			holds = holds || (e.From == ontology.NewID(ontology.LabelContainer, svcARN) && e.To == ontology.NewID(ontology.LabelIAMRole, "arn:aws:iam::"+account+":role/web"))
-		}
-	}
-	if !holds {
-		t.Error("the service's tasks hold the role the account says they do")
+	plan = planOf(t, prior, with(adminRole(), running("legacy:4", true, "update")))
+	if r := verdictLive(t, plan, marshal(t, live)); !strings.Contains(r.Incomplete, "aws_ecs_service.api: its task definition legacy:4 is outside the plan") {
+		t.Errorf("given another definition too, which the account does not run: routes %v, incomplete %q", routes(r), r.Incomplete)
 	}
 }
 
@@ -368,7 +366,8 @@ func TestARouteOnASharedAPI(t *testing.T) {
 	route := "introduced: orders-api -> orders -> web -> account-admin (effective)"
 
 	r := verdict(t, plan)
-	if len(r.Blocking) != 0 || !strings.Contains(r.Incomplete, "API "+ordersAPI+" gets a route that asks for nothing (GET /export)") {
+	if len(r.Blocking) != 0 || !strings.Contains(r.Incomplete, "API "+ordersAPI+" gets a route that asks for nothing (GET /(resource root0)/export)") ||
+		strings.Contains(r.Incomplete, "is changed") {
 		t.Errorf("plan alone: routes %v, incomplete %q", routes(r), r.Incomplete)
 	}
 	api := func(stages []any) []byte {

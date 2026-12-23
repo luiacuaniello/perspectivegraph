@@ -1,0 +1,30 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_network_acl.acl_0x", "mode": "managed", "type": "aws_network_acl", "name": "acl_0x", "values": {"id": "acl-0x", "vpc_id": "vpc-0live", "ingress": [{"rule_no": 90, "action": "deny", "protocol": "6", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "from_port": 22, "to_port": 22, "icmp_type": 0, "icmp_code": 0}, {"rule_no": 100, "action": "allow", "protocol": "-1", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "from_port": 0, "to_port": 0, "icmp_type": 0, "icmp_code": 0}], "egress": [{"rule_no": 100, "action": "allow", "protocol": "-1", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "from_port": 0, "to_port": 0, "icmp_type": 0, "icmp_code": 0}], "subnet_ids": ["subnet-02"]}},
+      {"address": "aws_apigatewayv2_stage.stg", "mode": "managed", "type": "aws_apigatewayv2_stage", "name": "stg", "values": {"id": "$default", "name": "$default", "api_id": "http1", "auto_deploy": true}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_network_acl.acl_0x", "mode": "managed", "type": "aws_network_acl", "name": "acl_0x", "values": {"id": "acl-0x", "vpc_id": "vpc-0live", "ingress": [{"rule_no": 100, "action": "allow", "protocol": "6", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "from_port": 443, "to_port": 443, "icmp_type": 0, "icmp_code": 0}, {"rule_no": 110, "action": "allow", "protocol": "6", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "from_port": 8080, "to_port": 8080, "icmp_type": 0, "icmp_code": 0}], "egress": [{"rule_no": 100, "action": "allow", "protocol": "-1", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "from_port": 0, "to_port": 0, "icmp_type": 0, "icmp_code": 0}], "subnet_ids": ["subnet-02"]}},
+      {"address": "aws_apigatewayv2_stage.stg", "mode": "managed", "type": "aws_apigatewayv2_stage", "name": "stg", "values": {"id": "$default", "name": "$default", "api_id": "http1", "auto_deploy": true}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_network_acl.acl_0x", "change": {"actions": ["update"]}},
+    {"address": "aws_apigatewayv2_stage.stg", "change": {"actions": ["no-op"]}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_network_acl.acl_0x", "mode": "managed", "type": "aws_network_acl", "name": "acl_0x", "expressions": {"ingress": {"constant_value": [{"rule_no": 100, "action": "allow", "protocol": "6", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "from_port": 443, "to_port": 443, "icmp_type": 0, "icmp_code": 0}, {"rule_no": 110, "action": "allow", "protocol": "6", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "from_port": 8080, "to_port": 8080, "icmp_type": 0, "icmp_code": 0}]}, "egress": {"constant_value": [{"rule_no": 100, "action": "allow", "protocol": "-1", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "from_port": 0, "to_port": 0, "icmp_type": 0, "icmp_code": 0}]}}},
+        {"address": "aws_apigatewayv2_stage.stg", "mode": "managed", "type": "aws_apigatewayv2_stage", "name": "stg", "expressions": {}}
+      ]
+    }
+  }
+}

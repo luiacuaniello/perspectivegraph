@@ -1,0 +1,36 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-23T14:12:59Z",
+  "applyable": true,
+  "complete": true,
+  "errored": false,
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_iam_role.fn", "mode": "managed", "type": "aws_iam_role", "name": "fn", "values": {"arn": "arn:aws:iam::111122223333:role/fn", "assume_role_policy": "{\"Statement\":[{\"Action\":\"sts:AssumeRole\",\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"lambda.amazonaws.com\"}}],\"Version\":\"2012-10-17\"}", "id": "fn", "inline_policy": [], "managed_policy_arns": [], "name": "fn", "name_prefix": "", "path": "/"}},
+      {"address": "aws_lambda_function.orders", "mode": "managed", "type": "aws_lambda_function", "name": "orders", "values": {"architectures": [], "arn": "arn:aws:lambda:eu-north-1:111122223333:function:orders", "capacity_provider_config": [], "dead_letter_config": [], "durable_config": [], "environment": [], "ephemeral_storage": [], "file_system_config": [], "function_name": "orders", "handler": "index.handler", "id": "orders", "image_config": [], "invoke_arn": "arn:aws:apigateway:eu-north-1:lambda:path/2015-03-31/functions/arn:aws:lambda:eu-north-1:111122223333:function:orders/invocations", "logging_config": [], "memory_size": 128, "package_type": "Zip", "publish": false, "region": "eu-north-1", "reserved_concurrent_executions": -1, "response_streaming_invoke_arn": "", "role": "arn:aws:iam::111122223333:role/fn", "runtime": "nodejs22.x", "s3_bucket": "acme-artifacts", "s3_key": "orders.zip", "skip_destroy": false, "snap_start": [], "tenancy_config": [], "timeout": 3, "tracing_config": [], "vpc_config": []}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_iam_role.fn", "mode": "managed", "type": "aws_iam_role", "name": "fn", "values": {"arn": "arn:aws:iam::111122223333:role/fn", "assume_role_policy": "{\"Statement\":[{\"Action\":\"sts:AssumeRole\",\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"lambda.amazonaws.com\"}}],\"Version\":\"2012-10-17\"}", "id": "fn", "inline_policy": [], "managed_policy_arns": [], "name": "fn", "name_prefix": "", "path": "/"}},
+      {"address": "aws_lambda_function.orders", "mode": "managed", "type": "aws_lambda_function", "name": "orders", "values": {"architectures": [], "arn": "arn:aws:lambda:eu-north-1:111122223333:function:orders", "capacity_provider_config": [], "dead_letter_config": [], "durable_config": [], "environment": [], "ephemeral_storage": [], "file_system_config": [], "function_name": "orders", "handler": "index.handler", "id": "orders", "image_config": [], "invoke_arn": "arn:aws:apigateway:eu-north-1:lambda:path/2015-03-31/functions/arn:aws:lambda:eu-north-1:111122223333:function:orders/invocations", "logging_config": [], "memory_size": 128, "package_type": "Zip", "publish": false, "region": "eu-north-1", "reserved_concurrent_executions": -1, "response_streaming_invoke_arn": "", "role": "arn:aws:iam::111122223333:role/fn", "runtime": "nodejs22.x", "s3_bucket": "acme-artifacts", "s3_key": "orders.zip", "skip_destroy": false, "snap_start": [], "tenancy_config": [], "timeout": 3, "tracing_config": [], "vpc_config": []}},
+      {"address": "aws_lambda_permission.api", "mode": "managed", "type": "aws_lambda_permission", "name": "api", "values": {"action": "lambda:InvokeFunction", "function_name": "orders", "principal": "apigateway.amazonaws.com", "region": "eu-north-1", "source_arn": "arn:aws:execute-api:eu-north-1:111122223333:*/*/*", "statement_id": "api"}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_iam_role.fn", "mode": "managed", "type": "aws_iam_role", "name": "fn", "change": {"actions": ["no-op"]}},
+    {"address": "aws_lambda_function.orders", "mode": "managed", "type": "aws_lambda_function", "name": "orders", "change": {"actions": ["no-op"]}},
+    {"address": "aws_lambda_permission.api", "mode": "managed", "type": "aws_lambda_permission", "name": "api", "change": {"actions": ["create"], "after_unknown": {"id": true, "statement_id_prefix": true}}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"name": "aws", "expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_iam_role.fn", "mode": "managed", "type": "aws_iam_role", "name": "fn", "provider_config_key": "aws", "expressions": {"assume_role_policy": {}, "name": {"constant_value": "fn"}}},
+        {"address": "aws_lambda_function.orders", "mode": "managed", "type": "aws_lambda_function", "name": "orders", "provider_config_key": "aws", "expressions": {"function_name": {"constant_value": "orders"}, "handler": {"constant_value": "index.handler"}, "role": {"references": ["aws_iam_role.fn.arn", "aws_iam_role.fn"]}, "runtime": {"constant_value": "nodejs22.x"}, "s3_bucket": {"constant_value": "acme-artifacts"}, "s3_key": {"constant_value": "orders.zip"}}},
+        {"address": "aws_lambda_permission.api", "mode": "managed", "type": "aws_lambda_permission", "name": "api", "provider_config_key": "aws", "expressions": {"action": {"constant_value": "lambda:InvokeFunction"}, "function_name": {"references": ["aws_lambda_function.orders.function_name", "aws_lambda_function.orders"]}, "principal": {"constant_value": "apigateway.amazonaws.com"}, "source_arn": {"constant_value": "arn:aws:execute-api:eu-north-1:111122223333:*/*/*"}, "statement_id": {"constant_value": "api"}}}
+      ]
+    }
+  }
+}

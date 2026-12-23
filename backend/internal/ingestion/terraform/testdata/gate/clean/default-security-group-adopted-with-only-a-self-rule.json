@@ -1,0 +1,33 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_vpc.main", "mode": "managed", "type": "aws_vpc", "name": "main", "values": {"id": "vpc-0live", "arn": "arn:aws:ec2:eu-north-1:111122223333:vpc/vpc-0live", "cidr_block": "10.0.0.0/16", "default_security_group_id": "sg-0default", "main_route_table_id": "rtb-0main", "default_route_table_id": "rtb-0main", "default_network_acl_id": "acl-0default"}},
+      {"address": "aws_instance.web", "mode": "managed", "type": "aws_instance", "name": "web", "values": {"id": "i-0live", "subnet_id": "subnet-0live", "vpc_security_group_ids": ["sg-0default"], "private_ip": "10.0.1.10", "public_ip": "203.0.113.10", "associate_public_ip_address": true, "instance_type": "t3.micro", "iam_instance_profile": "web", "tags": {"Name": "web-1"}}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_vpc.main", "mode": "managed", "type": "aws_vpc", "name": "main", "values": {"id": "vpc-0live", "arn": "arn:aws:ec2:eu-north-1:111122223333:vpc/vpc-0live", "cidr_block": "10.0.0.0/16", "default_security_group_id": "sg-0default", "main_route_table_id": "rtb-0main", "default_route_table_id": "rtb-0main", "default_network_acl_id": "acl-0default"}},
+      {"address": "aws_instance.web", "mode": "managed", "type": "aws_instance", "name": "web", "values": {"id": "i-0live", "subnet_id": "subnet-0live", "vpc_security_group_ids": ["sg-0default"], "private_ip": "10.0.1.10", "public_ip": "203.0.113.10", "associate_public_ip_address": true, "instance_type": "t3.micro", "iam_instance_profile": "web", "tags": {"Name": "web-1"}}},
+      {"address": "aws_default_security_group.default", "mode": "managed", "type": "aws_default_security_group", "name": "default", "values": {"vpc_id": "vpc-0live", "ingress": [{"from_port": 0, "to_port": 0, "protocol": "-1", "cidr_blocks": [], "ipv6_cidr_blocks": [], "prefix_list_ids": [], "security_groups": [], "self": true}], "egress": [], "revoke_rules_on_delete": false}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_vpc.main", "change": {"actions": ["no-op"]}},
+    {"address": "aws_instance.web", "change": {"actions": ["no-op"]}},
+    {"address": "aws_default_security_group.default", "change": {"actions": ["create"], "after_unknown": {"id": true, "arn": true, "name": true, "name_prefix": true, "description": true}}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_vpc.main", "mode": "managed", "type": "aws_vpc", "name": "main", "expressions": {}},
+        {"address": "aws_instance.web", "mode": "managed", "type": "aws_instance", "name": "web", "expressions": {}},
+        {"address": "aws_default_security_group.default", "mode": "managed", "type": "aws_default_security_group", "name": "default", "expressions": {"vpc_id": {"references": ["aws_vpc.main.id", "aws_vpc.main"]}}}
+      ]
+    }
+  }
+}

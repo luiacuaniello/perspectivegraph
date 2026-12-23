@@ -1,0 +1,27 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_lambda_function_url.orders", "mode": "managed", "type": "aws_lambda_function_url", "name": "orders", "values": {"function_name": "orders", "authorization_type": "NONE", "cors": [], "invoke_mode": "BUFFERED", "region": "eu-north-1", "id": "orders", "function_arn": "arn:aws:lambda:eu-north-1:111122223333:function:orders", "function_url": "https://abc123.lambda-url.eu-north-1.on.aws/", "url_id": "abc123"}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_lambda_permission.invoke", "mode": "managed", "type": "aws_lambda_permission", "name": "invoke", "values": {"function_name": "orders", "principal": "*", "action": "lambda:InvokeFunction", "statement_id": "invoke", "region": "eu-north-1", "invoked_via_function_url": true}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_lambda_permission.invoke", "change": {"actions": ["create"], "after_unknown": {"id": true, "statement_id_prefix": true}}},
+    {"address": "aws_lambda_function_url.orders", "change": {"actions": ["delete"]}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_lambda_permission.invoke", "mode": "managed", "type": "aws_lambda_permission", "name": "invoke", "expressions": {}}
+      ]
+    }
+  }
+}

@@ -1,0 +1,4 @@
+{
+  "cloudnet": {"provider": "aws", "security_groups": [{"GroupId": "sg-0own", "GroupName": "own", "IpPermissions": [{"IpProtocol": "tcp", "IpRanges": [{"CidrIp": "0.0.0.0/0"}], "UserIdGroupPairs": [], "FromPort": 22, "ToPort": 22}]}], "instances": [{"InstanceId": "i-0live", "SubnetId": "subnet-0live", "SecurityGroups": [{"GroupId": "sg-0own"}], "Tags": [{"Key": "Name", "Value": "web-1"}], "PrivateIpAddress": "10.0.1.10", "IamInstanceProfile": {"Arn": "arn:aws:iam::111122223333:instance-profile/web"}, "PublicIpAddress": "203.0.113.10", "NetworkInterfaces": [{"Association": {"PublicIp": "203.0.113.10"}}]}], "vpc_peerings": [], "subnets": [], "route_tables": [], "network_acls": [], "instance_profiles": []},
+  "iam": {"UserDetailList": [], "GroupDetailList": [], "RoleDetailList": [], "Policies": []}
+}

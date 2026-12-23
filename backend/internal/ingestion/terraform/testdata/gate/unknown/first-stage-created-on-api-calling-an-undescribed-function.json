@@ -1,0 +1,33 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_api_gateway_rest_api.orders", "mode": "managed", "type": "aws_api_gateway_rest_api", "name": "orders", "values": {"id": "abc123", "name": "orders", "root_resource_id": "r00t", "endpoint_configuration": [{"types": ["REGIONAL"], "ip_address_type": "ipv4", "vpc_endpoint_ids": []}], "disable_execute_api_endpoint": false, "policy": ""}},
+      {"address": "aws_api_gateway_method.m", "mode": "managed", "type": "aws_api_gateway_method", "name": "m", "values": {"id": "agm-1", "rest_api_id": "abc123", "resource_id": "r00t", "http_method": "POST", "authorization": "NONE", "api_key_required": false}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_api_gateway_rest_api.orders", "mode": "managed", "type": "aws_api_gateway_rest_api", "name": "orders", "values": {"id": "abc123", "name": "orders", "root_resource_id": "r00t", "endpoint_configuration": [{"types": ["REGIONAL"], "ip_address_type": "ipv4", "vpc_endpoint_ids": []}], "disable_execute_api_endpoint": false, "policy": ""}},
+      {"address": "aws_api_gateway_method.m", "mode": "managed", "type": "aws_api_gateway_method", "name": "m", "values": {"id": "agm-1", "rest_api_id": "abc123", "resource_id": "r00t", "http_method": "POST", "authorization": "NONE", "api_key_required": false}},
+      {"address": "aws_api_gateway_stage.s", "mode": "managed", "type": "aws_api_gateway_stage", "name": "s", "values": {"id": "ags-1", "rest_api_id": "abc123", "stage_name": "prod", "deployment_id": "dep1", "variables": {"fn": "orders"}}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_api_gateway_rest_api.orders", "change": {"actions": ["no-op"]}},
+    {"address": "aws_api_gateway_method.m", "change": {"actions": ["no-op"]}},
+    {"address": "aws_api_gateway_stage.s", "change": {"actions": ["create"]}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_api_gateway_rest_api.orders", "mode": "managed", "type": "aws_api_gateway_rest_api", "name": "orders", "expressions": {}},
+        {"address": "aws_api_gateway_method.m", "mode": "managed", "type": "aws_api_gateway_method", "name": "m", "expressions": {}},
+        {"address": "aws_api_gateway_stage.s", "mode": "managed", "type": "aws_api_gateway_stage", "name": "s", "expressions": {}}
+      ]
+    }
+  }
+}

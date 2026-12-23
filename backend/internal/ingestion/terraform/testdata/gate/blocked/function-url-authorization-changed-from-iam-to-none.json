@@ -1,0 +1,26 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_lambda_function_url.u", "mode": "managed", "type": "aws_lambda_function_url", "name": "u", "values": {"id": "orders", "function_name": "orders", "function_arn": "arn:aws:lambda:eu-north-1:111122223333:function:orders", "authorization_type": "AWS_IAM", "function_url": "https://x"}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_lambda_function_url.u", "mode": "managed", "type": "aws_lambda_function_url", "name": "u", "values": {"id": "orders", "function_name": "orders", "function_arn": "arn:aws:lambda:eu-north-1:111122223333:function:orders", "authorization_type": "NONE", "function_url": "https://x"}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_lambda_function_url.u", "change": {"actions": ["update"]}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_lambda_function_url.u", "mode": "managed", "type": "aws_lambda_function_url", "name": "u", "expressions": {}}
+      ]
+    }
+  }
+}
