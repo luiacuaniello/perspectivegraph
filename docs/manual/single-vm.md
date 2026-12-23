@@ -217,7 +217,9 @@ docker compose exec caddy caddy build-info
 ## How this is checked
 
 [`scripts/prod-smoke.sh`](../../scripts/prod-smoke.sh) runs the whole recipe in a scratch
-copy with `DOMAIN=localhost`, on Linux in CI on every change, and fails unless:
+copy with `DOMAIN=localhost`, on Linux in CI on every change (there the copy publishes on
+127.0.0.1 alone, because some of GitHub's machines already use port 443 on another address),
+and fails unless:
 
 - only Caddy publishes a port;
 - the dashboard answers over TLS that verifies against Caddy's certificate authority, with HSTS;

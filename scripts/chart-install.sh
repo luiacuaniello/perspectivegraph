@@ -63,7 +63,7 @@ esac
 PG_IMAGE=perspectivegraph-postgres
 PG_CONTEXT=deploy/postgres
 
-die() { echo "chart-install: $*" >&2; exit 1; }
+die() { printf 'chart-install: %b\n' "$*" >&2; exit 1; }
 ok()  { echo "chart-install: $*"; }
 
 for tool in kind kubectl helm docker curl openssl; do
@@ -424,12 +424,23 @@ fi
 # all (--wait above) proves the password works; this proves it is required - asked from a
 # pod wearing the backend's labels, which the NetworkPolicy admits. A pod without them
 # tests the policy itself: on by default, it keeps every pod but the backend off the bus.
+#
+# The answer is read from the finished pod's log. `kubectl run -i` attaches to the running pod
+# instead, and can lose what it prints while the attach is being set up: a refusal NATS had
+# sent was lost that way and failed the job, about once in 170 runs. A probe that did not run
+# to its last line stops the script, so that it is never taken for a bus that stayed silent.
 nats_probe() { # nats_probe <pod name> [kubectl run flags]
-  local name=$1
+  local name=$1 out
   shift
-  kubectl --context "kind-$CLUSTER" run "$name" --rm -i --restart=Never --quiet "$@" \
-    --image="$probe_image" --command -- sh -c \
-    "printf 'CONNECT {\"verbose\":true}\r\nPING\r\n' | nc -w 5 ${RELEASE}-perspectivegraph-nats 4222" 2>&1 || true
+  kc run "$name" --restart=Never "$@" --image="$probe_image" --command -- sh -c \
+    "printf 'CONNECT {\"verbose\":true}\r\nPING\r\n' | nc -w 5 ${RELEASE}-perspectivegraph-nats 4222; echo 'probe: asked'" >/dev/null || true
+  kc wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$name" --timeout=60s >/dev/null || true
+  out=$(kc logs "$name" 2>&1 || true)
+  kc delete pod "$name" >/dev/null || true
+  case "$out" in
+    *"probe: asked"*) printf '%s\n' "$out" ;;
+    *) die "the probe $name did not run to its end:\n$out" ;;
+  esac
 }
 ok "checking that NATS refuses an unauthenticated client, even one the NetworkPolicy admits"
 reply=$(nats_probe natsprobe --labels="app.kubernetes.io/instance=${RELEASE},app.kubernetes.io/component=backend")
@@ -440,8 +451,8 @@ esac
 ok "checking that the NetworkPolicy keeps every other pod off the bus"
 reply=$(nats_probe natsprobe-outsider)
 case "$reply" in
-  *INFO*|*"Authorization Violation"*) die "a pod that is not the backend reached NATS:\n$reply" ;;
-  *) ok "the connection never got through" ;;
+  "probe: asked") ok "the connection never got through" ;;
+  *) die "a pod that is not the backend got an answer from NATS, or could not ask:\n$reply" ;;
 esac
 
 count=$(kubectl --context "kind-$CLUSTER" get pods --no-headers | wc -l | tr -d ' ')
