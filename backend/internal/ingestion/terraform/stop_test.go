@@ -76,7 +76,7 @@ func TestAReadingStopsWhenWhatItIsReadForEnds(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := full.change(ingestion.Options{EstateKnown: true}); err != nil && !errors.Is(err, errTooCostly) {
+			if _, err := full.change(ingestion.Options{}); err != nil && !errors.Is(err, errTooCostly) {
 				t.Fatal(err)
 			}
 			for _, at := range []int{1, full.cost / 2} {
@@ -85,11 +85,11 @@ func TestAReadingStopsWhenWhatItIsReadForEnds(t *testing.T) {
 					t.Fatal(err)
 				}
 				p.ctx = newEndsAt(p, at)
-				ch, err := p.change(ingestion.Options{EstateKnown: true})
+				ch, err := p.change(ingestion.Options{})
 				if !errors.Is(err, context.DeadlineExceeded) {
 					t.Fatalf("ended at step %d: %v, want the deadline's error", at, err)
 				}
-				if ch.Before != nil || ch.After != nil || ch.Unknown != nil || ch.Outside != nil {
+				if ch.Before != nil || ch.After != nil || ch.Unknown != nil || ch.Outside != nil || ch.Settled != nil || ch.Supposed != nil || ch.Replaced != nil {
 					t.Errorf("ended at step %d, the reading still answered: %d events before, %d after", at, len(ch.Before), len(ch.After))
 				}
 				if p.cost > at+stepsAfterTheEnd {
@@ -107,10 +107,10 @@ func TestAReadingStopsWhenWhatItIsReadForEnds(t *testing.T) {
 	// from a deadline passed: the error is whichever the context gives.
 	raw := groupsForEveryInstance(t, 1000)
 	whole, ended := newAsking(0), newAsking(1000)
-	if _, err := New().ParseChangeContext(whole, bytes.NewReader(raw), ingestion.Options{EstateKnown: true}); !errors.Is(err, errTooCostly) {
+	if _, err := New().ParseChangeContext(whole, bytes.NewReader(raw), ingestion.Options{}); !errors.Is(err, errTooCostly) {
 		t.Fatalf("read to the end: %v, want the budget's refusal", err)
 	}
-	if _, err := New().ParseChangeContext(ended, bytes.NewReader(raw), ingestion.Options{EstateKnown: true}); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := New().ParseChangeContext(ended, bytes.NewReader(raw), ingestion.Options{}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("ended at the %dth asking: %v, want the deadline's error", ended.n, err)
 	}
 	if ended.asked != ended.n || whole.asked < 100*ended.n {
@@ -119,7 +119,7 @@ func TestAReadingStopsWhenWhatItIsReadForEnds(t *testing.T) {
 	}
 	gone, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := New().ParseChangeContext(gone, bytes.NewReader(raw), ingestion.Options{EstateKnown: true}); !errors.Is(err, context.Canceled) {
+	if _, err := New().ParseChangeContext(gone, bytes.NewReader(raw), ingestion.Options{}); !errors.Is(err, context.Canceled) {
 		t.Errorf("a reading for a caller already gone: %v, want its context's error", err)
 	}
 }
@@ -160,7 +160,7 @@ func TestAPlanReadInPartIsNeverAnswered(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, err := whole.change(ingestion.Options{EstateKnown: true})
+	want, err := whole.change(ingestion.Options{})
 	if err != nil || len(want.After) == 0 {
 		t.Fatalf("read whole: %d events, %v", len(want.After), err)
 	}
@@ -170,7 +170,7 @@ func TestAPlanReadInPartIsNeverAnswered(t *testing.T) {
 		t.Fatal(err)
 	}
 	half.ctx = newEndsAt(half, whole.cost/2)
-	if ch, err := half.change(ingestion.Options{EstateKnown: true}); !errors.Is(err, context.DeadlineExceeded) || ch.After != nil {
+	if ch, err := half.change(ingestion.Options{}); !errors.Is(err, context.DeadlineExceeded) || ch.After != nil {
 		t.Errorf("ended at step %d of %d: %d events, %v; want no answer and the deadline's error", whole.cost/2, whole.cost, len(ch.After), err)
 	}
 
@@ -179,7 +179,7 @@ func TestAPlanReadInPartIsNeverAnswered(t *testing.T) {
 		t.Fatal(err)
 	}
 	after.ctx = newEndsAt(after, whole.cost+1)
-	got, err := after.change(ingestion.Options{EstateKnown: true})
+	got, err := after.change(ingestion.Options{})
 	if err != nil || len(got.After) != len(want.After) || after.cost != whole.cost {
 		t.Errorf("ending after the last step changed the reading: %d events in %d steps, %v; want %d in %d",
 			len(got.After), after.cost, err, len(want.After), whole.cost)

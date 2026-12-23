@@ -240,6 +240,13 @@ const (
 	// light up every account that runs it.
 	PropAccount = "account" // string - e.g. "123456789012"
 
+	// PropPoliciesRead (bool) says that every policy of an identity was read, so what the
+	// graph draws from it is all that it may do of what the graph follows, and nothing drawn
+	// means nothing it may do. Without it an identity is only named - as the role a function
+	// runs as is, where nobody read the account's identities - and nothing drawn from it says
+	// nothing.
+	PropPoliciesRead = "policies_read"
+
 	// Identity-resolution provenance: when the normalizer *infers* a join (e.g.
 	// stitches a container to the image a scanner reported on), it records HOW and
 	// HOW SURE, so an analyst can see - and distrust - a heuristic correlation

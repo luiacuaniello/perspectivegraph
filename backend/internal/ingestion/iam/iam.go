@@ -244,18 +244,9 @@ func (c *Collector) Parse(r io.Reader, _ ingestion.Options) ([]ontology.Event, e
 	}
 
 	// Group → its policy documents, so users inherit their groups' permissions.
-	groupDocs := map[string][]policyDoc{}
+	groupDocs, groupRead := map[string][]policyDoc{}, map[string]bool{}
 	for _, gr := range d.GroupDetailList {
-		var docs []policyDoc
-		for _, ip := range gr.GroupPolicyList {
-			docs = append(docs, ip.PolicyDocument)
-		}
-		for _, am := range gr.AttachedManagedPolicies {
-			if doc, ok := managed[am.PolicyArn]; ok {
-				docs = append(docs, doc)
-			}
-		}
-		groupDocs[gr.GroupName] = docs
+		groupDocs[gr.GroupName], groupRead[gr.GroupName] = documents(gr.GroupPolicyList, gr.AttachedManagedPolicies, managed)
 	}
 
 	g := &builder{nodes: map[string]ontology.Node{}}
@@ -294,17 +285,13 @@ func (c *Collector) Parse(r io.Reader, _ ingestion.Options) ([]ontology.Event, e
 			props["seed_basis"] = "credential-exposed (IAM user; assumes a leaked credential)"
 		}
 
-		var docs []policyDoc
-		for _, ip := range u.UserPolicyList {
-			docs = append(docs, ip.PolicyDocument)
-		}
-		for _, am := range u.AttachedManagedPolicies {
-			if doc, ok := managed[am.PolicyArn]; ok {
-				docs = append(docs, doc)
-			}
-		}
+		docs, read := documents(u.UserPolicyList, u.AttachedManagedPolicies, managed)
 		for _, grp := range u.GroupList {
 			docs = append(docs, groupDocs[grp]...)
+			read = read && groupRead[grp]
+		}
+		if read {
+			props[ontology.PropPoliciesRead] = true
 		}
 		effective := capByBoundary(allowedActions(docs), u.PermissionsBoundary, managed, props)
 
@@ -338,14 +325,9 @@ func (c *Collector) Parse(r io.Reader, _ ingestion.Options) ([]ontology.Event, e
 			}
 		}
 
-		var docs []policyDoc
-		for _, ip := range ro.RolePolicyList {
-			docs = append(docs, ip.PolicyDocument)
-		}
-		for _, am := range ro.AttachedManagedPolicies {
-			if doc, ok := managed[am.PolicyArn]; ok {
-				docs = append(docs, doc)
-			}
+		docs, read := documents(ro.RolePolicyList, ro.AttachedManagedPolicies, managed)
+		if read {
+			props[ontology.PropPoliciesRead] = true
 		}
 		effective := capByBoundary(allowedActions(docs), ro.PermissionsBoundary, managed, props)
 
@@ -443,6 +425,25 @@ const (
 	propBoundaryUnresolved  = "permissions_boundary_unresolved"
 	propDenyConditional     = "deny_condition_unevaluated"
 )
+
+// documents are a principal's policies: the inline ones, and those attached to it by ARN, whose
+// documents come in the Policies list. all is false where one of these did not come, as in an
+// export narrowed to some kinds of entity.
+func documents(inline []inlinePolicy, attached []attachedRef, managed map[string]policyDoc) (docs []policyDoc, all bool) {
+	for _, p := range inline {
+		docs = append(docs, p.PolicyDocument)
+	}
+	all = true
+	for _, a := range attached {
+		doc, ok := managed[a.PolicyArn]
+		if !ok {
+			all = false
+			continue
+		}
+		docs = append(docs, doc)
+	}
+	return docs, all
+}
 
 // capByBoundary applies a principal's permissions boundary to what its identity
 // policies allow, and records on the node what was applied.

@@ -1,0 +1,33 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_iam_role.web", "mode": "managed", "type": "aws_iam_role", "name": "web", "values": {"name": "web", "path": "/", "arn": "arn:aws:iam::111122223333:role/web", "assume_role_policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"ec2.amazonaws.com\"},\"Action\":\"sts:AssumeRole\"}]}"}},
+      {"address": "aws_route_table.priv", "mode": "managed", "type": "aws_route_table", "name": "priv", "values": {"id": "rtb-0priv", "vpc_id": "vpc-0live", "route": [{"cidr_block": "0.0.0.0/0", "nat_gateway_id": "nat-0live", "gateway_id": ""}]}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_iam_role.web", "mode": "managed", "type": "aws_iam_role", "name": "web", "values": {"name": "web", "path": "/", "arn": "arn:aws:iam::111122223333:role/web", "assume_role_policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"ec2.amazonaws.com\"},\"Action\":\"sts:AssumeRole\"}]}"}},
+      {"address": "aws_route_table.priv", "mode": "managed", "type": "aws_route_table", "name": "priv", "values": {"id": "rtb-0priv", "vpc_id": "vpc-0live", "route": [{"cidr_block": "0.0.0.0/0", "nat_gateway_id": "nat-0live", "gateway_id": ""}]}},
+      {"address": "aws_main_route_table_association.m", "mode": "managed", "type": "aws_main_route_table_association", "name": "m", "values": {"vpc_id": "vpc-0live", "route_table_id": "rtb-0priv"}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_iam_role.web", "change": {"actions": ["no-op"]}},
+    {"address": "aws_route_table.priv", "change": {"actions": ["no-op"]}},
+    {"address": "aws_main_route_table_association.m", "change": {"actions": ["create"], "after_unknown": {"id": true, "original_route_table_id": true}}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_iam_role.web", "mode": "managed", "type": "aws_iam_role", "name": "web", "expressions": {}},
+        {"address": "aws_route_table.priv", "mode": "managed", "type": "aws_route_table", "name": "priv", "expressions": {}},
+        {"address": "aws_main_route_table_association.m", "mode": "managed", "type": "aws_main_route_table_association", "name": "m", "expressions": {}}
+      ]
+    }
+  }
+}

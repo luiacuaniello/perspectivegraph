@@ -63,6 +63,17 @@ func (p *Plan) Assigned(v View, r *Resource, path ...any) (s string, settled boo
 	return s, held && !unknownAt(r.Unknown, path...)
 }
 
+// configured reports whether the configuration writes an attribute, whatever it holds. One it
+// does not write, a plan can hold still: what the provider read of the asset.
+func (p *Plan) configured(r *Resource, attr string) bool {
+	cfg := p.configOf(r)
+	if cfg == nil {
+		return false
+	}
+	_, ok := cfg.Expressions[attr]
+	return ok
+}
+
 // Count is how many elements the list at path holds - the blocks a reader reads one by one,
 // a route table's routes, a listener's actions - and whether the plan settles how many. A
 // list known only after apply holds none here, and is settled only where the configuration
@@ -94,6 +105,19 @@ func (p *Plan) All(v View, r *Resource, path ...any) (l []string, settled bool) 
 		return l, p.Whole(v, r, path...)
 	}
 	return l, !p.written(r, path...)
+}
+
+// Map is a map of strings - a stage's variables - as far as the plan holds it: a value known
+// only after apply is missing.
+func (p *Plan) Map(r *Resource, attr string) map[string]string {
+	out := map[string]string{}
+	held, _ := r.Values[attr].(map[string]any)
+	for k, x := range held {
+		if s, ok := x.(string); ok && !unknownAt(r.Unknown, attr, k) {
+			out[k] = s
+		}
+	}
+	return out
 }
 
 // Tags are a resource's tags, and whether the plan settles the ones the gate decides by: a
@@ -167,10 +191,7 @@ func mayMarkACrownJewel(unknown map[string]any, attr string) bool {
 // references, the constants beside them left out - so one written from anything else, a
 // resource the plan creates, a local value, a module's variable, may be known only on apply.
 func (p *Plan) defaultTags(r *Resource) (tags map[string]string, planned, settled bool) {
-	key := "aws"
-	if cfg := p.configOf(r); cfg != nil && cfg.ProviderConfigKey != "" {
-		key = cfg.ProviderConfigKey
-	}
+	key := p.providerOf(r)
 	exprs, held := p.providers[key]
 	if !held {
 		for _, other := range p.providers {
@@ -211,6 +232,14 @@ func (p *Plan) defaultTags(r *Resource) (tags map[string]string, planned, settle
 		}
 	}
 	return tags, true, true
+}
+
+// providerOf is the key of the provider configuration a resource is planned with.
+func (p *Plan) providerOf(r *Resource) string {
+	if cfg := p.configOf(r); cfg != nil && cfg.ProviderConfigKey != "" {
+		return cfg.ProviderConfigKey
+	}
+	return "aws"
 }
 
 // rootVariables reports whether an expression of the provider configuration at key is

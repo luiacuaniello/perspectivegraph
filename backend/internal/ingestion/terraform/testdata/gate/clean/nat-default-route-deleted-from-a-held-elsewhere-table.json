@@ -1,0 +1,36 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_security_group.own", "mode": "managed", "type": "aws_security_group", "name": "own", "values": {"id": "sg-0own", "name": "own", "vpc_id": "vpc-0live", "ingress": [{"from_port": 22, "to_port": 22, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"], "ipv6_cidr_blocks": [], "prefix_list_ids": [], "security_groups": [], "self": false}]}},
+      {"address": "aws_route_table_association.live", "mode": "managed", "type": "aws_route_table_association", "name": "live", "values": {"id": "rtbassoc-0live", "subnet_id": "subnet-0live", "route_table_id": "rtb-0out"}},
+      {"address": "aws_instance.web", "mode": "managed", "type": "aws_instance", "name": "web", "values": {"id": "i-0live", "subnet_id": "subnet-0live", "vpc_security_group_ids": ["sg-0own"], "private_ip": "10.0.1.10", "public_ip": "203.0.113.10", "associate_public_ip_address": true, "instance_type": "t3.micro", "iam_instance_profile": "web", "tags": {"Name": "web-1"}}},
+      {"address": "aws_route.nat", "mode": "managed", "type": "aws_route", "name": "nat", "values": {"id": "r-rtb-0out1080289494", "route_table_id": "rtb-0out", "destination_cidr_block": "0.0.0.0/0", "nat_gateway_id": "nat-0aaaaaaaaaaaaaaaa", "gateway_id": "", "state": "active", "origin": "CreateRoute"}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_security_group.own", "mode": "managed", "type": "aws_security_group", "name": "own", "values": {"id": "sg-0own", "name": "own", "vpc_id": "vpc-0live", "ingress": [{"from_port": 22, "to_port": 22, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"], "ipv6_cidr_blocks": [], "prefix_list_ids": [], "security_groups": [], "self": false}]}},
+      {"address": "aws_route_table_association.live", "mode": "managed", "type": "aws_route_table_association", "name": "live", "values": {"id": "rtbassoc-0live", "subnet_id": "subnet-0live", "route_table_id": "rtb-0out"}},
+      {"address": "aws_instance.web", "mode": "managed", "type": "aws_instance", "name": "web", "values": {"id": "i-0live", "subnet_id": "subnet-0live", "vpc_security_group_ids": ["sg-0own"], "private_ip": "10.0.1.10", "public_ip": "203.0.113.10", "associate_public_ip_address": true, "instance_type": "t3.micro", "iam_instance_profile": "web", "tags": {"Name": "web-1"}}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_security_group.own", "change": {"actions": ["no-op"]}},
+    {"address": "aws_route_table_association.live", "change": {"actions": ["no-op"]}},
+    {"address": "aws_instance.web", "change": {"actions": ["no-op"]}},
+    {"address": "aws_route.nat", "change": {"actions": ["delete"]}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_security_group.own", "mode": "managed", "type": "aws_security_group", "name": "own", "expressions": {}},
+        {"address": "aws_route_table_association.live", "mode": "managed", "type": "aws_route_table_association", "name": "live", "expressions": {}},
+        {"address": "aws_instance.web", "mode": "managed", "type": "aws_instance", "name": "web", "expressions": {}}
+      ]
+    }
+  }
+}

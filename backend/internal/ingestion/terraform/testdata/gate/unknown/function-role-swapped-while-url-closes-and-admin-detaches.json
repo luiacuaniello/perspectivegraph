@@ -1,0 +1,36 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_iam_role_policy_attachment.admin1", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "admin1", "values": {"role": "exec", "policy_arn": "arn:aws:iam::aws:policy/AdministratorAccess", "id": "exec/arn:aws:iam::aws:policy/AdministratorAccess"}},
+      {"address": "aws_lambda_function.orders", "mode": "managed", "type": "aws_lambda_function", "name": "orders", "values": {"function_name": "orders", "role": "arn:aws:iam::111122223333:role/fn", "runtime": "python3.13", "handler": "app.handler", "package_type": "Zip", "memory_size": 128, "timeout": 3, "publish": false, "region": "eu-north-1", "tags": {}, "id": "orders", "arn": "arn:aws:lambda:eu-north-1:111122223333:function:orders", "invoke_arn": "arn:aws:apigateway:eu-north-1:lambda:path/2015-03-31/functions/arn:aws:lambda:eu-north-1:111122223333:function:orders/invocations"}},
+      {"address": "aws_lambda_function_url.orders", "mode": "managed", "type": "aws_lambda_function_url", "name": "orders", "values": {"function_name": "orders", "authorization_type": "NONE", "cors": [], "invoke_mode": "BUFFERED", "region": "eu-north-1", "id": "orders", "function_arn": "arn:aws:lambda:eu-north-1:111122223333:function:orders", "function_url": "https://abc123.lambda-url.eu-north-1.on.aws/", "url_id": "abc123"}},
+      {"address": "aws_lambda_permission.api", "mode": "managed", "type": "aws_lambda_permission", "name": "api", "values": {"function_name": "orders", "principal": "apigateway.amazonaws.com", "action": "lambda:InvokeFunction", "statement_id": "api", "source_arn": "arn:aws:execute-api:eu-north-1:111122223333:r1e2s3t4a5/*/*", "region": "eu-north-1", "id": "api", "statement_id_prefix": ""}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_lambda_function.orders", "mode": "managed", "type": "aws_lambda_function", "name": "orders", "values": {"function_name": "orders", "role": "arn:aws:iam::111122223333:role/exec", "runtime": "python3.13", "handler": "app.handler", "package_type": "Zip", "memory_size": 128, "timeout": 3, "publish": false, "region": "eu-north-1", "tags": {}, "id": "orders", "arn": "arn:aws:lambda:eu-north-1:111122223333:function:orders", "invoke_arn": "arn:aws:apigateway:eu-north-1:lambda:path/2015-03-31/functions/arn:aws:lambda:eu-north-1:111122223333:function:orders/invocations"}},
+      {"address": "aws_lambda_function_url.orders", "mode": "managed", "type": "aws_lambda_function_url", "name": "orders", "values": {"function_name": "orders", "authorization_type": "AWS_IAM", "cors": [], "invoke_mode": "BUFFERED", "region": "eu-north-1", "id": "orders", "function_arn": "arn:aws:lambda:eu-north-1:111122223333:function:orders", "function_url": "https://abc123.lambda-url.eu-north-1.on.aws/", "url_id": "abc123"}},
+      {"address": "aws_lambda_permission.api", "mode": "managed", "type": "aws_lambda_permission", "name": "api", "values": {"function_name": "orders", "principal": "apigateway.amazonaws.com", "action": "lambda:InvokeFunction", "statement_id": "api", "source_arn": "arn:aws:execute-api:eu-north-1:111122223333:r1e2s3t4a5/*/*", "region": "eu-north-1", "id": "api", "statement_id_prefix": ""}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_lambda_function.orders", "change": {"actions": ["update"]}},
+    {"address": "aws_lambda_function_url.orders", "change": {"actions": ["update"]}},
+    {"address": "aws_lambda_permission.api", "change": {"actions": ["no-op"]}},
+    {"address": "aws_iam_role_policy_attachment.admin1", "change": {"actions": ["delete"]}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_lambda_function.orders", "mode": "managed", "type": "aws_lambda_function", "name": "orders", "expressions": {}},
+        {"address": "aws_lambda_function_url.orders", "mode": "managed", "type": "aws_lambda_function_url", "name": "orders", "expressions": {}},
+        {"address": "aws_lambda_permission.api", "mode": "managed", "type": "aws_lambda_permission", "name": "api", "expressions": {}}
+      ]
+    }
+  }
+}

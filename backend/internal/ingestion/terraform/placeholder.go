@@ -1,6 +1,12 @@
 package terraform
 
-import "strings"
+import (
+	"cmp"
+	"regexp"
+	"strings"
+
+	"github.com/luiacuaniello/perspectivegraph/internal/ingestion"
+)
 
 // A resource the plan creates has no identifier yet: AWS hands it out on apply. It still
 // needs one in the graph, and other resources point at it - an instance at its security
@@ -33,10 +39,17 @@ var idPrefix = map[string]string{
 	"aws_default_route_table":          "rtb-",
 	"aws_default_security_group":       "sg-",
 	"aws_default_network_acl":          "acl-",
+	"aws_service_discovery_service":    "srv-",
 }
 
 // IsPlaceholder reports whether an identifier stands for a resource not created yet.
 func IsPlaceholder(id string) bool { return strings.Contains(id, plannedMark) }
+
+// standsFor is what a placeholder puts before the address of its resource.
+var standsFor = regexp.MustCompile(`(^|[ (])(?:[a-z]+-)?` + plannedMark)
+
+// readable is a note with the address of each resource it says by a placeholder.
+func readable(note string) string { return standsFor.ReplaceAllString(note, "$1") }
 
 // placeholder is what an attribute of a resource will be once AWS assigns it, as far as it
 // can be said now: the deterministic ones (an IAM role's ARN, a bucket's name) built the
@@ -68,6 +81,10 @@ func (p *Plan) placeholderAt(v View, r *Resource, attr string, depth int) string
 			"aws_ecs_cluster", "aws_ecs_service":
 			// Their id is their ARN.
 			return p.arnAt(v, r, depth)
+		case "aws_default_route_table", "aws_default_network_acl", "aws_default_security_group":
+			if id := p.adopted(v, r, depth); id != "" {
+				return id
+			}
 		}
 		if pre, ok := idPrefix[r.Type]; ok {
 			return pre + plannedMark + r.Address
@@ -78,7 +95,23 @@ func (p *Plan) placeholderAt(v View, r *Resource, attr string, depth int) string
 	case "invoke_arn":
 		// What API Gateway calls a function by: its ARN in the invocation path.
 		if r.Type == "aws_lambda_function" {
-			return "arn:aws:apigateway:" + p.regionOf(r) + ":lambda:path/2015-03-31/functions/" + p.arnAt(v, r, depth) + "/invocations"
+			region := p.regionOf(r)
+			return "arn:" + partitionOf(region) + ":apigateway:" + region + ":lambda:path/2015-03-31/functions/" + p.arnAt(v, r, depth) + "/invocations"
+		}
+	case "execution_arn":
+		// What a function's permission names an API, or a stage of it, by.
+		api, stage := "", ""
+		switch r.Type {
+		case "aws_api_gateway_rest_api", "aws_apigatewayv2_api":
+			api = p.id(v, r)
+		case "aws_api_gateway_stage", "aws_api_gateway_deployment":
+			api, stage = p.str(v, r, depth, "rest_api_id"), "/"+p.str(v, r, depth, "stage_name")
+		case "aws_apigatewayv2_stage":
+			api, stage = p.str(v, r, depth, "api_id"), "/"+p.nameOf(v, r)
+		}
+		if api != "" {
+			region := p.regionOf(r)
+			return "arn:" + partitionOf(region) + ":execute-api:" + region + ":" + p.accountOr() + ":" + api + stage
 		}
 	case "root_resource_id":
 		if r.Type == "aws_api_gateway_rest_api" {
@@ -96,6 +129,53 @@ func (p *Plan) placeholderAt(v View, r *Resource, attr string, depth int) string
 		return "eni-" + plannedMark + r.Address
 	}
 	return ""
+}
+
+// adopted is the identifier of what a resource takes over rather than creates: the main
+// route table, the default network ACL or the default security group its VPC came with. The
+// resource names the first two; the group is the one its VPC names, or one a data source
+// read by the name AWS gives it. "" where the plan says neither: the resource then has a
+// placeholder of its own, which stands for one that is there already.
+func (p *Plan) adopted(v View, r *Resource, depth int) string {
+	switch r.Type {
+	case "aws_default_route_table":
+		return p.str(v, r, depth, "default_route_table_id")
+	case "aws_default_network_acl":
+		return p.str(v, r, depth, "default_network_acl_id")
+	}
+	if vpc := p.str(v, r, depth, "vpc_id"); vpc != "" {
+		return p.cameWith(v, depth)[vpc]
+	}
+	return ""
+}
+
+// cameWith are the default security groups the VPCs of a view came with, by their VPC: the
+// one a VPC names, or one a data source read by the name AWS gives it.
+func (p *Plan) cameWith(v View, depth int) map[string]string {
+	// Indexed once per view, as roles are (roleARN).
+	byVPC, ok := p.defaultGroups[v]
+	if !ok {
+		byVPC = map[string]string{}
+		for _, g := range p.Resources(v, "aws_security_group") {
+			if name, _ := g.Values["name"].(string); !g.Managed() && name == "default" {
+				of, _ := g.Values["vpc_id"].(string)
+				byVPC[of] = p.id(v, g)
+			}
+		}
+		for _, of := range p.Resources(v, "aws_vpc", "aws_default_vpc") {
+			if !of.Managed() {
+				continue
+			}
+			vpc := p.id(v, of)
+			id, _ := of.Values["default_security_group_id"].(string)
+			if id == "" && !IsPlaceholder(vpc) {
+				continue // there already, with a group the plan does not name
+			}
+			byVPC[vpc] = cmp.Or(id, p.placeholderAt(v, of, "default_security_group_id", depth))
+		}
+		p.defaultGroups[v] = byVPC
+	}
+	return byVPC
 }
 
 // id is a managed resource's identifier in a view: its own, or a placeholder.
@@ -133,6 +213,7 @@ func (p *Plan) arnAt(v View, r *Resource, depth int) string {
 	}
 	account := p.accountOr()
 	region := p.regionOf(r)
+	aws := "arn:" + partitionOf(region) + ":"
 	path, _ := r.Values["path"].(string)
 	if path == "" {
 		path = "/"
@@ -140,19 +221,19 @@ func (p *Plan) arnAt(v View, r *Resource, depth int) string {
 	name := p.nameOf(v, r)
 	switch r.Type {
 	case "aws_iam_role":
-		return "arn:aws:iam::" + account + ":role" + path + name
+		return aws + "iam::" + account + ":role" + path + name
 	case "aws_iam_user":
-		return "arn:aws:iam::" + account + ":user" + path + name
+		return aws + "iam::" + account + ":user" + path + name
 	case "aws_iam_group":
-		return "arn:aws:iam::" + account + ":group" + path + name
+		return aws + "iam::" + account + ":group" + path + name
 	case "aws_iam_policy":
-		return "arn:aws:iam::" + account + ":policy" + path + name
+		return aws + "iam::" + account + ":policy" + path + name
 	case "aws_iam_instance_profile":
-		return "arn:aws:iam::" + account + ":instance-profile" + path + name
+		return aws + "iam::" + account + ":instance-profile" + path + name
 	case "aws_lambda_function":
-		return "arn:aws:lambda:" + region + ":" + account + ":function:" + name
+		return aws + "lambda:" + region + ":" + account + ":function:" + name
 	case "aws_s3_bucket":
-		return "arn:aws:s3:::" + name
+		return aws + "s3:::" + name
 	case "aws_lb", "aws_alb":
 		// The load balancer's own id ends the ARN; its name and Region are what the network
 		// feed keys it by, so an existing one, named in the plan, meets the account's.
@@ -160,9 +241,9 @@ func (p *Plan) arnAt(v View, r *Resource, depth int) string {
 		if kind == "" {
 			kind = "app"
 		}
-		return "arn:aws:elasticloadbalancing:" + region + ":" + account + ":loadbalancer/" + kind + "/" + name + "/" + strings.TrimSuffix(plannedMark, ":")
+		return aws + "elasticloadbalancing:" + region + ":" + account + ":loadbalancer/" + kind + "/" + name + "/" + strings.TrimSuffix(plannedMark, ":")
 	case "aws_lb_target_group", "aws_alb_target_group":
-		return "arn:aws:elasticloadbalancing:" + region + ":" + account + ":targetgroup/" + name + "/" + strings.TrimSuffix(plannedMark, ":")
+		return aws + "elasticloadbalancing:" + region + ":" + account + ":targetgroup/" + name + "/" + strings.TrimSuffix(plannedMark, ":")
 	case "aws_lb_listener", "aws_alb_listener":
 		lb := p.str(v, r, depth, "load_balancer_arn")
 		if !strings.Contains(lb, ":loadbalancer/") {
@@ -170,26 +251,58 @@ func (p *Plan) arnAt(v View, r *Resource, depth int) string {
 		}
 		return strings.Replace(lb, ":loadbalancer/", ":listener/", 1) + "/" + r.Address
 	case "aws_ecs_cluster":
-		return "arn:aws:ecs:" + region + ":" + account + ":cluster/" + name
+		return aws + "ecs:" + region + ":" + account + ":cluster/" + name
 	case "aws_ecs_service":
 		cluster := p.str(v, r, depth, "cluster")
-		return "arn:aws:ecs:" + region + ":" + account + ":service/" + cluster[strings.LastIndex(cluster, "/")+1:] + "/" + name
+		return aws + "ecs:" + region + ":" + account + ":service/" + cluster[strings.LastIndex(cluster, "/")+1:] + "/" + name
 	case "aws_ecs_task_definition":
 		family, _ := r.Values["family"].(string)
-		return "arn:aws:ecs:" + region + ":" + account + ":task-definition/" + family + ":" + strings.TrimSuffix(plannedMark, ":")
+		return aws + "ecs:" + region + ":" + account + ":task-definition/" + family + ":" + strings.TrimSuffix(plannedMark, ":")
 	case "aws_eks_cluster":
-		return "arn:aws:eks:" + region + ":" + account + ":cluster/" + name
+		return aws + "eks:" + region + ":" + account + ":cluster/" + name
+	case "aws_service_discovery_service":
+		return aws + "servicediscovery:" + region + ":" + account + ":service/" + p.id(v, r)
 	}
 	return ""
 }
 
-// regionOf is the Region a resource lives in: its own, when the provider version writes it,
-// or the plan's.
+// regionOf is the Region a resource lives in: the one the plan says, or the plan's.
 func (p *Plan) regionOf(r *Resource) string {
-	if s, _ := r.Values["region"].(string); s != "" {
-		return s
+	return cmp.Or(p.saidRegion(r), p.Region)
+}
+
+// saidRegion is the Region the plan says a resource is in, "" where it says none: the
+// resource's own, when the provider version writes it, that of its ARN, or the one the
+// provider configuration it is planned with is set to.
+func (p *Plan) saidRegion(r *Resource) string {
+	own, _ := r.Values["region"].(string)
+	arn, _ := r.Values["arn"].(string)
+	if said := cmp.Or(own, ingestion.RegionFromARN(arn)); said != "" {
+		return said
 	}
-	return p.Region
+	if was := p.byAddr[Prior][r.Address]; r.asItWas && was != nil {
+		r = was // the same one, with its configuration (configOf)
+	}
+	key := p.providerOf(r)
+	set, done := p.regions[key]
+	if !done {
+		if of, known := p.regionSet(key); known {
+			set = of
+		}
+		p.regions[key] = set
+	}
+	return set
+}
+
+// partitionOf is the partition of AWS a Region is in, as an ARN names it.
+func partitionOf(region string) string {
+	switch {
+	case strings.HasPrefix(region, "us-gov-"):
+		return "aws-us-gov"
+	case strings.HasPrefix(region, "cn-"):
+		return "aws-cn"
+	}
+	return "aws"
 }
 
 // lbType is a load balancer's type, application when the configuration leaves it out.

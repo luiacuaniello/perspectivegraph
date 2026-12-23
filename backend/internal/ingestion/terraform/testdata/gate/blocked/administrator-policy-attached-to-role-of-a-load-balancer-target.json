@@ -1,0 +1,29 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_lb.edge", "mode": "managed", "type": "aws_lb", "name": "edge", "values": {"id": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:loadbalancer/app/edge/50dc6c495c0c9188", "arn": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:loadbalancer/app/edge/50dc6c495c0c9188", "name": "edge", "load_balancer_type": "application", "internal": false, "ip_address_type": "ipv4", "security_groups": ["sg-0lb"], "subnets": ["subnet-0live"], "subnet_mapping": [], "tags": {}}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_lb.edge", "mode": "managed", "type": "aws_lb", "name": "edge", "values": {"id": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:loadbalancer/app/edge/50dc6c495c0c9188", "arn": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:loadbalancer/app/edge/50dc6c495c0c9188", "name": "edge", "load_balancer_type": "application", "internal": false, "ip_address_type": "ipv4", "security_groups": ["sg-0lb"], "subnets": ["subnet-0live"], "subnet_mapping": [], "tags": {}}},
+      {"address": "aws_iam_role_policy_attachment.ops", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "ops", "values": {"role": "web", "policy_arn": "arn:aws:iam::aws:policy/AdministratorAccess"}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_lb.edge", "change": {"actions": ["no-op"]}},
+    {"address": "aws_iam_role_policy_attachment.ops", "change": {"actions": ["create"], "after_unknown": {"id": true}}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_lb.edge", "mode": "managed", "type": "aws_lb", "name": "edge", "expressions": {}},
+        {"address": "aws_iam_role_policy_attachment.ops", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "ops", "expressions": {}}
+      ]
+    }
+  }
+}

@@ -46,6 +46,7 @@ type targetGroupJSON struct {
 	TargetType     string       `json:"TargetType"`
 	Protocol       string       `json:"Protocol,omitempty"`
 	Port           *int         `json:"Port,omitempty"`
+	VpcID          string       `json:"VpcId,omitempty"`
 	Targets        []targetJSON `json:"Targets"`
 }
 
@@ -57,18 +58,18 @@ type targetJSON struct {
 // loadBalancers reads every application, network and gateway load balancer in the region:
 // its scheme, groups and subnets, the ports its listeners serve, and the targets of the
 // target groups it forwards to. A target group names the load balancers that use it, so
-// one pass over the groups serves every load balancer.
-func (t *sdkTransport) loadBalancers(ctx context.Context) ([]loadBalancerJSON, error) {
+// one pass over the groups serves every load balancer; idle are the ones no load balancer
+// uses.
+func (t *sdkTransport) loadBalancers(ctx context.Context) (out []loadBalancerJSON, idle []targetGroupJSON, err error) {
 	if t.elb == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
-	var out []loadBalancerJSON
 	index := map[string]int{} // load balancer ARN -> position in out
 	var marker *string
 	for {
 		page, err := t.elb.DescribeLoadBalancers(ctx, &elb.DescribeLoadBalancersInput{Marker: marker})
 		if err != nil {
-			return nil, fmt.Errorf("describe load balancers: %w", err)
+			return nil, nil, fmt.Errorf("describe load balancers: %w", err)
 		}
 		for _, lb := range page.LoadBalancers {
 			j := loadBalancerJSON{LoadBalancerArn: aws.ToString(lb.LoadBalancerArn), LoadBalancerName: aws.ToString(lb.LoadBalancerName),
@@ -82,7 +83,7 @@ func (t *sdkTransport) loadBalancers(ctx context.Context) ([]loadBalancerJSON, e
 			for {
 				ls, err := t.elb.DescribeListeners(ctx, &elb.DescribeListenersInput{LoadBalancerArn: lb.LoadBalancerArn, Marker: lmarker})
 				if err != nil {
-					return nil, fmt.Errorf("listeners of %s: %w", j.LoadBalancerName, err)
+					return nil, nil, fmt.Errorf("listeners of %s: %w", j.LoadBalancerName, err)
 				}
 				for _, l := range ls.Listeners {
 					j.Listeners = append(j.Listeners, lbListenerJSON{Protocol: string(l.Protocol), Port: intPtr(l.Port)})
@@ -100,32 +101,34 @@ func (t *sdkTransport) loadBalancers(ctx context.Context) ([]loadBalancerJSON, e
 		}
 		marker = page.NextMarker
 	}
-	if len(out) == 0 {
-		return nil, nil
-	}
 
 	marker = nil
 	for {
 		page, err := t.elb.DescribeTargetGroups(ctx, &elb.DescribeTargetGroupsInput{Marker: marker})
 		if err != nil {
-			return nil, fmt.Errorf("describe target groups: %w", err)
+			return nil, nil, fmt.Errorf("describe target groups: %w", err)
 		}
 		for _, tg := range page.TargetGroups {
 			j := targetGroupJSON{TargetGroupArn: aws.ToString(tg.TargetGroupArn), TargetType: string(tg.TargetType),
-				Protocol: string(tg.Protocol), Port: intPtr(tg.Port), Targets: []targetJSON{}}
+				Protocol: string(tg.Protocol), Port: intPtr(tg.Port), VpcID: aws.ToString(tg.VpcId), Targets: []targetJSON{}}
 			health, err := t.elb.DescribeTargetHealth(ctx, &elb.DescribeTargetHealthInput{TargetGroupArn: tg.TargetGroupArn})
 			if err != nil {
-				return nil, fmt.Errorf("targets of %s: %w", j.TargetGroupArn, err)
+				return nil, nil, fmt.Errorf("targets of %s: %w", j.TargetGroupArn, err)
 			}
 			for _, h := range health.TargetHealthDescriptions {
 				if h.Target != nil && aws.ToString(h.Target.Id) != "" {
 					j.Targets = append(j.Targets, targetJSON{ID: aws.ToString(h.Target.Id), Port: intPtr(h.Target.Port)})
 				}
 			}
+			used := false
 			for _, lbArn := range tg.LoadBalancerArns {
 				if i, ok := index[lbArn]; ok {
 					out[i].TargetGroups = append(out[i].TargetGroups, j)
+					used = true
 				}
+			}
+			if !used {
+				idle = append(idle, j)
 			}
 		}
 		if page.NextMarker == nil {
@@ -133,7 +136,7 @@ func (t *sdkTransport) loadBalancers(ctx context.Context) ([]loadBalancerJSON, e
 		}
 		marker = page.NextMarker
 	}
-	return out, nil
+	return out, idle, nil
 }
 
 func intPtr(p *int32) *int {

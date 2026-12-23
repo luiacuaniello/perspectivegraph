@@ -9,6 +9,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	apigw "github.com/aws/aws-sdk-go-v2/service/apigateway"
 	apigwv2 "github.com/aws/aws-sdk-go-v2/service/apigatewayv2"
+
+	"github.com/luiacuaniello/perspectivegraph/internal/ingestion/apigateway"
 )
 
 // apigwAPI is the slice of API Gateway (REST APIs) the connector reads: the APIs with their
@@ -35,6 +37,8 @@ type apiGatewayBundle struct {
 	Region   string        `json:"region"`
 	RestAPIs []restAPIJSON `json:"rest_apis,omitempty"`
 	HTTPAPIs []httpAPIJSON `json:"http_apis,omitempty"`
+	// Registered are the ECS services registered in each Cloud Map service an integration names.
+	Registered map[string][]string `json:"registered,omitempty"`
 }
 
 type restAPIJSON struct {
@@ -44,6 +48,7 @@ type restAPIJSON struct {
 	DisableExecuteAPIEndpoint bool             `json:"disableExecuteApiEndpoint,omitempty"`
 	Policy                    string           `json:"policy,omitempty"`
 	Stages                    []string         `json:"stages"`
+	StageVariables            stageVariables   `json:"stageVariables,omitempty"`
 	Methods                   []restMethodJSON `json:"methods"`
 }
 
@@ -56,12 +61,41 @@ type restMethodJSON struct {
 	IntegrationURI    string `json:"integrationUri,omitempty"`
 }
 
+// stageVariables are the variables of each stage of an API.
+type stageVariables map[string]map[string]string
+
+// named is what of them the integrations name: the others are the owner's, and may hold
+// anything.
+func (v stageVariables) named(uris []string) stageVariables {
+	var out stageVariables
+	for stage, vars := range v {
+		for _, uri := range uris {
+			for _, name := range apigateway.StageVariables(uri) {
+				val, given := vars[name]
+				if !given {
+					continue
+				}
+				if out == nil {
+					out = stageVariables{}
+				}
+				if out[stage] == nil {
+					out[stage] = map[string]string{}
+				}
+				out[stage][name] = val
+			}
+		}
+	}
+	return out
+}
+
 type httpAPIJSON struct {
 	APIID                     string            `json:"apiId"`
 	Name                      string            `json:"name"`
 	ProtocolType              string            `json:"protocolType"`
 	DisableExecuteAPIEndpoint bool              `json:"disableExecuteApiEndpoint,omitempty"`
 	Stages                    []string          `json:"stages"`
+	AutoDeploy                []string          `json:"autoDeploy,omitempty"` // the stages that serve a change at once
+	StageVariables            stageVariables    `json:"stageVariables,omitempty"`
 	Routes                    []httpRouteJSON   `json:"routes"`
 	Integrations              []integrationJSON `json:"integrations"`
 }
@@ -103,7 +137,32 @@ func (t *sdkTransport) fetchAPIGateway(ctx context.Context) ([]byte, error) {
 	if len(b.RestAPIs) == 0 && len(b.HTTPAPIs) == 0 {
 		return nil, nil
 	}
-	return json.Marshal(b)
+	var missing error
+	named := map[string]bool{} // Cloud Map services
+	for _, api := range b.HTTPAPIs {
+		for _, in := range api.Integrations {
+			named[apigateway.CloudMapService(in.IntegrationURI)] = true
+		}
+	}
+	if delete(named, ""); len(named) > 0 {
+		services, err := t.ecsServices(ctx)
+		if err != nil {
+			missing = fmt.Errorf("the ECS services private integrations lead to not read: %w", err)
+		}
+		b.Registered = map[string][]string{}
+		for _, svc := range services {
+			for _, arn := range svc.Registries {
+				if named[arn] {
+					b.Registered[arn] = append(b.Registered[arn], svc.ServiceArn)
+				}
+			}
+		}
+	}
+	raw, err := json.Marshal(b)
+	if err != nil {
+		return nil, err
+	}
+	return raw, missing
 }
 
 func (t *sdkTransport) restAPIs(ctx context.Context) ([]restAPIJSON, error) {
@@ -126,8 +185,10 @@ func (t *sdkTransport) restAPIs(ctx context.Context) ([]restAPIJSON, error) {
 			if err != nil {
 				return nil, fmt.Errorf("stages of %s: %w", api.Name, err)
 			}
+			variables, uris := stageVariables{}, []string(nil)
 			for _, s := range stages.Item {
 				api.Stages = append(api.Stages, aws.ToString(s.StageName))
+				variables[aws.ToString(s.StageName)] = s.Variables
 			}
 			var rpos *string
 			for {
@@ -141,6 +202,7 @@ func (t *sdkTransport) restAPIs(ctx context.Context) ([]restAPIJSON, error) {
 							AuthorizationType: aws.ToString(m.AuthorizationType), APIKeyRequired: aws.ToBool(m.ApiKeyRequired)}
 						if in := m.MethodIntegration; in != nil {
 							method.IntegrationType, method.IntegrationURI = string(in.Type), aws.ToString(in.Uri)
+							uris = append(uris, method.IntegrationURI)
 						}
 						api.Methods = append(api.Methods, method)
 					}
@@ -150,6 +212,7 @@ func (t *sdkTransport) restAPIs(ctx context.Context) ([]restAPIJSON, error) {
 				}
 				rpos = res.Position
 			}
+			api.StageVariables = variables.named(uris)
 			out = append(out, api)
 		}
 		if page.Position == nil {
@@ -172,6 +235,7 @@ func (t *sdkTransport) httpAPIs(ctx context.Context) ([]httpAPIJSON, error) {
 				DisableExecuteAPIEndpoint: aws.ToBool(a.DisableExecuteApiEndpoint), Stages: []string{},
 				Routes: []httpRouteJSON{}, Integrations: []integrationJSON{}}
 			var tok *string
+			variables, uris := stageVariables{}, []string(nil)
 			for {
 				st, err := t.apigwV2.GetStages(ctx, &apigwv2.GetStagesInput{ApiId: a.ApiId, NextToken: tok})
 				if err != nil {
@@ -179,6 +243,10 @@ func (t *sdkTransport) httpAPIs(ctx context.Context) ([]httpAPIJSON, error) {
 				}
 				for _, s := range st.Items {
 					api.Stages = append(api.Stages, aws.ToString(s.StageName))
+					variables[aws.ToString(s.StageName)] = s.StageVariables
+					if aws.ToBool(s.AutoDeploy) {
+						api.AutoDeploy = append(api.AutoDeploy, aws.ToString(s.StageName))
+					}
 				}
 				if st.NextToken == nil {
 					break
@@ -209,12 +277,14 @@ func (t *sdkTransport) httpAPIs(ctx context.Context) ([]httpAPIJSON, error) {
 				for _, in := range is.Items {
 					api.Integrations = append(api.Integrations, integrationJSON{IntegrationID: aws.ToString(in.IntegrationId),
 						IntegrationType: string(in.IntegrationType), IntegrationURI: aws.ToString(in.IntegrationUri), ConnectionType: string(in.ConnectionType)})
+					uris = append(uris, aws.ToString(in.IntegrationUri))
 				}
 				if is.NextToken == nil {
 					break
 				}
 				tok = is.NextToken
 			}
+			api.StageVariables = variables.named(uris)
 			out = append(out, api)
 		}
 		if page.NextToken == nil {

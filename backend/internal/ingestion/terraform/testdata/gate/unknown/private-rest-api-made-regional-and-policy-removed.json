@@ -1,0 +1,26 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_api_gateway_rest_api.shop", "mode": "managed", "type": "aws_api_gateway_rest_api", "name": "shop", "values": {"id": "r1e2s3t4a5", "name": "shop-rest", "arn": "arn:aws:apigateway:eu-north-1::/restapis/r1e2s3t4a5", "root_resource_id": "root0a1b2c", "execution_arn": "arn:aws:execute-api:eu-north-1:111122223333:r1e2s3t4a5", "endpoint_configuration": [{"types": ["PRIVATE"], "vpc_endpoint_ids": []}], "disable_execute_api_endpoint": false, "policy": "{\"Version\": \"2012-10-17\", \"Statement\": [{\"Effect\": \"Allow\", \"Principal\": \"*\", \"Action\": \"execute-api:Invoke\", \"Resource\": \"*\", \"Condition\": {\"IpAddress\": {\"aws:SourceIp\": \"198.51.100.0/24\"}}}]}", "region": "eu-north-1", "tags": {}}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_api_gateway_rest_api.shop", "mode": "managed", "type": "aws_api_gateway_rest_api", "name": "shop", "values": {"id": "r1e2s3t4a5", "name": "shop-rest", "arn": "arn:aws:apigateway:eu-north-1::/restapis/r1e2s3t4a5", "root_resource_id": "root0a1b2c", "execution_arn": "arn:aws:execute-api:eu-north-1:111122223333:r1e2s3t4a5", "endpoint_configuration": [{"types": ["REGIONAL"], "vpc_endpoint_ids": []}], "disable_execute_api_endpoint": false, "policy": "", "region": "eu-north-1", "tags": {}}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_api_gateway_rest_api.shop", "change": {"actions": ["update"]}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_api_gateway_rest_api.shop", "mode": "managed", "type": "aws_api_gateway_rest_api", "name": "shop", "expressions": {}}
+      ]
+    }
+  }
+}

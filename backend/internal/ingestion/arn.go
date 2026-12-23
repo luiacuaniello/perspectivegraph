@@ -49,3 +49,27 @@ func RegionalID(label ontology.Label, account, region, name string) string {
 	}
 	return ontology.ScopedID(label, account, "region="+region, name)
 }
+
+// RoleOfSession is the role a session is of, by ARN, "" for what is no session. A policy may
+// let in a session (arn:aws:sts::ACCOUNT:assumed-role/ROLE/SESSION) in place of its role, and
+// a session's ARN leaves out the path the role is under, as this does.
+func RoleOfSession(arn string) string {
+	parts := strings.SplitN(arn, ":", 6)
+	if len(parts) < 6 || parts[2] != "sts" {
+		return ""
+	}
+	role, found := strings.CutPrefix(parts[5], "assumed-role/")
+	if role, _, _ = strings.Cut(role, "/"); !found || role == "" {
+		return ""
+	}
+	return "arn:" + parts[1] + ":iam::" + parts[4] + ":role/" + role
+}
+
+// WithoutPath is a role's ARN without the path the role is under, as its sessions have it.
+func WithoutPath(arn string) string {
+	at := strings.Index(arn, ":role/")
+	if at < 0 {
+		return arn
+	}
+	return arn[:at] + ":role/" + arn[strings.LastIndex(arn, "/")+1:]
+}
