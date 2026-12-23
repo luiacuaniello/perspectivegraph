@@ -1,8 +1,8 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   PerspectiveGraph read-only role - what the AWS connector reads an account with. The
-  AWS-managed SecurityAudit policy, plus the two EKS Pod Identity reads it does not
-  include, and nothing that writes. Deploy it in every account to be read.
+  AWS-managed SecurityAudit policy, plus the two EKS Pod Identity reads it has only since
+  November 2026, and nothing that writes. Deploy it in every account to be read.
 
 # Who may assume the role decides how it is used; set at least one:
 #
@@ -99,7 +99,7 @@ Resources:
             Version: "2012-10-17"
             Statement:
               # Which IAM role each EKS service account gets out as: the bridge from a pod
-              # to the account. SecurityAudit reads access entries but not these.
+              # to the account. SecurityAudit has these only since November 2026 (v95).
               - Sid: EksPodIdentityRead
                 Effect: Allow
                 Action:

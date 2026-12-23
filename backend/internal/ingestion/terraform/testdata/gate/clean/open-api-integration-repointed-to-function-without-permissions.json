@@ -1,0 +1,42 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_iam_role.exec", "mode": "managed", "type": "aws_iam_role", "name": "exec", "values": {"id": "exec", "name": "exec", "path": "/", "arn": "arn:aws:iam::111122223333:role/exec", "assume_role_policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Action\":\"sts:AssumeRole\",\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"lambda.amazonaws.com\"}}]}", "tags": {}}},
+      {"address": "aws_lambda_function.health", "mode": "managed", "type": "aws_lambda_function", "name": "health", "values": {"function_name": "health", "role": "arn:aws:iam::111122223333:role/exec", "runtime": "python3.13", "handler": "app.handler", "package_type": "Zip", "memory_size": 128, "timeout": 3, "publish": false, "region": "eu-north-1", "tags": {}, "id": "health", "arn": "arn:aws:lambda:eu-north-1:111122223333:function:health", "invoke_arn": "arn:aws:apigateway:eu-north-1:lambda:path/2015-03-31/functions/arn:aws:lambda:eu-north-1:111122223333:function:health/invocations"}},
+      {"address": "aws_apigatewayv2_api.shop", "mode": "managed", "type": "aws_apigatewayv2_api", "name": "shop", "values": {"name": "shop", "protocol_type": "HTTP", "disable_execute_api_endpoint": false, "api_key_selection_expression": "$request.header.x-api-key", "route_selection_expression": "$request.method $request.path", "region": "eu-north-1", "tags": {}, "id": "h1t2t3p4a5", "api_endpoint": "https://h1t2t3p4a5.execute-api.eu-north-1.amazonaws.com", "arn": "arn:aws:apigateway:eu-north-1::/apis/h1t2t3p4a5", "execution_arn": "arn:aws:execute-api:eu-north-1:111122223333:h1t2t3p4a5"}},
+      {"address": "aws_apigatewayv2_integration.orders", "mode": "managed", "type": "aws_apigatewayv2_integration", "name": "orders", "values": {"api_id": "h1t2t3p4a5", "integration_type": "AWS_PROXY", "integration_uri": "arn:aws:lambda:eu-north-1:111122223333:function:orders", "integration_method": "POST", "connection_type": "INTERNET", "payload_format_version": "2.0", "region": "eu-north-1", "id": "int0orders"}},
+      {"address": "aws_apigatewayv2_route.orders", "mode": "managed", "type": "aws_apigatewayv2_route", "name": "orders", "values": {"api_id": "h1t2t3p4a5", "route_key": "GET /orders", "authorization_type": "NONE", "api_key_required": false, "target": "integrations/int0orders", "region": "eu-north-1", "id": "rtorders"}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_iam_role.exec", "mode": "managed", "type": "aws_iam_role", "name": "exec", "values": {"id": "exec", "name": "exec", "path": "/", "arn": "arn:aws:iam::111122223333:role/exec", "assume_role_policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Action\":\"sts:AssumeRole\",\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"lambda.amazonaws.com\"}}]}", "tags": {}}},
+      {"address": "aws_lambda_function.health", "mode": "managed", "type": "aws_lambda_function", "name": "health", "values": {"function_name": "health", "role": "arn:aws:iam::111122223333:role/exec", "runtime": "python3.13", "handler": "app.handler", "package_type": "Zip", "memory_size": 128, "timeout": 3, "publish": false, "region": "eu-north-1", "tags": {}, "id": "health", "arn": "arn:aws:lambda:eu-north-1:111122223333:function:health", "invoke_arn": "arn:aws:apigateway:eu-north-1:lambda:path/2015-03-31/functions/arn:aws:lambda:eu-north-1:111122223333:function:health/invocations"}},
+      {"address": "aws_apigatewayv2_api.shop", "mode": "managed", "type": "aws_apigatewayv2_api", "name": "shop", "values": {"name": "shop", "protocol_type": "HTTP", "disable_execute_api_endpoint": false, "api_key_selection_expression": "$request.header.x-api-key", "route_selection_expression": "$request.method $request.path", "region": "eu-north-1", "tags": {}, "id": "h1t2t3p4a5", "api_endpoint": "https://h1t2t3p4a5.execute-api.eu-north-1.amazonaws.com", "arn": "arn:aws:apigateway:eu-north-1::/apis/h1t2t3p4a5", "execution_arn": "arn:aws:execute-api:eu-north-1:111122223333:h1t2t3p4a5"}},
+      {"address": "aws_apigatewayv2_integration.orders", "mode": "managed", "type": "aws_apigatewayv2_integration", "name": "orders", "values": {"api_id": "h1t2t3p4a5", "integration_type": "AWS_PROXY", "integration_uri": "arn:aws:lambda:eu-north-1:111122223333:function:health", "integration_method": "POST", "connection_type": "INTERNET", "payload_format_version": "2.0", "region": "eu-north-1", "id": "int0orders"}},
+      {"address": "aws_apigatewayv2_route.orders", "mode": "managed", "type": "aws_apigatewayv2_route", "name": "orders", "values": {"api_id": "h1t2t3p4a5", "route_key": "GET /orders", "authorization_type": "NONE", "api_key_required": false, "target": "integrations/int0orders", "region": "eu-north-1", "id": "rtorders"}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_iam_role.exec", "change": {"actions": ["no-op"]}},
+    {"address": "aws_lambda_function.health", "change": {"actions": ["no-op"]}},
+    {"address": "aws_apigatewayv2_api.shop", "change": {"actions": ["no-op"]}},
+    {"address": "aws_apigatewayv2_integration.orders", "change": {"actions": ["update"]}},
+    {"address": "aws_apigatewayv2_route.orders", "change": {"actions": ["no-op"]}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_iam_role.exec", "mode": "managed", "type": "aws_iam_role", "name": "exec", "expressions": {}},
+        {"address": "aws_lambda_function.health", "mode": "managed", "type": "aws_lambda_function", "name": "health", "expressions": {}},
+        {"address": "aws_apigatewayv2_api.shop", "mode": "managed", "type": "aws_apigatewayv2_api", "name": "shop", "expressions": {}},
+        {"address": "aws_apigatewayv2_integration.orders", "mode": "managed", "type": "aws_apigatewayv2_integration", "name": "orders", "expressions": {}},
+        {"address": "aws_apigatewayv2_route.orders", "mode": "managed", "type": "aws_apigatewayv2_route", "name": "orders", "expressions": {}}
+      ]
+    }
+  }
+}

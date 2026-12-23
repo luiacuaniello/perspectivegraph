@@ -1,0 +1,30 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-23T14:14:53Z",
+  "applyable": true,
+  "complete": true,
+  "errored": false,
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_apigatewayv2_api.shop", "mode": "managed", "type": "aws_apigatewayv2_api", "name": "shop", "values": {"api_key_selection_expression": "$request.header.x-api-key", "cors_configuration": [], "name": "shop", "protocol_type": "HTTP", "region": "eu-north-1", "route_selection_expression": "$request.method $request.path"}},
+      {"address": "aws_apigatewayv2_route.orders", "mode": "managed", "type": "aws_apigatewayv2_route", "name": "orders", "values": {"api_key_required": false, "authorization_type": "NONE", "region": "eu-north-1", "request_parameter": [], "route_key": "GET /orders", "target": "integrations/a1b2c3d"}},
+      {"address": "aws_apigatewayv2_stage.live", "mode": "managed", "type": "aws_apigatewayv2_stage", "name": "live", "values": {"access_log_settings": [], "auto_deploy": true, "default_route_settings": [], "name": "$default", "region": "eu-north-1", "route_settings": []}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_apigatewayv2_api.shop", "mode": "managed", "type": "aws_apigatewayv2_api", "name": "shop", "change": {"actions": ["create"], "after_unknown": {"api_endpoint": true, "arn": true, "execution_arn": true, "id": true, "ip_address_type": true}}},
+    {"address": "aws_apigatewayv2_route.orders", "mode": "managed", "type": "aws_apigatewayv2_route", "name": "orders", "change": {"actions": ["create"], "after_unknown": {"api_id": true, "id": true}}},
+    {"address": "aws_apigatewayv2_stage.live", "mode": "managed", "type": "aws_apigatewayv2_stage", "name": "live", "change": {"actions": ["create"], "after_unknown": {"api_id": true, "arn": true, "deployment_id": true, "execution_arn": true, "id": true, "invoke_url": true}}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"name": "aws", "expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_apigatewayv2_api.shop", "mode": "managed", "type": "aws_apigatewayv2_api", "name": "shop", "provider_config_key": "aws", "expressions": {"name": {"constant_value": "shop"}, "protocol_type": {"constant_value": "HTTP"}}},
+        {"address": "aws_apigatewayv2_route.orders", "mode": "managed", "type": "aws_apigatewayv2_route", "name": "orders", "provider_config_key": "aws", "expressions": {"api_id": {"references": ["aws_apigatewayv2_api.shop.id", "aws_apigatewayv2_api.shop"]}, "route_key": {"constant_value": "GET /orders"}, "target": {"constant_value": "integrations/a1b2c3d"}}},
+        {"address": "aws_apigatewayv2_stage.live", "mode": "managed", "type": "aws_apigatewayv2_stage", "name": "live", "provider_config_key": "aws", "expressions": {"api_id": {"references": ["aws_apigatewayv2_api.shop.id", "aws_apigatewayv2_api.shop"]}, "auto_deploy": {"constant_value": true}, "name": {"constant_value": "$default"}}}
+      ]
+    }
+  }
+}

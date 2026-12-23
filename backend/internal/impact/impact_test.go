@@ -134,6 +134,22 @@ func TestAChangeThatReachesANewAssetIntroducesARoute(t *testing.T) {
 	}
 }
 
+// A change may only join two assets that others describe, and carry the commit into neither: a
+// role given a cluster, a profile moved to another role. The route it opens counts, and says
+// that the change was judged.
+func TestALinkBetweenTwoAssetsOfTheEstateIsJudged(t *testing.T) {
+	link := func(p float64) []ontology.Event {
+		return []ontology.Event{{Source: "terraform", Kind: ontology.KindAsset, Edges: []ontology.Edge{edge("web", "ledger", ontology.EdgeHasPermission, p)}}}
+	}
+	res := evaluate(t, estate(t), link(0.9))
+	if len(res.Blocking) != 1 || res.Blocking[0].Target().ID != "ledger" || !res.Analysed || !res.Reachable {
+		t.Errorf("analysed=%v reachable=%v blocking=%+v: want the route to the ledger, judged", res.Analysed, res.Reachable, res.Blocking)
+	}
+	if res := evaluate(t, estate(t), nil); res.Analysed || len(res.Blocking) != 0 {
+		t.Errorf("analysed=%v blocking=%+v: a change that holds nothing was not judged", res.Analysed, res.Blocking)
+	}
+}
+
 // When the estate already carries the commit - persisted by an earlier run, or posted to
 // the webhook by another step - the comparison is against a graph that contains the
 // change, and it cannot tell its routes from the ones that were there. It then counts

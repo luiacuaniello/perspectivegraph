@@ -52,12 +52,20 @@ func resourceJSON(r res) map[string]any {
 }
 
 // planOf writes a plan: the prior state, the planned one, and the configuration's
-// references, which the planned resources declare.
+// references, which the planned resources declare. What the planned state leaves out is
+// destroyed, and the plan says so, as Terraform does.
 func planOf(t *testing.T, prior, planned []res) string {
 	t.Helper()
 	var pr, pl, changes, cfg []any
+	kept := map[string]bool{}
+	for _, r := range planned {
+		kept[r.addr] = true
+	}
 	for _, r := range prior {
 		pr = append(pr, resourceJSON(r))
+		if !kept[r.addr] && !strings.Contains("."+r.addr, ".data.") {
+			changes = append(changes, map[string]any{"address": r.addr, "change": map[string]any{"actions": []string{"delete"}, "after_unknown": map[string]any{}}})
+		}
 	}
 	seenCfg := map[string]bool{}
 	for _, r := range planned {
@@ -106,8 +114,16 @@ func verdict(t *testing.T, plan string) impact.Result {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := impact.Evaluate(context.Background(), impact.Input{Base: graph.Snapshot{}, BaseChange: ch.Before, Change: ch.After,
-		Unknown: ch.Unknown, Outside: ch.Outside, Slug: "acme/infra", SHA: "c0ffee"})
+	return judged(t, graph.Snapshot{}, ch)
+}
+
+// judged compares what the changes of a run say with the estate, as the server and the command
+// do.
+func judged(t *testing.T, estate graph.Snapshot, changes ...ingestion.Change) impact.Result {
+	t.Helper()
+	in := impact.Input{Base: estate, Slug: "acme/infra", SHA: "c0ffee"}
+	in.Take(changes...)
+	r, err := impact.Evaluate(context.Background(), in)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -430,11 +446,18 @@ func TestOpeningAFunctionURLIsBlocked(t *testing.T) {
 		t.Errorf("routes = %v", got)
 	}
 
-	// Without the second grant a URL created now answers 403: Lambda's rule since
-	// October 2025, which the lambda collector applies to a URL this plan creates.
-	r = verdict(t, planOf(t, prior, planned[:5]))
-	if got := routes(r); len(got) != 0 {
-		t.Errorf("a new URL with only lambda:InvokeFunctionUrl is closed: %v", got)
+	// The provider lets everyone through a URL it creates open to everyone, with both the
+	// grants Lambda wants since October 2025: the URL opens the function by itself.
+	r = verdict(t, planOf(t, prior, planned[:4]))
+	if got := routes(r); !has(got, "introduced: orders-api -> fn -> account-admin (effective)") {
+		t.Errorf("a new URL open to everyone, with no permission of the configuration: routes %v", got)
+	}
+	// One that asks for a signature opens nothing, whatever a permission says of a URL that
+	// asks for none.
+	url.values = map[string]any{"function_name": "orders-api", "authorization_type": "AWS_IAM"}
+	r = verdict(t, planOf(t, prior, []res{role, grant, fn, url, perm("url", "lambda:InvokeFunctionUrl")}))
+	if len(r.Blocking) != 0 || r.Incomplete != "" {
+		t.Errorf("a new URL that asks for a signature: routes %v, incomplete %q", routes(r), r.Incomplete)
 	}
 }
 
@@ -1123,17 +1146,11 @@ func TestEachRouteTakesTheTargetOfItsType(t *testing.T) {
 // verdictOn runs the plan against an estate, as the server and a live local run do.
 func verdictOn(t *testing.T, plan string, estate graph.Snapshot) impact.Result {
 	t.Helper()
-	ch, err := terraform.New().ParseChange(strings.NewReader(plan),
-		ingestion.Options{RepoSlug: "acme/infra", CommitSHA: "c0ffee", EstateKnown: true})
+	ch, err := terraform.New().ParseChange(strings.NewReader(plan), ingestion.Options{RepoSlug: "acme/infra", CommitSHA: "c0ffee"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := impact.Evaluate(context.Background(), impact.Input{Base: estate, BaseChange: ch.Before, Change: ch.After,
-		Unknown: ch.Unknown, Outside: ch.Outside, Slug: "acme/infra", SHA: "c0ffee"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return r
+	return judged(t, estate, ch)
 }
 
 // An instance in a subnet the configuration does not describe: the plan cannot see its
@@ -1748,12 +1765,17 @@ func writtenAs(t *testing.T, plan, address, attr string, value any) string {
 	})
 }
 
-// forgets records the resource at address as one the plan forgets, as a removed block that
-// keeps it does: in the prior state, not in the planned values.
+// forgets has the plan forget the resource at address, which it destroys, as a removed block
+// that keeps it does: it stays in the prior state, out of the planned values.
 func forgets(t *testing.T, plan, address string) string {
 	return edited(t, plan, func(doc map[string]any) {
-		doc["resource_changes"] = append(doc["resource_changes"].([]any), map[string]any{"address": address,
-			"change": map[string]any{"actions": []any{"forget"}, "after_unknown": map[string]any{}}})
+		for _, c := range doc["resource_changes"].([]any) {
+			if c := c.(map[string]any); c["address"] == address {
+				c["change"].(map[string]any)["actions"] = []any{"forget"}
+				return
+			}
+		}
+		t.Fatalf("the plan destroys no %s", address)
 	})
 }
 
@@ -2032,19 +2054,19 @@ func TestAnAttachmentOfAnInterfaceOutsideThePlanToAnInstanceOutsideItIsNoted(t *
 	}
 }
 
-// An instance the plan forgets keeps running, outside it: an Elastic IP the plan binds to an
-// interface attached to it is noted, as one bound to an interface of any instance outside
-// the plan is. One the plan destroys is gone.
-func TestAnInstanceThePlanForgetsIsOutsideIt(t *testing.T) {
+// An instance the plan forgets keeps running, as the plan's prior state describes it: an
+// Elastic IP the plan binds to an interface attached to it opens it. One the plan destroys
+// is gone.
+func TestAnInstanceThePlanForgetsKeepsRunning(t *testing.T) {
 	n := eipInterfaceIn("n", "sg-0a1", 0, false, []any{vals{"instance": "i-0w0", "device_index": 1, "attachment_id": "eni-attach-0n0"}})
 	prior := with(eipBase(), eipInstance(0, false), n)
 	plan := planOf(t, prior, with(eipBase(), n, eipOnInterface(0, "eni-0n0")))
-	const note = "aws_eip.e[0]: the network interface eni-0n0 it is bound to is attached to the instance i-0w0, which is outside the plan"
-	if r := verdict(t, forgets(t, plan, "aws_instance.w[0]")); !strings.Contains(r.Incomplete, note) {
-		t.Errorf("forgotten: routes %v, incomplete %q: want %q", routes(r), r.Incomplete, note)
+	const route = "introduced: w-0 -> web -> account-admin (effective)"
+	if r := verdict(t, forgets(t, plan, "aws_instance.w[0]")); !has(routes(r), route) {
+		t.Errorf("forgotten: routes %v, incomplete %q: want %q", routes(r), r.Incomplete, route)
 	}
-	if r := verdict(t, plan); strings.Contains(r.Incomplete, note) {
-		t.Errorf("destroyed: incomplete %q: want no note on it", r.Incomplete)
+	if r := verdict(t, plan); len(r.Blocking) != 0 || strings.Contains(r.Incomplete, "i-0w0") {
+		t.Errorf("destroyed: routes %v, incomplete %q: want none, and no note on it", routes(r), r.Incomplete)
 	}
 }
 

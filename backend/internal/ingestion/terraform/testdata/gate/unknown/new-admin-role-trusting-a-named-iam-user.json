@@ -1,0 +1,27 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_iam_role.adm", "mode": "managed", "type": "aws_iam_role", "name": "adm", "values": {"name": "adm", "path": "/", "arn": "arn:aws:iam::111122223333:role/adm", "assume_role_policy": "{\"Version\": \"2012-10-17\", \"Statement\": [{\"Effect\": \"Allow\", \"Principal\": {\"AWS\": \"arn:aws:iam::111122223333:user/bob\"}, \"Action\": \"sts:AssumeRole\"}]}"}},
+      {"address": "aws_iam_role_policy_attachment.adm", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "adm", "values": {"role": "adm", "policy_arn": "arn:aws:iam::aws:policy/AdministratorAccess"}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_iam_role.adm", "change": {"actions": ["create"], "after_unknown": {"id": true, "arn": true}}},
+    {"address": "aws_iam_role_policy_attachment.adm", "change": {"actions": ["create"], "after_unknown": {"id": true}}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_iam_role.adm", "mode": "managed", "type": "aws_iam_role", "name": "adm", "expressions": {}},
+        {"address": "aws_iam_role_policy_attachment.adm", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "adm", "expressions": {}}
+      ]
+    }
+  }
+}

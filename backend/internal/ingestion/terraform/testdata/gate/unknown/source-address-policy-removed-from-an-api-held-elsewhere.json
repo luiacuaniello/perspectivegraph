@@ -1,0 +1,28 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_lambda_function.orders", "mode": "managed", "type": "aws_lambda_function", "name": "orders", "values": {"id": "orders", "function_name": "orders", "arn": "arn:aws:lambda:eu-north-1:111122223333:function:orders", "role": "arn:aws:iam::111122223333:role/web", "invoke_arn": "arn:aws:apigateway:eu-north-1:lambda:path/2015-03-31/functions/arn:aws:lambda:eu-north-1:111122223333:function:orders/invocations", "tags": {}}},
+      {"address": "aws_api_gateway_rest_api_policy.orders", "mode": "managed", "type": "aws_api_gateway_rest_api_policy", "name": "orders", "values": {"id": "abc123", "rest_api_id": "abc123", "policy": "{\"Version\": \"2012-10-17\", \"Statement\": [{\"Effect\": \"Allow\", \"Principal\": \"*\", \"Action\": \"execute-api:Invoke\", \"Resource\": \"*\", \"Condition\": {\"IpAddress\": {\"aws:SourceIp\": \"198.51.100.0/24\"}}}]}"}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_lambda_function.orders", "mode": "managed", "type": "aws_lambda_function", "name": "orders", "values": {"id": "orders", "function_name": "orders", "arn": "arn:aws:lambda:eu-north-1:111122223333:function:orders", "role": "arn:aws:iam::111122223333:role/web", "invoke_arn": "arn:aws:apigateway:eu-north-1:lambda:path/2015-03-31/functions/arn:aws:lambda:eu-north-1:111122223333:function:orders/invocations", "tags": {}}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_lambda_function.orders", "change": {"actions": ["no-op"]}},
+    {"address": "aws_api_gateway_rest_api_policy.orders", "change": {"actions": ["delete"]}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_lambda_function.orders", "mode": "managed", "type": "aws_lambda_function", "name": "orders", "expressions": {}}
+      ]
+    }
+  }
+}

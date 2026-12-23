@@ -43,7 +43,7 @@ CONNECTORS_ENABLED=aws AWS_CONNECTOR_MODE=sdk AWS_REGION=us-east-1 \
 # elasticloadbalancing:DescribeTargetGroups, elasticloadbalancing:DescribeTargetHealth,
 # apigateway:GET (REST, HTTP and WebSocket APIs, their stages, routes and integrations)
 # (all covered by the AWS-managed SecurityAudit policy)
-# plus, for EKS Pod Identity, which SecurityAudit does not cover:
+# plus, for EKS Pod Identity, which SecurityAudit covers only since November 2026:
 # eks:ListPodIdentityAssociations, eks:DescribePodIdentityAssociation
 # - deploy/aws has this role ready to deploy; see "The read-only role" below.
 
@@ -80,8 +80,8 @@ cluster's dump, send the dump with `?cluster=<the EKS cluster name>`.
 with, as CloudFormation ([`readonly-role.cfn.yaml`](../../deploy/aws/readonly-role.cfn.yaml))
 and as a Terraform module ([`deploy/aws/terraform`](../../deploy/aws/terraform/main.tf)) -
 the same role either way: the AWS-managed `SecurityAudit` policy, the two Pod Identity reads
-it lacks, and nothing that writes. Deploy it in every account to be read. The one choice is
-who may assume it:
+that policy has only since November 2026, and nothing that writes. Deploy it in every account to
+be read. The one choice is who may assume it:
 
 | The backend runs | Set | Then |
 |---|---|---|
@@ -111,10 +111,15 @@ Terraform module producing the same role.
 
 **Lambda and ECS.** The connector reads each Lambda function's URL, resource policy, role and
 tags, so a function anyone can invoke is an entry point leading into its execution role, and
-the network pull reads ECS services in awsvpc mode - their security groups, subnets, public
-address and task role - so a service is exposed and reaches its role the way an instance does.
-A Region without Lambda or ECS costs nothing; an ECS read that fails is logged and the rest of
-the network pull goes on.
+the network pull reads ECS services in awsvpc mode - their security groups, or their VPC's
+default one where they name none, subnets, public address and task role - so a service is
+exposed and reaches its role the way an instance does. One in bridge or host mode has no
+address of its own, and is read where it registers with a load balancer or Cloud Map, which
+lead to it. A Region without Lambda or ECS costs nothing. Where one read is refused - the ECS
+services, the load balancers, the instance profiles, a function's tags, an EKS cluster's
+access entries - the rest of the pull goes on and the run counts as an error: `GET
+/connectors` says what was not read, and nothing that feed no longer lists is retracted until
+it is read in full.
 
 **Load balancers.** In most AWS estates the internet arrives at a load balancer and the
 workloads sit behind it in private subnets, which the network rules rightly call unexposed -
@@ -130,8 +135,10 @@ Custodian keys a load balancer, so both feeds describe the same node.
 **API Gateway.** The connector reads every REST, HTTP and WebSocket API with its stages and,
 for each route, whether it asks for credentials and what it integrates with. A deployed,
 non-private API with a route that asks for nothing is an entry point, and that route leads to
-its Lambda function or, through a VPC link, its load balancer - so a function with no URL of
-its own, published through an API, is reached the way an attacker reaches it.
+its Lambda function - the one each stage names, where a stage variable names it - or, through
+a VPC link, its load balancer or, for an HTTP API, the ECS services registered with its Cloud
+Map service - so a function with no URL of its own, published through an API, is reached the way
+an attacker reaches it. Of the stage variables, only those an integration names are read.
 
 Connectors are **leader-only** (replicas don't multiply API calls), interval-driven
 (`CONNECTOR_INTERVAL`), and observable via `GET /connectors` plus
