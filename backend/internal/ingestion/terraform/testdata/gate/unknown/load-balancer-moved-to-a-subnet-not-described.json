@@ -1,0 +1,46 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_lb_listener.l", "mode": "managed", "type": "aws_lb_listener", "name": "l", "values": {"id": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:listener/app/edge/50dc6c495c0c9188/f2f7dc8efc522ab2", "arn": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:listener/app/edge/50dc6c495c0c9188/f2f7dc8efc522ab2", "load_balancer_arn": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:loadbalancer/app/edge/50dc6c495c0c9188", "port": 80, "protocol": "HTTP", "default_action": [{"type": "forward", "target_group_arn": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:targetgroup/app/6d0ecf831eec9f09", "forward": [], "order": 1}]}},
+      {"address": "aws_security_group.own", "mode": "managed", "type": "aws_security_group", "name": "own", "values": {"id": "sg-0own", "name": "own", "vpc_id": "vpc-0live", "ingress": [{"from_port": 80, "to_port": 80, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"], "ipv6_cidr_blocks": [], "prefix_list_ids": [], "security_groups": [], "self": false}]}},
+      {"address": "aws_route_table.pub", "mode": "managed", "type": "aws_route_table", "name": "pub", "values": {"id": "rtb-0pub", "vpc_id": "vpc-0live", "route": [{"cidr_block": "0.0.0.0/0", "gateway_id": "igw-0live"}]}},
+      {"address": "aws_route_table_association.one", "mode": "managed", "type": "aws_route_table_association", "name": "one", "values": {"id": "rtbassoc-0one", "subnet_id": "subnet-0one", "route_table_id": "rtb-0pub"}},
+      {"address": "aws_network_acl_association.one", "mode": "managed", "type": "aws_network_acl_association", "name": "one", "values": {"id": "aclassoc-one", "subnet_id": "subnet-0one", "network_acl_id": "acl-0out"}},
+      {"address": "aws_lb.edge", "mode": "managed", "type": "aws_lb", "name": "edge", "values": {"id": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:loadbalancer/app/edge/50dc6c495c0c9188", "arn": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:loadbalancer/app/edge/50dc6c495c0c9188", "name": "edge", "internal": false, "load_balancer_type": "application", "ip_address_type": "ipv4", "security_groups": ["sg-0own"], "subnets": ["subnet-0one"], "subnet_mapping": [{"subnet_id": "subnet-0one", "allocation_id": "", "private_ipv4_address": "", "ipv6_address": ""}]}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_lb_listener.l", "mode": "managed", "type": "aws_lb_listener", "name": "l", "values": {"id": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:listener/app/edge/50dc6c495c0c9188/f2f7dc8efc522ab2", "arn": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:listener/app/edge/50dc6c495c0c9188/f2f7dc8efc522ab2", "load_balancer_arn": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:loadbalancer/app/edge/50dc6c495c0c9188", "port": 80, "protocol": "HTTP", "default_action": [{"type": "forward", "target_group_arn": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:targetgroup/app/6d0ecf831eec9f09", "forward": [], "order": 1}]}},
+      {"address": "aws_security_group.own", "mode": "managed", "type": "aws_security_group", "name": "own", "values": {"id": "sg-0own", "name": "own", "vpc_id": "vpc-0live", "ingress": [{"from_port": 80, "to_port": 80, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"], "ipv6_cidr_blocks": [], "prefix_list_ids": [], "security_groups": [], "self": false}]}},
+      {"address": "aws_route_table.pub", "mode": "managed", "type": "aws_route_table", "name": "pub", "values": {"id": "rtb-0pub", "vpc_id": "vpc-0live", "route": [{"cidr_block": "0.0.0.0/0", "gateway_id": "igw-0live"}]}},
+      {"address": "aws_route_table_association.one", "mode": "managed", "type": "aws_route_table_association", "name": "one", "values": {"id": "rtbassoc-0one", "subnet_id": "subnet-0one", "route_table_id": "rtb-0pub"}},
+      {"address": "aws_network_acl_association.one", "mode": "managed", "type": "aws_network_acl_association", "name": "one", "values": {"id": "aclassoc-one", "subnet_id": "subnet-0one", "network_acl_id": "acl-0out"}},
+      {"address": "aws_lb.edge", "mode": "managed", "type": "aws_lb", "name": "edge", "values": {"id": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:loadbalancer/app/edge/50dc6c495c0c9188", "arn": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:loadbalancer/app/edge/50dc6c495c0c9188", "name": "edge", "internal": false, "load_balancer_type": "application", "ip_address_type": "ipv4", "security_groups": ["sg-0own"], "subnets": ["subnet-0two"], "subnet_mapping": [{"subnet_id": "subnet-0two", "allocation_id": "", "private_ipv4_address": "", "ipv6_address": ""}]}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_lb_listener.l", "change": {"actions": ["no-op"]}},
+    {"address": "aws_security_group.own", "change": {"actions": ["no-op"]}},
+    {"address": "aws_route_table.pub", "change": {"actions": ["no-op"]}},
+    {"address": "aws_route_table_association.one", "change": {"actions": ["no-op"]}},
+    {"address": "aws_network_acl_association.one", "change": {"actions": ["no-op"]}},
+    {"address": "aws_lb.edge", "change": {"actions": ["update"]}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_lb_listener.l", "mode": "managed", "type": "aws_lb_listener", "name": "l", "expressions": {}},
+        {"address": "aws_security_group.own", "mode": "managed", "type": "aws_security_group", "name": "own", "expressions": {}},
+        {"address": "aws_route_table.pub", "mode": "managed", "type": "aws_route_table", "name": "pub", "expressions": {}},
+        {"address": "aws_route_table_association.one", "mode": "managed", "type": "aws_route_table_association", "name": "one", "expressions": {}},
+        {"address": "aws_network_acl_association.one", "mode": "managed", "type": "aws_network_acl_association", "name": "one", "expressions": {}},
+        {"address": "aws_lb.edge", "mode": "managed", "type": "aws_lb", "name": "edge", "expressions": {}}
+      ]
+    }
+  }
+}

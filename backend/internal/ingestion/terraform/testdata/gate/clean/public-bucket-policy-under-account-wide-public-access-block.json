@@ -1,0 +1,29 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_s3_account_public_access_block.this", "mode": "managed", "type": "aws_s3_account_public_access_block", "name": "this", "values": {"id": "111122223333", "account_id": "111122223333", "block_public_acls": true, "block_public_policy": false, "ignore_public_acls": true, "restrict_public_buckets": true}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_s3_account_public_access_block.this", "mode": "managed", "type": "aws_s3_account_public_access_block", "name": "this", "values": {"id": "111122223333", "account_id": "111122223333", "block_public_acls": true, "block_public_policy": false, "ignore_public_acls": true, "restrict_public_buckets": true}},
+      {"address": "aws_s3_bucket_policy.exports", "mode": "managed", "type": "aws_s3_bucket_policy", "name": "exports", "values": {"bucket": "acme-exports", "policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Sid\":\"Read\",\"Effect\":\"Allow\",\"Principal\":\"*\",\"Action\":\"s3:GetObject\",\"Resource\":\"arn:aws:s3:::acme-exports/*\"}]}", "region": "eu-north-1"}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_s3_account_public_access_block.this", "change": {"actions": ["no-op"]}},
+    {"address": "aws_s3_bucket_policy.exports", "change": {"actions": ["create"], "after_unknown": {"id": true}}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_s3_account_public_access_block.this", "mode": "managed", "type": "aws_s3_account_public_access_block", "name": "this", "expressions": {}},
+        {"address": "aws_s3_bucket_policy.exports", "mode": "managed", "type": "aws_s3_bucket_policy", "name": "exports", "expressions": {}}
+      ]
+    }
+  }
+}

@@ -1,0 +1,45 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-23T14:13:00Z",
+  "applyable": true,
+  "complete": true,
+  "errored": false,
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_iam_instance_profile.web", "mode": "managed", "type": "aws_iam_instance_profile", "name": "web", "values": {"name": "web", "path": "/", "role": "web"}},
+      {"address": "aws_iam_role.web", "mode": "managed", "type": "aws_iam_role", "name": "web", "values": {"assume_role_policy": "{\"Statement\":[{\"Action\":\"sts:AssumeRole\",\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"ec2.amazonaws.com\"}}],\"Version\":\"2012-10-17\"}", "name": "web", "path": "/"}},
+      {"address": "aws_iam_role_policy_attachment.web", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "web", "values": {"policy_arn": "arn:aws:iam::aws:policy/AdministratorAccess", "role": "web"}},
+      {"address": "aws_instance.web", "mode": "managed", "type": "aws_instance", "name": "web", "values": {"ami": "ami-0123456789abcdef0", "associate_public_ip_address": true, "force_destroy": false, "get_password_data": false, "iam_instance_profile": "web", "instance_type": "t3.micro", "launch_template": [], "region": "eu-north-1", "source_dest_check": true, "tags": {"Name": "web-1"}, "user_data_replace_on_change": false}},
+      {"address": "aws_route.out", "mode": "managed", "type": "aws_route", "name": "out", "values": {"destination_cidr_block": "0.0.0.0/0", "nat_gateway_id": "nat-0aaaabbbbccccdddd", "region": "eu-north-1", "route_table_id": "rtb-0aaaabbbbccccdddd"}},
+      {"address": "aws_route_table_association.pub", "mode": "managed", "type": "aws_route_table_association", "name": "pub", "values": {"region": "eu-north-1", "route_table_id": "rtb-0aaaabbbbccccdddd"}},
+      {"address": "aws_security_group.ssh", "mode": "managed", "type": "aws_security_group", "name": "ssh", "values": {"description": "Managed by Terraform", "ingress": [{"cidr_blocks": ["0.0.0.0/0"], "description": "", "from_port": 22, "ipv6_cidr_blocks": [], "prefix_list_ids": [], "protocol": "tcp", "security_groups": [], "self": false, "to_port": 22}], "name": "ssh", "region": "eu-north-1", "revoke_rules_on_delete": false, "vpc_id": "vpc-0aaaabbbbccccdddd"}},
+      {"address": "aws_subnet.pub", "mode": "managed", "type": "aws_subnet", "name": "pub", "values": {"assign_ipv6_address_on_creation": false, "cidr_block": "10.47.1.0/24", "enable_dns64": false, "enable_resource_name_dns_a_record_on_launch": false, "enable_resource_name_dns_aaaa_record_on_launch": false, "ipv6_native": false, "map_public_ip_on_launch": false, "region": "eu-north-1", "vpc_id": "vpc-0aaaabbbbccccdddd"}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_iam_instance_profile.web", "mode": "managed", "type": "aws_iam_instance_profile", "name": "web", "change": {"actions": ["create"], "after_unknown": {"arn": true, "id": true, "name_prefix": true}}},
+    {"address": "aws_iam_role.web", "mode": "managed", "type": "aws_iam_role", "name": "web", "change": {"actions": ["create"], "after_unknown": {"arn": true, "id": true, "inline_policy": true, "managed_policy_arns": true, "name_prefix": true}}},
+    {"address": "aws_iam_role_policy_attachment.web", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "web", "change": {"actions": ["create"], "after_unknown": {"id": true}}},
+    {"address": "aws_instance.web", "mode": "managed", "type": "aws_instance", "name": "web", "change": {"actions": ["create"], "after_unknown": {"arn": true, "availability_zone": true, "disable_api_stop": true, "disable_api_termination": true, "ebs_optimized": true, "enable_primary_ipv6": true, "host_id": true, "host_resource_group_arn": true, "id": true, "instance_initiated_shutdown_behavior": true, "instance_lifecycle": true, "instance_market_options": true, "instance_state": true, "ipv6_address_count": true, "ipv6_addresses": true, "key_name": true, "network_interface": true, "outpost_arn": true, "placement_group": true, "placement_group_id": true, "placement_partition_number": true, "primary_network_interface": true, "primary_network_interface_id": true, "private_dns": true, "private_ip": true, "public_dns": true, "public_ip": true, "secondary_network_interface": true, "secondary_private_ips": true, "security_groups": true, "spot_instance_request_id": true, "subnet_id": true, "tenancy": true, "vpc_security_group_ids": true}}},
+    {"address": "aws_route.out", "mode": "managed", "type": "aws_route", "name": "out", "change": {"actions": ["create"], "after_unknown": {"id": true, "instance_id": true, "instance_owner_id": true, "network_interface_id": true, "origin": true, "state": true}}},
+    {"address": "aws_route_table_association.pub", "mode": "managed", "type": "aws_route_table_association", "name": "pub", "change": {"actions": ["create"], "after_unknown": {"id": true, "subnet_id": true}}},
+    {"address": "aws_security_group.ssh", "mode": "managed", "type": "aws_security_group", "name": "ssh", "change": {"actions": ["create"], "after_unknown": {"arn": true, "egress": true, "id": true, "ingress": [{"cidr_blocks": [false], "ipv6_cidr_blocks": [], "prefix_list_ids": [], "security_groups": []}], "name_prefix": true}}},
+    {"address": "aws_subnet.pub", "mode": "managed", "type": "aws_subnet", "name": "pub", "change": {"actions": ["create"], "after_unknown": {"arn": true, "availability_zone": true, "availability_zone_id": true, "id": true, "ipv6_cidr_block": true, "ipv6_cidr_block_association_id": true, "private_dns_hostname_type_on_launch": true}}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"name": "aws", "expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_iam_instance_profile.web", "mode": "managed", "type": "aws_iam_instance_profile", "name": "web", "provider_config_key": "aws", "expressions": {"name": {"constant_value": "web"}, "role": {"references": ["aws_iam_role.web.name", "aws_iam_role.web"]}}},
+        {"address": "aws_iam_role.web", "mode": "managed", "type": "aws_iam_role", "name": "web", "provider_config_key": "aws", "expressions": {"assume_role_policy": {}, "name": {"constant_value": "web"}}},
+        {"address": "aws_iam_role_policy_attachment.web", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "web", "provider_config_key": "aws", "expressions": {"policy_arn": {"constant_value": "arn:aws:iam::aws:policy/AdministratorAccess"}, "role": {"references": ["aws_iam_role.web.name", "aws_iam_role.web"]}}},
+        {"address": "aws_instance.web", "mode": "managed", "type": "aws_instance", "name": "web", "provider_config_key": "aws", "expressions": {"ami": {"constant_value": "ami-0123456789abcdef0"}, "associate_public_ip_address": {"constant_value": true}, "iam_instance_profile": {"references": ["aws_iam_instance_profile.web.name", "aws_iam_instance_profile.web"]}, "instance_type": {"constant_value": "t3.micro"}, "subnet_id": {"references": ["aws_subnet.pub.id", "aws_subnet.pub"]}, "tags": {"constant_value": {"Name": "web-1"}}, "vpc_security_group_ids": {"references": ["aws_security_group.ssh.id", "aws_security_group.ssh"]}}},
+        {"address": "aws_route.out", "mode": "managed", "type": "aws_route", "name": "out", "provider_config_key": "aws", "expressions": {"destination_cidr_block": {"constant_value": "0.0.0.0/0"}, "nat_gateway_id": {"constant_value": "nat-0aaaabbbbccccdddd"}, "route_table_id": {"constant_value": "rtb-0aaaabbbbccccdddd"}}},
+        {"address": "aws_route_table_association.pub", "mode": "managed", "type": "aws_route_table_association", "name": "pub", "provider_config_key": "aws", "expressions": {"route_table_id": {"constant_value": "rtb-0aaaabbbbccccdddd"}, "subnet_id": {"references": ["aws_subnet.pub.id", "aws_subnet.pub"]}}},
+        {"address": "aws_security_group.ssh", "mode": "managed", "type": "aws_security_group", "name": "ssh", "provider_config_key": "aws", "expressions": {"ingress": {"constant_value": [{"cidr_blocks": ["0.0.0.0/0"], "description": null, "from_port": 22, "ipv6_cidr_blocks": null, "prefix_list_ids": null, "protocol": "tcp", "security_groups": null, "self": null, "to_port": 22}]}, "name": {"constant_value": "ssh"}, "vpc_id": {"constant_value": "vpc-0aaaabbbbccccdddd"}}},
+        {"address": "aws_subnet.pub", "mode": "managed", "type": "aws_subnet", "name": "pub", "provider_config_key": "aws", "expressions": {"cidr_block": {"constant_value": "10.47.1.0/24"}, "vpc_id": {"constant_value": "vpc-0aaaabbbbccccdddd"}}}
+      ]
+    }
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_iam_role.deploy", "mode": "managed", "type": "aws_iam_role", "name": "deploy", "values": {"id": "deploy", "name": "deploy", "path": "/", "arn": "arn:aws:iam::111122223333:role/deploy", "assume_role_policy": "{\"Version\": \"2012-10-17\", \"Statement\": [{\"Effect\": \"Allow\", \"Principal\": {\"AWS\": [\"arn:aws:iam::111122223333:role/ci\"]}, \"Action\": \"sts:AssumeRole\"}]}", "tags": {}}},
+      {"address": "aws_iam_role_policy_attachment.deploy", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "deploy", "values": {"role": "deploy", "policy_arn": "arn:aws:iam::aws:policy/AdministratorAccess", "id": "deploy/arn:aws:iam::aws:policy/AdministratorAccess"}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_iam_role.deploy", "mode": "managed", "type": "aws_iam_role", "name": "deploy", "values": {"id": "deploy", "name": "deploy", "path": "/", "arn": "arn:aws:iam::111122223333:role/deploy", "assume_role_policy": "{\"Version\": \"2012-10-17\", \"Statement\": [{\"Effect\": \"Allow\", \"Principal\": {\"AWS\": [\"arn:aws:sts::444455556666:assumed-role/partner/session\"]}, \"Action\": \"sts:AssumeRole\"}]}", "tags": {}}},
+      {"address": "aws_iam_role_policy_attachment.deploy", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "deploy", "values": {"role": "deploy", "policy_arn": "arn:aws:iam::aws:policy/AdministratorAccess", "id": "deploy/arn:aws:iam::aws:policy/AdministratorAccess"}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_iam_role.deploy", "change": {"actions": ["update"]}},
+    {"address": "aws_iam_role_policy_attachment.deploy", "change": {"actions": ["no-op"]}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_iam_role.deploy", "mode": "managed", "type": "aws_iam_role", "name": "deploy", "expressions": {}},
+        {"address": "aws_iam_role_policy_attachment.deploy", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "deploy", "expressions": {}}
+      ]
+    }
+  }
+}
