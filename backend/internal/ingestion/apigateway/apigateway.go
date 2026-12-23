@@ -10,20 +10,25 @@
 // an attacker on the internet is outside of. Only the routes that ask for nothing lead
 // anywhere; a route behind an authorizer needs a token an attacker does not have, so it
 // draws no edge. A custom (Lambda) authorizer counts as asking: what it accepts is code,
-// and code is not read.
+// and code is not read. An integration that names a function by a variable of its stage
+// leads to the one each stage names.
 //
 // Input is an API Gateway bundle - per REST API, its endpoint types, policy, stages and
 // methods; per HTTP or WebSocket API, its stages, routes and integrations - as the AWS
 // connector assembles it, or posted to /ingest/apigateway. Functions are keyed by ARN, as
-// the lambda collector keys them, and a private integration's load balancer as the network
-// feed keys it, so the route continues into what they lead to.
+// the lambda collector keys them, and a private integration's load balancer, or the ECS
+// services its Cloud Map service leads to, as the network feed keys them, so the route
+// continues into what they lead to.
 package apigateway
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -37,6 +42,9 @@ type bundle struct {
 	Region   string    `json:"region"`
 	RestAPIs []restAPI `json:"rest_apis"`
 	HTTPAPIs []httpAPI `json:"http_apis"`
+	// Registered are the ECS services registered in each Cloud Map service, all by ARN: what a
+	// private integration that names the Cloud Map service leads to.
+	Registered map[string][]string `json:"registered"`
 }
 
 type restAPI struct {
@@ -46,7 +54,9 @@ type restAPI struct {
 	DisableExecuteAPIEndpoint bool     `json:"disableExecuteApiEndpoint"`
 	Policy                    any      `json:"policy"` // the resource policy, as a document or the string AWS returns
 	Stages                    []string `json:"stages"`
-	Methods                   []struct {
+	// StageVariables are, of each stage, the variables an integration names.
+	StageVariables map[string]map[string]string `json:"stageVariables"`
+	Methods        []struct {
 		Path              string `json:"path"`
 		HTTPMethod        string `json:"httpMethod"`
 		AuthorizationType string `json:"authorizationType"` // NONE | AWS_IAM | CUSTOM | COGNITO_USER_POOLS
@@ -62,7 +72,9 @@ type httpAPI struct {
 	ProtocolType              string   `json:"protocolType"` // HTTP | WEBSOCKET
 	DisableExecuteAPIEndpoint bool     `json:"disableExecuteApiEndpoint"`
 	Stages                    []string `json:"stages"`
-	Routes                    []struct {
+	// StageVariables are, of each stage, the variables an integration names.
+	StageVariables map[string]map[string]string `json:"stageVariables"`
+	Routes         []struct {
 		RouteKey          string `json:"routeKey"`
 		AuthorizationType string `json:"authorizationType"` // NONE | JWT | AWS_IAM | CUSTOM
 		APIKeyRequired    bool   `json:"apiKeyRequired"`
@@ -93,7 +105,7 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 	if account == "" {
 		account = b.Account
 	}
-	g := graph{nodes: map[string]ontology.Node{}, account: account, region: b.Region}
+	g := graph{nodes: map[string]ontology.Node{}, account: account, region: b.Region, registered: b.Registered}
 
 	for _, api := range b.RestAPIs {
 		if api.ID == "" {
@@ -107,7 +119,7 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 				protected++
 				continue
 			}
-			open = append(open, route{key: key, target: g.target(m.IntegrationType, m.IntegrationURI, "")})
+			open = append(open, route{key: key, targets: g.targets(m.IntegrationType, m.IntegrationURI, "", api.StageVariables)})
 		}
 		gate := ""
 		switch {
@@ -133,9 +145,9 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 		if api.APIID == "" {
 			continue
 		}
-		integrations := map[string]string{}
+		integrations := map[string][]string{}
 		for _, in := range api.Integrations {
-			integrations[in.IntegrationID] = g.target(in.IntegrationType, in.IntegrationURI, in.ConnectionType)
+			integrations[in.IntegrationID] = g.targets(in.IntegrationType, in.IntegrationURI, in.ConnectionType, api.StageVariables)
 		}
 		var open []route
 		protected := 0
@@ -144,7 +156,7 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 				protected++
 				continue
 			}
-			open = append(open, route{key: rt.RouteKey, target: integrations[strings.TrimPrefix(rt.Target, "integrations/")]})
+			open = append(open, route{key: rt.RouteKey, targets: integrations[strings.TrimPrefix(rt.Target, "integrations/")]})
 		}
 		gate := ""
 		if len(api.Stages) == 0 {
@@ -170,14 +182,19 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 	}}, nil
 }
 
-// route is one route that asks for nothing, and the node its integration reaches ("" when
-// it reaches nothing the graph knows: an HTTP endpoint elsewhere, a mock).
-type route struct{ key, target string }
+// route is one route that asks for nothing, and the nodes its integration reaches, in one
+// stage or another: none when it reaches nothing the graph knows, an HTTP endpoint
+// elsewhere, a mock.
+type route struct {
+	key     string
+	targets []string
+}
 
 type graph struct {
 	nodes           map[string]ontology.Node
 	edges           []ontology.Edge
 	account, region string
+	registered      map[string][]string // see bundle
 }
 
 // api draws the API node, its verdict, and an edge for each open route that leads somewhere.
@@ -228,13 +245,12 @@ func (g *graph) api(id, name, kind string, defaultEndpointOff bool, gate string,
 	byTarget := map[string][]string{}
 	var order []string
 	for _, r := range open {
-		if r.target == "" {
-			continue
+		for _, to := range r.targets {
+			if _, seen := byTarget[to]; !seen {
+				order = append(order, to)
+			}
+			byTarget[to] = append(byTarget[to], r.key)
 		}
-		if _, seen := byTarget[r.target]; !seen {
-			order = append(order, r.target)
-		}
-		byTarget[r.target] = append(byTarget[r.target], r.key)
 	}
 	for _, to := range order {
 		sort.Strings(byTarget[to])
@@ -244,31 +260,106 @@ func (g *graph) api(id, name, kind string, defaultEndpointOff bool, gate string,
 }
 
 // functionInURI finds a Lambda function ARN in an integration URI, whether given plainly
-// (HTTP APIs) or wrapped in API Gateway's invocation path (REST APIs). A function named
-// through a stage variable is not resolved. The account is an account id, or the stand-in
-// a Terraform plan writes for one it cannot name yet.
-var functionInURI = regexp.MustCompile(`arn:aws[a-z-]*:lambda:[a-z0-9-]+:[0-9a-z]+:function:[A-Za-z0-9_-]+(?::[A-Za-z0-9$_-]+)?`)
+// (HTTP APIs) or wrapped in API Gateway's invocation path (REST APIs). The account is an
+// account id, or the stand-in a Terraform plan writes for one it cannot name yet; the Region
+// is empty where such a plan does not say it.
+var functionInURI = regexp.MustCompile(`arn:aws[a-z-]*:lambda:[a-z0-9-]*:[0-9a-z]+:function:[A-Za-z0-9_-]+(?::[A-Za-z0-9$_-]+)?`)
 
-// target is the node an integration reaches: a Lambda function, keyed by its plain ARN as
-// the lambda collector keys it, or the load balancer behind a private (VPC link)
-// integration, keyed as the network feed keys it. Anything else reaches nothing the graph
-// knows.
-func (g *graph) target(integrationType, uri, connectionType string) string {
+// stageVariable is a variable of the stage that serves an API, as an integration's URI
+// names it.
+var stageVariable = regexp.MustCompile(`\$\{stageVariables\.([A-Za-z0-9_]+)\}`)
+
+// InStages is what an integration calls in each stage that serves it: its URI, with what
+// the stage's variables hold in their place. One the stage does not give stays as it is.
+func InStages(uri string, variables map[string]map[string]string) []string {
+	if !stageVariable.MatchString(uri) || len(variables) == 0 {
+		return []string{uri}
+	}
+	var out []string
+	for _, stage := range slices.Sorted(maps.Keys(variables)) {
+		in := stageVariable.ReplaceAllStringFunc(uri, func(name string) string {
+			return cmp.Or(variables[stage][stageVariable.FindStringSubmatch(name)[1]], name)
+		})
+		if !slices.Contains(out, in) {
+			out = append(out, in)
+		}
+	}
+	return out
+}
+
+// StageVariables are the names of the stage variables a URI holds.
+func StageVariables(uri string) []string {
+	var out []string
+	for _, m := range stageVariable.FindAllStringSubmatch(uri, -1) {
+		out = append(out, m[1])
+	}
+	return out
+}
+
+// Unnamed reports whether a stage variable nobody gives names what an integration calls, or
+// a part of its name: not the version or the alias of a function, which are one here.
+func Unnamed(uri string) bool {
+	if at := functionInURI.FindStringIndex(uri); at != nil {
+		return strings.HasPrefix(uri[at[1]:], "${")
+	}
+	return stageVariable.MatchString(uri)
+}
+
+// targets are the nodes an integration reaches, in one stage or another.
+func (g *graph) targets(integrationType, uri, connectionType string, variables map[string]map[string]string) []string {
+	var out []string
+	for _, in := range InStages(uri, variables) {
+		for _, to := range g.target(integrationType, in, connectionType) {
+			if !slices.Contains(out, to) {
+				out = append(out, to)
+			}
+		}
+	}
+	return out
+}
+
+// CloudMapService is the ARN of the Cloud Map service a private integration sends requests to,
+// "" where its URI names none: without what the URI asks of the instances registered in it.
+func CloudMapService(uri string) string {
+	if !strings.Contains(uri, ":servicediscovery:") {
+		return ""
+	}
+	arn, _, _ := strings.Cut(uri, "?")
+	return arn
+}
+
+// target is what an integration reaches, by node: a Lambda function, keyed by its plain ARN
+// as the lambda collector keys it, or, of a private (VPC link) integration, the load
+// balancer, or the ECS services registered in the Cloud Map service, it sends requests to,
+// keyed as the network feed keys them. Anything else reaches nothing the graph knows.
+func (g *graph) target(integrationType, uri, connectionType string) []string {
+	if Unnamed(uri) {
+		return nil
+	}
 	if fn := functionInURI.FindString(uri); fn != "" && strings.HasPrefix(strings.ToUpper(integrationType), "AWS") {
 		if parts := strings.Split(fn, ":"); len(parts) > 7 {
 			fn = strings.Join(parts[:7], ":")
 		}
 		g.stub(ontology.NewID(ontology.LabelFunction, fn), ontology.LabelFunction, fn[strings.LastIndex(fn, ":")+1:], fn)
-		return ontology.NewID(ontology.LabelFunction, fn)
+		return []string{ontology.NewID(ontology.LabelFunction, fn)}
 	}
-	if strings.EqualFold(connectionType, "VPC_LINK") && strings.Contains(uri, ":elasticloadbalancing:") {
+	if !strings.EqualFold(connectionType, "VPC_LINK") {
+		return nil
+	}
+	if strings.Contains(uri, ":elasticloadbalancing:") {
 		lb := ingestion.LoadBalancerARNFromListener(uri)
 		name := ingestion.LoadBalancerNameFromARN(lb)
 		id := ingestion.LoadBalancerID(g.account, lb, name)
 		g.stub(id, ontology.LabelLoadBalancer, name, lb)
-		return id
+		return []string{id}
 	}
-	return ""
+	var out []string
+	for _, svc := range g.registered[CloudMapService(uri)] {
+		id := ontology.NewID(ontology.LabelContainer, svc)
+		g.stub(id, ontology.LabelContainer, svc[strings.LastIndex(svc, "/")+1:], svc)
+		out = append(out, id)
+	}
+	return out
 }
 
 // stub names a node an edge points at, so the edge has an end even before the feed that

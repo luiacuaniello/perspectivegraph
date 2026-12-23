@@ -1,0 +1,26 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_api_gateway_rest_api.orders", "mode": "managed", "type": "aws_api_gateway_rest_api", "name": "orders", "values": {"id": "abc123", "name": "orders", "root_resource_id": "r00t", "endpoint_configuration": [{"types": ["REGIONAL"], "ip_address_type": "ipv4", "vpc_endpoint_ids": []}], "disable_execute_api_endpoint": false, "policy": "", "body": "{\"openapi\": \"3.0.1\", \"info\": {\"title\": \"orders\"}, \"paths\": {\"/\": {\"post\": {\"x-amazon-apigateway-integration\": {\"type\": \"AWS_PROXY\", \"httpMethod\": \"POST\", \"uri\": \"arn:aws:apigateway:eu-north-1:lambda:path/2015-03-31/functions/arn:aws:lambda:eu-north-1:111122223333:function:orders/invocations\"}, \"x-amazon-apigateway-auth\": {\"type\": \"AWS_IAM\"}}}}}"}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_api_gateway_rest_api.orders", "mode": "managed", "type": "aws_api_gateway_rest_api", "name": "orders", "values": {"id": "abc123", "name": "orders", "root_resource_id": "r00t", "endpoint_configuration": [{"types": ["REGIONAL"], "ip_address_type": "ipv4", "vpc_endpoint_ids": []}], "disable_execute_api_endpoint": false, "policy": "", "body": "{\"openapi\": \"3.0.1\", \"info\": {\"title\": \"orders\"}, \"paths\": {\"/\": {\"post\": {\"x-amazon-apigateway-integration\": {\"type\": \"AWS_PROXY\", \"httpMethod\": \"POST\", \"uri\": \"arn:aws:apigateway:eu-north-1:lambda:path/2015-03-31/functions/arn:aws:lambda:eu-north-1:111122223333:function:orders/invocations\"}}}}}"}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_api_gateway_rest_api.orders", "change": {"actions": ["update"]}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_api_gateway_rest_api.orders", "mode": "managed", "type": "aws_api_gateway_rest_api", "name": "orders", "expressions": {}}
+      ]
+    }
+  }
+}

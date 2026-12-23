@@ -1,0 +1,45 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_iam_role.web", "mode": "managed", "type": "aws_iam_role", "name": "web", "values": {"name": "web", "path": "/", "arn": "arn:aws:iam::111122223333:role/web", "assume_role_policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"ec2.amazonaws.com\"},\"Action\":\"sts:AssumeRole\"}]}"}},
+      {"address": "aws_security_group.shut", "mode": "managed", "type": "aws_security_group", "name": "shut", "values": {"id": "sg-0shut", "name": "shut", "vpc_id": "vpc-0live", "ingress": []}},
+      {"address": "aws_eip.b", "mode": "managed", "type": "aws_eip", "name": "b", "values": {"id": "eipalloc-0b", "domain": "vpc", "network_interface": "eni-0b", "public_ip": "203.0.113.20", "allocation_id": "eipalloc-0b", "association_id": "eipassoc-1", "instance": "i-0live"}},
+      {"address": "aws_instance.web", "mode": "managed", "type": "aws_instance", "name": "web", "values": {"id": "i-0live", "subnet_id": "subnet-0live", "vpc_security_group_ids": ["sg-0shut"], "private_ip": "10.0.1.10", "public_ip": "", "associate_public_ip_address": false, "instance_type": "t3.micro", "iam_instance_profile": "web", "tags": {"Name": "web-1"}, "primary_network_interface_id": "eni-0prim"}},
+      {"address": "aws_network_interface.b", "mode": "managed", "type": "aws_network_interface", "name": "b", "values": {"id": "eni-0b", "subnet_id": "subnet-0live", "security_groups": ["sg-0x"], "private_ip": "10.0.1.20", "private_ips": ["10.0.1.20"], "ipv6_addresses": [], "attachment": [{"instance": "i-0live", "device_index": 1, "attachment_id": "eni-attach-1"}], "source_dest_check": true}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_iam_role.web", "mode": "managed", "type": "aws_iam_role", "name": "web", "values": {"name": "web", "path": "/", "arn": "arn:aws:iam::111122223333:role/web", "assume_role_policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"ec2.amazonaws.com\"},\"Action\":\"sts:AssumeRole\"}]}"}},
+      {"address": "aws_security_group.shut", "mode": "managed", "type": "aws_security_group", "name": "shut", "values": {"id": "sg-0shut", "name": "shut", "vpc_id": "vpc-0live", "ingress": []}},
+      {"address": "aws_eip.b", "mode": "managed", "type": "aws_eip", "name": "b", "values": {"id": "eipalloc-0b", "domain": "vpc", "network_interface": "eni-0b", "public_ip": "203.0.113.20", "allocation_id": "eipalloc-0b", "association_id": "eipassoc-1", "instance": "i-0live"}},
+      {"address": "aws_instance.web", "mode": "managed", "type": "aws_instance", "name": "web", "values": {"id": "i-0live", "subnet_id": "subnet-0live", "vpc_security_group_ids": ["sg-0shut"], "private_ip": "10.0.1.10", "public_ip": "", "associate_public_ip_address": false, "instance_type": "t3.micro", "iam_instance_profile": "web", "tags": {"Name": "web-1"}, "primary_network_interface_id": "eni-0prim"}},
+      {"address": "aws_network_interface.b", "mode": "managed", "type": "aws_network_interface", "name": "b", "values": {"id": "eni-0b", "subnet_id": "subnet-0live", "security_groups": ["sg-0x"], "private_ip": "10.0.1.20", "private_ips": ["10.0.1.20"], "ipv6_addresses": [], "attachment": [{"instance": "i-0live", "device_index": 1, "attachment_id": "eni-attach-1"}], "source_dest_check": true}},
+      {"address": "aws_iam_role_policy_attachment.admin", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "admin", "values": {"role": "web", "policy_arn": "arn:aws:iam::aws:policy/AdministratorAccess"}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_iam_role.web", "change": {"actions": ["no-op"]}},
+    {"address": "aws_security_group.shut", "change": {"actions": ["no-op"]}},
+    {"address": "aws_eip.b", "change": {"actions": ["no-op"]}},
+    {"address": "aws_instance.web", "change": {"actions": ["no-op"]}},
+    {"address": "aws_network_interface.b", "change": {"actions": ["no-op"]}},
+    {"address": "aws_iam_role_policy_attachment.admin", "change": {"actions": ["create"], "after_unknown": {"id": true}}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_iam_role.web", "mode": "managed", "type": "aws_iam_role", "name": "web", "expressions": {}},
+        {"address": "aws_security_group.shut", "mode": "managed", "type": "aws_security_group", "name": "shut", "expressions": {}},
+        {"address": "aws_eip.b", "mode": "managed", "type": "aws_eip", "name": "b", "expressions": {}},
+        {"address": "aws_instance.web", "mode": "managed", "type": "aws_instance", "name": "web", "expressions": {}},
+        {"address": "aws_network_interface.b", "mode": "managed", "type": "aws_network_interface", "name": "b", "expressions": {}},
+        {"address": "aws_iam_role_policy_attachment.admin", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "admin", "expressions": {}}
+      ]
+    }
+  }
+}

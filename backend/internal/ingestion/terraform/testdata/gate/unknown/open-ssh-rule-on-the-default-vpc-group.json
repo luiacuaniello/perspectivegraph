@@ -1,0 +1,32 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_instance.web", "mode": "managed", "type": "aws_instance", "name": "web", "values": {"id": "i-0live", "subnet_id": "subnet-0else", "vpc_security_group_ids": ["sg-0other"], "private_ip": "10.0.1.10", "public_ip": "", "associate_public_ip_address": false, "instance_type": "t3.micro", "iam_instance_profile": "web", "tags": {"Name": "web-1"}}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_instance.web", "mode": "managed", "type": "aws_instance", "name": "web", "values": {"id": "i-0live", "subnet_id": "subnet-0else", "vpc_security_group_ids": ["sg-0other"], "private_ip": "10.0.1.10", "public_ip": "", "associate_public_ip_address": false, "instance_type": "t3.micro", "iam_instance_profile": "web", "tags": {"Name": "web-1"}}},
+      {"address": "aws_default_vpc.d", "mode": "managed", "type": "aws_default_vpc", "name": "d", "values": {"enable_dns_hostnames": true, "force_destroy": false}},
+      {"address": "aws_security_group_rule.ssh", "mode": "managed", "type": "aws_security_group_rule", "name": "ssh", "values": {"type": "ingress", "from_port": 22, "to_port": 22, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"], "self": false}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_instance.web", "change": {"actions": ["no-op"]}},
+    {"address": "aws_default_vpc.d", "change": {"actions": ["create"], "after_unknown": {"id": true, "arn": true, "main_route_table_id": true, "default_route_table_id": true, "default_security_group_id": true, "default_network_acl_id": true, "cidr_block": true}}},
+    {"address": "aws_security_group_rule.ssh", "change": {"actions": ["create"], "after_unknown": {"id": true, "security_group_id": true, "source_security_group_id": true}}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_instance.web", "mode": "managed", "type": "aws_instance", "name": "web", "expressions": {}},
+        {"address": "aws_default_vpc.d", "mode": "managed", "type": "aws_default_vpc", "name": "d", "expressions": {}},
+        {"address": "aws_security_group_rule.ssh", "mode": "managed", "type": "aws_security_group_rule", "name": "ssh", "expressions": {"security_group_id": {"references": ["aws_default_vpc.d.default_security_group_id", "aws_default_vpc.d"]}}}
+      ]
+    }
+  }
+}

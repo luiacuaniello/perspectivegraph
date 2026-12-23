@@ -2,16 +2,20 @@ package terraform_test
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
-	"github.com/luiacuaniello/perspectivegraph/internal/graph"
+	"github.com/luiacuaniello/perspectivegraph/internal/graph/memory"
 	"github.com/luiacuaniello/perspectivegraph/internal/impact"
 	"github.com/luiacuaniello/perspectivegraph/internal/ingestion"
 	"github.com/luiacuaniello/perspectivegraph/internal/ingestion/apigateway"
 	"github.com/luiacuaniello/perspectivegraph/internal/ingestion/cloudnet"
+	"github.com/luiacuaniello/perspectivegraph/internal/ingestion/custodian"
+	"github.com/luiacuaniello/perspectivegraph/internal/ingestion/eks"
+	"github.com/luiacuaniello/perspectivegraph/internal/ingestion/iam"
+	"github.com/luiacuaniello/perspectivegraph/internal/ingestion/lambda"
 	"github.com/luiacuaniello/perspectivegraph/internal/ingestion/terraform"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
@@ -85,37 +89,36 @@ func verdictLive(t *testing.T, plan string, live []byte) impact.Result {
 
 // verdictFeeds runs the plan against an estate read from the given feeds, laid over them
 // when overlay is set (local mode with -aws-region), or not (the server, whose graph holds
-// what the feeds said and not the feeds themselves).
-func verdictFeeds(t *testing.T, plan string, feeds map[string][]byte, overlay bool) impact.Result {
+// what the feeds said and not the feeds themselves). They are of the Region given, or of the
+// one the API Gateway feed names.
+func verdictFeeds(t *testing.T, plan string, feeds map[string][]byte, overlay bool, region ...string) impact.Result {
 	t.Helper()
-	var estate graph.Snapshot
-	for feed, col := range map[string]ingestion.Collector{"cloudnet": cloudnet.New(), "apigateway": apigateway.New()} {
-		if feeds[feed] == nil {
+	store := memory.New()
+	for _, col := range []ingestion.Collector{cloudnet.New(), iam.New(), lambda.New(), apigateway.New(), eks.New(), custodian.New()} {
+		if feeds[col.Source()] == nil {
 			continue
 		}
-		evs, err := col.Parse(bytes.NewReader(feeds[feed]), ingestion.Options{Account: account})
+		evs, err := col.Parse(bytes.NewReader(feeds[col.Source()]), ingestion.Options{Account: account})
+		for _, ev := range evs {
+			err = errors.Join(err, store.UpsertBatch(t.Context(), ev.Nodes, ev.Edges))
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, ev := range evs {
-			estate.Nodes = append(estate.Nodes, ev.Nodes...)
-			estate.Edges = append(estate.Edges, ev.Edges...)
-		}
 	}
-	opts := ingestion.Options{RepoSlug: "acme/infra", CommitSHA: "c0ffee", Account: account, EstateKnown: true}
+	estate, err := store.Snapshot(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := ingestion.Options{RepoSlug: "acme/infra", CommitSHA: "c0ffee", Account: account}
 	if overlay {
-		opts.LiveFeeds = feeds
+		opts.LiveFeeds, opts.LiveRegion = feeds, strings.Join(region, "")
 	}
 	ch, err := terraform.New().ParseChange(strings.NewReader(plan), opts)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := impact.Evaluate(context.Background(), impact.Input{Base: estate, BaseChange: ch.Before, Change: ch.After,
-		Unknown: ch.Unknown, Outside: ch.Outside, Slug: "acme/infra", SHA: "c0ffee"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return r
+	return judged(t, estate, ch)
 }
 
 // The role web is account administrator, and this configuration manages it.
@@ -224,7 +227,7 @@ func TestANewGroupLettingInASharedOne(t *testing.T) {
 	plan := planOf(t, nil, []res{sg, db})
 
 	r := verdict(t, plan)
-	if len(r.Blocking) != 0 || !strings.Contains(r.Incomplete, "security group sg-0live is let into sg-planned:aws_security_group.db on tcp/5432") {
+	if len(r.Blocking) != 0 || !strings.Contains(r.Incomplete, "security group sg-0live is let into aws_security_group.db on tcp/5432") {
 		t.Errorf("plan alone: routes %v, incomplete %q", routes(r), r.Incomplete)
 	}
 	r = verdictLive(t, plan, sharedWeb(t, []any{perm(443, "0.0.0.0/0")}, true))
@@ -299,7 +302,7 @@ func TestThePlansInstanceIsTheOneJudged(t *testing.T) {
 	moved := inst("sg-0quiet")
 	moved.actions = []string{"update"}
 	ch, err := terraform.New().ParseChange(strings.NewReader(planOf(t, []res{quiet, inst("sg-0live")}, []res{quiet, moved})),
-		ingestion.Options{Account: account, EstateKnown: true, LiveFeeds: map[string][]byte{"cloudnet": sharedWeb(t, []any{perm(22, "0.0.0.0/0")}, true)}})
+		ingestion.Options{Account: account, LiveFeeds: map[string][]byte{"cloudnet": sharedWeb(t, []any{perm(22, "0.0.0.0/0")}, true)}})
 	if err != nil {
 		t.Fatal(err)
 	}

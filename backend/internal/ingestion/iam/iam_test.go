@@ -2,6 +2,7 @@ package iam
 
 import (
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -153,5 +154,54 @@ func TestPublicTrustIsOpenOnlyWithoutACondition(t *testing.T) {
 	}
 	if seen != len(want) {
 		t.Fatalf("saw %d of the %d roles", seen, len(want))
+	}
+}
+
+// Whoever asks what an identity may do takes the graph's word only where its policies came,
+// every one: a listing can name a policy, or a group, and not hold what it allows.
+func TestAnIdentityIsReadWhenEveryPolicyOfItCame(t *testing.T) {
+	const list = `{
+	  "UserDetailList": [
+	    {"UserName": "alone", "Arn": "arn:aws:iam::123456789012:user/alone"},
+	    {"UserName": "grouped", "Arn": "arn:aws:iam::123456789012:user/grouped", "GroupList": ["devs"]},
+	    {"UserName": "half-grouped", "Arn": "arn:aws:iam::123456789012:user/half-grouped", "GroupList": ["ops", "devs"]},
+	    {"UserName": "grouped-attached", "Arn": "arn:aws:iam::123456789012:user/grouped-attached", "GroupList": ["devs"], "AttachedManagedPolicies": [{"PolicyArn": "arn:aws:iam::123456789012:policy/unread"}]},
+	    {"UserName": "unlisted", "Arn": "arn:aws:iam::123456789012:user/unlisted", "GroupList": ["gone"]},
+	    {"UserName": "attached", "Arn": "arn:aws:iam::123456789012:user/attached", "AttachedManagedPolicies": [{"PolicyArn": "arn:aws:iam::123456789012:policy/unread"}]}
+	  ],
+	  "GroupDetailList": [
+	    {"GroupName": "devs", "AttachedManagedPolicies": [{"PolicyArn": "arn:aws:iam::123456789012:policy/read"}]},
+	    {"GroupName": "ops", "AttachedManagedPolicies": [{"PolicyArn": "arn:aws:iam::123456789012:policy/unread"}]}
+	  ],
+	  "RoleDetailList": [
+	    {"RoleName": "bare", "Arn": "arn:aws:iam::123456789012:role/bare"},
+	    {"RoleName": "attached", "Arn": "arn:aws:iam::123456789012:role/attached", "AttachedManagedPolicies": [{"PolicyArn": "arn:aws:iam::123456789012:policy/read"}]},
+	    {"RoleName": "half", "Arn": "arn:aws:iam::123456789012:role/half", "AttachedManagedPolicies": [{"PolicyArn": "arn:aws:iam::123456789012:policy/unread"}, {"PolicyArn": "arn:aws:iam::123456789012:policy/read"}]},
+	    {"RoleName": "capped", "Arn": "arn:aws:iam::123456789012:role/capped", "PermissionsBoundary": {"PermissionsBoundaryArn": "arn:aws:iam::123456789012:policy/unread"}}
+	  ],
+	  "Policies": [{"Arn": "arn:aws:iam::123456789012:policy/read", "PolicyVersionList": [{"IsDefaultVersion": true, "Document": {"Statement": [{"Effect": "Allow", "Action": "iam:*", "Resource": "*"}]}}]}]
+	}`
+	events, err := New().Parse(strings.NewReader(list), ingestion.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := map[string]bool{}
+	for _, n := range events[0].Nodes {
+		arn, _ := n.Properties[ontology.PropARN].(string)
+		read[arn[strings.LastIndex(arn, ":")+1:]] = n.Bool(ontology.PropPoliciesRead)
+	}
+	for who, want := range map[string]bool{
+		"user/alone": true, "user/grouped": true, "user/half-grouped": false, "user/grouped-attached": false, "user/unlisted": false, "user/attached": false,
+		// A cap nobody read takes nothing for granted: what the role may do is at most what is drawn.
+		"role/bare": true, "role/attached": true, "role/half": false, "role/capped": true,
+	} {
+		if got, listed := read[who]; got != want || !listed {
+			t.Errorf("%s: read %v (in the graph: %v), want %v", who, got, listed, want)
+		}
+	}
+	// What came of an identity read in part is drawn all the same.
+	half := ontology.NewID(ontology.LabelIAMRole, "arn:aws:iam::123456789012:role/half")
+	if !slices.ContainsFunc(events[0].Edges, func(e ontology.Edge) bool { return e.Type == ontology.EdgeCanEscalateTo && e.From == half }) {
+		t.Error("the policy of role half that came lets it escalate, and nothing says so")
 	}
 }

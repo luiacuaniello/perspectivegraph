@@ -2,6 +2,7 @@ package cloudnet
 
 import (
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -561,6 +562,124 @@ func TestECSServicesAreWorkloads(t *testing.T) {
 	}
 	if !lateral {
 		t.Error("the api service is in sg-web, which the database admits on 5432")
+	}
+}
+
+// A target registered by address is an instance's by any private address it has, and first
+// of all by the one that is an instance's own. The other addresses of a cluster's node are
+// its pods', and those of an interface ECS attached are a task's: that is where the load
+// balancer leads.
+func TestATargetIsAnInstancesByAnyOfItsAddresses(t *testing.T) {
+	const arn = "arn:aws:elasticloadbalancing:eu-west-1:123456789012:"
+	instance := func(id, first, more, tag string) string {
+		return `{ "InstanceId": "` + id + `", "PrivateIpAddress": "` + first + `", "SecurityGroups": [], "Tags": [ { "Key": "Name", "Value": "` + id + `" }, { "Key": "` + tag + `", "Value": "x" } ],
+		  "NetworkInterfaces": [ { "PrivateIpAddress": "` + first + `", "PrivateIpAddresses": [ { "PrivateIpAddress": "` + first + `" }, { "PrivateIpAddress": "` + more + `" } ] } ] }`
+	}
+	for _, c := range []struct{ name, target, instances, want string }{
+		{"its first one", "10.0.0.1", instance("i-a", "10.0.0.1", "10.0.0.2", "Team"), "i-a"},
+		{"a secondary one", "10.0.0.2", instance("i-a", "10.0.0.1", "10.0.0.2", "Team"), "i-a"},
+		{"the first of one, a secondary one of the next", "10.0.0.1", instance("i-a", "10.0.0.1", "10.0.0.2", "Team") + "," + instance("i-b", "10.0.0.3", "10.0.0.1", "Team"), "i-a"},
+		{"a secondary one of one, the first of the next", "10.0.0.1", instance("i-b", "10.0.0.3", "10.0.0.1", "Team") + "," + instance("i-a", "10.0.0.1", "10.0.0.2", "Team"), "i-a"},
+		{"the first one of a node", "10.0.0.1", instance("i-a", "10.0.0.1", "10.0.0.2", "kubernetes.io/cluster/prod"), "i-a"},
+		{"a pod's, on a node", "10.0.0.2", instance("i-a", "10.0.0.1", "10.0.0.2", "kubernetes.io/cluster/prod"), ""},
+		{"a pod's, on a node of a managed group", "10.0.0.2", instance("i-a", "10.0.0.1", "10.0.0.2", "eks:cluster-name"), ""},
+		{"a pod's, on a node by the tag AWS puts", "10.0.0.2", instance("i-a", "10.0.0.1", "10.0.0.2", "aws:eks:cluster-name"), ""},
+		{"on an interface another service describes", "10.0.0.2", strings.Replace(instance("i-a", "10.0.0.1", "10.0.0.2", "Team"), `"PrivateIpAddresses"`,
+			`"Description": "arn:aws:elasticloadbalancing:eu-west-1:123456789012:loadbalancer/net/edge/1", "PrivateIpAddresses"`, 1), "i-a"},
+		{"on an interface somebody described", "10.0.0.2", strings.Replace(instance("i-a", "10.0.0.1", "10.0.0.2", "Team"), `"PrivateIpAddresses"`,
+			`"Description": "web, see arn:aws:ecs:eu-west-1:123456789012:cluster/prod", "PrivateIpAddresses"`, 1), "i-a"},
+		{"a task's, on an interface of its own", "10.0.0.2", strings.Replace(instance("i-a", "10.0.0.1", "10.0.0.2", "Team"), `"PrivateIpAddresses"`,
+			`"Description": "arn:aws:ecs:eu-west-1:123456789012:attachment/1a2b", "PrivateIpAddresses"`, 1), ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			events, err := New().Parse(strings.NewReader(`{ "security_groups": [], "instances": [ `+c.instances+` ], "load_balancers": [ { "LoadBalancerArn": "`+arn+`loadbalancer/net/edge/1", "LoadBalancerName": "edge",
+			  "Type": "network", "Scheme": "internet-facing", "Listeners": [ { "Protocol": "TCP", "Port": 443 } ], "TargetGroups": [ { "TargetGroupArn": "`+arn+`targetgroup/t/1", "TargetType": "ip",
+			  "Protocol": "TCP", "Port": 8443, "Targets": [ { "Id": "`+c.target+`" } ] } ] } ] }`), ingestion.Options{Account: "123456789012"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			names, got := map[string]string{}, ""
+			for _, n := range events[0].Nodes {
+				names[n.ID] = n.Name
+			}
+			for _, e := range events[0].Edges {
+				if e.Type == ontology.EdgeRoutesTo {
+					got += names[e.To]
+				}
+			}
+			if got != c.want {
+				t.Errorf("leads to %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// Two VPCs can hand out the same address, and a target group is of one: it leads to the
+// instance of its own that has it, whichever is listed first, and to one of another VPC only
+// by an address no subnet of its own holds. Where a VPC is not said it may be either.
+func TestATargetIsTheInstanceOfItsOwnVPC(t *testing.T) {
+	type at struct{ id, vpc, first, other string }
+	here, there := at{"i-here", "vpc-1", "10.0.0.1", ""}, at{"i-there", "vpc-2", "10.0.0.1", ""}
+	for _, c := range []struct {
+		name, vpc, target string
+		instances         []at
+		want              []string
+	}{
+		{"its own, listed first", "vpc-1", "10.0.0.1", []at{here, there}, []string{"i-here"}},
+		{"its own, listed last", "vpc-1", "10.0.0.1", []at{there, here}, []string{"i-here"}},
+		{"its own by a second address", "vpc-1", "10.0.0.1", []at{there, {"i-here", "vpc-1", "10.0.0.7", "10.0.0.1"}}, []string{"i-here"}},
+		{"its own by a second address, in a subnet nobody lists", "vpc-3", "10.0.0.1", []at{there, {"i-here", "vpc-3", "10.0.0.7", "10.0.0.1"}}, []string{"i-here"}},
+		{"another's, by an address of its own subnets", "vpc-1", "10.0.0.1", []at{there}, nil},
+		{"another's, by an address that is none of its own", "vpc-1", "10.9.0.1", []at{{"i-there", "vpc-2", "10.9.0.1", ""}}, []string{"i-there"}},
+		{"another's second address, none of its own", "vpc-1", "10.9.0.1", []at{{"i-there", "vpc-2", "10.9.0.7", "10.9.0.1"}}, []string{"i-there"}},
+		{"an instance whose VPC is not said", "vpc-1", "10.0.0.1", []at{{"i-any", "", "10.0.0.1", ""}}, []string{"i-any"}},
+		{"a target group whose VPC is not said", "", "10.0.0.1", []at{here, there}, []string{"i-here", "i-there"}},
+		{"nobody's", "vpc-1", "10.0.0.9", []at{here, there}, nil},
+	} {
+		var hosts Hosts
+		hosts.Subnet("vpc-1", "10.0.0.0/24")
+		hosts.Subnet("vpc-2", "10.0.0.0/16")
+		hosts.Subnet("", "10.9.0.0/16")
+		for _, i := range c.instances {
+			hosts.Instance(i.id, i.vpc, i.first)
+			hosts.Other(i.id, i.vpc, i.other)
+		}
+		if got := hosts.At(c.vpc, c.target); !slices.Equal(got, c.want) {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// A load balancer leads to the services registered in its target groups whatever the group's
+// targets are: to a task's own address in awsvpc mode, to the port of the instance it runs on
+// in bridge or host mode, where the service has neither groups nor subnets to be reached by.
+func TestAServiceWithNoNetworkOfItsOwnIsBehindItsLoadBalancer(t *testing.T) {
+	const arn = "arn:aws:elasticloadbalancing:eu-west-1:123456789012:"
+	for _, kind := range []string{"instance", "ip"} {
+		events, err := New().Parse(strings.NewReader(`{ "security_groups": [], "instances": [], "load_balancers": [ { "LoadBalancerArn": "`+arn+`loadbalancer/net/edge/1",
+		  "LoadBalancerName": "edge", "Type": "network", "Scheme": "internet-facing", "Listeners": [ { "Protocol": "TCP", "Port": 443 } ], "TargetGroups": [ { "TargetGroupArn": "`+arn+`targetgroup/t/1",
+		  "TargetType": "`+kind+`", "Protocol": "TCP", "Port": 8443, "Targets": [] } ] } ], "ecs_services": [ { "serviceArn": "arn:aws:ecs:eu-west-1:123456789012:service/prod/api", "serviceName": "api",
+		  "clusterArn": "arn:aws:ecs:eu-west-1:123456789012:cluster/prod", "taskRoleArn": "arn:aws:iam::123456789012:role/app", "targetGroups": [ "`+arn+`targetgroup/t/1" ] } ] }`),
+			ingestion.Options{Account: "123456789012"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		byID, edges := map[string]ontology.Node{}, []string{}
+		for _, n := range events[0].Nodes {
+			byID[n.ID] = n
+		}
+		for _, e := range events[0].Edges {
+			edges = append(edges, byID[e.From].Name+" "+string(e.Type)+" "+byID[e.To].Name)
+		}
+		slices.Sort(edges)
+		if want := []string{"api " + string(ontology.EdgeAssumes) + " app", "edge " + string(ontology.EdgeRoutesTo) + " api"}; !slices.Equal(edges, want) {
+			t.Errorf("%s target group: edges %q, want %q", kind, edges, want)
+		}
+		for _, n := range byID {
+			if note, _ := n.Properties["net_reachability"].(string); n.Name == "api" && (n.InternetExposed() || !strings.Contains(note, "bridge or host networking")) {
+				t.Errorf("%s target group: a service with no network of its own is read as reached on its own, or without a word of it: %q", kind, note)
+			}
+		}
 	}
 }
 

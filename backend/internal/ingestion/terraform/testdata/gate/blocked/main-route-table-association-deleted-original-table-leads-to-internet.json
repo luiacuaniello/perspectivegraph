@@ -1,0 +1,24 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_main_route_table_association.m", "mode": "managed", "type": "aws_main_route_table_association", "name": "m", "values": {"id": "rtbassoc-m", "vpc_id": "vpc-0live", "route_table_id": "rtb-0priv", "original_route_table_id": "rtb-0orig"}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+
+  }},
+  "resource_changes": [
+    {"address": "aws_main_route_table_association.m", "change": {"actions": ["delete"]}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+
+      ]
+    }
+  }
+}

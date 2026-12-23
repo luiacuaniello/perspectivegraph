@@ -248,6 +248,17 @@ func (p ResourcePolicy) public(viaURL bool, authType string, actions []string) b
 // resource hands to principals, often in other accounts, that their own policies need not
 // mention.
 func (p ResourcePolicy) Grantees(actions ...string) []string {
+	return p.allowed(actions, func(pr string) bool { return strings.Contains(pr, ":role/") || strings.Contains(pr, ":user/") })
+}
+
+// Sessions are the sessions of roles, by ARN, that an Allow names for one of the actions in
+// place of their roles: it hands the access to one that goes by that name, and to no other.
+func (p ResourcePolicy) Sessions(actions ...string) []string {
+	return p.allowed(actions, func(pr string) bool { return RoleOfSession(pr) != "" })
+}
+
+// allowed are the principals of a kind that an Allow names for one of the actions, each once.
+func (p ResourcePolicy) allowed(actions []string, kind func(principal string) bool) []string {
 	var out []string
 	seen := map[string]bool{}
 	for _, s := range p.Statements {
@@ -255,7 +266,7 @@ func (p ResourcePolicy) Grantees(actions ...string) []string {
 			continue
 		}
 		for _, pr := range s.Principals {
-			if (strings.Contains(pr, ":role/") || strings.Contains(pr, ":user/")) && !seen[pr] {
+			if kind(pr) && !seen[pr] {
 				seen[pr] = true
 				out = append(out, pr)
 			}
@@ -378,6 +389,10 @@ func condValues(v any) []string {
 	}
 	return []string{fmt.Sprint(v)}
 }
+
+// Covers reports whether a pattern a policy names by - '*' standing for any run of
+// characters - matches all that another does.
+func Covers(pattern, other string) bool { return globMatch(pattern, other) }
 
 // globMatch matches an IAM action pattern, where '*' stands for any run of characters.
 func globMatch(pattern, s string) bool {
