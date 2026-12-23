@@ -1,0 +1,37 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_iam_role_policy_attachment.admin", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "admin", "values": {"role": "fn", "policy_arn": "arn:aws:iam::aws:policy/AdministratorAccess", "id": "fn-x"}},
+      {"address": "aws_lambda_function.f", "mode": "managed", "type": "aws_lambda_function", "name": "f", "values": {"id": "fn", "function_name": "fn", "arn": "arn:aws:lambda:eu-north-1:111122223333:function:fn", "role": "arn:aws:iam::111122223333:role/fn", "invoke_arn": "arn:aws:apigateway:eu-north-1:lambda:path/2015-03-31/functions/arn:aws:lambda:eu-north-1:111122223333:function:fn/invocations"}},
+      {"address": "aws_lambda_function_url.u", "mode": "managed", "type": "aws_lambda_function_url", "name": "u", "values": {"function_name": "fn", "authorization_type": "NONE", "id": "fn"}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_iam_role_policy_attachment.admin", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "admin", "values": {"role": "fn", "policy_arn": "arn:aws:iam::aws:policy/AdministratorAccess", "id": "fn-x"}},
+      {"address": "aws_lambda_function.f", "mode": "managed", "type": "aws_lambda_function", "name": "f", "values": {"id": "fn", "function_name": "fn", "arn": "arn:aws:lambda:eu-north-1:111122223333:function:fn", "role": "arn:aws:iam::111122223333:role/fn", "invoke_arn": "arn:aws:apigateway:eu-north-1:lambda:path/2015-03-31/functions/arn:aws:lambda:eu-north-1:111122223333:function:fn/invocations"}},
+      {"address": "aws_lambda_function_url.u", "mode": "managed", "type": "aws_lambda_function_url", "name": "u", "values": {"function_name": "fn", "authorization_type": "NONE", "id": "fn"}},
+      {"address": "aws_lambda_permission.p", "mode": "managed", "type": "aws_lambda_permission", "name": "p", "values": {"function_name": "fn", "action": "lambda:InvokeFunctionUrl", "principal": "*", "statement_id": "p", "function_url_auth_type": "NONE"}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_iam_role_policy_attachment.admin", "change": {"actions": ["no-op"]}},
+    {"address": "aws_lambda_function.f", "change": {"actions": ["no-op"]}},
+    {"address": "aws_lambda_function_url.u", "change": {"actions": ["no-op"]}},
+    {"address": "aws_lambda_permission.p", "change": {"actions": ["create"]}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_iam_role_policy_attachment.admin", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "admin", "expressions": {}},
+        {"address": "aws_lambda_function.f", "mode": "managed", "type": "aws_lambda_function", "name": "f", "expressions": {}},
+        {"address": "aws_lambda_function_url.u", "mode": "managed", "type": "aws_lambda_function_url", "name": "u", "expressions": {}},
+        {"address": "aws_lambda_permission.p", "mode": "managed", "type": "aws_lambda_permission", "name": "p", "expressions": {}}
+      ]
+    }
+  }
+}

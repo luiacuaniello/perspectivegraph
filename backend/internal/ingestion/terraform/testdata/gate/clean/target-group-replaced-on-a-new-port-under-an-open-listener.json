@@ -1,0 +1,38 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_security_group.lb", "mode": "managed", "type": "aws_security_group", "name": "lb", "values": {"id": "sg-0lb", "name": "lb", "vpc_id": "vpc-0live", "ingress": [{"from_port": 443, "to_port": 443, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"], "ipv6_cidr_blocks": [], "prefix_list_ids": [], "security_groups": [], "self": false}]}},
+      {"address": "aws_lb.edge", "mode": "managed", "type": "aws_lb", "name": "edge", "values": {"arn": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:loadbalancer/app/edge/0abcedge", "id": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:loadbalancer/app/edge/0abcedge", "name": "edge", "internal": false, "ip_address_type": "ipv4", "load_balancer_type": "application", "region": "eu-north-1", "security_groups": ["sg-0lb"], "subnets": ["subnet-0live"], "subnet_mapping": [{"subnet_id": "subnet-0live", "allocation_id": "", "private_ipv4_address": ""}], "vpc_id": "vpc-0live", "tags": {}}},
+      {"address": "aws_lb_target_group.app", "mode": "managed", "type": "aws_lb_target_group", "name": "app", "values": {"arn": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:targetgroup/app-8080/0defapp", "id": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:targetgroup/app-8080/0defapp", "name": "app-8080", "port": 8080, "protocol": "HTTP", "target_type": "ip", "vpc_id": "vpc-0live", "region": "eu-north-1"}},
+      {"address": "aws_lb_listener.https", "mode": "managed", "type": "aws_lb_listener", "name": "https", "values": {"arn": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:listener/app/edge/0abcedge/l1", "id": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:listener/app/edge/0abcedge/l1", "load_balancer_arn": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:loadbalancer/app/edge/0abcedge", "port": 443, "protocol": "HTTPS", "region": "eu-north-1", "default_action": [{"authenticate_cognito": [], "authenticate_oidc": [], "fixed_response": [], "forward": [], "jwt_validation": [], "order": 1, "redirect": [], "type": "forward", "target_group_arn": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:targetgroup/app-8080/0defapp"}]}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_security_group.lb", "mode": "managed", "type": "aws_security_group", "name": "lb", "values": {"id": "sg-0lb", "name": "lb", "vpc_id": "vpc-0live", "ingress": [{"from_port": 443, "to_port": 443, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"], "ipv6_cidr_blocks": [], "prefix_list_ids": [], "security_groups": [], "self": false}]}},
+      {"address": "aws_lb.edge", "mode": "managed", "type": "aws_lb", "name": "edge", "values": {"arn": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:loadbalancer/app/edge/0abcedge", "id": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:loadbalancer/app/edge/0abcedge", "name": "edge", "internal": false, "ip_address_type": "ipv4", "load_balancer_type": "application", "region": "eu-north-1", "security_groups": ["sg-0lb"], "subnets": ["subnet-0live"], "subnet_mapping": [{"subnet_id": "subnet-0live", "allocation_id": "", "private_ipv4_address": ""}], "vpc_id": "vpc-0live", "tags": {}}},
+      {"address": "aws_lb_target_group.app", "mode": "managed", "type": "aws_lb_target_group", "name": "app", "values": {"name": "app-9090", "port": 9090, "protocol": "HTTP", "target_type": "ip", "vpc_id": "vpc-0live", "region": "eu-north-1"}},
+      {"address": "aws_lb_listener.https", "mode": "managed", "type": "aws_lb_listener", "name": "https", "values": {"arn": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:listener/app/edge/0abcedge/l1", "id": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:listener/app/edge/0abcedge/l1", "load_balancer_arn": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:loadbalancer/app/edge/0abcedge", "port": 443, "protocol": "HTTPS", "region": "eu-north-1", "default_action": [{"authenticate_cognito": [], "authenticate_oidc": [], "fixed_response": [], "forward": [], "jwt_validation": [], "order": 1, "redirect": [], "type": "forward"}]}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_security_group.lb", "change": {"actions": ["no-op"]}},
+    {"address": "aws_lb.edge", "change": {"actions": ["no-op"]}},
+    {"address": "aws_lb_target_group.app", "change": {"actions": ["create", "delete"], "after_unknown": {"arn": true, "id": true}}},
+    {"address": "aws_lb_listener.https", "change": {"actions": ["update"], "after_unknown": {"default_action": [{"target_group_arn": true}]}}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_security_group.lb", "mode": "managed", "type": "aws_security_group", "name": "lb", "expressions": {}},
+        {"address": "aws_lb.edge", "mode": "managed", "type": "aws_lb", "name": "edge", "expressions": {}},
+        {"address": "aws_lb_target_group.app", "mode": "managed", "type": "aws_lb_target_group", "name": "app", "expressions": {}},
+        {"address": "aws_lb_listener.https", "mode": "managed", "type": "aws_lb_listener", "name": "https", "expressions": {"default_action": [{"type": {"constant_value": "forward"}, "target_group_arn": {"references": ["aws_lb_target_group.app.arn", "aws_lb_target_group.app"]}}]}}
+      ]
+    }
+  }
+}

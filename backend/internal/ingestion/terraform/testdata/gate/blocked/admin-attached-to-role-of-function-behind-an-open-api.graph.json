@@ -1,0 +1,6 @@
+{
+  "apigateway": {"account": "111122223333", "region": "eu-north-1", "rest_apis": [{"id": "abc123", "name": "orders", "endpointTypes": ["REGIONAL"], "policy": null, "stages": ["prod"], "methods": [{"path": "/", "httpMethod": "POST", "authorizationType": "NONE", "integrationType": "AWS_PROXY", "integrationUri": "arn:aws:apigateway:eu-north-1:lambda:path/2015-03-31/functions/arn:aws:lambda:eu-north-1:111122223333:function:orders/invocations"}]}], "http_apis": []},
+  "cloudnet": {"provider": "aws", "security_groups": [], "instances": [], "vpc_peerings": [], "subnets": [], "route_tables": [], "network_acls": [], "instance_profiles": []},
+  "iam": {"UserDetailList": [], "GroupDetailList": [], "RoleDetailList": [], "Policies": []},
+  "lambda": {"functions": [{"FunctionName": "orders", "FunctionArn": "arn:aws:lambda:eu-north-1:111122223333:function:orders", "Role": "arn:aws:iam::111122223333:role/web", "Tags": {}}]}
+}

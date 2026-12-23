@@ -1,0 +1,38 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_security_group.own", "mode": "managed", "type": "aws_security_group", "name": "own", "values": {"id": "sg-0own", "name": "own", "vpc_id": "vpc-0live", "ingress": [{"from_port": 22, "to_port": 22, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"], "ipv6_cidr_blocks": [], "prefix_list_ids": [], "security_groups": [], "self": false}]}},
+      {"address": "aws_iam_instance_profile.web", "mode": "managed", "type": "aws_iam_instance_profile", "name": "web", "values": {"name": "web", "arn": "arn:aws:iam::111122223333:instance-profile/web", "role": "web"}},
+      {"address": "aws_iam_role_policy_attachment.admin", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "admin", "values": {"role": "web", "policy_arn": "arn:aws:iam::aws:policy/AdministratorAccess", "id": "web-x"}},
+      {"address": "data.aws_launch_template.t", "mode": "data", "type": "aws_launch_template", "name": "t", "values": {"id": "lt-1", "name": "t", "iam_instance_profile": [{"arn": "arn:aws:iam::111122223333:instance-profile/web", "name": ""}], "latest_version": 1, "default_version": 1}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_security_group.own", "mode": "managed", "type": "aws_security_group", "name": "own", "values": {"id": "sg-0own", "name": "own", "vpc_id": "vpc-0live", "ingress": [{"from_port": 22, "to_port": 22, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"], "ipv6_cidr_blocks": [], "prefix_list_ids": [], "security_groups": [], "self": false}]}},
+      {"address": "aws_iam_instance_profile.web", "mode": "managed", "type": "aws_iam_instance_profile", "name": "web", "values": {"name": "web", "arn": "arn:aws:iam::111122223333:instance-profile/web", "role": "web"}},
+      {"address": "aws_iam_role_policy_attachment.admin", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "admin", "values": {"role": "web", "policy_arn": "arn:aws:iam::aws:policy/AdministratorAccess", "id": "web-x"}},
+      {"address": "aws_instance.web", "mode": "managed", "type": "aws_instance", "name": "web", "values": {"subnet_id": "subnet-0live", "vpc_security_group_ids": ["sg-0own"], "associate_public_ip_address": true, "launch_template": [{"id": "lt-1", "name": "t", "version": "1"}], "tags": {"Name": "web-1"}}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_security_group.own", "change": {"actions": ["no-op"]}},
+    {"address": "aws_iam_instance_profile.web", "change": {"actions": ["no-op"]}},
+    {"address": "aws_iam_role_policy_attachment.admin", "change": {"actions": ["no-op"]}},
+    {"address": "aws_instance.web", "change": {"actions": ["create"], "after_unknown": {"id": true, "public_ip": true, "private_ip": true, "iam_instance_profile": true, "primary_network_interface_id": true}}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_security_group.own", "mode": "managed", "type": "aws_security_group", "name": "own", "expressions": {}},
+        {"address": "aws_iam_instance_profile.web", "mode": "managed", "type": "aws_iam_instance_profile", "name": "web", "expressions": {}},
+        {"address": "aws_iam_role_policy_attachment.admin", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "admin", "expressions": {}},
+        {"address": "aws_instance.web", "mode": "managed", "type": "aws_instance", "name": "web", "expressions": {}}
+      ]
+    }
+  }
+}

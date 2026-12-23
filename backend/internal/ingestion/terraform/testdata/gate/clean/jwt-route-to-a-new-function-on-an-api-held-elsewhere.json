@@ -1,0 +1,33 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_lambda_function.orders", "mode": "managed", "type": "aws_lambda_function", "name": "orders", "values": {"function_name": "orders", "role": "arn:aws:iam::111122223333:role/fn", "runtime": "python3.13", "handler": "app.handler", "package_type": "Zip", "memory_size": 128, "timeout": 3, "publish": false, "region": "eu-north-1", "tags": {}}},
+      {"address": "aws_apigatewayv2_integration.orders", "mode": "managed", "type": "aws_apigatewayv2_integration", "name": "orders", "values": {"api_id": "h9outside", "integration_type": "AWS_PROXY", "integration_method": "POST", "connection_type": "INTERNET", "payload_format_version": "2.0", "region": "eu-north-1"}},
+      {"address": "aws_apigatewayv2_route.orders", "mode": "managed", "type": "aws_apigatewayv2_route", "name": "orders", "values": {"api_id": "h9outside", "route_key": "GET /orders", "authorization_type": "JWT", "api_key_required": false, "authorizer_id": "au1", "region": "eu-north-1"}},
+      {"address": "aws_lambda_permission.api", "mode": "managed", "type": "aws_lambda_permission", "name": "api", "values": {"function_name": "orders", "principal": "apigateway.amazonaws.com", "action": "lambda:InvokeFunction", "statement_id": "api", "source_arn": "arn:aws:execute-api:eu-north-1:111122223333:h9outside/*/*", "region": "eu-north-1"}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_lambda_function.orders", "change": {"actions": ["create"], "after_unknown": {"id": true, "arn": true, "invoke_arn": true}}},
+    {"address": "aws_apigatewayv2_integration.orders", "change": {"actions": ["create"], "after_unknown": {"id": true, "integration_uri": true}}},
+    {"address": "aws_apigatewayv2_route.orders", "change": {"actions": ["create"], "after_unknown": {"id": true, "target": true}}},
+    {"address": "aws_lambda_permission.api", "change": {"actions": ["create"], "after_unknown": {"id": true, "statement_id_prefix": true}}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_lambda_function.orders", "mode": "managed", "type": "aws_lambda_function", "name": "orders", "expressions": {}},
+        {"address": "aws_apigatewayv2_integration.orders", "mode": "managed", "type": "aws_apigatewayv2_integration", "name": "orders", "expressions": {"integration_uri": {"references": ["aws_lambda_function.orders.invoke_arn", "aws_lambda_function.orders"]}}},
+        {"address": "aws_apigatewayv2_route.orders", "mode": "managed", "type": "aws_apigatewayv2_route", "name": "orders", "expressions": {"target": {"references": ["aws_apigatewayv2_integration.orders.id", "aws_apigatewayv2_integration.orders"]}}},
+        {"address": "aws_lambda_permission.api", "mode": "managed", "type": "aws_lambda_permission", "name": "api", "expressions": {}}
+      ]
+    }
+  }
+}

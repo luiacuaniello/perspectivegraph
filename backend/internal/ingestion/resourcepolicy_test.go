@@ -2,6 +2,7 @@ package ingestion
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"unicode/utf8"
 )
@@ -162,7 +163,9 @@ func TestResourcePolicyConfined(t *testing.T) {
 func TestResourcePolicyGrantees(t *testing.T) {
 	p, err := ParseResourcePolicy(map[string]any{"Statement": []any{
 		map[string]any{"Effect": "Allow", "Principal": map[string]any{"AWS": []any{
-			"arn:aws:iam::222222222222:role/analytics", "222222222222", "arn:aws:iam::333333333333:user/ops"}},
+			"arn:aws:iam::222222222222:role/analytics", "222222222222", "arn:aws:iam::333333333333:user/ops",
+			"arn:aws:sts::222222222222:assumed-role/analytics/nightly", "arn:aws:sts::555555555555:assumed-role/reports/nightly",
+			"arn:aws:sts::222222222222:assumed-role/analytics/nightly", "arn:aws:sts::222222222222:federated-user/ana"}},
 			"Action": "s3:GetObject"},
 		map[string]any{"Effect": "Allow", "Principal": map[string]any{"AWS": "arn:aws:iam::444444444444:role/other"},
 			"Action": "s3:ListBucket"},
@@ -173,6 +176,12 @@ func TestResourcePolicyGrantees(t *testing.T) {
 	got := p.Grantees("s3:GetObject")
 	if len(got) != 2 || got[0] != "arn:aws:iam::222222222222:role/analytics" || got[1] != "arn:aws:iam::333333333333:user/ops" {
 		t.Errorf("grantees of s3:GetObject = %v, want the role and the user, not the bare account or the ListBucket grant", got)
+	}
+	if got := p.Sessions("s3:GetObject"); strings.Join(got, " ") != "arn:aws:sts::222222222222:assumed-role/analytics/nightly arn:aws:sts::555555555555:assumed-role/reports/nightly" {
+		t.Errorf("sessions let in to s3:GetObject = %v, want the two, each once", got)
+	}
+	if got := p.Sessions("s3:ListBucket"); len(got) != 0 {
+		t.Errorf("sessions let in to s3:ListBucket = %v, want none", got)
 	}
 }
 

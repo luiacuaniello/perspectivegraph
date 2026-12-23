@@ -61,6 +61,7 @@ func (t *sdkTransport) fetchLambda(ctx context.Context) ([]byte, error) {
 		return nil, nil
 	}
 	var b lambdaBundle
+	var untagged error // the first refusal to read a function's tags, which can mark it as a crown jewel
 	var marker *string
 	for {
 		out, err := t.lambda.ListFunctions(ctx, &lambda.ListFunctionsInput{Marker: marker})
@@ -85,8 +86,12 @@ func (t *sdkTransport) fetchLambda(ctx context.Context) ([]byte, error) {
 			case !notFound(err):
 				return nil, fmt.Errorf("policy of %s: %w", f.FunctionName, err)
 			}
-			if tags, err := t.lambda.ListTags(ctx, &lambda.ListTagsInput{Resource: fn.FunctionArn}); err == nil {
+			tags, err := t.lambda.ListTags(ctx, &lambda.ListTagsInput{Resource: fn.FunctionArn})
+			switch {
+			case err == nil:
 				f.Tags = tags.Tags
+			case !notFound(err) && untagged == nil:
+				untagged = fmt.Errorf("tags of %s not read: %w", f.FunctionName, err)
 			}
 			b.Functions = append(b.Functions, f)
 		}
@@ -98,7 +103,11 @@ func (t *sdkTransport) fetchLambda(ctx context.Context) ([]byte, error) {
 	if len(b.Functions) == 0 {
 		return nil, nil
 	}
-	return json.Marshal(b)
+	raw, err := json.Marshal(b)
+	if err != nil {
+		return nil, err
+	}
+	return raw, untagged
 }
 
 // notFound reports Lambda's "this function has no such thing": no URL, no policy.
@@ -107,7 +116,8 @@ func notFound(err error) bool {
 	return errors.As(err, &nf)
 }
 
-// ecsServiceJSON is one ECS service in awsvpc mode, flattened into the network bundle.
+// ecsServiceJSON is one ECS service, flattened into the network bundle: its groups, subnets
+// and public address in awsvpc mode, none of them in bridge or host mode.
 type ecsServiceJSON struct {
 	ServiceArn     string   `json:"serviceArn"`
 	ServiceName    string   `json:"serviceName"`
@@ -117,10 +127,35 @@ type ecsServiceJSON struct {
 	SecurityGroups []string `json:"securityGroups,omitempty"`
 	Subnets        []string `json:"subnets,omitempty"`
 	TargetGroups   []string `json:"targetGroups,omitempty"`
+	Registries     []string `json:"serviceRegistries,omitempty"` // Cloud Map services
 }
 
-// ecsServices reads every ECS service in the region that runs in awsvpc mode - the mode
-// with its own security groups - and the task role of its task definition.
+// defaultGroups puts each ECS service that names no security group in the one AWS puts it
+// in: the default one of the VPC of its subnets.
+func (b *networkBundle) defaultGroups() {
+	groupOf, vpcOf := map[string]string{}, map[string]string{}
+	for _, g := range b.SecurityGroups {
+		if g.GroupName == "default" {
+			groupOf[g.VpcID] = g.GroupID
+		}
+	}
+	for _, sn := range b.Subnets {
+		vpcOf[sn.SubnetID] = sn.VpcID
+	}
+	for i := range b.ECSServices {
+		svc := &b.ECSServices[i]
+		if len(svc.SecurityGroups) > 0 || len(svc.Subnets) == 0 {
+			continue
+		}
+		if id := groupOf[vpcOf[svc.Subnets[0]]]; id != "" {
+			svc.SecurityGroups = []string{id}
+		}
+	}
+}
+
+// ecsServices reads every ECS service in the region that something can reach - in awsvpc
+// mode, which has a network of its own, or registered with a load balancer or Cloud Map -
+// and the task role of its task definition.
 func (t *sdkTransport) ecsServices(ctx context.Context) ([]ecsServiceJSON, error) {
 	if t.ecs == nil {
 		return nil, nil
@@ -154,17 +189,22 @@ func (t *sdkTransport) ecsServices(ctx context.Context) ([]ecsServiceJSON, error
 					return nil, fmt.Errorf("describe services of %s: %w", cluster, err)
 				}
 				for _, s := range desc.Services {
-					nc := s.NetworkConfiguration
-					if nc == nil || nc.AwsvpcConfiguration == nil {
-						continue // bridge or host networking: no security groups of its own
-					}
-					svc := ecsServiceJSON{ServiceArn: aws.ToString(s.ServiceArn), ServiceName: aws.ToString(s.ServiceName),
-						ClusterArn: cluster, AssignPublicIP: string(nc.AwsvpcConfiguration.AssignPublicIp),
-						SecurityGroups: nc.AwsvpcConfiguration.SecurityGroups, Subnets: nc.AwsvpcConfiguration.Subnets}
+					svc := ecsServiceJSON{ServiceArn: aws.ToString(s.ServiceArn), ServiceName: aws.ToString(s.ServiceName), ClusterArn: cluster}
 					for _, lb := range s.LoadBalancers {
 						if tg := aws.ToString(lb.TargetGroupArn); tg != "" {
 							svc.TargetGroups = append(svc.TargetGroups, tg)
 						}
+					}
+					for _, r := range s.ServiceRegistries {
+						if arn := aws.ToString(r.RegistryArn); arn != "" {
+							svc.Registries = append(svc.Registries, arn)
+						}
+					}
+					if nc := s.NetworkConfiguration; nc != nil && nc.AwsvpcConfiguration != nil {
+						svc.AssignPublicIP = string(nc.AwsvpcConfiguration.AssignPublicIp)
+						svc.SecurityGroups, svc.Subnets = nc.AwsvpcConfiguration.SecurityGroups, nc.AwsvpcConfiguration.Subnets
+					} else if len(svc.TargetGroups)+len(svc.Registries) == 0 {
+						continue // bridge or host networking, and nothing leads to it
 					}
 					if td := aws.ToString(s.TaskDefinition); td != "" {
 						role, seen := taskRoles[td]
