@@ -194,12 +194,105 @@ func TestAccountAndRegionFromThePlan(t *testing.T) {
 	}
 }
 
+// The Region of a plan is the one its provider is given - written, or by a variable - and,
+// where the configuration does not say, the one its resources say, or a data source that
+// reads the provider's. A read of another Region is of nothing the plan has.
+func TestTheRegionAPlanIsOf(t *testing.T) {
+	const own, far = "eu-north-1", "us-east-1"
+	held := map[string]bool{"vpc-0a1": true} // what an account read in far has
+	from := func(refs ...string) string {
+		return fmt.Sprintf(`{"provider_config": {"aws": {"name": "aws", "expressions": {"region": {"references": ["%s"]}}}}, "root_module": {}}`, strings.Join(refs, `", "`))
+	}
+	// The default provider in one Region, and a second one, by which f is planned, in another.
+	second := func(first, region string) string {
+		return `{"provider_config": {"aws": {"name": "aws", "expressions": {"region": {"constant_value": "` + first + `"}}}, "aws.b": {"name": "aws", "alias": "b", "expressions": {"region": ` + region + `}}},
+			"root_module": {"resources": [{"address": "aws_lambda_function.f", "mode": "managed", "type": "aws_lambda_function", "name": "f", "provider_config_key": "aws.b", "expressions": {}}]}}`
+	}
+	fn := func(name, arn string) string {
+		return fmt.Sprintf(`{"address": "aws_lambda_function.%s", "mode": "managed", "type": "aws_lambda_function", "name": "%s", "values": {"function_name": "%s"%s}}`, name, name, name, arn)
+	}
+	in := func(region string) string {
+		return `, "arn": "arn:aws:lambda:` + region + `:111122223333:function:f"`
+	}
+	current := `{"address": "data.aws_region.current", "mode": "data", "type": "aws_region", "name": "current", "values": {"id": "` + own + `", "name": "` + own + `"}}`
+	for _, c := range []struct {
+		name, config string
+		resources    []string
+		region       string
+		elsewhere    bool // than far, by what it has there
+	}{
+		{"written", `{"provider_config": {"aws": {"name": "aws", "expressions": {"region": {"constant_value": "` + own + `"}}}}, "root_module": {}}`, []string{fn("f", in(far))}, own, false},
+		{"by a variable", from("var.region"), nil, own, true},
+		{"by a variable, and its ARNs say another", from("var.region"), []string{fn("f", in(far))}, own, false},
+		{"by a variable with no value", from("var.unset"), nil, "", false},
+		{"by one of two variables", from("var.region", "var.other"), nil, "", false},
+		{"by a variable that holds no Region", from("var.name"), nil, "", false},
+		{"by one of a Region and one that holds none", from("var.name", "var.region"), nil, own, true},
+		{"by those, and its ARNs say another", from("var.name", "var.region"), []string{fn("f", in(far))}, far, false},
+		{"written, and what it has is of another provider's", second(far, `{"constant_value": "`+own+`"}`), []string{fn("f", "")}, far, true},
+		{"what it has is of another provider's, set by a variable", second(own, `{"references": ["var.other"]}`), []string{fn("f", "")}, own, false},
+		{"of another provider's, which does not say", second(own, `{"references": ["local.region"]}`), []string{fn("f", "")}, own, true},
+		{"of a module's own provider's, set by its variable", strings.ReplaceAll(second(own, `{"references": ["var.other"]}`), `"aws.b"`, `"module.m:aws"`), []string{fn("f", "")}, own, true},
+		{"one of two resources there", second(own, `{"constant_value": "`+far+`"}`), []string{fn("f", ""), fn("g", in(own))}, own, false},
+		{"one that names what is there", from("var.region"), []string{fn("f", `, "vpc_config": [{"vpc_id": "vpc-0a1"}]`)}, own, false},
+		{"by what its resources say", "{}", []string{fn("f", in(own)), current}, own, true},
+		{"by a data source", "{}", []string{fn("f", ""), current}, own, true},
+		{"nothing says", "{}", []string{fn("f", "")}, "", false},
+	} {
+		plan := `{"format_version": "1.2", "variables": {"region": {"value": "` + own + `"}, "other": {"value": "` + far + `"}, "name": {"value": "orders"}}, "prior_state": {"values": {"root_module": {"resources": [` +
+			strings.Join(c.resources, ",") + `]}}}, "planned_values": {"root_module": {}}, "resource_changes": [], "configuration": ` + c.config + `}`
+		p, err := Read(strings.NewReader(plan), "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Region != c.region || p.elsewhereThan(far, held) != c.elsewhere || p.elsewhereThan("", held) {
+			t.Errorf("%s: of %q, elsewhere than %s: %v, want %q and %v", c.name, p.Region, far, p.elsewhereThan(far, held), c.region, c.elsewhere)
+		}
+	}
+}
+
 func TestNotAPlan(t *testing.T) {
 	if _, err := Read(strings.NewReader(`{"format_version":"1.0","values":{}}`), "", ""); err == nil {
 		t.Error("a state file, not a plan, must be refused")
 	}
 	if _, err := Read(strings.NewReader(`{`), "", ""); err == nil {
 		t.Error("broken JSON must be refused")
+	}
+}
+
+// A plan Terraform stopped making holds what it had planned until then, and says nothing of
+// the rest: it is refused, whole as it looks.
+func TestAPlanTerraformStoppedMakingIsRefused(t *testing.T) {
+	plan := func(errored string) string {
+		return `{"format_version": "1.2", "planned_values": {"root_module": {}}, "resource_changes": [], "complete": false` + errored + `}`
+	}
+	if _, err := Read(strings.NewReader(plan(`, "errored": true`)), "", ""); err == nil || !strings.Contains(err.Error(), "stopped with an error") {
+		t.Errorf("err = %v", err)
+	}
+	if _, err := Read(strings.NewReader(plan("")), "", ""); err != nil {
+		t.Errorf("a plan that is not complete, and is not in error: %v", err)
+	}
+}
+
+// Every resource is in the state the plan leads to once: one the plan shows there and has no
+// entry for, one it says nothing at all about, one it forgets.
+func TestAResourceIsReadOnceInTheStateThePlanLeadsTo(t *testing.T) {
+	role := func(name string) string {
+		return `{"address": "aws_iam_role.` + name + `", "mode": "managed", "type": "aws_iam_role", "name": "` + name + `", "values": {"name": "` + name + `"}}`
+	}
+	p, err := Read(strings.NewReader(`{"format_version": "1.2",
+	  "prior_state": {"values": {"root_module": {"resources": [`+role("shown")+`,`+role("unsaid")+`,`+role("forgotten")+`,`+role("destroyed")+`]}}},
+	  "planned_values": {"root_module": {"resources": [`+role("shown")+`]}},
+	  "resource_changes": [{"address": "aws_iam_role.forgotten", "change": {"actions": ["forget"]}}, {"address": "aws_iam_role.destroyed", "change": {"actions": ["delete"]}}]}`), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, r := range p.Resources(Planned, "aws_iam_role") {
+		got = append(got, r.Name)
+	}
+	if want := "forgotten shown unsaid"; strings.Join(got, " ") != want {
+		t.Errorf("read %v, want %s", got, want)
 	}
 }
 
@@ -275,7 +368,7 @@ func TestReadingAPlanGrowsWithItsSize(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := p.change(ingestion.Options{EstateKnown: true}); err != nil {
+		if _, err := p.change(ingestion.Options{}); err != nil {
 			t.Fatal(err)
 		}
 		runtime.ReadMemStats(&after)
@@ -344,4 +437,94 @@ func hostilePlan(t *testing.T, n int) []byte {
 		t.Fatal(err)
 	}
 	return raw
+}
+
+// A plan is of the account its resources are in. An ARN written in it may be of anyone's - a
+// partner a role trusts, AWS where it delivers logs from - and the credentials of a provider
+// that only looks things up are not where the resources go.
+func TestAPlanIsOfTheAccountItsResourcesAreIn(t *testing.T) {
+	const own, second, partner = "111122223333", "444455556666", "999988887777"
+	role := func(name, account string, trusts ...string) string {
+		arn := ""
+		if account != "" {
+			arn = fmt.Sprintf(`, "arn": "arn:aws:iam::%s:role/%s"`, account, name)
+		}
+		return fmt.Sprintf(`{"address": "aws_iam_role.%s", "mode": "managed", "type": "aws_iam_role", "name": "%s", "values": {"name": "%s", "assume_role_policy": "%s"%s}}`,
+			name, name, name, strings.Join(trusts, " "), arn)
+	}
+	caller := func(name, account string) string {
+		return fmt.Sprintf(`{"address": "data.aws_caller_identity.%s", "mode": "data", "type": "aws_caller_identity", "name": "%s", "values": {"account_id": "%s"}}`, name, name, account)
+	}
+	trusted := []string{"arn:aws:iam::" + partner + ":role/a", "arn:aws:iam::" + partner + ":role/b", "arn:aws:iam::" + partner + ":role/c"}
+	// Role a is planned with a provider of its own, whose credentials are written as given,
+	// and role b, and data.aws_caller_identity.me, with the default one.
+	const profile = `"profile": {"references": ["var.workload"]}`
+	apart := func(credentials string) string {
+		return `{"provider_config": {"aws": {"name": "aws"}, "aws.workload": {"name": "aws", "alias": "workload", "expressions": {"region": {"constant_value": "us-east-1"}` + credentials + `}}}, "root_module": {"resources": [
+			{"address": "aws_iam_role.a", "mode": "managed", "type": "aws_iam_role", "name": "a", "provider_config_key": "aws.workload"},
+			{"address": "aws_iam_role.b", "mode": "managed", "type": "aws_iam_role", "name": "b", "provider_config_key": "aws"},
+			{"address": "data.aws_caller_identity.me", "mode": "data", "type": "aws_caller_identity", "name": "me", "provider_config_key": "aws"},
+			{"address": "data.aws_caller_identity.workload", "mode": "data", "type": "aws_caller_identity", "name": "workload", "provider_config_key": "aws.workload"}]}}`
+	}
+	// assumes are the blocks of a provider that assumes a role of each account, one after the
+	// other; "" is one the plan does not say.
+	assumes := func(block string, accounts ...string) string {
+		var roles []string
+		for _, a := range accounts {
+			if a == "" {
+				roles = append(roles, `{"role_arn": {"references": ["var.role"]}}`)
+				continue
+			}
+			roles = append(roles, `{"policy_arns": {"constant_value": ["arn:aws:iam::`+partner+`:policy/p"]}, "role_arn": {"constant_value": "arn:aws:iam::`+a+`:role/deploy"}}`)
+		}
+		return `, "` + block + `": [` + strings.Join(roles, ", ") + `]`
+	}
+	for _, c := range []struct {
+		name     string
+		prior    []string
+		alone    string            // the account of the plan on its own
+		compared map[string]string // and compared with an estate of each
+		config   string
+	}{
+		{"nothing says", []string{role("a", "")}, "", map[string]string{own: own, "": ""}, "{}"},
+		{"only what a role trusts says", []string{role("a", "", trusted...)}, partner, map[string]string{own: own, partner: partner, "": partner}, "{}"},
+		{"its resources say, a partner is named more", []string{role("a", own, trusted...)}, own, map[string]string{own: own, partner: own, second: own}, "{}"},
+		{"its resources are in two", []string{role("a", second), role("b", own), role("c", own)}, own, map[string]string{own: own, second: second, partner: own}, "{}"},
+		{"as many in each", []string{role("a", second), role("b", own)}, own, map[string]string{second: second}, "{}"},
+		{"the credentials say", []string{caller("me", own), role("a", "", trusted...)}, own, map[string]string{own: own, partner: own}, "{}"},
+		{"the credentials are another account's", []string{caller("dns", second), role("a", own)}, own, map[string]string{own: own, second: second, partner: own}, "{}"},
+		{"the credentials are of a provider no resource is planned with", []string{caller("me", second), role("a", own)}, own, map[string]string{own: own, second: own, partner: own}, apart(", " + profile)},
+		{"those are, and the resources are new", []string{caller("me", second), role("a", "")}, "", map[string]string{own: own, second: second}, apart(", " + profile)},
+		{"those of the provider the resources are planned with", []string{caller("me", second), caller("workload", own), role("a", "")}, own, map[string]string{own: own, second: own}, apart(", " + profile)},
+		{"the provider assumes a role, and the resources are new", []string{caller("me", second), role("a", "", trusted...)}, own, map[string]string{own: own, second: own}, apart(assumes("assume_role", own))},
+		{"it does with a token", []string{caller("me", second), role("a", "", trusted...)}, own, map[string]string{own: own, second: own}, apart(assumes("assume_role_with_web_identity", own))},
+		{"it assumes one role with another's", []string{role("a", "")}, own, map[string]string{own: own, second: own}, apart(assumes("assume_role", second, own))},
+		{"the last of which nothing says", []string{role("a", "")}, "", map[string]string{own: own, second: second}, apart(assumes("assume_role", second, ""))},
+		{"another provider assumes one, and nothing says of the first", []string{role("a", ""), role("b", "")}, "", map[string]string{own: own, second: second}, apart(assumes("assume_role", second))},
+		{"another provider assumes one, and the credentials of the first say", []string{caller("me", own), role("a", ""), role("b", "")}, second, map[string]string{own: own, second: second, partner: second}, apart(assumes("assume_role", second))},
+		{"what is held is of the other's, and nothing says of the first", []string{role("a", second), role("b", "")}, second, map[string]string{own: own, second: second}, apart(assumes("assume_role", second))},
+		{"the same, and a partner is named more", []string{role("a", second), role("b", "", trusted...)}, second, map[string]string{own: own, second: second}, apart(assumes("assume_role", second))},
+		{"one of the plan's roles is no longer in the configuration", []string{role("a", ""), role("c", "")}, own, map[string]string{own: own, second: own}, apart(assumes("assume_role", own))},
+		{"the other is for another Region, with the same credentials", []string{role("a", ""), role("b", own)}, own, map[string]string{own: own, second: own}, apart("")},
+		{"the same, the new one last", []string{role("a", own), role("b", "")}, own, map[string]string{own: own, second: own}, apart("")},
+	} {
+		plan := `{"format_version": "1.2", "prior_state": {"values": {"root_module": {"resources": [` + strings.Join(c.prior, ",") + `]}}}, "planned_values": {"root_module": {}}, "resource_changes": [], "configuration": ` + c.config + `}`
+		p, err := Read(strings.NewReader(plan), "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Account != c.alone {
+			t.Errorf("%s: the plan is of %q, want %q", c.name, p.Account, c.alone)
+		}
+		for estate, want := range c.compared {
+			ch, err := New().ParseChange(strings.NewReader(plan), ingestion.Options{EstateAccount: estate})
+			if err != nil || ch.Account != want {
+				t.Errorf("%s: compared with an estate of %q, the plan is of %q (%v), want %q", c.name, estate, ch.Account, err, want)
+			}
+		}
+		// Whoever says which account it is of is taken at their word.
+		if ch, err := New().ParseChange(strings.NewReader(plan), ingestion.Options{Account: second, EstateAccount: partner}); err != nil || ch.Account != second {
+			t.Errorf("%s: said to be of %q, the plan is of %q (%v)", c.name, second, ch.Account, err)
+		}
+	}
 }

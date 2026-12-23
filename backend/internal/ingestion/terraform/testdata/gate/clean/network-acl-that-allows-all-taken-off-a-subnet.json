@@ -1,0 +1,34 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_iam_role_policy.flowlogs", "mode": "managed", "type": "aws_iam_role_policy", "name": "flowlogs", "values": {"id": "flowlogs:logs", "name": "logs", "role": "flowlogs", "policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"logs:CreateLogStream\",\"logs:PutLogEvents\"],\"Resource\":\"*\"}]}"}},
+      {"address": "aws_subnet.live", "mode": "managed", "type": "aws_subnet", "name": "live", "values": {"id": "subnet-0live", "vpc_id": "vpc-0live", "map_public_ip_on_launch": false}},
+      {"address": "aws_network_acl.db", "mode": "managed", "type": "aws_network_acl", "name": "db", "values": {"id": "acl-0db", "vpc_id": "vpc-0live", "subnet_ids": ["subnet-0live"], "ingress": [{"rule_no": 100, "action": "allow", "from_port": 0, "to_port": 0, "protocol": "-1", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "icmp_code": 0, "icmp_type": 0}], "egress": [{"rule_no": 100, "action": "allow", "from_port": 0, "to_port": 0, "protocol": "-1", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "icmp_code": 0, "icmp_type": 0}]}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_iam_role_policy.flowlogs", "mode": "managed", "type": "aws_iam_role_policy", "name": "flowlogs", "values": {"id": "flowlogs:logs", "name": "logs", "role": "flowlogs", "policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"logs:CreateLogStream\",\"logs:PutLogEvents\"],\"Resource\":\"*\"}]}"}},
+      {"address": "aws_subnet.live", "mode": "managed", "type": "aws_subnet", "name": "live", "values": {"id": "subnet-0live", "vpc_id": "vpc-0live", "map_public_ip_on_launch": false}},
+      {"address": "aws_network_acl.db", "mode": "managed", "type": "aws_network_acl", "name": "db", "values": {"id": "acl-0db", "vpc_id": "vpc-0live", "subnet_ids": [], "ingress": [{"rule_no": 100, "action": "allow", "from_port": 0, "to_port": 0, "protocol": "-1", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "icmp_code": 0, "icmp_type": 0}], "egress": [{"rule_no": 100, "action": "allow", "from_port": 0, "to_port": 0, "protocol": "-1", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "icmp_code": 0, "icmp_type": 0}]}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_iam_role_policy.flowlogs", "change": {"actions": ["no-op"]}},
+    {"address": "aws_subnet.live", "change": {"actions": ["no-op"]}},
+    {"address": "aws_network_acl.db", "change": {"actions": ["update"]}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_iam_role_policy.flowlogs", "mode": "managed", "type": "aws_iam_role_policy", "name": "flowlogs", "expressions": {}},
+        {"address": "aws_subnet.live", "mode": "managed", "type": "aws_subnet", "name": "live", "expressions": {}},
+        {"address": "aws_network_acl.db", "mode": "managed", "type": "aws_network_acl", "name": "db", "expressions": {}}
+      ]
+    }
+  }
+}

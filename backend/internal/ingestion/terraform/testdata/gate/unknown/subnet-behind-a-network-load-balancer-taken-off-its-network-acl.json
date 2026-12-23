@@ -1,0 +1,54 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_route_table.prv", "mode": "managed", "type": "aws_route_table", "name": "prv", "values": {"vpc_id": "vpc-0live", "route": [{"cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "gateway_id": "", "nat_gateway_id": "nat-0live"}], "id": "rtb-0prv"}},
+      {"address": "aws_route_table_association.prv", "mode": "managed", "type": "aws_route_table_association", "name": "prv", "values": {"id": "rtbassoc-0prv", "subnet_id": "subnet-0prv", "route_table_id": "rtb-0prv"}},
+      {"address": "aws_security_group.app", "mode": "managed", "type": "aws_security_group", "name": "app", "values": {"id": "sg-0app", "name": "app", "vpc_id": "vpc-0live", "ingress": [{"from_port": 443, "to_port": 443, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"], "ipv6_cidr_blocks": [], "prefix_list_ids": [], "security_groups": [], "self": false}]}},
+      {"address": "aws_instance.web", "mode": "managed", "type": "aws_instance", "name": "web", "values": {"id": "i-0live", "subnet_id": "subnet-0prv", "vpc_security_group_ids": ["sg-0app"], "private_ip": "10.0.1.10", "public_ip": "", "associate_public_ip_address": false, "instance_type": "t3.micro", "iam_instance_profile": "web", "tags": {"Name": "web-1"}}},
+      {"address": "aws_lb_target_group.app", "mode": "managed", "type": "aws_lb_target_group", "name": "app", "values": {"arn": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:targetgroup/app/0defapp", "id": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:targetgroup/app/0defapp", "name": "app", "port": 443, "protocol": "TCP", "target_type": "instance", "vpc_id": "vpc-0live", "region": "eu-north-1"}},
+      {"address": "aws_lb_target_group_attachment.app", "mode": "managed", "type": "aws_lb_target_group_attachment", "name": "app", "values": {"id": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:targetgroup/app/0defapp-2026", "target_group_arn": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:targetgroup/app/0defapp", "target_id": "i-0live", "port": 443, "region": "eu-north-1"}},
+      {"address": "aws_default_network_acl.d", "mode": "managed", "type": "aws_default_network_acl", "name": "d", "values": {"vpc_id": "vpc-0live", "ingress": [{"rule_no": 100, "action": "allow", "protocol": "-1", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "from_port": 0, "to_port": 0, "icmp_type": 0, "icmp_code": 0}, {"rule_no": 101, "action": "allow", "protocol": "-1", "cidr_block": "", "ipv6_cidr_block": "::/0", "from_port": 0, "to_port": 0, "icmp_type": 0, "icmp_code": 0}], "egress": [], "subnet_ids": ["subnet-0pub"], "id": "acl-0dflt", "default_network_acl_id": "acl-0dflt"}},
+      {"address": "aws_network_acl.private", "mode": "managed", "type": "aws_network_acl", "name": "private", "values": {"vpc_id": "vpc-0live", "ingress": [{"rule_no": 100, "action": "allow", "protocol": "tcp", "cidr_block": "198.51.100.0/24", "ipv6_cidr_block": "", "from_port": 443, "to_port": 443, "icmp_type": 0, "icmp_code": 0}, {"rule_no": 110, "action": "allow", "protocol": "-1", "cidr_block": "10.0.0.0/16", "ipv6_cidr_block": "", "from_port": 0, "to_port": 0, "icmp_type": 0, "icmp_code": 0}, {"rule_no": 120, "action": "allow", "protocol": "tcp", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "from_port": 1024, "to_port": 65535, "icmp_type": 0, "icmp_code": 0}], "egress": [], "subnet_ids": ["subnet-0prv"], "id": "acl-0prv"}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_route_table.prv", "mode": "managed", "type": "aws_route_table", "name": "prv", "values": {"vpc_id": "vpc-0live", "route": [{"cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "gateway_id": "", "nat_gateway_id": "nat-0live"}], "id": "rtb-0prv"}},
+      {"address": "aws_route_table_association.prv", "mode": "managed", "type": "aws_route_table_association", "name": "prv", "values": {"id": "rtbassoc-0prv", "subnet_id": "subnet-0prv", "route_table_id": "rtb-0prv"}},
+      {"address": "aws_security_group.app", "mode": "managed", "type": "aws_security_group", "name": "app", "values": {"id": "sg-0app", "name": "app", "vpc_id": "vpc-0live", "ingress": [{"from_port": 443, "to_port": 443, "protocol": "tcp", "cidr_blocks": ["0.0.0.0/0"], "ipv6_cidr_blocks": [], "prefix_list_ids": [], "security_groups": [], "self": false}]}},
+      {"address": "aws_instance.web", "mode": "managed", "type": "aws_instance", "name": "web", "values": {"id": "i-0live", "subnet_id": "subnet-0prv", "vpc_security_group_ids": ["sg-0app"], "private_ip": "10.0.1.10", "public_ip": "", "associate_public_ip_address": false, "instance_type": "t3.micro", "iam_instance_profile": "web", "tags": {"Name": "web-1"}}},
+      {"address": "aws_lb_target_group.app", "mode": "managed", "type": "aws_lb_target_group", "name": "app", "values": {"arn": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:targetgroup/app/0defapp", "id": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:targetgroup/app/0defapp", "name": "app", "port": 443, "protocol": "TCP", "target_type": "instance", "vpc_id": "vpc-0live", "region": "eu-north-1"}},
+      {"address": "aws_lb_target_group_attachment.app", "mode": "managed", "type": "aws_lb_target_group_attachment", "name": "app", "values": {"id": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:targetgroup/app/0defapp-2026", "target_group_arn": "arn:aws:elasticloadbalancing:eu-north-1:111122223333:targetgroup/app/0defapp", "target_id": "i-0live", "port": 443, "region": "eu-north-1"}},
+      {"address": "aws_default_network_acl.d", "mode": "managed", "type": "aws_default_network_acl", "name": "d", "values": {"vpc_id": "vpc-0live", "ingress": [{"rule_no": 100, "action": "allow", "protocol": "-1", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "from_port": 0, "to_port": 0, "icmp_type": 0, "icmp_code": 0}, {"rule_no": 101, "action": "allow", "protocol": "-1", "cidr_block": "", "ipv6_cidr_block": "::/0", "from_port": 0, "to_port": 0, "icmp_type": 0, "icmp_code": 0}], "egress": [], "subnet_ids": ["subnet-0pub"], "id": "acl-0dflt", "default_network_acl_id": "acl-0dflt"}},
+      {"address": "aws_network_acl.private", "mode": "managed", "type": "aws_network_acl", "name": "private", "values": {"vpc_id": "vpc-0live", "ingress": [{"rule_no": 100, "action": "allow", "protocol": "tcp", "cidr_block": "198.51.100.0/24", "ipv6_cidr_block": "", "from_port": 443, "to_port": 443, "icmp_type": 0, "icmp_code": 0}, {"rule_no": 110, "action": "allow", "protocol": "-1", "cidr_block": "10.0.0.0/16", "ipv6_cidr_block": "", "from_port": 0, "to_port": 0, "icmp_type": 0, "icmp_code": 0}, {"rule_no": 120, "action": "allow", "protocol": "tcp", "cidr_block": "0.0.0.0/0", "ipv6_cidr_block": "", "from_port": 1024, "to_port": 65535, "icmp_type": 0, "icmp_code": 0}], "egress": [], "subnet_ids": [], "id": "acl-0prv"}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_route_table.prv", "change": {"actions": ["no-op"]}},
+    {"address": "aws_route_table_association.prv", "change": {"actions": ["no-op"]}},
+    {"address": "aws_security_group.app", "change": {"actions": ["no-op"]}},
+    {"address": "aws_instance.web", "change": {"actions": ["no-op"]}},
+    {"address": "aws_lb_target_group.app", "change": {"actions": ["no-op"]}},
+    {"address": "aws_lb_target_group_attachment.app", "change": {"actions": ["no-op"]}},
+    {"address": "aws_default_network_acl.d", "change": {"actions": ["update"]}},
+    {"address": "aws_network_acl.private", "change": {"actions": ["update"]}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_route_table.prv", "mode": "managed", "type": "aws_route_table", "name": "prv", "expressions": {}},
+        {"address": "aws_route_table_association.prv", "mode": "managed", "type": "aws_route_table_association", "name": "prv", "expressions": {}},
+        {"address": "aws_security_group.app", "mode": "managed", "type": "aws_security_group", "name": "app", "expressions": {}},
+        {"address": "aws_instance.web", "mode": "managed", "type": "aws_instance", "name": "web", "expressions": {}},
+        {"address": "aws_lb_target_group.app", "mode": "managed", "type": "aws_lb_target_group", "name": "app", "expressions": {}},
+        {"address": "aws_lb_target_group_attachment.app", "mode": "managed", "type": "aws_lb_target_group_attachment", "name": "app", "expressions": {}},
+        {"address": "aws_default_network_acl.d", "mode": "managed", "type": "aws_default_network_acl", "name": "d", "expressions": {}},
+        {"address": "aws_network_acl.private", "mode": "managed", "type": "aws_network_acl", "name": "private", "expressions": {}}
+      ]
+    }
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_ecs_task_definition.app", "mode": "managed", "type": "aws_ecs_task_definition", "name": "app", "values": {"family": "app", "task_role_arn": "arn:aws:iam::111122223333:role/platform", "network_mode": "awsvpc", "requires_compatibilities": ["FARGATE"], "id": "app", "arn": "arn:aws:ecs:eu-north-1:111122223333:task-definition/app:5", "revision": 5}},
+      {"address": "aws_ecs_service.api", "mode": "managed", "type": "aws_ecs_service", "name": "api", "values": {"id": "arn:aws:ecs:eu-north-1:111122223333:service/main/api", "arn": "arn:aws:ecs:eu-north-1:111122223333:service/main/api", "name": "api", "cluster": "arn:aws:ecs:eu-north-1:111122223333:cluster/main", "task_definition": "arn:aws:ecs:eu-north-1:111122223333:task-definition/app:5", "desired_count": 2, "launch_type": "FARGATE", "network_configuration": [{"assign_public_ip": true, "security_groups": ["sg-0own"], "subnets": ["subnet-0live"]}], "load_balancer": []}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_ecs_task_definition.app", "mode": "managed", "type": "aws_ecs_task_definition", "name": "app", "values": {"family": "app", "task_role_arn": "arn:aws:iam::111122223333:role/platform2", "network_mode": "awsvpc", "requires_compatibilities": ["FARGATE"]}},
+      {"address": "aws_ecs_service.api", "mode": "managed", "type": "aws_ecs_service", "name": "api", "values": {"id": "arn:aws:ecs:eu-north-1:111122223333:service/main/api", "arn": "arn:aws:ecs:eu-north-1:111122223333:service/main/api", "name": "api", "cluster": "arn:aws:ecs:eu-north-1:111122223333:cluster/main", "task_definition": "arn:aws:ecs:eu-north-1:111122223333:task-definition/app:5", "desired_count": 2, "launch_type": "FARGATE", "network_configuration": [{"assign_public_ip": true, "security_groups": ["sg-0own"], "subnets": ["subnet-0live"]}], "load_balancer": []}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_ecs_task_definition.app", "change": {"actions": ["delete", "create"], "after_unknown": {"id": true, "arn": true, "revision": true, "arn_without_revision": true}}},
+    {"address": "aws_ecs_service.api", "change": {"actions": ["no-op"]}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_ecs_task_definition.app", "mode": "managed", "type": "aws_ecs_task_definition", "name": "app", "expressions": {}},
+        {"address": "aws_ecs_service.api", "mode": "managed", "type": "aws_ecs_service", "name": "api", "expressions": {}}
+      ]
+    }
+  }
+}

@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -320,10 +321,10 @@ func TestAnInterfaceWithAnAddressAttachedToNoInstanceIsNoted(t *testing.T) {
 
 // A live read settles what the account holds and the plan does not describe - a group, a
 // subnet, a route table, a network ACL, a load balancer, a target group, an API, the rules of
-// a group or the task definition a resource of the plan uses - and not a network interface
-// the plan does not describe, or an instance outside it: the advice on an unknown verdict
-// goes by which. Each note outside names its kind first, as outside writes them (whyAs), and
-// the notes on interfaces are told apart from them.
+// a group a resource of the plan uses - and not a network interface the plan does not
+// describe, or an instance outside it, nor a task definition no service runs yet: the advice
+// on an unknown verdict goes by which. Each note outside names its kind first, as outside
+// writes them (whyAs), and the notes on interfaces are told apart from them.
 func TestALiveReadSettlesWhatTheAccountHolds(t *testing.T) {
 	for _, note := range []string{
 		"security group sg-0a1 is opened to the internet on tcp/22, and what the plan does not describe - an instance, a load balancer - may use it",
@@ -335,10 +336,28 @@ func TestALiveReadSettlesWhatTheAccountHolds(t *testing.T) {
 		"API a1b2c3 gets a route that asks for nothing (GET /x), and the plan does not describe its stages or resource policy",
 		"aws_instance.w[0]: its security group sg-0x has rules the configuration does not hold",
 		"ECS service web: its security group sg-0x has rules the configuration does not hold",
-		"aws_ecs_service.web: its task definition web is outside the plan, so the role its tasks hold is not known",
+		"role partner is let into the bucket acme-exports, and what the plan does not describe may hold it",
+		"user ana is let into the bucket acme-exports, and who uses it is not known",
+		"role boss: it trusts the role session partner/nightly, and who can take that is not known",
+		"aws_ecs_service.web: it runs the task definition web:4, which is outside the plan, so the role its tasks hold is not known",
+		"aws_ecs_service.web: the plan takes it off the task definition web:4, which is outside the plan, so whether its tasks held until now the role they get is not known",
+		"aws_ecs_service.web: the plan registers another revision of its task definition, whose role, ops, is defined outside the plan, so what it may do is not known",
+		"ECS service web: its VPC's default security group (vpc-0a1) has rules the configuration does not hold",
+		"function orders: the plan lets any API call it, so whether one it does not hold asks for nothing is not known",
+		"API a1b2c3: its route GET /x calls what a stage variable names, whose value the plan does not hold, so where it leads is not known",
 	} {
 		if !terraform.LiveReadSettles(note) {
 			t.Errorf("a live read settles %q", note)
+		}
+	}
+	for _, note := range []string{
+		"aws_ecs_service.web: its task definition web is outside the plan, so the role its tasks hold is not known",
+		"aws_ecs_service.web: it stays on the task definition web:4 while the plan registers another revision, so the role its tasks hold once a deployment moves it is not known",
+		"API aws_apigatewayv2_api.http: its route GET /x calls what a stage variable names, which no stage of the plan gives a value, so where it leads is not known",
+		"role boss: it trusts the role session web/i-0a1, and who goes by that name is not known",
+	} {
+		if terraform.LiveReadSettles(note) || terraform.AboutAnInterface(note) {
+			t.Errorf("neither a live read nor a data source settles %q", note)
 		}
 	}
 	// The notes on interfaces, as the gate writes them on plans that bring each.
@@ -358,41 +377,51 @@ func TestALiveReadSettlesWhatTheAccountHolds(t *testing.T) {
 		t.Fatalf("only %d note(s) on interfaces: %q", len(notes), notes)
 	}
 	for _, note := range notes {
-		if terraform.LiveReadSettles(note) {
-			t.Errorf("a live read does not settle %q", note)
+		if terraform.LiveReadSettles(note) || !terraform.AboutAnInterface(note) {
+			t.Errorf("a live read does not settle %q, and describing the interface or the instance does", note)
 		}
 	}
 
-	// Every note outside names first a kind a live read settles: what the reader writes with
-	// whyAs, a kind given as a constant, is held to LiveReadSettles.
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "live.go", nil, 0)
-	if err != nil {
-		t.Fatal(err)
+	// A note outside names first the kind of what it is about, given as a constant (whyAs in
+	// live.go, elsewhere in suppose.go), and LiveReadSettles knows every one: only a bucket's
+	// is not in a live read.
+	kinds := map[string]bool{}
+	for _, file := range []string{"live.go", "suppose.go"} {
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, file, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok || len(call.Args) == 0 {
+				return true
+			}
+			name := ""
+			switch fn := call.Fun.(type) {
+			case *ast.Ident:
+				name = fn.Name
+			case *ast.SelectorExpr:
+				name = fn.Sel.Name
+			}
+			if name != "whyAs" && name != "elsewhere" {
+				return true
+			}
+			lit, ok := call.Args[0].(*ast.BasicLit)
+			if !ok {
+				t.Errorf("%s: %s names a kind that is not a constant", fset.Position(call.Pos()), name)
+				return true
+			}
+			kind, _ := strconv.Unquote(lit.Value)
+			kinds[kind] = true
+			if got := terraform.LiveReadSettles(kind + " x is y"); got != (kind != "bucket") {
+				t.Errorf("%s: %s names %q: a live read settles it %v", fset.Position(call.Pos()), name, kind, got)
+			}
+			return true
+		})
 	}
-	kinds := 0
-	ast.Inspect(f, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		if id, ok := call.Fun.(*ast.Ident); !ok || id.Name != "whyAs" || len(call.Args) == 0 {
-			return true
-		}
-		lit, ok := call.Args[0].(*ast.BasicLit)
-		if !ok {
-			t.Errorf("%s: whyAs names a kind that is not a constant", fset.Position(call.Pos()))
-			return true
-		}
-		kind, _ := strconv.Unquote(lit.Value)
-		kinds++
-		if !terraform.LiveReadSettles(kind + " x is y") {
-			t.Errorf("%s: whyAs names %q, which LiveReadSettles does not know", fset.Position(call.Pos()), kind)
-		}
-		return true
-	})
-	if kinds < 6 {
-		t.Errorf("only %d kind(s) found: the test no longer finds whyAs", kinds)
+	if len(kinds) < 8 {
+		t.Errorf("only the kinds %v found: the test no longer finds what names them", slices.Sorted(maps.Keys(kinds)))
 	}
 }
 
@@ -459,6 +488,7 @@ func TestAnInterfaceThereBeforeThePlanMayHaveAnAddressItDoesNotShow(t *testing.T
 		r.values["security_groups"] = groups
 		return r
 	}
+	listed := having(closedBase(), "aws_security_group.web", vals{"ingress": []any{vals{"from_port": 22, "to_port": 22, "protocol": "tcp", "cidr_blocks": []any{}, "prefix_list_ids": []any{"pl-0a1"}}}})
 	added := creates("aws_network_interface_sg_attachment.g", vals{"security_group_id": "sg-0a1", "network_interface_id": "eni-0n0"}, vals{"id": true}, nil)
 	w := closedInstance(0, false)
 	for _, c := range []struct {
@@ -469,6 +499,7 @@ func TestAnInterfaceThereBeforeThePlanMayHaveAnAddressItDoesNotShow(t *testing.T
 		{"attached", with(closedBase(), w, open), with(closedBase(), w, open, attachedTo(0, "i-0w0")), noted, ""},
 		{"in a subnet whose route table is outside the plan", with(elsewhere, w, open), with(elsewhere, w, open, attachedTo(0, "i-0w0")), noted, ""},
 		{"in a group outside the plan", with(closedBase(), w, in("sg-0123456789abcdef0")), with(closedBase(), w, in("sg-0123456789abcdef0"), attachedTo(0, "i-0w0")), noted, ""},
+		{"in a group that lets in a prefix list alone", with(listed, w, open), with(listed, w, open, attachedTo(0, "i-0w0")), noted, ""},
 		{"in its VPC's default group", with(closedBase(), w, in()), with(closedBase(), w, in(), attachedTo(0, "i-0w0")), noted, ""},
 		{"given a group open to the internet apart from it", with(closedBase(), w, closedInline), with(closedBase(), w, closedInline, added), noted, ""},
 		{"attached by its own block", with(closedBase(), w, open), with(closedBase(), w, attaching), noted, ""},

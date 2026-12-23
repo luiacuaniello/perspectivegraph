@@ -49,7 +49,8 @@ type transport interface {
 	Mode() string
 	// Fetch returns the raw JSON for one feed, or (nil, nil) when that feed is
 	// not configured for this transport (so an account with no IAM access can
-	// still pull the network feed).
+	// still pull the network feed). JSON and an error together are a feed read in
+	// part: used, and never taken for all there is.
 	Fetch(ctx context.Context, feed Feed) ([]byte, error)
 	// Account is the cloud account this transport reads, or "" when it cannot say.
 	// It qualifies the ids of assets whose native identifiers (i-…, sg-…) are unique
@@ -104,13 +105,12 @@ func (c *Connector) Collect(ctx context.Context) ([]ontology.Event, error) {
 	// and every feed in this pass describes the same account by construction.
 	account := c.t.Account(ctx)
 	for _, b := range c.feeds {
-		raw, err := c.t.Fetch(ctx, b.feed)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("fetch %s: %w", b.feed, err))
-			continue
+		raw, ferr := c.t.Fetch(ctx, b.feed)
+		if ferr != nil {
+			errs = append(errs, fmt.Errorf("fetch %s: %w", b.feed, ferr))
 		}
 		if len(raw) == 0 {
-			continue // feed not configured for this transport
+			continue // not read, or not configured for this transport
 		}
 		evs, err := b.col.Parse(bytes.NewReader(raw), ingestion.Options{Account: account})
 		if err != nil {
@@ -120,7 +120,8 @@ func (c *Connector) Collect(ctx context.Context) ([]ontology.Event, error) {
 		if c.tap != nil {
 			c.tap(b.feed, account, raw)
 		}
-		if scope := c.snapshotScope(b.feed, account); scope != "" {
+		// Read in part, it is no complete snapshot: what is not in it may still be there.
+		if scope := c.snapshotScope(b.feed, account); scope != "" && ferr == nil {
 			for i := range evs {
 				evs[i].Snapshot = &ontology.Snapshot{Scope: scope}
 			}

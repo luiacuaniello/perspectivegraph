@@ -1,0 +1,311 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {
+    "values": {
+      "root_module": {
+        "resources": [
+          {
+            "address": "aws_iam_role.web",
+            "mode": "managed",
+            "type": "aws_iam_role",
+            "name": "web",
+            "values": {
+              "name": "web",
+              "path": "/",
+              "arn": "arn:aws:iam::111122223333:role/web",
+              "assume_role_policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"ec2.amazonaws.com\"},\"Action\":\"sts:AssumeRole\"}]}"
+            }
+          },
+          {
+            "address": "aws_instance.web",
+            "mode": "managed",
+            "type": "aws_instance",
+            "name": "web",
+            "values": {
+              "id": "i-0live",
+              "subnet_id": "subnet-0live",
+              "vpc_security_group_ids": [
+                "sg-0own"
+              ],
+              "private_ip": "10.0.1.10",
+              "public_ip": "203.0.113.10",
+              "associate_public_ip_address": true,
+              "instance_type": "t3.micro",
+              "iam_instance_profile": "",
+              "tags": {
+                "Name": "web-1"
+              },
+              "launch_template": [
+                {
+                  "id": "lt-1",
+                  "name": "web",
+                  "version": "$Latest"
+                }
+              ]
+            }
+          },
+          {
+            "address": "aws_iam_instance_profile.batch",
+            "mode": "managed",
+            "type": "aws_iam_instance_profile",
+            "name": "batch",
+            "values": {
+              "id": "web",
+              "name": "web",
+              "path": "/",
+              "arn": "arn:aws:iam::111122223333:instance-profile/web",
+              "role": "web"
+            }
+          },
+          {
+            "address": "aws_security_group.closed",
+            "mode": "managed",
+            "type": "aws_security_group",
+            "name": "closed",
+            "values": {
+              "id": "sg-0closed",
+              "name": "closed",
+              "vpc_id": "vpc-0live",
+              "ingress": []
+            }
+          },
+          {
+            "address": "aws_instance.batch",
+            "mode": "managed",
+            "type": "aws_instance",
+            "name": "batch",
+            "values": {
+              "id": "i-0batch",
+              "subnet_id": "subnet-0live",
+              "vpc_security_group_ids": [
+                "sg-0closed"
+              ],
+              "private_ip": "10.0.1.30",
+              "public_ip": "",
+              "associate_public_ip_address": false,
+              "instance_type": "t3.micro",
+              "iam_instance_profile": "web",
+              "tags": {
+                "Name": "batch-1"
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "planned_values": {
+    "root_module": {
+      "resources": [
+        {
+          "address": "aws_iam_role.web",
+          "mode": "managed",
+          "type": "aws_iam_role",
+          "name": "web",
+          "values": {
+            "name": "web",
+            "path": "/",
+            "arn": "arn:aws:iam::111122223333:role/web",
+            "assume_role_policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"ec2.amazonaws.com\"},\"Action\":\"sts:AssumeRole\"}]}"
+          }
+        },
+        {
+          "address": "aws_instance.web",
+          "mode": "managed",
+          "type": "aws_instance",
+          "name": "web",
+          "values": {
+            "id": "i-0live",
+            "subnet_id": "subnet-0live",
+            "vpc_security_group_ids": [
+              "sg-0own"
+            ],
+            "private_ip": "10.0.1.10",
+            "public_ip": "203.0.113.10",
+            "associate_public_ip_address": true,
+            "instance_type": "t3.micro",
+            "iam_instance_profile": "",
+            "tags": {
+              "Name": "web-1"
+            },
+            "launch_template": [
+              {
+                "id": "lt-1",
+                "name": "web",
+                "version": "$Latest"
+              }
+            ]
+          }
+        },
+        {
+          "address": "aws_iam_role_policy_attachment.admin",
+          "mode": "managed",
+          "type": "aws_iam_role_policy_attachment",
+          "name": "admin",
+          "values": {
+            "role": "web",
+            "policy_arn": "arn:aws:iam::aws:policy/AdministratorAccess"
+          }
+        },
+        {
+          "address": "aws_iam_instance_profile.batch",
+          "mode": "managed",
+          "type": "aws_iam_instance_profile",
+          "name": "batch",
+          "values": {
+            "id": "web",
+            "name": "web",
+            "path": "/",
+            "arn": "arn:aws:iam::111122223333:instance-profile/web",
+            "role": "web"
+          }
+        },
+        {
+          "address": "aws_security_group.closed",
+          "mode": "managed",
+          "type": "aws_security_group",
+          "name": "closed",
+          "values": {
+            "id": "sg-0closed",
+            "name": "closed",
+            "vpc_id": "vpc-0live",
+            "ingress": []
+          }
+        },
+        {
+          "address": "aws_instance.batch",
+          "mode": "managed",
+          "type": "aws_instance",
+          "name": "batch",
+          "values": {
+            "id": "i-0batch",
+            "subnet_id": "subnet-0live",
+            "vpc_security_group_ids": [
+              "sg-0closed"
+            ],
+            "private_ip": "10.0.1.30",
+            "public_ip": "",
+            "associate_public_ip_address": false,
+            "instance_type": "t3.micro",
+            "iam_instance_profile": "web",
+            "tags": {
+              "Name": "batch-1"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "resource_changes": [
+    {
+      "address": "aws_iam_role.web",
+      "change": {
+        "actions": [
+          "no-op"
+        ]
+      }
+    },
+    {
+      "address": "aws_instance.web",
+      "change": {
+        "actions": [
+          "no-op"
+        ]
+      }
+    },
+    {
+      "address": "aws_iam_role_policy_attachment.admin",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "after_unknown": {
+          "id": true
+        }
+      }
+    },
+    {
+      "address": "aws_iam_instance_profile.batch",
+      "change": {
+        "actions": [
+          "no-op"
+        ]
+      }
+    },
+    {
+      "address": "aws_security_group.closed",
+      "change": {
+        "actions": [
+          "no-op"
+        ]
+      }
+    },
+    {
+      "address": "aws_instance.batch",
+      "change": {
+        "actions": [
+          "no-op"
+        ]
+      }
+    }
+  ],
+  "configuration": {
+    "provider_config": {
+      "aws": {
+        "expressions": {
+          "region": {
+            "constant_value": "eu-north-1"
+          }
+        }
+      }
+    },
+    "root_module": {
+      "resources": [
+        {
+          "address": "aws_iam_role.web",
+          "mode": "managed",
+          "type": "aws_iam_role",
+          "name": "web",
+          "expressions": {}
+        },
+        {
+          "address": "aws_instance.web",
+          "mode": "managed",
+          "type": "aws_instance",
+          "name": "web",
+          "expressions": {}
+        },
+        {
+          "address": "aws_iam_role_policy_attachment.admin",
+          "mode": "managed",
+          "type": "aws_iam_role_policy_attachment",
+          "name": "admin",
+          "expressions": {}
+        },
+        {
+          "address": "aws_iam_instance_profile.batch",
+          "mode": "managed",
+          "type": "aws_iam_instance_profile",
+          "name": "batch",
+          "expressions": {}
+        },
+        {
+          "address": "aws_security_group.closed",
+          "mode": "managed",
+          "type": "aws_security_group",
+          "name": "closed",
+          "expressions": {}
+        },
+        {
+          "address": "aws_instance.batch",
+          "mode": "managed",
+          "type": "aws_instance",
+          "name": "batch",
+          "expressions": {}
+        }
+      ]
+    }
+  }
+}

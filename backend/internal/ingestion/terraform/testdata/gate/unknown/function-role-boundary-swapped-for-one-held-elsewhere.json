@@ -1,0 +1,34 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.15.8",
+  "timestamp": "2026-12-22T10:00:00Z",
+  "prior_state": {"values": {"root_module": {
+    "resources": [
+      {"address": "aws_lambda_permission.invoke", "mode": "managed", "type": "aws_lambda_permission", "name": "invoke", "values": {"function_name": "orders", "principal": "*", "action": "lambda:InvokeFunction", "statement_id": "invoke", "region": "eu-north-1", "invoked_via_function_url": true, "id": "invoke", "statement_id_prefix": ""}},
+      {"address": "aws_iam_role.fn", "mode": "managed", "type": "aws_iam_role", "name": "fn", "values": {"id": "fn", "name": "fn", "path": "/", "arn": "arn:aws:iam::111122223333:role/fn", "assume_role_policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Action\":\"sts:AssumeRole\",\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"lambda.amazonaws.com\"}}]}", "tags": {}, "permissions_boundary": "arn:aws:iam::111122223333:policy/cap"}},
+      {"address": "aws_iam_role_policy_attachment.team", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "team", "values": {"role": "fn", "policy_arn": "arn:aws:iam::111122223333:policy/team-base", "id": "fn/arn:aws:iam::111122223333:policy/team-base"}}
+    ]
+  }}},
+  "planned_values": {"root_module": {
+    "resources": [
+      {"address": "aws_lambda_permission.invoke", "mode": "managed", "type": "aws_lambda_permission", "name": "invoke", "values": {"function_name": "orders", "principal": "*", "action": "lambda:InvokeFunction", "statement_id": "invoke", "region": "eu-north-1", "invoked_via_function_url": true, "id": "invoke", "statement_id_prefix": ""}},
+      {"address": "aws_iam_role.fn", "mode": "managed", "type": "aws_iam_role", "name": "fn", "values": {"id": "fn", "name": "fn", "path": "/", "arn": "arn:aws:iam::111122223333:role/fn", "assume_role_policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Action\":\"sts:AssumeRole\",\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"lambda.amazonaws.com\"}}]}", "tags": {}, "permissions_boundary": "arn:aws:iam::111122223333:policy/org-boundary"}},
+      {"address": "aws_iam_role_policy_attachment.team", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "team", "values": {"role": "fn", "policy_arn": "arn:aws:iam::111122223333:policy/team-base", "id": "fn/arn:aws:iam::111122223333:policy/team-base"}}
+    ]
+  }},
+  "resource_changes": [
+    {"address": "aws_lambda_permission.invoke", "change": {"actions": ["no-op"]}},
+    {"address": "aws_iam_role.fn", "change": {"actions": ["update"]}},
+    {"address": "aws_iam_role_policy_attachment.team", "change": {"actions": ["no-op"]}}
+  ],
+  "configuration": {
+    "provider_config": {"aws": {"expressions": {"region": {"constant_value": "eu-north-1"}}}},
+    "root_module": {
+      "resources": [
+        {"address": "aws_lambda_permission.invoke", "mode": "managed", "type": "aws_lambda_permission", "name": "invoke", "expressions": {}},
+        {"address": "aws_iam_role.fn", "mode": "managed", "type": "aws_iam_role", "name": "fn", "expressions": {}},
+        {"address": "aws_iam_role_policy_attachment.team", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "team", "expressions": {}}
+      ]
+    }
+  }
+}
