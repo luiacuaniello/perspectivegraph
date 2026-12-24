@@ -56,6 +56,19 @@ ok "copying the working tree to $W"
   [ -e "$f" ] && printf '%s\0' "$f"
 done | tar --null -T - -cf -) | tar -xf - -C "$W"
 
+# On some of GitHub's machines a proxy of GitHub's own holds 127.0.0.2:443 from boot
+# (actions/runner-images#15496), and Linux refuses 0.0.0.0:443 while any one address has the
+# port, so Caddy could not start there. On GitHub this copy publishes on 127.0.0.1 instead,
+# where the checks below ask for it: on every machine, held or not, so that a run does not
+# depend on the machine it drew.
+if [ "${GITHUB_ACTIONS:-}" = true ]; then
+  grep -q '^ *- "443:443"' "$repo/docker-compose.vm.yml" ||
+    die "docker-compose.vm.yml no longer publishes 443 on every address"
+  sed 's/^\( *- "\)\([0-9][0-9]*:[0-9]\)/\1127.0.0.1:\2/' "$repo/docker-compose.vm.yml" > "$W/docker-compose.vm.yml"
+  held=$( (ss -Hltn 'sport = :443' || true) 2>/dev/null | awk '{printf "%s%s", sep, $4; sep = " "}')
+  ok "on GitHub: publishing on 127.0.0.1 alone (443 was held on: ${held:-no address})"
+fi
+
 arch=$(docker version --format '{{.Server.Arch}}')
 if [ -z "${PG_CLI:-}" ]; then
   ok "building the CLI for linux/$arch"
