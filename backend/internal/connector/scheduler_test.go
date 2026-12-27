@@ -65,14 +65,14 @@ func TestSchedulerCollectsAndStampsTenant(t *testing.T) {
 // TestErrorIsolation: one connector failing must not stop the others.
 func TestErrorIsolation(t *testing.T) {
 	pub := &capturePub{}
-	bad := &fakeConn{src: "aws", err: errors.New("boom")}
+	bad := &fakeConn{src: "aws", events: []ontology.Event{ev("a")}, err: errors.New("boom")} // read in part
 	good := &fakeConn{src: "github", events: []ontology.Event{ev("g")}}
 	s := NewScheduler(pub, 0, bad, good)
 
 	s.collectAll(context.Background())
 
-	if len(pub.published) != 1 || pub.published[0].Nodes[0].ID != "g" {
-		t.Fatalf("the healthy connector should still publish; got %d events", len(pub.published))
+	if len(pub.published) != 2 || pub.published[0].Nodes[0].ID != "a" || pub.published[1].Nodes[0].ID != "g" {
+		t.Fatalf("got %d events, want what the failing connector read and the healthy one's", len(pub.published))
 	}
 	if st := statusOf(s, "aws"); st.LastOK || st.LastError == "" {
 		t.Errorf("failed connector status should record the error: %+v", st)

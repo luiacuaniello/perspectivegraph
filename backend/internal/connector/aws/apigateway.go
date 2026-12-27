@@ -119,7 +119,7 @@ func (t *sdkTransport) fetchAPIGateway(ctx context.Context) ([]byte, error) {
 	if t.apigw == nil && t.apigwV2 == nil {
 		return nil, nil
 	}
-	b := apiGatewayBundle{Account: t.Account(ctx), Region: t.region}
+	b := apiGatewayBundle{Account: t.account, Region: t.region}
 	if t.apigw != nil {
 		apis, err := t.restAPIs(ctx)
 		if err != nil {

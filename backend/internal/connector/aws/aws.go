@@ -56,14 +56,18 @@ type transport interface {
 	// It qualifies the ids of assets whose native identifiers (i-…, sg-…) are unique
 	// only within one account - so a transport that does not know its account must
 	// return "" rather than guess: the empty string keeps the single-account ids the
-	// graph already has, while a wrong id would split one account into two.
-	Account(ctx context.Context) string
+	// graph already has, while a wrong id would split one account into two. An error means
+	// that the account has an id and it could not be found out: asking again may find it.
+	// What was read without it until then stays beside what is read with it.
+	Account(ctx context.Context) (string, error)
 }
 
 // Connector is the AWS agentless connector.
 type Connector struct {
 	t     transport
 	feeds []feedBinding
+	// role is the role this one of several accounts is read with, for its errors to name.
+	role string
 	// tap, when set, is handed each feed's raw JSON once it has parsed (Config.Tap).
 	tap func(feed Feed, account string, raw []byte)
 }
@@ -101,9 +105,12 @@ func (*Connector) Source() string { return "aws" }
 func (c *Connector) Collect(ctx context.Context) ([]ontology.Event, error) {
 	var out []ontology.Event
 	var errs []error
-	// Resolved once per pass, not per feed: it is a network call on the sdk transport,
-	// and every feed in this pass describes the same account by construction.
-	account := c.t.Account(ctx)
+	// Resolved once per pass, not per feed: every feed in this pass describes the same
+	// account by construction. Where it could not be, it is asked for once more when the
+	// first feed has been read and nothing made of it yet: the calls that read it got
+	// through, so what was in the way has most likely passed.
+	account, unnamed := c.t.Account(ctx)
+	settled := unnamed == nil
 	for _, b := range c.feeds {
 		raw, ferr := c.t.Fetch(ctx, b.feed)
 		if ferr != nil {
@@ -111,6 +118,10 @@ func (c *Connector) Collect(ctx context.Context) ([]ontology.Event, error) {
 		}
 		if len(raw) == 0 {
 			continue // not read, or not configured for this transport
+		}
+		if !settled {
+			account, unnamed = c.t.Account(ctx)
+			settled = true
 		}
 		evs, err := b.col.Parse(bytes.NewReader(raw), ingestion.Options{Account: account})
 		if err != nil {
@@ -127,6 +138,12 @@ func (c *Connector) Collect(ctx context.Context) ([]ontology.Event, error) {
 			}
 		}
 		out = append(out, evs...)
+	}
+	// Assets without their account are worth more than none, but not the same: other sources
+	// do not meet them, and nothing retracts them. Where no feed was read there are none, and
+	// the feeds' errors say why.
+	if settled && unnamed != nil {
+		errs = append(errs, fmt.Errorf("AWS did not say which account this is, so its instances, VPCs and APIs have no account id: %w", unnamed))
 	}
 	return out, errors.Join(errs...)
 }

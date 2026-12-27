@@ -69,7 +69,7 @@ func NewFromConfig(ctx context.Context, cfg Config) (Source, error) {
 				return nil, fmt.Errorf("account %s: %w", role, err)
 			}
 			c := New(t)
-			c.tap = cfg.Tap
+			c.role, c.tap = role, cfg.Tap
 			multi.accounts = append(multi.accounts, c)
 		}
 		return multi, nil

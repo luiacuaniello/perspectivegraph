@@ -151,16 +151,22 @@ func (goneTags) ListTags(context.Context, *lambda.ListTagsInput, ...func(*lambda
 	return nil, &lambdatypes.ResourceNotFoundException{}
 }
 
-// failed is what a client answers when the service, and not the role, is why.
-type failed struct{ error }
+// failed is what a client answers when something other than the role's permissions is why.
+type failed struct {
+	error
+	code string
+}
 
-func (failed) ErrorCode() string { return "ServerException" }
-func (f failed) Unwrap() error   { return f.error }
+func (f failed) ErrorCode() string { return f.code }
+func (f failed) Unwrap() error     { return f.error }
 
-type failingPods struct{ fakeEKS }
+type failingPods struct {
+	fakeEKS
+	code string
+}
 
-func (failingPods) ListPodIdentityAssociations(context.Context, *eks.ListPodIdentityAssociationsInput, ...func(*eks.Options)) (*eks.ListPodIdentityAssociationsOutput, error) {
-	return nil, failed{errRefused}
+func (f failingPods) ListPodIdentityAssociations(context.Context, *eks.ListPodIdentityAssociationsInput, ...func(*eks.Options)) (*eks.ListPodIdentityAssociationsOutput, error) {
+	return nil, failed{errRefused, f.code}
 }
 
 type noPods struct{ fakeEKS }
@@ -186,7 +192,8 @@ func TestAFeedReadInPartSaysSoAndRetractsNothing(t *testing.T) {
 		{"a function's tags", "lambda", "tags of open not read", func(s *sdkTransport) { s.lambda = noTags{} }},
 		{"the tags of a function that is gone", "", "", func(s *sdkTransport) { s.lambda = goneTags{} }},
 		{"Pod Identity associations", "eks", "pod identity associations of eks cluster prod-eu", func(s *sdkTransport) { s.eks = noPods{} }},
-		{"Pod Identity associations the service fails to give", "eks", "pod identity associations of eks cluster prod-eu", func(s *sdkTransport) { s.eks = failingPods{} }},
+		{"Pod Identity associations the service fails to give", "eks", "pod identity associations of eks cluster prod-eu", func(s *sdkTransport) { s.eks = failingPods{code: "ServerException"} }},
+		{"Pod Identity associations STS gives no session to read", "eks", "pod identity associations of eks cluster prod-eu", func(s *sdkTransport) { s.eks = failingPods{code: "AccessDenied"} }},
 		// SecurityAudit has these only since November 2026: the log says it.
 		{"Pod Identity associations the role may not read", "", "", func(s *sdkTransport) { s.eks = fakeEKS{denyPodIdentity: true} }},
 	} {

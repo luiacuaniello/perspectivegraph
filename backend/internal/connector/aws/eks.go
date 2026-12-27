@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/eks"
@@ -72,8 +71,9 @@ func (t *sdkTransport) fetchEKS(ctx context.Context) ([]byte, error) {
 		for _, name := range out.Clusters {
 			cl := eksCluster{Name: name}
 			pods, err := t.podIdentities(ctx, name)
+			// The code is EKS's own refusal. STS's, of a session to sign the call with, is AccessDenied.
 			var said interface{ ErrorCode() string }
-			if errors.As(err, &said) && strings.HasPrefix(said.ErrorCode(), "AccessDenied") {
+			if errors.As(err, &said) && said.ErrorCode() == "AccessDeniedException" {
 				slog.Warn("aws connector: Pod Identity associations not read; grant eks:ListPodIdentityAssociations "+
 					"and eks:DescribePodIdentityAssociation to see the IAM roles this cluster's pods assume",
 					"cluster", name, "err", err)
