@@ -240,10 +240,19 @@ jobs:
       # would assert the process starts rather than that anything works. cmd's own
       # number is printed for visibility, never enforced.
       # The delivery guarantees, against a real JetStream. They skip without one, so
-      # before this step existed they had never run anywhere but a developer's laptop.
+      # before this step existed they had never run anywhere but a developer's laptop. NATS can
+      # also stop after the wait above, so a skip fails the step - and it runs the whole
+      # package, because a list of names here had already lost two of these tests.
       - name: Run broker delivery integration tests
         working-directory: ./backend
-        run: go test -run 'TestPublishedEventReachesTheHandler|TestFailedHandlerSeesTheEventAgain|TestMalformedMessageIsTerminatedNotRedelivered|TestAckedEventLeavesTheStream|TestEventPublishedBeforeConsumeIsKept|TestStreamFromAnEarlierReleaseIsUpgradedInPlace|TestSlowHandlerIsNotRedelivered|TestConsumeReturnsWhenTheConsumerIsDeleted|TestOnClosedFiresOnlyForAnUnplannedClose|TestHandledEventsAreCounted|TestConnectKeepsTheOperatorsStreamSettings|TestAnEventLargerThanAMessageArrivesWholeAndItsBatchCompletes|TestAGateEventIsNotQueuedBehindTheBacklog|TestEveryEventIsHandledOnceWhicheverItsLane|TestATraceCrossesTheBus' -v -timeout 240s ./internal/broker/...
+        run: |
+          set -euo pipefail
+          go test -count=1 -v -timeout 240s ./internal/broker/... | tee broker.log
+          if grep -- '--- SKIP' broker.log; then
+            echo "::error::broker tests were skipped: NATS did not answer"
+            docker logs --tail 20 nats
+            exit 1
+          fi
 
       # The governance stores, against a real database. Their failure modes are all
       # concurrency ones - two replicas forking the audit hash chain, a re-seal moving a

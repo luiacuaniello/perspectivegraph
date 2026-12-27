@@ -400,22 +400,23 @@ if [ "$CONNECTOR" = "kubernetes" ]; then
   pf=$!
   trap 'kill $pf 2>/dev/null || true; wait $pf 2>/dev/null || true; cleanup' EXIT
   for _ in $(seq 1 30); do curl -s -o /dev/null http://localhost:18080/healthz && break; sleep 1; done
-  # The routes through the workload to cluster-admin, one per line.
+  # The routes through the workload to cluster-admin, one per line. Fails when the API gives no
+  # list of paths: that prints nothing too, and must not be taken for a list without the route.
   admin_routes() {
-    curl -s -X POST http://localhost:18080/graphql -H 'Content-Type: application/json' \
+    curl -sSf -m 10 -X POST http://localhost:18080/graphql -H 'Content-Type: application/json' \
       -H "Authorization: Bearer $API_TOKEN" \
       -d '{"query":"{ attackPaths(limit:200){ nodes { name } } }"}' |
-      jq -r '.data.attackPaths[] | [.nodes[].name]
-             | select(index("cluster-admin") and index("shop/web-sa")) | join(" -> ")'
+      jq -rs '.[0].data.attackPaths[] | [.nodes[].name]
+              | select(index("cluster-admin") and index("shop/web-sa")) | join(" -> ")'
   }
   route=""
-  for _ in $(seq 1 36); do route=$(admin_routes); [ -n "$route" ] && break; sleep 5; done
+  for _ in $(seq 1 36); do route=$(admin_routes) || true; [ -n "$route" ] && break; sleep 5; done
   [ -n "$route" ] || die "the connector's pulls never produced the route through shop/web-sa to cluster-admin"
   ok "found with nothing posted: $(echo "$route" | head -1)"
   kc delete clusterrolebinding web-sa-admin >/dev/null
   gone=""
-  for _ in $(seq 1 36); do [ -z "$(admin_routes)" ] && { gone=1; break; }; sleep 5; done
-  [ -n "$gone" ] || die "the route outlived the binding it ran through"
+  for _ in $(seq 1 36); do route=$(admin_routes) && [ -z "$route" ] && { gone=1; break; }; sleep 5; done
+  [ -n "$gone" ] || die "the route outlived the binding it ran through, or the API stopped answering: ${route:-no list of paths}"
   ok "binding deleted: the next pull retracted the route"
 fi
 
