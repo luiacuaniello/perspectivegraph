@@ -3,30 +3,33 @@ package aws
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/service/ec2"
 
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
 
 // stubTransport serves one account's canned bundle, so a fan-out can be exercised
-// without credentials - the same argument the fixtures transport exists for.
+// without credentials - the same argument the fixtures transport exists for. With an err
+// as well, the bundle was read in part.
 type stubTransport struct {
 	account string
 	network string
 	err     error
 }
 
-func (stubTransport) Mode() string                     { return "stub" }
-func (s stubTransport) Account(context.Context) string { return s.account }
+func (stubTransport) Mode() string                              { return "stub" }
+func (s stubTransport) Account(context.Context) (string, error) { return s.account, nil }
 func (s stubTransport) Fetch(_ context.Context, f Feed) ([]byte, error) {
-	if s.err != nil {
-		return nil, s.err
-	}
 	if f != FeedNetwork {
 		return nil, nil
 	}
-	return []byte(s.network), nil
+	return []byte(s.network), s.err
 }
 
 const oneInstance = `{
@@ -70,17 +73,59 @@ func TestFanOutKeepsAccountsApart(t *testing.T) {
 	}
 }
 
+const (
+	roleOne   = "arn:aws:iam::111111111111:role/read-only"
+	roleTwo   = "arn:aws:iam::222222222222:role/read-only"
+	roleThree = "arn:aws:iam::333333333333:role/read-only"
+)
+
+// Each account is read with the role given for it: with one role for all, an account would be
+// missing and no error would say so.
+func TestEachAccountIsReadWithItsRole(t *testing.T) {
+	var asked []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked = append(asked, r.FormValue("RoleArn"))
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+	signInWith(t, map[string]string{"AWS_ACCESS_KEY_ID": "key", "AWS_SECRET_ACCESS_KEY": "secret", "AWS_ENDPOINT_URL_STS": srv.URL})
+	src, err := NewFromConfig(context.Background(), Config{Mode: "sdk", Region: "eu-west-1", RoleARN: roleOne + "," + roleTwo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range src.(*multiConnector).accounts {
+		_, _ = c.t.(*sdkTransport).ec2.(*ec2.Client).Options().Credentials.Retrieve(context.Background())
+	}
+	if roles := slices.Compact(asked); !slices.Equal(roles, []string{roleOne, roleTwo}) {
+		t.Errorf("AWS was asked for the roles %q, want each account's", roles)
+	}
+}
+
 // An expired role in one account must cost that account's assets for a pass, not the
-// estate's. This is the same rule a failing feed already follows one level down.
+// estate's. This is the same rule a failing feed already follows one level down. What an
+// account did give before it failed counts too.
 func TestOneBadAccountDoesNotSinkTheOthers(t *testing.T) {
-	m := &multiConnector{accounts: []*Connector{
-		New(stubTransport{account: "111111111111", err: context.DeadlineExceeded}),
-		New(stubTransport{account: "222222222222", network: oneInstance}),
-	}}
+	signInWith(t, nil)
+	var told []string // the account of each feed handed over
+	src, err := NewFromConfig(context.Background(), Config{
+		Mode: "sdk", Region: "eu-west-1", RoleARN: strings.Join([]string{roleOne, roleTwo, roleThree}, ","),
+		Tap: func(_ Feed, account string, _ []byte) { told = append(told, account) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := src.(*multiConnector)
+	m.accounts[0].t = stubTransport{account: "111111111111", err: context.DeadlineExceeded}
+	m.accounts[1].t = stubTransport{account: "222222222222", network: oneInstance}
+	m.accounts[2].t = stubTransport{account: "333333333333", network: oneInstance, err: errRefused}
 
 	evs, err := m.Collect(context.Background())
-	if err == nil {
-		t.Error("the failing account was not reported at all")
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, errRefused) ||
+		!strings.Contains(err.Error(), roleOne) || !strings.Contains(err.Error(), roleThree) || strings.Contains(err.Error(), roleTwo) {
+		t.Errorf("err = %v, want the failing accounts reported, by their roles", err)
+	}
+	if want := []string{"222222222222", "333333333333"}; !slices.Equal(told, want) {
+		t.Errorf("the feeds handed over are of the accounts %q, want %q", told, want)
 	}
 	var machines int
 	for _, ev := range evs {
@@ -90,8 +135,8 @@ func TestOneBadAccountDoesNotSinkTheOthers(t *testing.T) {
 			}
 		}
 	}
-	if machines != 1 {
-		t.Errorf("got %d machines from the healthy account, want 1", machines)
+	if machines != 2 {
+		t.Errorf("got %d machines, want the healthy account's and the one of the account read in part", machines)
 	}
 }
 

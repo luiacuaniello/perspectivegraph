@@ -17,6 +17,42 @@ digest, take the backup, stage it.
 
 ---
 
+## 1.44.2
+
+### The AWS connector: it asks again which account it reads
+
+**Affects you if** the AWS connector runs in `sdk` mode, or the merge gate with `aws-region`, and
+AWS STS does not always answer it, or never does.
+
+The connector asks STS which account it reads. It asked only once, at its first run. When that
+failed, it filed the account's instances, VPCs and APIs without the account id until the engine was
+restarted: a second copy of the ones it had read before, or that another source reports. What was
+deleted or repaired in AWS stayed in the graph, and `GET /connectors` said that all was well.
+
+It now asks until AWS answers: once more in the same run, then in every run after it. A run that
+ends without an answer publishes what it read and reports an error: `lastError` in
+`GET /connectors` says `AWS did not say which account this is`, and the run counts as `error` in
+`perspectivegraph_connector_runs_total`. The merge gate with `aws-region` says it too: a run that
+finds no route is then `unknown`, which fails the build unless `allow-unknown` is set.
+
+What to do:
+
+- Nothing, if no run ends in that error, and no log of an earlier version says
+  `could not determine the account id` (once, at its first run; the log goes with its container).
+  The graph tells too: in `{ graph { nodes { label name account } } }`, a `VirtualMachine`, a `VPC`
+  or an `API` with no `account` was filed by such a run, or comes from another source.
+- If every run ends in it, the engine, or the gate's job, reaches the other AWS services but not
+  STS, or not within ten seconds. Let it reach `sts.<region>.amazonaws.com`, for the Region it
+  reads.
+- What such a run of the engine filed stays in the graph even once it is deleted or repaired in AWS,
+  and its instances, VPCs and APIs stay beside the copies with the id. `GRAPH_TTL` (off by default)
+  prunes them. Or start from an empty graph. A run of the gate keeps nothing.
+- A route through the copy with the account id and the same route through the copy without it have
+  different ids: suppressions and tickets recorded on the second do not carry over to the first.
+  Triage those routes again.
+
+---
+
 ## 1.44.1
 
 ### The merge gate: more of what a plan's Elastic IPs and network interfaces reach

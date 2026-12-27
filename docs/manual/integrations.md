@@ -63,8 +63,16 @@ qualification is not cosmetic: `i-…` and `sg-…` are unique only *within* an 
 without it two accounts that happen to share an identifier collapse into one asset, and
 the engine reports paths through a machine that exists in neither. An account whose role
 has expired costs that account's assets for the pass and nothing more - the others are
-still collected, and `GET /connectors` reports the error. No AWS Organization is needed:
-a role in each account trusting the one the engine runs as is enough.
+still collected, and `GET /connectors` reports the error, under that account's role. No AWS
+Organization is needed: a role in each account trusting the one the engine runs as is enough.
+
+**STS.** The connector asks AWS STS (`sts.<region>.amazonaws.com`) which account it reads, and
+with a role to assume (`AWS_ROLE_ARN`, IRSA, a profile's `role_arn`) it signs in there too:
+without STS it then reads nothing. With an access key, an SSO profile, an EC2 instance's role or
+EKS Pod Identity it still reads the account, but files its instances, VPCs and APIs without the
+id until STS has answered once: the run counts as an error, nothing of that account is
+retracted, and the next run asks again. What such a run put in the graph stays there, even once
+it is deleted or repaired in AWS, until `GRAPH_TTL` (off by default) prunes it.
 
 **EKS.** The connector also reads each EKS cluster's **Pod Identity** associations (which
 IAM role a service account's pods get) and **access entries** (which IAM principals get into
@@ -119,7 +127,9 @@ lead to it. A Region without Lambda or ECS costs nothing. Where one read is refu
 services, the load balancers, the instance profiles, a function's tags, an EKS cluster's
 access entries - the rest of the pull goes on and the run counts as an error: `GET
 /connectors` says what was not read, and nothing that feed no longer lists is retracted until
-it is read in full.
+it is read in full. What that feed did list in such a run, an asset or a link such as an
+instance's role, stays in the graph even once it is gone from AWS, until `GRAPH_TTL` (off by
+default) prunes it.
 
 **Load balancers.** In most AWS estates the internet arrives at a load balancer and the
 workloads sit behind it in private subnets, which the network rules rightly call unexposed -

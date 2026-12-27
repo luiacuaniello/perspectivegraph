@@ -33,9 +33,9 @@ func (m *multiConnector) Mode() string {
 func (*multiConnector) Source() string { return "aws" }
 
 // Collect pulls every account. One account failing does not sink the rest: its error is
-// joined and the others' events are still returned, for the same reason a failed feed
-// does not sink its siblings. An estate where one role has expired should lose that
-// account's assets for a pass, not the whole picture.
+// joined, under the role it was read with, and the others' events are still returned, for the
+// same reason a failed feed does not sink its siblings. An estate where one role has expired
+// should lose that account's assets for a pass, not the whole picture.
 func (m *multiConnector) Collect(ctx context.Context) ([]ontology.Event, error) {
 	var (
 		out  []ontology.Event
@@ -44,7 +44,7 @@ func (m *multiConnector) Collect(ctx context.Context) ([]ontology.Event, error) 
 	for _, c := range m.accounts {
 		evs, err := c.Collect(ctx)
 		if err != nil {
-			errs = append(errs, err)
+			errs = append(errs, fmt.Errorf("account %s: %w", c.role, err))
 		}
 		out = append(out, evs...)
 	}

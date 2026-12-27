@@ -5,11 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"maps"
 	"slices"
 	"sort"
-	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
@@ -76,12 +75,15 @@ type sdkTransport struct {
 	// region is the one region the EC2 client reads; IAM is global.
 	region string
 
-	// account memoises GetCallerIdentity. It cannot change for a given transport -
-	// the credentials are fixed at construction - so asking once per process is
-	// enough, and asking once per pass would be a needless call on every cycle.
-	accountOnce sync.Once
-	account     string
+	// account is what GetCallerIdentity answered, "" until it has. It cannot change for a
+	// given transport - the credentials are fixed at construction - so once known it is
+	// kept, and asking in every pass would be a needless call.
+	account string
 }
+
+// accountTimeout bounds one question to STS. It comes up to twice a pass while the account is
+// not known, and a network that drops the request must leave the feeds their time.
+const accountTimeout = 10 * time.Second
 
 // stsAPI is the one call needed to learn which account the credentials speak for.
 type stsAPI interface {
@@ -98,13 +100,21 @@ func newSDK(ctx context.Context, cfg Config) (transport, error) {
 	if cfg.Region != "" {
 		opts = append(opts, awsconfig.WithRegion(cfg.Region))
 	}
+	// A profile can take its role from the session of another. The client the SDK makes to
+	// ask for that role signs with a session too.
+	opts = append(opts, awsconfig.WithAssumeRoleCredentialOptions(func(o *stscreds.AssumeRoleOptions) {
+		if c, ok := o.Client.(*sts.Client); ok {
+			o.Client = sts.New(c.Options(), func(so *sts.Options) { so.Credentials = sessionOf(so.Credentials) })
+		}
+	}))
 	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("load aws config: %w", err)
 	}
+	awsCfg.Credentials = sessionOf(awsCfg.Credentials)
 	if cfg.RoleARN != "" {
 		provider := stscreds.NewAssumeRoleProvider(sts.NewFromConfig(awsCfg), cfg.RoleARN)
-		awsCfg.Credentials = aws.NewCredentialsCache(provider)
+		awsCfg.Credentials = sessionOf(aws.NewCredentialsCache(provider))
 	}
 	return &sdkTransport{
 		ec2:     ec2.NewFromConfig(awsCfg),
@@ -130,24 +140,23 @@ func (t *sdkTransport) Region() string { return t.region }
 // pair out of step would be silent and expensive: assets would be filed under an
 // account they are not in.
 //
-// A failure is logged and returns "" - the pass then produces the unqualified ids it
-// always did, which is wrong only in the sense of being less specific. Refusing to
-// collect because one extra call failed would trade a whole account's visibility for
-// a label.
-func (t *sdkTransport) Account(ctx context.Context) string {
-	t.accountOnce.Do(func() {
-		if t.sts == nil {
-			return // no STS client: collect unqualified rather than crash the pass
-		}
-		out, err := t.sts.GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
-		if err != nil {
-			slog.Warn("aws connector: could not determine the account id; assets will be collected unqualified",
-				"err", err)
-			return
-		}
-		t.account = aws.ToString(out.Account)
-	})
-	return t.account
+// Only an answer is kept. A failure is asked about again: taken for the answer, one moment
+// without STS as the engine started left instances, VPCs and APIs without their account, and
+// nothing retracted, until the engine was started again.
+func (t *sdkTransport) Account(ctx context.Context) (string, error) {
+	if t.account != "" || t.sts == nil {
+		return t.account, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, accountTimeout)
+	defer cancel()
+	out, err := t.sts.GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
+	if err != nil {
+		return "", err
+	}
+	if t.account = aws.ToString(out.Account); t.account == "" {
+		return "", errors.New("sts get-caller-identity named no account")
+	}
+	return t.account, nil
 }
 
 func (t *sdkTransport) Fetch(ctx context.Context, feed Feed) ([]byte, error) {
@@ -638,6 +647,18 @@ type vpcInfoJSON struct {
 
 // ── IAM feed (get-account-authorization-details) ─────────────────────
 
+// inForce is the version of a managed policy that IAM evaluates, the default one, and the only
+// one the engine reads. AWS sends the others too, each with its text, and an AWS-managed policy
+// has dozens. Where none is marked the first is kept: it is the one the collector falls back on.
+func inForce(p iamtypes.ManagedPolicyDetail) []iamtypes.PolicyVersion {
+	for i, v := range p.PolicyVersionList {
+		if v.IsDefaultVersion || aws.ToString(v.VersionId) == aws.ToString(p.DefaultVersionId) {
+			return p.PolicyVersionList[i : i+1]
+		}
+	}
+	return p.PolicyVersionList[:min(1, len(p.PolicyVersionList))]
+}
+
 func (t *sdkTransport) fetchIAM(ctx context.Context) ([]byte, error) {
 	var b iamBundle
 	var marker *string
@@ -681,7 +702,7 @@ func (t *sdkTransport) fetchIAM(ctx context.Context) ([]byte, error) {
 				Arn:              aws.ToString(p.Arn),
 				DefaultVersionID: aws.ToString(p.DefaultVersionId),
 			}
-			for _, v := range p.PolicyVersionList {
+			for _, v := range inForce(p) {
 				pol.PolicyVersionList = append(pol.PolicyVersionList, iamPolicyVersion{
 					Document:         aws.ToString(v.Document),
 					VersionID:        aws.ToString(v.VersionId),

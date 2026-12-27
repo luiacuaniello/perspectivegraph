@@ -281,12 +281,13 @@ ends in an error that names it.
 What was not read is not clean either. Where the job's role may not read part of the account
 `aws-region` names - its load balancers, its ECS services, its instance profiles, a function's tags,
 the access entries of an EKS cluster - the gate judges the rest, and a run that finds no route is
-`unknown` and says what was refused. So is one whose plan is of another account than the one read:
-`aws-role` takes a read-only role in the plan's. EKS Pod Identity is the exception: `SecurityAudit`
-has the two permissions that read it, `eks:ListPodIdentityAssociations` and
-`eks:DescribePodIdentityAssociation`, only since November 2026, so only the log says that a role lacks
-them. An `estate` file does not record what could not be read when it was made: `awscollect` prints it
-(`partial collect`) as it writes the file.
+`unknown` and says what was refused. So is one where AWS did not say which account it read: the job
+has to reach STS, where `sts:GetCallerIdentity` needs no permission. So is one whose plan is of
+another account than the one read: `aws-role` takes a read-only role in the plan's. EKS Pod Identity
+is the exception: `SecurityAudit` has the two permissions that read it,
+`eks:ListPodIdentityAssociations` and `eks:DescribePodIdentityAssociation`, only since November 2026,
+so only the log says that a role lacks them. An `estate` file does not record what could not be read
+when it was made: `awscollect` prints it (`partial collect`) as it writes the file.
 
 Some things are listed with a live read or without. One is a network interface the plan does not
 describe and binds an Elastic IP to, adds a security group to, attaches to an instance - one it
