@@ -138,7 +138,8 @@ aws eks create-pod-identity-association --cluster-name prod-eu \
 ```
 
 IRSA works too: let the role trust the cluster's OIDC provider instead, and put its ARN in
-`serviceAccount.annotations`.
+`serviceAccount.annotations`. Either way, leave `connectors.aws.roleArn` empty until you read
+[more than this account](#more-clusters-and-more-accounts).
 
 **3. The chart**, from the production profile it ships with:
 
@@ -211,9 +212,10 @@ its dump, from a job that can read it - the same `kubectl get … | perspectiveg
 as above, with `-url https://perspectivegraph.example.com`, its own `-cluster` name and the
 ingest secret from the chart's Secret.
 
-**Accounts.** One role in each account, all trusting the backend's own role; on that role,
-`AssumableRoleArns` lists them ([the role's table](integrations.md#the-read-only-role)). Then
-name them all, comma-separated - escaped, because `--set` splits on commas:
+**Accounts.** One role in each other account, all trusting the backend's own role; on that
+role, `AssumableRoleArns` lists them ([the role's table](integrations.md#the-read-only-role)).
+Then name them all, the backend's own role first, because only the accounts of the roles you
+name are read. They are comma-separated - escaped, because `--set` splits on commas:
 
 ```bash
 --set 'connectors.aws.roleArn=arn:aws:iam::111111111111:role/PerspectiveGraphReadOnly\,arn:aws:iam::222222222222:role/PerspectiveGraphReadOnly'

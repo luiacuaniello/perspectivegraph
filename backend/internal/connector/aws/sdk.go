@@ -81,8 +81,9 @@ type sdkTransport struct {
 	account string
 }
 
-// accountTimeout bounds one question to STS. It comes up to twice a pass while the account is
-// not known, and a network that drops the request must leave the feeds their time.
+// accountTimeout bounds one question to STS: who the credentials are. It comes up to twice a pass
+// while the account is not known, and with each call that a refused role was to sign while STS does
+// not say who the engine is. A network that drops the request must leave the feeds their time.
 const accountTimeout = 10 * time.Second
 
 // stsAPI is the one call needed to learn which account the credentials speak for.
@@ -93,8 +94,9 @@ type stsAPI interface {
 // newSDK builds the live AWS transport. It uses the standard credential chain
 // (env / shared profile / IRSA / instance role); when RoleARN is set it assumes
 // that role first - the "customer grants you a read-only cross-account role"
-// agentless model. Credentials are resolved lazily on first call, so a wrong
-// role surfaces as a connector error in GET /connectors rather than blocking boot.
+// agentless model - or, refused a role it has already, reads with the credentials
+// it has. Credentials are resolved lazily on first call, so a wrong role surfaces
+// as a connector error in GET /connectors rather than blocking boot.
 func newSDK(ctx context.Context, cfg Config) (transport, error) {
 	var opts []func(*awsconfig.LoadOptions) error
 	if cfg.Region != "" {
@@ -113,8 +115,11 @@ func newSDK(ctx context.Context, cfg Config) (transport, error) {
 	}
 	awsCfg.Credentials = sessionOf(awsCfg.Credentials)
 	if cfg.RoleARN != "" {
-		provider := stscreds.NewAssumeRoleProvider(sts.NewFromConfig(awsCfg), cfg.RoleARN)
-		awsCfg.Credentials = sessionOf(aws.NewCredentialsCache(provider))
+		client := sts.NewFromConfig(awsCfg)
+		role := stscreds.NewAssumeRoleProvider(client, cfg.RoleARN)
+		awsCfg.Credentials = &roleToRead{
+			arn: cfg.RoleARN, assumed: sessionOf(aws.NewCredentialsCache(role)), engine: awsCfg.Credentials, sts: client,
+		}
 	}
 	return &sdkTransport{
 		ec2:     ec2.NewFromConfig(awsCfg),

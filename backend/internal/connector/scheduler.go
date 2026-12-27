@@ -75,6 +75,10 @@ func NewScheduler(pub Publisher, interval time.Duration, conns ...Connector) *Sc
 	}
 	for _, c := range conns {
 		s.status[c.Source()] = &Status{Source: c.Source()}
+		// Both results are there before the first run: a counter that starts at 1 does not
+		// show its first failure as an increase.
+		metrics.ConnectorRuns.WithLabelValues(c.Source(), "ok")
+		metrics.ConnectorRuns.WithLabelValues(c.Source(), "error")
 	}
 	return s
 }

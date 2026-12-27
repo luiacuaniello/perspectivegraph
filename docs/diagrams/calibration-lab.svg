@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="356" viewBox="0 0 760 356" role="img" aria-labelledby="title desc">
+  <title id="title">The calibration lab, one turn</title>
+  <desc id="desc">A loop of six steps. 1, a randomized lab is set up. 2, the engine scores its attack paths. 3, the scores are registered. 4, some of the paths are attempted. 5, the outcomes are recorded. 6, the calibration is reported; fixes go into the engine, and a new lab is set up. The engine has steps 2, 5 and 6 today. Steps 1, 3 and 4 are only specified.</desc>
+  <style>
+    text { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; font-size: 15px; fill: #5f5a53; }
+    .title { font-size: 17px; font-weight: 600; fill: #191713; }
+    .flow { fill: #1f5f57; }
+    .code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 14px; }
+    .number { font-weight: 600; fill: #ffffff; text-anchor: middle; }
+    .middle { text-anchor: middle; }
+    .page { fill: #fbfaf7; stroke: #ddd6ca; }
+    .frame { fill: #f2efe9; stroke: #ddd6ca; }
+    .box { fill: #ffffff; stroke: #1f5f57; stroke-width: 1.25; }
+    .service { fill: #e6e1d6; stroke: #8b8478; stroke-width: 1.25; }
+    .outside { fill: #fbfaf7; stroke: #8b8478; stroke-width: 1.25; stroke-dasharray: 5 4; }
+    .arrow { fill: none; stroke: #1f5f57; stroke-width: 1.75; }
+    .fir { fill: #1f5f57; }
+    .rail { stroke: #1f5f57; stroke-opacity: .35; stroke-width: 1.5; }
+    .boundary { fill: none; stroke: #96650f; stroke-width: 2; stroke-dasharray: 9 6; }
+    .amber { fill: #96650f; }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #b9b3a7; }
+      .title { fill: #f0ece4; }
+      .flow { fill: #8fd4c5; }
+      .number { fill: #14130f; }
+      .page { fill: #14130f; stroke: #3a362d; }
+      .frame { fill: #1c1b16; stroke: #3a362d; }
+      .box { fill: #26241d; stroke: #6fbfae; }
+      .service { fill: #38342a; stroke: #9c968b; }
+      .outside { fill: #14130f; stroke: #9c968b; }
+      .arrow { stroke: #6fbfae; }
+      .fir { fill: #6fbfae; }
+      .rail { stroke: #6fbfae; }
+      .boundary { stroke: #e3a33a; }
+      .amber { fill: #e3a33a; }
+    }
+  </style>
+  <defs>
+    <marker id="to" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="fir" d="M0 0 10 5 0 10z"/></marker>
+    <marker id="from" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="fir" d="M10 0 0 5 10 10z"/></marker>
+  </defs>
+  <rect class="page" x=".5" y=".5" width="759" height="355" rx="12"/>
+
+  <rect class="outside" x="24" y="40" width="212" height="90" rx="8"/>
+  <text class="title" x="42" y="75">Randomized lab</text>
+  <text x="42" y="98">an AWS account whose</text>
+  <text x="42" y="118">weak points we know</text>
+  <rect class="box" x="274" y="40" width="212" height="90" rx="8"/>
+  <text class="title" x="292" y="75">Paths scored</text>
+  <text x="292" y="98">by the engine, which is</text>
+  <text x="292" y="118">not told the answers</text>
+  <rect class="outside" x="524" y="40" width="212" height="90" rx="8"/>
+  <text class="title" x="542" y="75">Scores registered</text>
+  <text x="542" y="98">signed and dated, not</text>
+  <text x="542" y="118">edited afterwards</text>
+
+  <rect class="outside" x="524" y="196" width="212" height="90" rx="8"/>
+  <text class="title" x="542" y="231">Paths attempted</text>
+  <text x="542" y="254">for real, a few from</text>
+  <text x="542" y="274">every score band</text>
+  <rect class="box" x="274" y="196" width="212" height="90" rx="8"/>
+  <text class="title" x="292" y="231">Outcomes recorded</text>
+  <text x="292" y="254">confirmed or refuted,</text>
+  <text x="292" y="274">beside each score</text>
+  <rect class="box" x="24" y="196" width="212" height="90" rx="8"/>
+  <text class="title" x="42" y="231">Calibration</text>
+  <text x="42" y="254">how well the scores</text>
+  <text x="42" y="274">matched the outcomes</text>
+
+  <path class="arrow" d="M236 85H273" marker-end="url(#to)"/>
+  <path class="arrow" d="M486 85H523" marker-end="url(#to)"/>
+  <path class="arrow" d="M630 130V195" marker-end="url(#to)"/>
+  <path class="arrow" d="M524 241H487" marker-end="url(#to)"/>
+  <path class="arrow" d="M274 241H237" marker-end="url(#to)"/>
+  <path class="arrow" d="M130 196V131" marker-end="url(#to)"/>
+  <text class="flow" x="146" y="168">fix the engine, then a new lab</text>
+
+  <circle class="fir" cx="50" cy="40" r="14"/><text class="number" x="50" y="45">1</text>
+  <circle class="fir" cx="300" cy="40" r="14"/><text class="number" x="300" y="45">2</text>
+  <circle class="fir" cx="550" cy="40" r="14"/><text class="number" x="550" y="45">3</text>
+  <circle class="fir" cx="550" cy="196" r="14"/><text class="number" x="550" y="201">4</text>
+  <circle class="fir" cx="300" cy="196" r="14"/><text class="number" x="300" y="201">5</text>
+  <circle class="fir" cx="50" cy="196" r="14"/><text class="number" x="50" y="201">6</text>
+
+  <rect class="box" x="25" y="313" width="22" height="15" rx="3"/>
+  <text x="56" y="326">the engine does this today</text>
+  <rect class="outside" x="275" y="313" width="22" height="15" rx="3"/>
+  <text x="306" y="326">specified on this page, not built</text>
+</svg>

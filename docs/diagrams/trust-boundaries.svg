@@ -1,0 +1,144 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="940" viewBox="0 0 760 940" role="img" aria-labelledby="title desc">
+  <title id="title">Trust boundaries of a PerspectiveGraph deployment</title>
+  <desc id="desc">Browsers and API clients cross B1 to the dashboard and the API. Scanners and CI jobs cross B2 to the ingest server. Inside the deployment, whatever the engine writes to PostgreSQL and NATS, or reads from them, crosses B6, and B7 separates the graphs of two tenants. Outward, the connectors cross B3 to AWS and Kubernetes, which they only read; the API crosses B4 to the LLM provider; the actions cross B5 to GitHub, GitLab and webhooks, which they write to. B8 is a CI runner that runs the merge gate in local mode and reads AWS by itself.</desc>
+  <style>
+    text { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; font-size: 15px; fill: #5f5a53; }
+    .title { font-size: 17px; font-weight: 600; fill: #191713; }
+    .flow { fill: #1f5f57; }
+    .code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 14px; }
+    .number { font-weight: 600; fill: #ffffff; text-anchor: middle; }
+    .middle { text-anchor: middle; }
+    .page { fill: #fbfaf7; stroke: #ddd6ca; }
+    .frame { fill: #f2efe9; stroke: #ddd6ca; }
+    .box { fill: #ffffff; stroke: #1f5f57; stroke-width: 1.25; }
+    .service { fill: #e6e1d6; stroke: #8b8478; stroke-width: 1.25; }
+    .outside { fill: #fbfaf7; stroke: #8b8478; stroke-width: 1.25; stroke-dasharray: 5 4; }
+    .arrow { fill: none; stroke: #1f5f57; stroke-width: 1.75; }
+    .fir { fill: #1f5f57; }
+    .rail { stroke: #1f5f57; stroke-opacity: .35; stroke-width: 1.5; }
+    .boundary { fill: none; stroke: #96650f; stroke-width: 2; stroke-dasharray: 9 6; }
+    .amber { fill: #96650f; }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #b9b3a7; }
+      .title { fill: #f0ece4; }
+      .flow { fill: #8fd4c5; }
+      .number { fill: #14130f; }
+      .page { fill: #14130f; stroke: #3a362d; }
+      .frame { fill: #1c1b16; stroke: #3a362d; }
+      .box { fill: #26241d; stroke: #6fbfae; }
+      .service { fill: #38342a; stroke: #9c968b; }
+      .outside { fill: #14130f; stroke: #9c968b; }
+      .arrow { stroke: #6fbfae; }
+      .fir { fill: #6fbfae; }
+      .rail { stroke: #6fbfae; }
+      .boundary { stroke: #e3a33a; }
+      .amber { fill: #e3a33a; }
+    }
+  </style>
+  <defs>
+    <marker id="to" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="fir" d="M0 0 10 5 0 10z"/></marker>
+    <marker id="from" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="fir" d="M10 0 0 5 10 10z"/></marker>
+  </defs>
+  <rect class="page" x=".5" y=".5" width="759" height="939" rx="12"/>
+
+  <rect class="outside" x="44" y="24" width="200" height="66" rx="8"/>
+  <text class="title" x="62" y="52">Browsers</text>
+  <text x="62" y="75">dashboard users</text>
+  <rect class="outside" x="280" y="24" width="200" height="66" rx="8"/>
+  <text class="title" x="298" y="52">API clients</text>
+  <text x="298" y="75">merge gate, AI agents</text>
+  <rect class="outside" x="516" y="24" width="200" height="66" rx="8"/>
+  <text class="title" x="534" y="52">Scanners, CI jobs</text>
+  <text x="534" y="75">reports and events</text>
+
+  <rect class="frame" x="24" y="152" width="712" height="440" rx="12"/>
+  <text class="middle" x="498" y="179">your deployment</text>
+
+  <path class="arrow" d="M144 91V194" marker-start="url(#from)" marker-end="url(#to)"/>
+  <path class="arrow" d="M380 91V194" marker-start="url(#from)" marker-end="url(#to)"/>
+  <path class="arrow" d="M616 90V194" marker-end="url(#to)"/>
+  <path class="boundary" d="M30 121H234M290 121H494M511 121H640M696 121H735"/>
+  <rect class="amber" x="242" y="108" width="40" height="26" rx="13"/><text class="number" x="262" y="126">B1</text>
+  <rect class="amber" x="648" y="108" width="40" height="26" rx="13"/><text class="number" x="668" y="126">B2</text>
+
+  <rect class="box" x="44" y="195" width="200" height="88" rx="8"/>
+  <text class="title" x="62" y="223">Dashboard</text>
+  <text x="62" y="246">serves the pages,</text>
+  <text x="62" y="266">no check of its own</text>
+  <rect class="box" x="280" y="195" width="200" height="88" rx="8"/>
+  <text class="title" x="298" y="223">API</text>
+  <text x="298" y="246">checks who is asking</text>
+  <text x="298" y="266">and what they may do</text>
+  <rect class="box" x="516" y="195" width="200" height="88" rx="8"/>
+  <text class="title" x="534" y="223">Ingest server</text>
+  <text x="534" y="246">checks the signature</text>
+  <text x="534" y="266">of every report</text>
+  <path class="arrow" d="M245 239H279" marker-start="url(#from)" marker-end="url(#to)"/>
+
+  <!-- The rest of the engine: like the doors above, it reaches its stores across B6 -->
+  <rect class="box" x="44" y="309" width="200" height="66" rx="8"/>
+  <text class="title" x="62" y="337">Analyzer</text>
+  <text x="62" y="360">finds the attack paths</text>
+  <rect class="box" x="398" y="309" width="200" height="66" rx="8"/>
+  <text class="title" x="416" y="337">Normalizer</text>
+  <text x="416" y="360">events into the graph</text>
+  <path class="arrow" d="M144 376V441" marker-start="url(#from)" marker-end="url(#to)"/>
+  <path class="arrow" d="M330 284V441" marker-start="url(#from)" marker-end="url(#to)"/>
+  <path class="arrow" d="M439 375V441" marker-end="url(#to)"/>
+  <path class="arrow" d="M557 442V376" marker-end="url(#to)"/>
+  <path class="arrow" d="M657 283V441" marker-end="url(#to)"/>
+  <path class="boundary" d="M50 409H209M265 409H709"/>
+  <rect class="amber" x="217" y="396" width="40" height="26" rx="13"/><text class="number" x="237" y="414">B6</text>
+
+  <rect class="service" x="44" y="442" width="436" height="112" rx="8"/>
+  <text x="62" y="470"><tspan class="title">PostgreSQL,</tspan> one graph per tenant</text>
+  <rect class="page" x="62" y="490" width="168" height="46" rx="6"/>
+  <text class="middle" x="146" y="518">tenant a</text>
+  <rect class="page" x="294" y="490" width="168" height="46" rx="6"/>
+  <text class="middle" x="378" y="518">tenant b</text>
+  <path class="boundary" style="stroke-dasharray:7 4" d="M262 478V496M262 530V548"/>
+  <rect class="amber" x="242" y="500" width="40" height="26" rx="13"/><text class="number" x="262" y="518">B7</text>
+  <rect class="service" x="516" y="442" width="200" height="112" rx="8"/>
+  <text class="title" x="534" y="470">NATS JetStream</text>
+  <text x="534" y="495">events here are</text>
+  <text x="534" y="516">trusted: they go into</text>
+  <text x="534" y="537">the graph</text>
+
+  <!-- The parts of the engine that reach out, each above its arrow -->
+  <text class="flow middle" x="144" y="578">connectors</text>
+  <text class="flow middle" x="380" y="578">API</text>
+  <text class="flow middle" x="616" y="578">actions (comments, alerts)</text>
+
+  <path class="arrow" d="M144 658V593" marker-end="url(#to)"/>
+  <path class="arrow" d="M380 593V657" marker-start="url(#from)" marker-end="url(#to)"/>
+  <path class="arrow" d="M616 593V657" marker-start="url(#from)" marker-end="url(#to)"/>
+  <path class="boundary" d="M24 625H168M224 625H248M260 625H404M460 625H484M511 625H640M696 625H735"/>
+  <rect class="amber" x="176" y="612" width="40" height="26" rx="13"/><text class="number" x="196" y="630">B3</text>
+  <rect class="amber" x="412" y="612" width="40" height="26" rx="13"/><text class="number" x="432" y="630">B4</text>
+  <rect class="amber" x="648" y="612" width="40" height="26" rx="13"/><text class="number" x="668" y="630">B5</text>
+  <rect class="outside" x="44" y="658" width="200" height="88" rx="8"/>
+  <text class="title" x="62" y="686">AWS, Kubernetes</text>
+  <text x="62" y="709">a credential that</text>
+  <text x="62" y="729">can only read</text>
+  <rect class="outside" x="280" y="658" width="200" height="88" rx="8"/>
+  <text class="title" x="298" y="686">LLM provider</text>
+  <text x="298" y="709">attack paths go out,</text>
+  <text x="298" y="729">text comes back</text>
+  <rect class="outside" x="516" y="658" width="200" height="88" rx="8"/>
+  <text class="title" x="534" y="686">GitHub, GitLab</text>
+  <text x="534" y="709">a token that writes;</text>
+  <text x="534" y="729">webhooks for alerts</text>
+
+  <path class="arrow" d="M144 746V811" marker-end="url(#to)"/>
+  <text class="flow" x="156" y="768">AWS only</text>
+  <path class="boundary" d="M30 779H234M290 779H734"/>
+  <rect class="amber" x="242" y="766" width="40" height="26" rx="13"/><text class="number" x="262" y="784">B8</text>
+  <rect class="box" x="44" y="812" width="672" height="66" rx="8"/>
+  <text class="title" x="62" y="840">CI runner, with the merge gate in local mode</text>
+  <text x="62" y="863">the engine's code and a cloud credential, beside the pull request's own code</text>
+
+  <path class="boundary" d="M44 908H83"/>
+  <text x="94" y="913">a trust boundary, numbered as in the list</text>
+  <path class="arrow" d="M430 908H468" marker-end="url(#to)"/>
+  <text x="480" y="913">where data goes</text>
+</svg>

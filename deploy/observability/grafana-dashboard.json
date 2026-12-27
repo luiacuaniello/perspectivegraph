@@ -90,7 +90,7 @@
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
       "targets": [
-        { "refId": "A", "legendFormat": "{{source}} {{result}}", "expr": "sum(rate(perspectivegraph_connector_runs_total[10m])) by (source, result)" }
+        { "refId": "A", "legendFormat": "{{source}} {{result}}", "expr": "sum(rate(perspectivegraph_connector_runs_total[30m])) by (source, result)" }
       ]
     },
     {

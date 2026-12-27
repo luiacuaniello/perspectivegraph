@@ -84,7 +84,9 @@ const (
 func TestEachAccountIsReadWithItsRole(t *testing.T) {
 	var asked []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		asked = append(asked, r.FormValue("RoleArn"))
+		if r.FormValue("Action") == "AssumeRole" {
+			asked = append(asked, r.FormValue("RoleArn"))
+		}
 		w.WriteHeader(http.StatusForbidden)
 	}))
 	defer srv.Close()

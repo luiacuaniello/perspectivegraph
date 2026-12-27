@@ -100,10 +100,11 @@ CLI in any other CI (`perspectivegraph gate`) and installs as a Trivy plugin. Th
 covers every option.
 
 > [!WARNING]
-> Pull requests from forks get no secrets, so the gate fails closed as `unknown` on them. Don't
-> work around it with `pull_request_target`: that runs your cloud credentials against the
-> contributor's code. On a public repository a blocked check prints the route, with real asset
-> names, in a public job log, so use `soft-fail` there and send the detail somewhere private.
+> Pull requests from forks get no secrets, so the gate stops with an error on them, which
+> `allow-unknown` does not turn into a pass. Don't work around it with `pull_request_target`: that
+> runs your cloud credentials against the contributor's code. On a public repository a blocked
+> check prints the route, with real asset names, in a public job log, so use `soft-fail` there and
+> send the detail somewhere private.
 
 ## Install
 

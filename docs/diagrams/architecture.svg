@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="911" viewBox="0 0 760 911" role="img" aria-labelledby="title desc">
+  <title id="title">PerspectiveGraph: from a scan to an attack path</title>
+  <desc id="desc">Reports are pushed to the ingest server; connectors pull from AWS and Kubernetes. Both publish events on NATS JetStream. The normalizer writes them into one graph per tenant in PostgreSQL. The analyzer finds the attack paths in the graph. The API answers people, CI and AI agents; the actions post to GitHub, GitLab and webhooks.</desc>
+  <style>
+    text { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; font-size: 15px; fill: #5f5a53; }
+    .title { font-size: 17px; font-weight: 600; fill: #191713; }
+    .flow { fill: #1f5f57; }
+    .code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 14px; }
+    .number { font-weight: 600; fill: #ffffff; text-anchor: middle; }
+    .middle { text-anchor: middle; }
+    .page { fill: #fbfaf7; stroke: #ddd6ca; }
+    .frame { fill: #f2efe9; stroke: #ddd6ca; }
+    .box { fill: #ffffff; stroke: #1f5f57; stroke-width: 1.25; }
+    .service { fill: #e6e1d6; stroke: #8b8478; stroke-width: 1.25; }
+    .outside { fill: #fbfaf7; stroke: #8b8478; stroke-width: 1.25; stroke-dasharray: 5 4; }
+    .arrow { fill: none; stroke: #1f5f57; stroke-width: 1.75; }
+    .fir { fill: #1f5f57; }
+    .rail { stroke: #1f5f57; stroke-opacity: .35; stroke-width: 1.5; }
+    .boundary { fill: none; stroke: #96650f; stroke-width: 2; stroke-dasharray: 9 6; }
+    .amber { fill: #96650f; }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #b9b3a7; }
+      .title { fill: #f0ece4; }
+      .flow { fill: #8fd4c5; }
+      .number { fill: #14130f; }
+      .page { fill: #14130f; stroke: #3a362d; }
+      .frame { fill: #1c1b16; stroke: #3a362d; }
+      .box { fill: #26241d; stroke: #6fbfae; }
+      .service { fill: #38342a; stroke: #9c968b; }
+      .outside { fill: #14130f; stroke: #9c968b; }
+      .arrow { stroke: #6fbfae; }
+      .fir { fill: #6fbfae; }
+      .rail { stroke: #6fbfae; }
+      .boundary { stroke: #e3a33a; }
+      .amber { fill: #e3a33a; }
+    }
+  </style>
+  <defs>
+    <marker id="to" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="fir" d="M0 0 10 5 0 10z"/></marker>
+    <marker id="from" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="fir" d="M10 0 0 5 10 10z"/></marker>
+  </defs>
+  <rect class="page" x=".5" y=".5" width="759" height="910" rx="12"/>
+
+  <!-- What feeds it -->
+  <rect class="outside" x="100" y="24" width="298" height="66" rx="8"/>
+  <text class="title" x="118" y="52">Scanners, CI, cluster dumps</text>
+  <text x="118" y="75">Trivy, Semgrep, Falco, kubectl</text>
+  <rect class="outside" x="414" y="24" width="298" height="66" rx="8"/>
+  <text class="title" x="432" y="52">AWS and Kubernetes</text>
+  <text x="432" y="75">with read-only credentials</text>
+
+  <rect class="frame" x="24" y="122" width="712" height="620" rx="12"/>
+  <text class="middle" x="406" y="145">the backend, its bus and its database</text>
+  <path class="arrow" d="M249 90V154" marker-end="url(#to)"/>
+  <path class="arrow" d="M563 90V154" marker-end="url(#to)"/>
+  <text class="flow" x="261" y="111">pushed</text>
+  <text class="flow" x="575" y="111">pulled</text>
+
+  <!-- 1 to 5: the numbers of the list under the drawing -->
+  <path class="rail" d="M62 188V676"/>
+  <circle class="fir" cx="62" cy="188" r="15"/><text class="number" x="62" y="193">1</text>
+  <circle class="fir" cx="62" cy="364" r="15"/><text class="number" x="62" y="369">2</text>
+  <circle class="fir" cx="62" cy="468" r="15"/><text class="number" x="62" y="473">3</text>
+  <circle class="fir" cx="62" cy="572" r="15"/><text class="number" x="62" y="577">4</text>
+  <circle class="fir" cx="62" cy="676" r="15"/><text class="number" x="62" y="681">5</text>
+
+  <rect class="box" x="100" y="155" width="298" height="66" rx="8"/>
+  <text class="title" x="118" y="183">Ingest server</text>
+  <text x="118" y="206">port 8081, /ingest/{source}</text>
+  <rect class="box" x="414" y="155" width="298" height="66" rx="8"/>
+  <text class="title" x="432" y="183">Connectors</text>
+  <text x="432" y="206">once enabled, on a schedule</text>
+  <path class="arrow" d="M249 221V258" marker-end="url(#to)"/>
+  <path class="arrow" d="M563 221V258" marker-end="url(#to)"/>
+  <text class="flow middle" x="406" y="245">events, in one vocabulary</text>
+
+  <rect class="service" x="100" y="259" width="612" height="36" rx="18"/>
+  <text class="middle" x="406" y="283"><tspan class="title">NATS JetStream,</tspan> in the backend or a server of its own</text>
+  <path class="arrow" d="M406 295V330" marker-end="url(#to)"/>
+
+  <rect class="box" x="100" y="331" width="612" height="66" rx="8"/>
+  <text class="title" x="118" y="359">Normalizer</text>
+  <text x="118" y="382">joins what several tools say of one asset; masks known secrets</text>
+  <path class="arrow" d="M406 397V434" marker-end="url(#to)"/>
+  <text class="flow" x="418" y="421">nodes and edges</text>
+
+  <rect class="service" x="100" y="435" width="612" height="66" rx="8"/>
+  <text class="title" x="118" y="463">Graph</text>
+  <text x="118" y="486">PostgreSQL, one graph per tenant</text>
+  <path class="arrow" d="M406 501V538" marker-end="url(#to)"/>
+  <text class="flow" x="418" y="525">the graph, when it has changed</text>
+
+  <rect class="box" x="100" y="539" width="612" height="66" rx="8"/>
+  <text class="title" x="118" y="567">Attack path analyzer</text>
+  <text x="118" y="590">from what is exposed to what is sensitive, every 30 seconds</text>
+  <path class="arrow" d="M249 605V642" marker-end="url(#to)"/>
+  <path class="arrow" d="M563 605V642" marker-end="url(#to)"/>
+  <text class="flow middle" x="406" y="629">attack paths, ranked</text>
+
+  <rect class="box" x="100" y="643" width="298" height="66" rx="8"/>
+  <text class="title" x="118" y="671">API</text>
+  <text x="118" y="694">port 8080, GraphQL and REST</text>
+  <rect class="box" x="414" y="643" width="298" height="66" rx="8"/>
+  <text class="title" x="432" y="671">Actions</text>
+  <text x="432" y="694">comments, statuses, alerts</text>
+
+  <!-- Who asks, and where it posts -->
+  <path class="arrow" d="M249 710V773" marker-start="url(#from)" marker-end="url(#to)"/>
+  <path class="arrow" d="M563 709V773" marker-end="url(#to)"/>
+  <text class="flow" x="261" y="763">queries, answers</text>
+  <text class="flow" x="575" y="763">posted</text>
+  <rect class="outside" x="100" y="774" width="298" height="66" rx="8"/>
+  <text class="title" x="118" y="802">People, CI, AI agents</text>
+  <text x="118" y="825">dashboard, merge gate, MCP</text>
+  <rect class="outside" x="414" y="774" width="298" height="66" rx="8"/>
+  <text class="title" x="432" y="802">GitHub, GitLab, webhooks</text>
+  <text x="432" y="825">once you configure them</text>
+
+  <rect class="box" x="101" y="868" width="22" height="15" rx="3"/>
+  <text x="132" y="881">the backend, one process</text>
+  <rect class="service" x="334" y="868" width="22" height="15" rx="3"/>
+  <text x="365" y="881">services it uses</text>
+  <rect class="outside" x="503" y="868" width="22" height="15" rx="3"/>
+  <text x="534" y="881">outside the backend</text>
+</svg>

@@ -380,6 +380,44 @@ jobs:
           render --set ingress.maxBodySize= \
             | check '!nginx.ingress.kubernetes.io/proxy-body-size' '!nginx.org/client-max-body-size'
 
+      # On EKS, the webhook that binds a role to the service account edits the pod after the
+      # chart: a container whose env does not name them gets the cluster's Region and, with IRSA,
+      # the pod's own role in AWS_ROLE_ARN - and env wins over the ConfigMap the chart fills. So
+      # what the chart was told to read has to outlive that, and the pod still get its role. The
+      # rules are the webhook's own (amazon-eks-pod-identity-webhook, addEnvToContainer).
+      - name: On EKS the backend keeps the Region and the roles it was given
+        run: |
+          set -euo pipefail
+          seen() {
+            helm template pg deploy/helm/perspectivegraph --set secrets.generate=true "$@" | python3 -c '
+          import sys, yaml
+          docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+          pod = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"].endswith("-backend"))
+          backend = pod["spec"]["template"]["spec"]["containers"][0]
+          given = {}
+          for source in backend["envFrom"]:
+              name = source["configMapRef"]["name"]
+              given |= next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == name)["data"]
+          env = {e["name"]: e.get("value") for e in backend["env"]}
+          region, role = ("AWS_REGION", "AWS_DEFAULT_REGION"), ("AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE")
+          if not any(k in env for k in region):
+              env |= dict.fromkeys(region, "the cluster")
+          if not any(k in env for k in role):
+              env |= dict.fromkeys(role, "the pod")
+          engine = given | env
+          print(*(engine.get(k) or "none" for k in ("AWS_REGION", *role, "AWS_CONNECTOR_ROLE_ARN")), sep=", ")
+          '
+          }
+          check() {
+            want=$1; shift
+            got=$(seen "$@")
+            [ "$got" = "$want" ] || { echo "$*: the engine sees $got; want $want" >&2; exit 1; }
+            echo "ok: $got"
+          }
+          check "the cluster, the pod, the pod, none"
+          check "eu-west-1, the pod, the pod, arn:a" \
+            --set connectors.aws.region=eu-west-1 --set connectors.aws.roleArn=arn:a
+
       # The CSP pins a hash of the one inline script in index.html, and two nginx configs
       # serve the same SPA - the image's and the chart's. Either drifting shows up as a
       # blank or unstyled dashboard in production and nowhere in the build, so check it

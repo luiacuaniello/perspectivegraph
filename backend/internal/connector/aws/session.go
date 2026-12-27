@@ -2,11 +2,14 @@ package aws
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials/ec2rolecreds"
+	"github.com/aws/aws-sdk-go-v2/service/sts"
 )
 
 // session is a credentials cache that does not settle for a session that has ended.
@@ -65,4 +68,64 @@ func (s session) InvalidateCredentials(c aws.Credentials) {
 		s.last.Store(nil)
 	}
 	s.CredentialsCache.InvalidateCredentials(c)
+}
+
+// roleToRead signs with the role an account is read with. The engine can have that role already: a
+// pod on EKS, a task and an instance are given one, and a list of roles names it to have its own
+// account read beside the others. AWS refuses a role a session of itself, unless the role's trust
+// policy says otherwise. Refused, the engine asks who it is, and reads with the credentials it has
+// if they are that role's.
+type roleToRead struct {
+	arn             string
+	assumed, engine aws.CredentialsProvider
+	sts             stsAPI               // signs as the engine
+	already         atomic.Pointer[bool] // whether the engine has the role, once STS said who it is
+}
+
+// Retrieve is what every call signs with.
+func (r *roleToRead) Retrieve(ctx context.Context) (aws.Credentials, error) {
+	if has := r.already.Load(); has != nil && *has {
+		return r.engine.Retrieve(ctx)
+	}
+	c, err := r.assumed.Retrieve(ctx)
+	var said interface{ ErrorCode() string }
+	if errors.As(err, &said) && said.ErrorCode() == "AccessDenied" && r.isAlready(ctx) {
+		return r.engine.Retrieve(ctx)
+	}
+	return c, err
+}
+
+// isAlready asks STS who the engine is, until it answers.
+func (r *roleToRead) isAlready(ctx context.Context) bool {
+	if has := r.already.Load(); has != nil {
+		return *has
+	}
+	ctx, cancel := context.WithTimeout(ctx, accountTimeout)
+	defer cancel()
+	who, err := r.sts.GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
+	if err != nil {
+		return false
+	}
+	has := isSessionOf(aws.ToString(who.Arn), r.arn)
+	r.already.Store(&has)
+	return has
+}
+
+// isSessionOf reports whether who, as STS names it, is a session of the role: that is what
+// arn:aws:sts::111111111111:assumed-role/reader/x is of arn:aws:iam::111111111111:role/a/path/reader.
+// STS leaves the path out, and an account has one role of a name, whatever its path.
+func isSessionOf(who, role string) bool {
+	account, name, _ := strings.Cut(role, ":role/")
+	name = name[strings.LastIndex(name, "/")+1:]
+	return strings.HasPrefix(who, strings.Replace(account, ":iam:", ":sts:", 1)+":assumed-role/"+name+"/")
+}
+
+// InvalidateCredentials is how the SDK says that AWS refused c as expired. Each session knows its
+// own.
+func (r *roleToRead) InvalidateCredentials(c aws.Credentials) {
+	for _, p := range []aws.CredentialsProvider{r.assumed, r.engine} {
+		if s, ok := p.(interface{ InvalidateCredentials(aws.Credentials) }); ok {
+			s.InvalidateCredentials(c)
+		}
+	}
 }

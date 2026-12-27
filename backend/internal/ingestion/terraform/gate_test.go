@@ -1322,6 +1322,35 @@ func TestARoleHoldsTheInlinePoliciesThePlanHolds(t *testing.T) {
 	}
 }
 
+// A policy of one statement can be written without the list, in jsonencode as in the console, and
+// Terraform keeps it as it is: a trust policy and an inline one read that way too, so the plan has
+// a verdict, and the one its list would have.
+func TestAPolicyOfOneStatementOutsideAListIsJudged(t *testing.T) {
+	alone := func(doc string) string {
+		one := strings.NewReplacer(`"Statement":[{`, `"Statement":{`, `}]}`, `}}`).Replace(doc)
+		if one == doc || strings.Contains(one, "[") {
+			t.Fatalf("not a policy of one statement: %s", doc)
+		}
+		return one
+	}
+	const admin = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}`
+	const trust = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::` + account + `:root"},"Action":"sts:AssumeRole"}]}`
+	prior := webTier([]any{ingress(22, "0.0.0.0/0")}, "igw-0a1", false)
+	plan := func(trust, policy string) string {
+		return planOf(t, prior, changed(prior, "aws_iam_role.web", map[string]any{"name": "web", "path": "/",
+			"arn": "arn:aws:iam::" + account + ":role/web", "assume_role_policy": trust,
+			"inline_policy": []any{map[string]any{"name": "admin", "policy": policy}}}))
+	}
+	want := verdict(t, plan(trust, admin))
+	if !has(routes(want), "introduced: web-1 -> web -> account-admin (effective)") {
+		t.Fatalf("in a list: routes %v", routes(want))
+	}
+	got := verdict(t, plan(alone(trust), alone(admin)))
+	if !slices.Equal(routes(got), routes(want)) || got.Incomplete != want.Incomplete || got.Analysed != want.Analysed {
+		t.Errorf("alone: routes %v, incomplete %q - want %v, %q", routes(got), got.Incomplete, routes(want), want.Incomplete)
+	}
+}
+
 // An instance naming no security group, and launched with no interface of its own, is in its
 // VPC's default group, whose rules the plan does not hold: the groups of its other interfaces,
 // and those added to its own, do not say what reaches it.

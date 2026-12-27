@@ -122,7 +122,18 @@ type permissionsBoundary struct {
 // policyDoc is an IAM policy document. The IAM API returns it URL-encoded as a
 // string; the CLI returns it as a decoded JSON object - we accept both.
 type policyDoc struct {
-	Statement []statement `json:"Statement"`
+	Statement statements `json:"Statement"`
+}
+
+// statements are a policy's: IAM takes a single one outside a list too, and gives it back so.
+type statements []statement
+
+func (s *statements) UnmarshalJSON(b []byte) error {
+	if len(b) > 0 && b[0] == '{' {
+		*s = make(statements, 1)
+		return json.Unmarshal(b, &(*s)[0])
+	}
+	return json.Unmarshal(b, (*[]statement)(s))
 }
 
 func (d *policyDoc) UnmarshalJSON(b []byte) error {
