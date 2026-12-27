@@ -358,8 +358,8 @@ code is actually reachable in the running stack:
 
 - **Agentless connectors** - `--set connectors.enabled='{aws,azure}'` pulls cloud
   posture on a schedule (`connectors.interval`); the AWS connector runs from bundled
-  fixtures unless `connectors.aws.mode=sdk` (then `connectors.aws.region` + an
-  assumable read-only `connectors.aws.roleArn`); the Azure connector runs from
+  fixtures unless `connectors.aws.mode=sdk` (then set `connectors.aws.region`, and
+  `connectors.aws.roleArn` only to read other accounts); the Azure connector runs from
   fixtures (`connectors.azure.mode`), mapping normalized `az` state onto the
   `cloudnet` shape.
 - **SSO login** - `auth.oidc.clientId` / `authorizeUrl` / `tokenUrl` / `scopes` are

@@ -3,10 +3,14 @@ package connector
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/luiacuaniello/perspectivegraph/internal/metrics"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
 
@@ -173,5 +177,18 @@ func TestACollectionIsOneBatchAndItsSnapshotsAreTakenNow(t *testing.T) {
 	NewScheduler(plain, 0, &fakeConn{src: "aws", events: []ontology.Event{snap}}).collectAll(context.Background())
 	if plain.published[0].Snapshot != nil {
 		t.Error("an untracked publish kept a snapshot declaration nothing can apply")
+	}
+}
+
+// An alert on failing runs reads how much their counter grew. A series that appears at 1 has not
+// grown, so the first failure of a connector would go unseen.
+func TestAConnectorsRunsAreCountedFromZero(t *testing.T) {
+	NewScheduler(&capturePub{}, 0, &fakeConn{src: "not run yet"})
+	rec := httptest.NewRecorder()
+	metrics.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	for _, result := range []string{"ok", "error"} {
+		if want := `perspectivegraph_connector_runs_total{result="` + result + `",source="not run yet"} 0`; !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("/metrics does not have %s", want)
+		}
 	}
 }

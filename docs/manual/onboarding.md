@@ -363,10 +363,12 @@ backend pulls everything below on its own schedule - no dump to post
 ([the Kubernetes connector](integrations.md#kubernetes-the-cluster-the-engine-runs-in)). A
 dump is for a cluster the engine does not run in.
 
-Post a raw cluster dump and PerspectiveGraph discovers the exposure topology -
-`Ingress ──ROUTES_TO──▶ Service ──EXPOSES──▶ Pod ──ASSUMES──▶ ServiceAccount
-──ASSUMES──▶ Role` - with no hand-stitched ids. Pods carry their image ref, so
-they stitch to the scanned image automatically.
+Post a raw cluster dump and PerspectiveGraph discovers the exposure topology, with no
+hand-stitched ids:
+
+![A route read from a cluster dump. An Ingress is exposed to the internet, and so is a Service of type LoadBalancer or NodePort: an attack path starts there. The Ingress ROUTES_TO the Service its rule names; the Service EXPOSES the Pods its selector matches; the Pod ASSUMES the ServiceAccount its spec names, and HOSTS its image, where a scan adds its CVEs; the ServiceAccount ASSUMES the Role or ClusterRole a binding grants it.](../diagrams/kubernetes-route.svg)
+
+Of a pod with several containers, only the first one's image is read.
 
 ```bash
 kubectl get ingress,service,pod,serviceaccount,role,clusterrole,rolebinding,clusterrolebinding \
@@ -710,10 +712,11 @@ curl -sS -X POST "$INGEST_URL/ingest/events" -H 'Content-Type: application/json'
 ```
 
 Edge types: `EXPOSES`, `ROUTES_TO`, `HOSTS`, `CONNECTS_TO`, `ASSUMES`,
-`HAS_PERMISSION`, `BUILT_FROM`, `DEPENDS_ON`, `AFFECTS`. Labels: `LoadBalancer`,
-`VirtualMachine`, `Container`, `VPC`, `Database`, `Bucket`, `Repository`,
-`Image`, `Library`, `User`, `IAM_Role`, `ServiceAccount`, `CVE`, `Weakness`,
-`Misconfiguration`, `Secret`.
+`HAS_PERMISSION`, `CAN_ESCALATE_TO`, `AUTHENTICATES`, `ESCAPES_TO`, `BUILT_FROM`,
+`COMPILED_INTO`, `DEPENDS_ON`, `AFFECTS`, `EXPLOITS`, `MITIGATES`. Labels: `LoadBalancer`,
+`VirtualMachine`, `Container`, `Function`, `API`, `VPC`, `Database`, `Bucket`, `Repository`,
+`Image`, `Package`, `Library`, `User`, `IAM_Role`, `ServiceAccount`, `IdentityProvider`, `CVE`,
+`Weakness`, `Misconfiguration`, `Secret`.
 
 **The vocabulary is closed, and the endpoint enforces it**: a label or edge type outside
 these lists is rejected with `400`, naming the offending value. It has to be closed,

@@ -16,10 +16,10 @@ Description: >-
 #                              ID: that guards a third party assuming roles for many
 #                              customers, and the backend is yours.)
 #
-# Several accounts: deploy this in each with TrustedPrincipalArn set to the backend's own
-# role (the one in the cluster's account, trusting EKS Pod Identity), and list the roles it
-# creates in that hub's AssumableRoleArns, so the hub may assume them. AWS_ROLE_ARN then
-# takes them all, comma-separated.
+# Several accounts: deploy this in each of the others with TrustedPrincipalArn set to the
+# backend's own role (the one in the cluster's account, trusting EKS Pod Identity), and list
+# the roles it creates in that hub's AssumableRoleArns, so the hub may assume them.
+# AWS_ROLE_ARN then takes them all, the hub's too, comma-separated.
 #
 #   aws cloudformation deploy --stack-name perspectivegraph-readonly \
 #     --template-file deploy/aws/readonly-role.cfn.yaml --capabilities CAPABILITY_NAMED_IAM \
@@ -89,7 +89,9 @@ Resources:
               Effect: Allow
               Principal:
                 AWS: !Ref TrustedPrincipalArn
-              Action: sts:AssumeRole
+              # TagSession: EKS Pod Identity tags the session of a backend on EKS, and the
+              # tags go with it into every role it assumes.
+              Action: [sts:AssumeRole, sts:TagSession]
             - !Ref AWS::NoValue
       ManagedPolicyArns:
         - !Sub arn:${AWS::Partition}:iam::aws:policy/SecurityAudit
@@ -121,7 +123,7 @@ Resources:
         Statement:
           - Sid: AssumeTheOtherAccountsReadOnlyRoles
             Effect: Allow
-            Action: sts:AssumeRole
+            Action: [sts:AssumeRole, sts:TagSession]
             Resource: !Ref AssumableRoleArns
 
 Outputs:

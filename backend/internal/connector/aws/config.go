@@ -33,7 +33,8 @@ type Config struct {
 	// empty reads the ambient credentials' own account, one role reads that role's
 	// account, and N roles read N accounts in one pass. Each account's assets are
 	// qualified with the account id AWS reports for its credentials, so ids that
-	// collide across accounts (i-…, sg-…) stay distinct.
+	// collide across accounts (i-…, sg-…) stay distinct. A role the engine has already,
+	// as a pod on EKS does, need not trust itself (roleToRead).
 	Region  string
 	RoleARN string
 	// Tap, when set, is handed each feed's raw JSON - the describe-* shapes themselves -
@@ -52,6 +53,9 @@ func NewFromConfig(ctx context.Context, cfg Config) (Source, error) {
 		roles := splitARNs(cfg.RoleARN)
 		if len(roles) <= 1 {
 			// One account: the shape this connector has always had.
+			if len(roles) == 1 {
+				cfg.RoleARN = roles[0] // without the blanks around it
+			}
 			t, err := newSDK(ctx, cfg)
 			if err != nil {
 				return nil, err

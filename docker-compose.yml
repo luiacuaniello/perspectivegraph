@@ -249,6 +249,8 @@ services:
       # One role, or several comma-separated - one per account - to pull a
       # multi-account estate in a single pass. See .env.example.
       AWS_ROLE_ARN: ${AWS_ROLE_ARN:-}
+      # The same, under a name nothing but the engine reads. It wins.
+      AWS_CONNECTOR_ROLE_ARN: ${AWS_CONNECTOR_ROLE_ARN:-}
       AZURE_CONNECTOR_MODE: ${AZURE_CONNECTOR_MODE:-fixtures}
       AZURE_FIXTURES_DIR: ${AZURE_FIXTURES_DIR:-}
       # The Kubernetes connector reads the cluster the backend runs in, so under Compose

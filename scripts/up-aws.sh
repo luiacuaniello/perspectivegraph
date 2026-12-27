@@ -54,7 +54,8 @@ $(echo "$unreadable" | sed 's/^/  /')
 fi
 
 if [ -n "${AWS_ACCESS_KEY_ID:-}" ]; then as="the credentials in your environment"; else as="profile ${AWS_PROFILE:-default}"; fi
-say "starting the stack with live AWS reads ($as${AWS_ROLE_ARN:+, assuming $AWS_ROLE_ARN})"
+role="${AWS_CONNECTOR_ROLE_ARN:-${AWS_ROLE_ARN:-}}" # as the engine takes them
+say "starting the stack with live AWS reads ($as${role:+, assuming $role})"
 docker compose -f docker-compose.yml -f docker-compose.demo.yml -f docker-compose.aws.yml --profile app up -d
 
 # The connectors pull once as the backend starts, then every CONNECTOR_INTERVAL.

@@ -51,6 +51,82 @@ What to do:
   different ids: suppressions and tickets recorded on the second do not carry over to the first.
   Triage those routes again.
 
+### An IAM policy whose one statement is not in a list
+
+**Affects you if** the account the engine reads, an IAM dump you send it, or a Terraform plan you
+gate has a policy written with `"Statement": { … }` in place of `"Statement": [ … ]`.
+
+IAM accepts a single statement without the list and gives it back as it was written. The engine did
+not accept that form: one such policy made it drop all the IAM data that came with it - every user,
+role, group and permission of the account - and made the merge gate stop on the whole plan. The
+error was `decode get-account-authorization-details: json: cannot unmarshal object`, in `lastError`
+of `GET /connectors`, in the answer to a dump, or in the gate's output. The two forms are now read
+alike.
+
+What to do: nothing for the connector and the gate. If you have seen that error, the account's
+identities and the routes through them appear at the next run, and the gate gives those plans a
+verdict. A dump refused with it was not kept: send it again.
+
+### On EKS, the AWS connector reads the Region and the roles you set
+
+**Affects you if** the AWS connector runs in `sdk` mode, and either the backend is on EKS with an
+IAM role bound to its service account, by EKS Pod Identity or by IRSA, or the roles you gave the
+connector include the one the engine itself runs with.
+
+EKS adds variables of its own to a pod whose service account has a role: `AWS_REGION`, the
+cluster's Region, and, with IRSA, `AWS_ROLE_ARN`, the pod's role. They took the place of the values
+the chart passes in its ConfigMap. So the connector read the cluster's Region, whatever
+`connectors.aws.region` said. With IRSA it also ignored `connectors.aws.roleArn` and tried to assume
+the pod's own role. AWS refuses that unless the role's trust policy names the role itself, so the
+connector read nothing. With EKS Pod Identity, on ECS and on EC2, the same happened to the engine's
+own account when its role was among those you gave.
+
+The connector now reads the Region you set, and a role that the engine runs with is used as it is.
+The chart passes `connectors.aws.roleArn` in a variable that only the engine reads,
+`AWS_CONNECTOR_ROLE_ARN`, which wins over `AWS_ROLE_ARN`.
+
+What to do:
+
+- If `connectors.aws.region` names a Region other than the cluster's, the connector reads that one
+  from now on. To keep reading the cluster's, remove the setting. What the connector read in the
+  cluster's Region stays in the graph: `GRAPH_TTL` (off by default) prunes it, or start from an
+  empty graph.
+- With IRSA, check `connectors.aws.roleArn`, which now takes effect. If it is empty, the connector
+  reads the pod's own account.
+- If you name roles, only their accounts are read. To have the engine's own account read too, add the
+  engine's own role, if it may read there. With EKS Pod Identity, on ECS and on EC2 this works from
+  now on.
+- If you write your own manifests, set `AWS_REGION` in the container's `env`, not in a ConfigMap
+  read with `envFrom`: EKS's value replaces the second, not the first. Put the roles in
+  `AWS_CONNECTOR_ROLE_ARN`, and leave `AWS_ROLE_ARN` out of `env`: with it there, IRSA gives the pod
+  no role.
+- With EKS Pod Identity and roles in other accounts, deploy `deploy/aws` again in every account: its
+  roles now allow `sts:TagSession` too. EKS Pod Identity tags the backend's session, AWS passes the
+  tags on to every role it assumes, and a role that does not allow them can refuse it. With roles
+  of your own, allow `sts:TagSession` in them, or turn the tags off in the association:
+  `--disable-session-tags` of `aws eks update-pod-identity-association`.
+
+### The alerts on failing connectors and on dropped events
+
+**Affects you if** you loaded `prometheus-alerts.yaml` or imported `grafana-dashboard.json`, from
+`deploy/observability`.
+
+`PerspectiveGraphConnectorFailing` looked back 15 minutes and waited 15, which is how often a
+connector runs by default. Between two failed runs the count went back to zero for a moment, so the
+alert never fired for a connector that failed at every run. Both times are 30 minutes now, and it
+fires after two failed runs in a row. `PerspectiveGraphDeadLettering` had the same fault for a source
+that comes at intervals, such as a cluster's dump every 30 minutes, and it watched each replica by
+itself. Both its times are an hour now, and it adds the replicas up.
+
+What to do:
+
+- Load the new `prometheus-alerts.yaml`, and import the dashboard again: its panel on connector
+  runs looks back 30 minutes now too.
+- If your `CONNECTOR_INTERVAL` is longer than 15 minutes, set `[30m]` and `for: 30m` in the first
+  rule to twice your interval, and `[30m]` in the panel.
+- If a source comes less often than every 30 minutes - one you send, or a connector with a longer
+  interval - set `[1h]` and `for: 1h` in the second rule to twice its interval.
+
 ---
 
 ## 1.44.1

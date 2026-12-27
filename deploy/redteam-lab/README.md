@@ -40,12 +40,7 @@ Stand up one labelled environment per apply, randomized on the axes above, whose
 truth the engine cannot see. The engine scores the paths, the attempt is made for real,
 and the outcome pairs a prediction with reality:
 
-```
-randomized lab  ─▶  ingest  ─▶  engine scores paths  ─▶  each path attempted
-      ▲                                                          │
-      └──────────  calibration flywheel  ◀── refuted/confirmed ──┘
-                   (internal/validation)
-```
+![One turn of the lab, a loop of six steps: a randomized lab is set up; the engine scores its paths; the scores are registered; some of the paths are attempted; the outcomes are recorded; the calibration is reported. Fixes then go into the engine, and a new lab is set up. The engine does the scoring, the recording and the report today; the lab, the registration and the attempts are only specified.](../../docs/diagrams/calibration-lab.svg)
 
 `variables.tf.example` declares the knobs. A real build would add `main.tf` (the VPC,
 EC2 and IAM they parameterize) and `outputs.tf` (the ground-truth manifest: which paths
@@ -61,9 +56,10 @@ bent to the result afterwards.
 **Predictions are registered before any attempt.** For each apply, the engine's output is
 committed - signed and timestamped - before anyone touches the environment: every path with
 its score and its 90% interval, and alongside it the routes the ground-truth manifest knows
-of that the engine did not report. Outcomes are recorded against that frozen file. A
-prediction is never edited after an attempt; a bug found during the attempts is fixed in the
-engine and scored on the next apply, not on this one.
+of that the engine did not report. Outcomes are recorded against that frozen file. (The
+engine stores an outcome with the score its path has at that moment; matching it to the
+file is not built.) A prediction is never edited after an attempt; a bug found during the
+attempts is fixed in the engine and scored on the next apply, not on this one.
 
 **Paths are drawn from every score band, not the likeliest.** The attempts are a stratified
 sample over the five bands of the reliability diagram, including low-scored paths and the
@@ -82,8 +78,9 @@ of each hop is recorded too, so a bias can be traced to the kind of evidence beh
 **How many.** At least 40 settled outcomes, at least 10 of them confirmed and 10 refuted. The
 engine's own floors are lower, and are floors against fitting noise rather than targets: it
 gives no calibration verdict below 8 settled outcomes, no discrimination (AUC) verdict below
-10 per class, and below 20 it reports a recalibrated Brier score in-sample, saying so. If a
-lab yields fewer outcomes than planned, the report says so rather than stretching them.
+10 per class, and below 20 it tests the isotonic recalibration by leaving out one outcome at
+a time, while the per-provenance one is measured on the outcomes it was fitted to. If a lab
+yields fewer outcomes than planned, the report says so rather than stretching them.
 
 **Corrections are graded out of sample.** A correction fitted on outcomes - per provenance,
 isotonic or Platt - is evaluated only on outcomes it was not fitted to.

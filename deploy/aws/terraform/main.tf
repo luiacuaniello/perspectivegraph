@@ -37,8 +37,10 @@ data "aws_iam_policy_document" "trust" {
   dynamic "statement" {
     for_each = length(var.trusted_principal_arns) > 0 ? [1] : []
     content {
-      sid     = "BackendPrincipal"
-      actions = ["sts:AssumeRole"]
+      sid = "BackendPrincipal"
+      # TagSession: EKS Pod Identity tags the session of a backend on EKS, and the tags go
+      # with it into every role it assumes.
+      actions = ["sts:AssumeRole", "sts:TagSession"]
       principals {
         type        = "AWS"
         identifiers = var.trusted_principal_arns
@@ -90,7 +92,7 @@ data "aws_iam_policy_document" "assume_other_accounts" {
   count = length(var.assumable_role_arns) > 0 ? 1 : 0
   statement {
     sid       = "AssumeTheOtherAccountsReadOnlyRoles"
-    actions   = ["sts:AssumeRole"]
+    actions   = ["sts:AssumeRole", "sts:TagSession"]
     resources = var.assumable_role_arns
   }
 }

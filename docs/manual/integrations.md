@@ -64,7 +64,14 @@ without it two accounts that happen to share an identifier collapse into one ass
 the engine reports paths through a machine that exists in neither. An account whose role
 has expired costs that account's assets for the pass and nothing more - the others are
 still collected, and `GET /connectors` reports the error, under that account's role. No AWS
-Organization is needed: a role in each account trusting the one the engine runs as is enough.
+Organization is needed, only a role in each account that the engine's own role or user may assume.
+
+Only the accounts of the roles you name are read. To read the engine's own account beside them, name
+a role there that may read it. That can be the role the engine runs with, as on EKS, ECS or EC2, if
+it has the read-only policy; it does not have to trust itself. In an EKS pod with IRSA, name the
+roles in `AWS_CONNECTOR_ROLE_ARN`, which says the same as `AWS_ROLE_ARN` and wins over it: there EKS
+sets `AWS_ROLE_ARN` to the pod's own role. The chart does that for you, from
+`connectors.aws.roleArn`.
 
 **STS.** The connector asks AWS STS (`sts.<region>.amazonaws.com`) which account it reads, and
 with a role to assume (`AWS_ROLE_ARN`, IRSA, a profile's `role_arn`) it signs in there too:
@@ -95,7 +102,7 @@ be read. The one choice is who may assume it:
 |---|---|---|
 | On EKS, in the same account | `TrustEksPodIdentity=true` (Terraform: `trust_eks_pod_identity`) | Associate the role with the chart's service account, `<release>-perspectivegraph-backend`. No `AWS_ROLE_ARN`. |
 | Anywhere else: a VM, another account, a CI job | `TrustedPrincipalArn`, the role or user it runs as (`trusted_principal_arns`) | `AWS_ROLE_ARN` is the role's ARN. |
-| Across several accounts | In each account, `TrustedPrincipalArn` is the backend's own role; on that role, `AssumableRoleArns` lists them (`assumable_role_arns`) | `AWS_ROLE_ARN` lists them all, comma-separated. |
+| Across several accounts | In each other account, `TrustedPrincipalArn` is the backend's own role; on that role, `AssumableRoleArns` lists them (`assumable_role_arns`) | `AWS_ROLE_ARN` lists them all, comma-separated, and the backend's own role, if it may read, to read its account too. |
 
 ```bash
 aws cloudformation deploy --stack-name perspectivegraph-readonly \
@@ -108,7 +115,15 @@ aws eks create-pod-identity-association --cluster-name <cluster> --namespace <na
 There is no external ID: it guards a third party that assumes roles for many customers, and
 the engine is your own. IRSA works as well - annotate the service account
 (`serviceAccount.annotations` in the chart) and let the role trust the cluster's OIDC
-provider instead.
+provider instead. There is nothing else to set.
+
+A role of the backend that does not come from these templates - with IRSA, on an EC2 instance, in an
+ECS task - needs a policy of yours that allows `sts:AssumeRole` on the roles of the other accounts.
+A backend on EKS Pod Identity that reads other accounts needs one more permission: EKS tags its
+session, and AWS passes the tags on to every role it assumes. So those roles have to trust it
+with `sts:TagSession` beside `sts:AssumeRole`, and its own role has to allow both. The two
+templates do, from 1.44.2. With roles of your own, add it, or make the association with
+`--disable-session-tags`.
 
 Checked on a real account, at no cost (IAM only): a hub role and a target role from the
 template, with the connector reading the account as the hub through the target; the target

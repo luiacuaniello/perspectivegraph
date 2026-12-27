@@ -148,7 +148,10 @@ data:
   CONNECTOR_TENANT: {{ .Values.connectors.tenant | quote }}
   AWS_CONNECTOR_MODE: {{ .Values.connectors.aws.mode | quote }}
   AWS_FIXTURES_DIR: {{ .Values.connectors.aws.fixturesDir | quote }}
-  AWS_REGION: {{ .Values.connectors.aws.region | quote }}
+  # The roles to read with, under the engine's own name for them. The other is what an engine
+  # older than this chart reads; in a pod with IRSA, EKS puts the pod's own role in its place.
+  # The Region is in the Deployment, for the same reason.
+  AWS_CONNECTOR_ROLE_ARN: {{ .Values.connectors.aws.roleArn | quote }}
   AWS_ROLE_ARN: {{ .Values.connectors.aws.roleArn | quote }}
   AZURE_CONNECTOR_MODE: {{ .Values.connectors.azure.mode | quote }}
   AZURE_FIXTURES_DIR: {{ .Values.connectors.azure.fixturesDir | quote }}

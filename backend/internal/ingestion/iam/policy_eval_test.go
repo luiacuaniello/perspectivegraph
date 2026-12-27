@@ -1,6 +1,9 @@
 package iam
 
 import (
+	"fmt"
+	"net/url"
+	"slices"
 	"strings"
 	"testing"
 
@@ -217,5 +220,89 @@ func TestPolicyShapesTheReaderUsedToMisread(t *testing.T) {
 		if got, _ := e.Properties[propDenyConditional].(bool); got != c.conditional {
 			t.Errorf("%s: %s = %v, want %v", c.name, propDenyConditional, got, c.conditional)
 		}
+	}
+}
+
+// IAM takes the one statement of a policy outside a list too, and gives the policy back as it was
+// written. One policy like that, in any of the places a listing holds one, must not cost the
+// account's whole listing: each is read as the list it could have been.
+func TestAStatementOutsideAListIsRead(t *testing.T) {
+	const (
+		anything = `{"Effect":"Allow","Action":"*","Resource":"*"}`
+		attach   = `{"Effect":"Allow","Action":"iam:AttachUserPolicy","Resource":"*"}`
+		s3       = `{"Effect":"Allow","Action":"s3:*","Resource":"*"}`
+	)
+	listing := func(policy func(statement string) string) string {
+		trust := func(principal string) string {
+			return policy(`{"Effect":"Allow","Principal":` + principal + `,"Action":["sts:AssumeRole","sts:AssumeRoleWithWebIdentity"]}`)
+		}
+		return `{
+	  "UserDetailList": [
+	    {"UserName": "inline", "Arn": "arn:aws:iam::1:user/inline", "UserPolicyList": [{"PolicyName": "p", "PolicyDocument": ` + policy(attach) + `}]},
+	    {"UserName": "grouped", "Arn": "arn:aws:iam::1:user/grouped", "GroupList": ["admins"]},
+	    {"UserName": "capped", "Arn": "arn:aws:iam::1:user/capped", "GroupList": ["admins"], "PermissionsBoundary": {"PermissionsBoundaryArn": "arn:aws:iam::1:policy/cap"}}
+	  ],
+	  "GroupDetailList": [{"GroupName": "admins", "GroupPolicyList": [{"PolicyName": "p", "PolicyDocument": ` + policy(anything) + `}]}],
+	  "RoleDetailList": [
+	    {"RoleName": "attached", "Arn": "arn:aws:iam::1:role/attached", "AssumeRolePolicyDocument": ` + trust(`{"AWS": "arn:aws:iam::1:user/capped"}`) + `, "AttachedManagedPolicies": [{"PolicyArn": "arn:aws:iam::1:policy/admin"}]},
+	    {"RoleName": "own", "Arn": "arn:aws:iam::1:role/own", "AssumeRolePolicyDocument": ` + trust(`{"Service": "ec2.amazonaws.com"}`) + `, "RolePolicyList": [{"PolicyName": "p", "PolicyDocument": ` + policy(anything) + `}]},
+	    {"RoleName": "public", "Arn": "arn:aws:iam::1:role/public", "AssumeRolePolicyDocument": ` + trust(`"*"`) + `},
+	    {"RoleName": "workflow", "Arn": "arn:aws:iam::1:role/workflow", "AssumeRolePolicyDocument": ` + trust(`{"Federated": "arn:aws:iam::1:oidc-provider/token.actions.githubusercontent.com"}`) + `}
+	  ],
+	  "Policies": [
+	    {"Arn": "arn:aws:iam::1:policy/admin", "DefaultVersionId": "v2", "PolicyVersionList": [
+	      {"VersionId": "v1", "Document": ` + policy(s3) + `}, {"VersionId": "v2", "IsDefaultVersion": true, "Document": ` + policy(anything) + `}]},
+	    {"Arn": "arn:aws:iam::1:policy/cap", "PolicyVersionList": [{"VersionId": "v1", "IsDefaultVersion": true, "Document": ` + policy(s3) + `}]}
+	  ]
+	}`
+	}
+	// The way the API returns a document: URL-encoded, in a string.
+	encoded := func(doc string) string { return `"` + url.QueryEscape(doc) + `"` }
+	inAList := func(s string) string { return `{"Version": "2012-10-17", "Statement": [` + s + `]}` }
+	alone := func(s string) string { return `{"Version": "2012-10-17", "Statement": ` + s + `}` }
+
+	read := func(t *testing.T, policy func(string) string) []string {
+		t.Helper()
+		events, err := New().Parse(strings.NewReader(listing(policy)), ingestion.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		name, facts := map[string]string{}, []string{}
+		for _, n := range events[0].Nodes {
+			name[n.ID] = n.Name
+			facts = append(facts, fmt.Sprintf("%s %s %v", n.Label, n.Name, n.Properties))
+		}
+		for _, e := range events[0].Edges {
+			facts = append(facts, fmt.Sprintf("%s %s %s p=%v %v", name[e.From], e.Type, name[e.To], e.ExploitProbability, e.Properties))
+		}
+		slices.Sort(facts)
+		return facts
+	}
+
+	want := read(t, inAList)
+	for _, fact := range []string{
+		"inline CAN_ESCALATE_TO", "grouped CAN_ESCALATE_TO", "attached CAN_ESCALATE_TO", "own CAN_ESCALATE_TO",
+		"capped ASSUMES attached", "AUTHENTICATES workflow",
+	} {
+		if !slices.ContainsFunc(want, func(f string) bool { return strings.Contains(f, fact) }) {
+			t.Errorf("in a list, nothing says %q: %q", fact, want)
+		}
+	}
+	if slices.ContainsFunc(want, func(f string) bool { return strings.Contains(f, "capped CAN_ESCALATE_TO") }) {
+		t.Errorf("in a list, the boundary of the user capped caps nothing: %q", want)
+	}
+	for _, form := range []struct {
+		name   string
+		policy func(string) string
+	}{
+		{"in a list, URL-encoded", func(s string) string { return encoded(inAList(s)) }},
+		{"alone", alone},
+		{"alone, URL-encoded", func(s string) string { return encoded(alone(s)) }},
+	} {
+		t.Run(form.name, func(t *testing.T) {
+			if got := read(t, form.policy); !slices.Equal(got, want) {
+				t.Errorf("read as\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+			}
+		})
 	}
 }

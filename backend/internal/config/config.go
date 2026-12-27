@@ -322,6 +322,8 @@ type Config struct {
 	// describe-* JSON, no credentials needed) or "sdk" (live AWS). AWSFixturesDir
 	// is the JSON directory for fixtures mode; AWSRegion / AWSRoleARN configure
 	// sdk mode (region, plus an optional cross-account read-only role to assume).
+	// AWS_ROLE_ARN is a name the SDK reads too, and in a pod with IRSA it is EKS that
+	// sets it: AWS_CONNECTOR_ROLE_ARN says the same and is the engine's alone.
 	AWSConnectorMode string
 	AWSFixturesDir   string
 	AWSRegion        string
@@ -542,7 +544,7 @@ func Load() Config {
 		AWSConnectorMode:  getenv("AWS_CONNECTOR_MODE", "fixtures"),
 		AWSFixturesDir:    getenv("AWS_FIXTURES_DIR", ""),
 		AWSRegion:         getenv("AWS_REGION", ""),
-		AWSRoleARN:        getenv("AWS_ROLE_ARN", ""),
+		AWSRoleARN:        getenv("AWS_CONNECTOR_ROLE_ARN", getenv("AWS_ROLE_ARN", "")),
 
 		AzureConnectorMode: getenv("AZURE_CONNECTOR_MODE", "fixtures"),
 		AzureFixturesDir:   getenv("AZURE_FIXTURES_DIR", ""),

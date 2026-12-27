@@ -471,6 +471,11 @@ that is `unknown`, and it fails the build by default:
 | `blocked` | 1 | It opens or worsens critical attack paths - the check names each, and why |
 | `unknown` | 2 | **Nobody analysed it.** The scan, the ingest or the SHA is wrong - or no route was found, or none beyond `max-critical`, in an estate read only in part, or in a change part of which is known only after apply or lies outside what it and the estate describe |
 
+When the gate cannot judge at all - no credential, an engine it does not reach - it ends in an
+error: exit 3, and the action's `verdict` is `error`. That fails the build whatever
+`allow-unknown` says. With `soft-fail` the build passes even then, and only the outputs and the run
+summary show the error: a step of your own that reads `verdict` has to look for `error` too.
+
 Set `allow-unknown: true` while you roll the gate out. Leaving it on afterwards turns a broken
 ingest back into a green check, which is the one thing this gate is for.
 
@@ -495,7 +500,8 @@ folds every verdict other than clean into exit 1.
 **Two things to settle before wiring it up.**
 
 - **Fork pull requests.** The gate needs secrets, and GitHub gives a fork's `pull_request` run
-  none - so a fork PR cannot be analysed and fails closed as `unknown`. Do **not** reach for
+  none - so a fork PR cannot be analysed, and the gate stops with an error, which
+  `allow-unknown` does not turn into a pass. Do **not** reach for
   `pull_request_target` to work around it: that event runs with your secrets against the
   contributor's code, and in local mode your secrets are cloud credentials. Run the gate on
   `push` to your own branches instead, and let fork PRs go without it.

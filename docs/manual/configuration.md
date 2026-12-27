@@ -221,7 +221,8 @@ Suppressions, tickets, red-team verdicts and posture history. Each lives in memo
 | `CONNECTOR_TENANT`<br>Default: the default tenant<br>Helm: `connectors.tenant` | The tenant whose graph the connectors feed. |
 | `AWS_CONNECTOR_MODE`<br>Default: `fixtures`<br>Helm: `connectors.aws.mode` | `sdk` reads the live account; `fixtures` reads sample files, with no credentials. |
 | `AWS_REGION`<br>Default: none<br>Helm: `connectors.aws.region` | The region the connector reads. |
-| `AWS_ROLE_ARN`<br>Default: none<br>Helm: `connectors.aws.roleArn` | A read-only role to assume, or several, comma-separated, one per account. Without it, the connector uses the standard AWS credential chain directly. |
+| `AWS_ROLE_ARN`<br>Default: none<br>Helm: `connectors.aws.roleArn` | A read-only role to assume, or several, comma-separated, one per account. Only the accounts of the roles named are read. To read the engine's own account beside them, name a role there that may read it: the engine's own, if it has the read-only policy. With no role named, the connector uses the standard AWS credential chain directly. |
+| `AWS_CONNECTOR_ROLE_ARN`<br>Default: none<br>Helm: `connectors.aws.roleArn` | The same, under a name nothing but the engine reads; it wins over `AWS_ROLE_ARN`. In an EKS pod with IRSA use this one: there EKS sets `AWS_ROLE_ARN` to the pod's own role. |
 | `AWS_FIXTURES_DIR`<br>Default: none<br>Helm: `connectors.aws.fixturesDir` | Where `fixtures` mode reads from. |
 | `AZURE_CONNECTOR_MODE`<br>Default: `fixtures`<br>Helm: `connectors.azure.mode` | Only `fixtures` is built so far. |
 | `AZURE_FIXTURES_DIR`<br>Default: none<br>Helm: `connectors.azure.fixturesDir` | Where `fixtures` mode reads from. |

@@ -35,8 +35,9 @@ branding:
 #
 # 1. Pull requests from forks. This gate needs secrets - an ingest HMAC and API token in
 #    server mode, a cloud role in local mode - and GitHub does not give a fork's
-#    `pull_request` run any of them. So a fork PR cannot be analysed, and it fails closed:
-#    UNKNOWN, red. That is the honest outcome, not a bug.
+#    `pull_request` run any of them. So a fork PR cannot be analysed, and the gate stops
+#    with an error, which allow-unknown does not turn into a pass. That is the honest
+#    outcome, not a bug.
 #
 #    Do NOT reach for `pull_request_target` to fix it. That event runs with the BASE
 #    repository's secrets while the code under test belongs to the contributor, so a PR
@@ -243,7 +244,9 @@ inputs:
 # whether or not it also stopped the build.
 outputs:
   verdict:
-    description: One of clean, blocked or unknown.
+    description: >-
+      One of clean, blocked, unknown or error - error when the gate could not judge at all:
+      no credential, say, or an engine it does not reach.
     value: ${{ steps.gate.outputs.verdict }}
   critical-paths:
     description: >-

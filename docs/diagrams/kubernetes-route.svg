@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="680" height="502" viewBox="0 0 680 502" role="img" aria-labelledby="title desc">
+  <title id="title">From an Ingress to a Role, as read from a cluster dump</title>
+  <desc id="desc">A chain read from a cluster dump. An Ingress is exposed to the internet, and so is a Service of type LoadBalancer or NodePort: an attack path starts there. The Ingress ROUTES_TO a Service, by the backend its rule names. The Service EXPOSES a Pod, whose labels its selector matches. The Pod ASSUMES the ServiceAccount its spec names, and HOSTS its image, where a scan adds its CVEs. The ServiceAccount ASSUMES a Role or ClusterRole, through a binding.</desc>
+  <style>
+    text { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; font-size: 15px; fill: #5f5a53; }
+    .title { font-size: 17px; font-weight: 600; fill: #191713; }
+    .flow { fill: #1f5f57; }
+    .code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 14px; }
+    .number { font-weight: 600; fill: #ffffff; text-anchor: middle; }
+    .middle { text-anchor: middle; }
+    .page { fill: #fbfaf7; stroke: #ddd6ca; }
+    .frame { fill: #f2efe9; stroke: #ddd6ca; }
+    .box { fill: #ffffff; stroke: #1f5f57; stroke-width: 1.25; }
+    .service { fill: #e6e1d6; stroke: #8b8478; stroke-width: 1.25; }
+    .outside { fill: #fbfaf7; stroke: #8b8478; stroke-width: 1.25; stroke-dasharray: 5 4; }
+    .arrow { fill: none; stroke: #1f5f57; stroke-width: 1.75; }
+    .fir { fill: #1f5f57; }
+    .rail { stroke: #1f5f57; stroke-opacity: .35; stroke-width: 1.5; }
+    .boundary { fill: none; stroke: #96650f; stroke-width: 2; stroke-dasharray: 9 6; }
+    .amber { fill: #96650f; }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #b9b3a7; }
+      .title { fill: #f0ece4; }
+      .flow { fill: #8fd4c5; }
+      .number { fill: #14130f; }
+      .page { fill: #14130f; stroke: #3a362d; }
+      .frame { fill: #1c1b16; stroke: #3a362d; }
+      .box { fill: #26241d; stroke: #6fbfae; }
+      .service { fill: #38342a; stroke: #9c968b; }
+      .outside { fill: #14130f; stroke: #9c968b; }
+      .arrow { stroke: #6fbfae; }
+      .fir { fill: #6fbfae; }
+      .rail { stroke: #6fbfae; }
+      .boundary { stroke: #e3a33a; }
+      .amber { fill: #e3a33a; }
+    }
+  </style>
+  <defs>
+    <marker id="to" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="fir" d="M0 0 10 5 0 10z"/></marker>
+    <marker id="from" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="fir" d="M10 0 0 5 10 10z"/></marker>
+  </defs>
+  <rect class="page" x=".5" y=".5" width="679" height="501" rx="12"/>
+
+  <text x="252" y="53">exposed to the internet: an attack path starts here</text>
+  <rect class="box" x="24" y="24" width="208" height="46" rx="8"/>
+  <text class="title middle" x="128" y="53">Ingress</text>
+
+  <path class="arrow" d="M128 70V125" marker-end="url(#to)"/>
+  <text class="code flow" x="142" y="102">ROUTES_TO</text>
+  <text x="252" y="102">the Service its rule names as backend</text>
+  <rect class="box" x="24" y="126" width="208" height="46" rx="8"/>
+  <text class="title middle" x="128" y="155">Service</text>
+  <text x="252" y="155">of type LoadBalancer or NodePort: exposed too</text>
+
+  <path class="arrow" d="M128 172V227" marker-end="url(#to)"/>
+  <text class="code flow" x="142" y="204">EXPOSES</text>
+  <text x="252" y="204">the Pods whose labels its selector matches</text>
+  <rect class="box" x="24" y="228" width="208" height="46" rx="8"/>
+  <text class="title middle" x="128" y="257">Pod</text>
+  <path class="arrow" d="M232 251H339" marker-end="url(#to)"/>
+  <text class="code flow" x="262" y="243">HOSTS</text>
+  <rect class="box" x="340" y="228" width="316" height="46" rx="8"/>
+  <text x="358" y="257"><tspan class="title">Image,</tspan> where a scan adds its CVEs</text>
+
+  <path class="arrow" d="M128 274V329" marker-end="url(#to)"/>
+  <text class="code flow" x="142" y="306">ASSUMES</text>
+  <text x="252" y="306">the ServiceAccount its spec names</text>
+  <rect class="box" x="24" y="330" width="208" height="46" rx="8"/>
+  <text class="title middle" x="128" y="359">ServiceAccount</text>
+
+  <path class="arrow" d="M128 376V431" marker-end="url(#to)"/>
+  <text class="code flow" x="142" y="408">ASSUMES</text>
+  <text x="252" y="408">what a binding grants it</text>
+  <rect class="box" x="24" y="432" width="208" height="46" rx="8"/>
+  <text class="title middle" x="128" y="461">Role, ClusterRole</text>
+  <text x="252" y="461">an admin role is a sensitive asset: a path ends here</text>
+</svg>
