@@ -81,8 +81,9 @@ and the Monte Carlo risk model, which need the full edge set.
 
 ### Scaling the analyzer
 
-Three layers keep the per-pass cost flat as the graph grows, in increasing order
-of how much they assume:
+A pass costs more as the graph grows ([measured](../SCALE.md#how-the-cost-grows)). Three
+layers cut that cost - skip the pass, share it out among the cores, read only what
+changed - in increasing order of how much they assume:
 
 - **Change-detection (always on).** The analyzer skips a pass entirely when the
   store's write version hasn't moved since the last one - a steady graph costs
@@ -199,7 +200,7 @@ wide for a heuristic guess - and propagated through the product to a **90% credi
 interval** on the score (`scoreCiLow`/`scoreCiHigh`, the UI's *"90% CI 39-71%"*).
 The same per-edge posteriors feed the Monte Carlo headline: instead of a flat ±30%
 "sensitivity" wiggle, the band is now an outer epistemic loop that resamples every
-edge from its posterior, so *"modeled X-Y%"* is the spread the evidence justifies.
+edge from its posterior, so it is the spread the evidence justifies.
 Point estimates are unchanged; what's quantified is how far they could honestly move.
 
 Finally, the deepest fix: `∏p`'s independence assumption is wrong because attack
@@ -220,22 +221,26 @@ independent baseline; the mixture is the sharper lens on top).
 
 A 2-person security team can't act on every reachable path. The raw exploit score
 answers *how easy*; it doesn't answer *how much should I care*. So each path also
-gets a composite **triage priority** (0–100, banded **P1 / P2 / P3**) that blends
-the signals an analyst actually weighs:
+gets a composite **triage priority** (0–100) that blends the signals an analyst
+actually weighs, each with a fixed share:
 
-- exploitability (`score`) and how much to trust it (`confidence`),
+- exploitability (`score`), 35%, and how much to trust it (`confidence`), 15%,
 - **runtime-confirmed** (a live Falco alert - it's not theoretical, it's happening), or
-  **open to anyone** (a direct-access path: the asset is readable now, weighted like a live alert),
-- a **KEV** weakness anywhere on the route (known-exploited in the wild),
-- **target sensitivity** (a classified-PII sensitive asset outranks a name-heuristic guess),
-- **blast radius** (an internet entry that opens many paths is higher leverage).
+  **open to anyone** (a direct-access path: the asset is readable now, weighted like a live
+  alert), 22%,
+- **target sensitivity** (a classified-PII sensitive asset outranks a name-heuristic guess), 13%,
+- a **KEV** weakness anywhere on the route (known-exploited in the wild), 10%,
+- **blast radius** (an internet entry that opens many paths counts for more), 5%.
+
+From 70 it is **P1**, from 40 **P2**, below that **P3**. No setting changes the shares or the
+bands.
 
 Paths come back **priority-first**, so `attackPaths(limit:5)` *is* the "fix these
 today" list, and every priority is **explainable** - it carries the factors
 (`"runtime-confirmed (active)"`, `"KEV on path"`, `"classified PII target"`,
 `"entry shared by 4 paths"`) rather than a black-box rank. The effect is the
 honest re-ranking you want: a **runtime-confirmed path to PII at 36%** outranks an
-**uncorroborated 90%** one. (Weights and bands are documented and tunable.)
+**uncorroborated 90%** one.
 
 **A fact about the route makes it P1**, whatever the blend says - the blend weighs
 exploitability at a third, and alone it could not put a live attack into
@@ -275,12 +280,11 @@ harder questions, and PerspectiveGraph answers them:
   of trials it estimates **P(sensitive asset compromised)** with a 95% confidence
   interval, plus **P(at least one sensitive asset compromised)** and the expected
   number that fall. Unlike `∏p`, it accounts for the many routes that share edges
-  - in the demo, *P(account compromise) ≈ 1.0, ~5 sensitive assets expected to fall*.
+  - in the demo, *P(account compromise) ≈ 1.0, 5.8 of 8 sensitive assets expected to fall*.
   The headline is honest about its own uncertainty: alongside the sampling CI it
-  reports a **credible band** (the answer when each edge's probability is redrawn
-  from its Beta posterior - wide for guesses, tight for evidence), shown as
-  *“modeled X–Y%”* - a tight band means trust the number, a wide one means treat it
-  qualitatively.
+  reports a **credible band**, `sensitivityLow` to `sensitivityHigh` (the answer when each
+  edge's probability is redrawn from its Beta posterior - wide for guesses, tight for
+  evidence) - a tight band means trust the number, a wide one means treat it qualitatively.
 - **K-shortest paths** (`kShortestPaths`) - Yen's algorithm lists the top-K routes
   to a sensitive asset, so you see the near-best alternates a single edge-cut would
   leave standing. In the dashboard, **Look for other routes** at the foot of a route's
@@ -288,8 +292,9 @@ harder questions, and PerspectiveGraph answers them:
   the board marked, and the ones on the list a click away.
 - **What-if simulation** (`whatIf`) - propose a set of edges to cut and get the
   surviving paths and the **residual risk** (before → after, with enough trials
-  to make the delta meaningful): *"cut this edge → account compromise 100% →
-  99.9%, 11 paths remain"*. Available right in the dashboard: hit **“what-if”**
+  to make the delta meaningful). In the demo, cutting `web-frontend → web-admin` leaves 11 of
+  15 paths, and 4.3 of the 8 sensitive assets fall on average instead of 5.8; the chance that
+  at least one falls stays at 100%. Available right in the dashboard: hit **“what-if”**
   on any hop of a kill chain to simulate cutting it.
 - **OSCAL compliance export** - `GET /export/oscal` renders the posture as a NIST
   **OSCAL 1.1.2 assessment-results** document: each attack path becomes an
@@ -298,8 +303,8 @@ harder questions, and PerspectiveGraph answers them:
   not-satisfied finding - the language GRC tooling and auditors actually consume.
 
 Both exports - OSCAL and the SIEM NDJSON enrichment feed - download straight from
-the dashboard's **Export** menu in the top bar, or over HTTP:
+the dashboard's **Export** menu in the top bar, or over HTTP, OSCAL for example:
 
 ```bash
-curl -s "$API/export/oscal" > oscal.json   # NIST OSCAL assessment-results
+curl -s http://localhost:8080/export/oscal > oscal.json
 ```

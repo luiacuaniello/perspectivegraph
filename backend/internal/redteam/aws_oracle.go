@@ -127,7 +127,7 @@ func (o *AWSOracle) checkAction(ctx context.Context, a Assertion) (Result, error
 	}
 	evals, err := o.simulate(ctx, in)
 	if err != nil {
-		return Result{Decision: Inconclusive, Evidence: err.Error()}, nil
+		return Result{Decision: Inconclusive, Evidence: err.Error(), Err: err}, nil
 	}
 	e := evals[a.Action]
 	switch {
@@ -194,7 +194,7 @@ func (o *AWSOracle) checkEscalation(ctx context.Context, a Assertion) (Result, e
 
 	evals, err := o.simulate(ctx, in)
 	if err != nil {
-		return Result{Decision: Inconclusive, Evidence: err.Error()}, nil
+		return Result{Decision: Inconclusive, Evidence: err.Error(), Err: err}, nil
 	}
 
 	// Collect every primitive that holds outright. An unconditional grant is reported

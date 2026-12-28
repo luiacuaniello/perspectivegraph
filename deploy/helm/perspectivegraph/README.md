@@ -29,19 +29,19 @@ won't render until you say where the credentials come from, and there are three 
 - `secrets.generate=true`, as above: the chart generates an admin token, the ingest secret
   and the encryption keys, and keeps them across upgrades. The install notes print how to
   read the token back. It works with `helm install` and `helm upgrade`, not with
-  `helm template` (Argo CD, Flux), which would draw new ones on every render.
+  `helm template` (Argo CD), which would draw new ones on every render.
 - `secrets.existingSecret`: a Secret you manage, with the keys `values-production.yaml`
-  lists. This is the way that works under Argo CD and Flux.
+  lists. This is the way that works under Argo CD.
 - `auth.apiTokens` (or `auth.oidc.*`) together with `ingest.hmacSecret`, set as values.
 
 For a trial in a cluster you trust, `--set backend.env=demo` installs it unauthenticated
 instead: anyone who can reach the service can read your attack paths.
 
 The chart and the images are signed with cosign. To check the chart's signature before
-installing:
+installing, with the version you install in place of `X.Y.Z`:
 
 ```console
-cosign verify ghcr.io/luiacuaniello/charts/perspectivegraph:<version> \
+cosign verify ghcr.io/luiacuaniello/charts/perspectivegraph:X.Y.Z \
   --certificate-identity-regexp 'https://github.com/luiacuaniello/perspectivegraph/.*' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
@@ -69,23 +69,28 @@ schema when it starts, so moving between versions needs no migration step.
 
 On every change, CI installs the chart with its default values on kind, with Kubernetes
 1.33 and 1.36. Older versions down to 1.21 should work, since the chart only uses APIs that
-have been stable for years, but they aren't tested.
+have been stable for years, but they aren't tested. `values-ha.yaml` has one line to take out
+before Kubernetes 1.25; a comment beside it says which.
 
 ## Trying it out, or running it for real
 
-The default values are there to try it out: everything runs inside the cluster and there's
-no authentication. That's fine on a laptop or in a test cluster, not with real data.
+The default values are there to try it out. The API and the ingest endpoint are
+authenticated, but the database is a single PostgreSQL pod without TLS, nothing backs it up,
+and a restart of the backend loses the triage decisions. That's fine on a laptop or in a
+test cluster, not with real data.
 
 Two more values files come with the chart:
 
 - **`values-production.yaml`** connects to your own PostgreSQL over a verified TLS
   connection and requires authentication (the backend won't start without it). It reads
   secrets from a Secret you manage, keeps the audit log and the triage data on a persistent
-  volume, terminates TLS at the ingress, moves `/metrics` to a local-only listener and sets
-  resource requests and limits.
+  volume, terminates TLS at the ingress, moves `/metrics` to a port of its own, which neither
+  the Service nor the ingress has, and sets resource requests, with a memory limit for the
+  backend.
 - **`values-ha.yaml`** goes on top of the production file: three backend replicas and two
-  dashboard ones spread across nodes, a disruption budget, the audit log and triage data
-  moved into PostgreSQL, and an external NATS.
+  dashboard ones spread across nodes, a disruption budget, the audit log and triage data in
+  PostgreSQL, and an external NATS. No command copies what an install has already written to
+  the volume into PostgreSQL, so choose it from the start if you can.
 
 ```console
 helm pull oci://ghcr.io/luiacuaniello/charts/perspectivegraph --untar
@@ -97,11 +102,31 @@ helm install perspectivegraph ./perspectivegraph \
 Create the Secret first: the production file lists the keys it expects. Or let the chart
 generate them, with `--set secrets.existingSecret="" --set secrets.generate=true` and the
 database's own password (`postgres.auth.password`): it keeps them across upgrades, and the
-release notes say how to read the admin token back. Any PostgreSQL holds the graph, a
+notes Helm prints say how to read the admin token back. Any PostgreSQL holds the graph, a
 managed one included - RDS, Aurora, Cloud SQL, AlloyDB: a new install keeps it in plain
-tables, which need no extension. To have the CloudNativePG operator run the database in the
-cluster instead, add `--set postgres.cloudnativepg.enabled=true` in place of
-`postgres.externalHost`.
+tables, which need no extension. RDS, Aurora and Cloud SQL sign their certificates with an
+authority of their own: `postgres.caSecret` names the Secret that holds it
+([how](https://docs.a3thinker.it/manual/kubernetes/#transport-security-tls--data-in-transit)).
+To have the CloudNativePG operator run the database in the cluster instead, add
+`--set postgres.cloudnativepg.enabled=true` in place of `postgres.externalHost`.
+
+## Uninstall
+
+```console
+helm uninstall perspectivegraph --namespace perspectivegraph
+```
+
+This leaves your data in the namespace, with the Secret whose passwords and encryption key
+open it: the volumes of the bundled database and of NATS, the one `persistence.enabled` adds,
+and the Secret the chart made. They hold live credentials and the map of your environment.
+Installing again under the same release name takes them back. To delete them for good:
+
+```console
+kubectl --namespace perspectivegraph delete pvc,secret -l app.kubernetes.io/instance=perspectivegraph
+```
+
+A CloudNativePG cluster is different: it goes with the release, and its volumes go with it.
+Take a backup first.
 
 ## The values to read first
 
@@ -113,15 +138,15 @@ cluster instead, add `--set postgres.cloudnativepg.enabled=true` in place of
 | `postgres.enabled` | `true` | The bundled database, meant for trying things out. In production, set it to `false` and point `postgres.externalHost` (or `postgres.dsn`) at your own PostgreSQL: any will do, with the graph in plain tables. |
 | `postgres.cloudnativepg.enabled` | `false` | Hands the database to the [CloudNativePG](https://cloudnative-pg.io) operator, installed beforehand: a primary with replicas and failover, TLS the backend verifies, and continuous backups to object storage when `backup.objectStore` names a Barman Cloud `ObjectStore`. Also the way to keep a graph still in Apache AGE on AWS and GCP, where no managed PostgreSQL offers it. Replaces the bundled database; see [the guide](https://docs.a3thinker.it/manual/kubernetes/#a-production-database-cloudnativepg). |
 | `graph.store` | `auto` | Where the graph is kept. `auto` goes by where the install's graphs are: in Apache AGE while AGE holds any of them and the plain tables none, in plain tables otherwise - a new install's included. `tables` or `age` names one; AGE is deprecated, and 2.0.0 removes it. A graph moves from AGE to plain tables with `perspectivegraph copy-graph`, with the backend scaled to 0 ([upgrade notes](https://docs.a3thinker.it/upgrading/#plain-tables-are-the-default-and-apache-age-is-deprecated)). |
-| `secrets.generate` | `false` | The shortest way to give a default install its credentials. Fills every credential left empty with a generated one, kept across upgrades: an admin API token (unless OIDC is set), the ingest HMAC secret, the encryption and signing keys. With `values-production.yaml`, add `--set secrets.existingSecret="" --set secrets.generate=true` to install without preparing a Secret - plus `postgres.auth.password`, which only your database knows, unless `postgres.cloudnativepg.enabled` runs it. Not for `helm template` (Argo CD, Flux), which would draw new values every render. |
+| `secrets.generate` | `false` | The shortest way to give a default install its credentials. Fills every credential left empty with a generated one, kept across upgrades: an admin API token (unless OIDC is set), the ingest HMAC secret, the encryption and signing keys. With `values-production.yaml`, add `--set secrets.existingSecret="" --set secrets.generate=true` to install without preparing a Secret - plus `postgres.auth.password`, which only your database knows, unless `postgres.cloudnativepg.enabled` runs it. Not for `helm template` (Argo CD), which would draw new values every render. |
 | `serviceAccount` | created | The backend's own service account, with no Kubernetes API token mounted (no pod in the chart mounts one). On EKS, bind the AWS connector's read-only role to it with EKS Pod Identity, or IRSA via `serviceAccount.annotations`; `deploy/aws` in the repository has the role. |
 | `connectors.enabled` | empty | `kubernetes` reads the cluster the chart is installed in, on a schedule, instead of waiting for a posted dump; set `connectors.kubernetes.clusterName` too (on EKS, the EKS name). The backend's service account gets `get`/`list` on pods, services, service accounts, nodes, ingresses and RBAC objects, and the `aws-auth` config map by name - never secrets. `aws` and `azure` read cloud accounts. |
-| `postgres.auth.password` | generated | Empty gives the bundled database a random password, kept across upgrades; an existing install keeps the one it has. Required for an external database. With `helm template` (Argo CD, Flux) set it, or use `secrets.existingSecret`: a render without the cluster cannot keep a generated one. |
+| `postgres.auth.password` | generated | Empty gives the bundled database a random password, kept across upgrades; an existing install keeps the one it has. Required for an external database. With `helm template` (Argo CD) set it, or use `secrets.existingSecret`: a render without the cluster cannot keep a generated one. |
 | `nats.auth` | on, generated | The bundled NATS requires `nats.auth.user` and a password generated into its own Secret (or `nats.auth.password` / `nats.auth.existingSecret`), and the backend presents them - without it any pod could publish events past the ingest signature check. An external NATS gets credentials only when you set them. |
 | `nats.persistence.enabled` | `true` | A volume for the event stream, so queued events and dead letters survive a NATS restart. |
 | `networkPolicy.enabled` | `true` | Only the backend may reach the bundled NATS and Postgres (`postgresFrom` adds, say, a backup job). The backend and the dashboard stay open to the cluster, so the ingress controller reaches them; `backendFrom` limits who may call the backend - typically the ingress controller's namespace. Inert on a CNI that does not enforce NetworkPolicy, which is why NATS authenticates too. |
-| `governanceBackend` | `file` | Where triage decisions, tickets, validation verdicts and the audit log are kept. `postgres` is what makes more than one backend replica possible. |
-| `persistence.enabled` | `false` | A volume for the `file` backend, so that data survives restarts. It supports a single replica, and the chart won't render it with more. |
+| `governanceBackend` | `file` | Where triage decisions, tickets, validation verdicts and the audit log are kept. `postgres` is what makes more than one backend replica possible. Changing it copies nothing: the records written until then stay where they are. |
+| `persistence.enabled` | `false` | A volume for the `file` backend, so that data survives restarts. It supports a single replica, and the chart won't render it with more. The volume claim stays when you turn this off. |
 | `backend.replicas` | `1` | More than one needs `governanceBackend: postgres`. |
 | `repoAllowlist` | empty | The repositories the engine may write to: PR comments, merge-gate statuses and fix PRs. Empty means none. |
 | `prAttribution` | `diff` | Which routes the commit status and PR comments count against a commit: `diff`, those it opened or made likelier (the merge gate's rule); `commit`, every route through it (before 1.22). |

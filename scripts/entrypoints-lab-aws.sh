@@ -37,8 +37,10 @@
 # together, with the public one's two IPv4 addresses - for the minutes the lab is up.
 # Everything else is free: VPCs, subnets, route tables, NACLs, security groups, an internet
 # gateway, IAM roles, an OIDC provider, empty buckets, an ECS cluster with idle services and
-# Lambda functions that never run. No instance, no NAT gateway. Every public-looking bucket policy sits behind RestrictPublicBuckets, so no
-# stranger can use it, and every bucket is empty. An EXIT trap tears it all down.
+# Lambda functions that never run. No instance, no NAT gateway. Every public-looking bucket
+# policy sits behind RestrictPublicBuckets, so no stranger can use it, and every bucket is empty.
+# An EXIT trap tears it all down, and asks AWS whether it is gone: when it is not, or AWS does
+# not say, the last lines tell and the exit code is 1.
 #
 #   PROFILE=pg-admin REGION=eu-north-1 ./scripts/entrypoints-lab-aws.sh
 #   KEEP=1 ... ./scripts/entrypoints-lab-aws.sh    # leave the lab up to inspect it
@@ -46,7 +48,7 @@
 
 set -euo pipefail
 
-PROFILE="${PROFILE:-pg-admin}"
+PROFILE="${PROFILE:-${AWS_PROFILE:-pg-admin}}"
 REGION="${REGION:-eu-north-1}"
 PREFIX="${PREFIX:-pg-entry-lab}"
 KEEP="${KEEP:-0}"
@@ -54,40 +56,77 @@ READONLY_ROLE="${READONLY_ROLE:-PerspectiveGraphReadOnly}"
 
 export AWS_PROFILE="$PROFILE" AWS_REGION="$REGION" AWS_PAGER=""
 say() { printf '%s\n' "$*" >&2; }
+. "$(dirname "$0")/lab-teardown.sh"
+AGAIN="PROFILE=$PROFILE REGION=$REGION PREFIX=$PREFIX ./scripts/entrypoints-lab-aws.sh --teardown"
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-WORK=""
 ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
 GH_HOST="token.actions.githubusercontent.com"
 GH_PROVIDER="arn:aws:iam::${ACCOUNT}:oidc-provider/${GH_HOST}"
 ROLES=(task fn grantee gh-pinned gh-open)
 FUNCTIONS=(open urlonly iam private)
+LAB_TAG="Name=tag:pg-lab,Values=entrypoints"
 
-tag_filter() { echo "Name=tag:pg-lab,Values=entrypoints"; }
+# Everything the build makes carries the prefix or the pg-lab=entrypoints tag, so a teardown
+# finds it without a state file, and asks afterwards with the same words whether it is gone.
+lab_cluster() { aws ecs describe-clusters --clusters "$PREFIX" --query 'clusters[?status==`ACTIVE`].clusterName' --output text; }
+lab_services() { aws ecs list-services --cluster "$PREFIX" --query 'serviceArns[]' --output text; }
+lab_balancers() { aws elbv2 describe-load-balancers --query "LoadBalancers[?starts_with(LoadBalancerName, '${PREFIX}-')].LoadBalancerArn" --output text; }
+lab_target_groups() { aws elbv2 describe-target-groups --query "TargetGroups[?starts_with(TargetGroupName, '${PREFIX}-')].TargetGroupArn" --output text; }
+lab_http_apis() { aws apigatewayv2 get-apis --query "Items[?starts_with(Name, '${PREFIX}-')].ApiId" --output text; }
+lab_rest_apis() { aws apigateway get-rest-apis --query "items[?starts_with(name, '${PREFIX}-')].id" --output text; }
+lab_functions() { aws lambda list-functions --query "Functions[?starts_with(FunctionName, '${PREFIX}-')].FunctionName" --output text; }
+lab_buckets() { aws s3api list-buckets --query "Buckets[?starts_with(Name, '${PREFIX}-')].Name" --output text; }
+lab_roles() { aws iam list-roles --query "Roles[?starts_with(RoleName, '${PREFIX}-')].RoleName" --output text; }
+lab_provider() { aws iam list-open-id-connect-provider-tags --open-id-connect-provider-arn "$GH_PROVIDER" --query "Tags[?Key=='pg-lab' && Value=='entrypoints'].Value" --output text; }
+lab_vpcs() { aws ec2 describe-vpcs --filters "$LAB_TAG" --query 'Vpcs[].VpcId' --output text; }
+lab_gateways() { aws ec2 describe-internet-gateways --filters "$LAB_TAG" --query 'InternetGateways[].InternetGatewayId' --output text; }
 
 # ── Teardown ────────────────────────────────────────────────────────────────
-# Everything the build makes carries the prefix or the pg-lab=entrypoints tag, so teardown
-# finds it without a state file, and every step tolerates "already gone".
 teardown() {
-  set +e
+  local left=0
   say ""
   say "── tearing down ──────────────────────────────────────────────"
-  if aws ecs describe-clusters --clusters "$PREFIX" --query 'clusters[?status==`ACTIVE`]' --output text | grep -q .; then
-    for s in $(aws ecs list-services --cluster "$PREFIX" --query 'serviceArns[]' --output text); do
+  take_down
+  gone "load balancers" lab_balancers || left=1
+  gone "target groups" lab_target_groups || left=1
+  gone "ECS cluster" lab_cluster || left=1
+  gone "HTTP APIs" lab_http_apis || left=1
+  gone "REST APIs" lab_rest_apis || left=1
+  gone "functions" lab_functions || left=1
+  gone "buckets" lab_buckets || left=1
+  gone "roles" lab_roles || left=1
+  gone "GitHub OIDC provider" lab_provider || left=1
+  gone "VPC" lab_vpcs || left=1
+  gone "internet gateway" lab_gateways || left=1
+  if [ "$left" = 1 ]; then
+    say "  NOT CLEANED UP: what is named above may still be in the account, and a load balancer goes"
+    say "  on costing. Run this again, with credentials that work:"
+    say "    $AGAIN"
+    return 1
+  fi
+  say "  verified: nothing of the lab that costs or opens anything is left in $REGION (profile $PROFILE)"
+}
+
+# take_down deletes what is there; every step tolerates "already gone".
+take_down() {
+  set +e
+  if [ -n "$(lab_cluster)" ]; then
+    for s in $(lab_services); do
       aws ecs delete-service --cluster "$PREFIX" --service "$s" --force >/dev/null
     done
     for _ in $(seq 1 30); do
-      [ -z "$(aws ecs list-services --cluster "$PREFIX" --query 'serviceArns[]' --output text)" ] && break
+      [ -z "$(lab_services)" ] && break
       sleep 5
     done
     aws ecs delete-cluster --cluster "$PREFIX" >/dev/null && say "  deleted ECS cluster and services"
   fi
-  for lb in $(aws elbv2 describe-load-balancers --query "LoadBalancers[?starts_with(LoadBalancerName, '${PREFIX}-')].LoadBalancerArn" --output text 2>/dev/null); do
+  for lb in $(lab_balancers 2>/dev/null); do
     aws elbv2 delete-load-balancer --load-balancer-arn "$lb" && say "  deleted load balancer ${lb#*loadbalancer/app/}"
     aws elbv2 wait load-balancers-deleted --load-balancer-arns "$lb"
   done
   # A target group stays "in use" for a while after its load balancer is gone.
-  for tg in $(aws elbv2 describe-target-groups --query "TargetGroups[?starts_with(TargetGroupName, '${PREFIX}-')].TargetGroupArn" --output text 2>/dev/null); do
+  for tg in $(lab_target_groups 2>/dev/null); do
     for _ in $(seq 1 24); do
       aws elbv2 delete-target-group --target-group-arn "$tg" 2>/dev/null && { say "  deleted target group ${tg#*targetgroup/}"; break; }
       sleep 5
@@ -97,10 +136,10 @@ teardown() {
     aws ecs deregister-task-definition --task-definition "$td" >/dev/null
     aws ecs delete-task-definitions --task-definitions "$td" >/dev/null 2>&1
   done
-  for api in $(aws apigatewayv2 get-apis --query "Items[?starts_with(Name, '${PREFIX}-')].ApiId" --output text 2>/dev/null); do
+  for api in $(lab_http_apis 2>/dev/null); do
     aws apigatewayv2 delete-api --api-id "$api" && say "  deleted HTTP API $api"
   done
-  for api in $(aws apigateway get-rest-apis --query "items[?starts_with(name, '${PREFIX}-')].id" --output text 2>/dev/null); do
+  for api in $(lab_rest_apis 2>/dev/null); do
     # AWS takes one DeleteRestApi call every 30 seconds per account.
     for _ in 1 2 3 4; do
       aws apigateway delete-rest-api --rest-api-id "$api" 2>/dev/null && { say "  deleted REST API $api"; break; }
@@ -110,19 +149,17 @@ teardown() {
   for f in "${FUNCTIONS[@]}"; do
     aws lambda delete-function --function-name "${PREFIX}-${f}" >/dev/null 2>&1 && say "  deleted function ${PREFIX}-${f}"
   done
-  for b in $(aws s3api list-buckets --query "Buckets[?starts_with(Name, '${PREFIX}-')].Name" --output text); do
+  for b in $(lab_buckets); do
     aws s3api delete-bucket-policy --bucket "$b" >/dev/null 2>&1
     aws s3api delete-bucket --bucket "$b" >/dev/null && say "  deleted bucket $b"
   done
   for r in "${ROLES[@]}"; do
     aws iam delete-role --role-name "${PREFIX}-${r}" >/dev/null 2>&1 && say "  deleted role ${PREFIX}-${r}"
   done
-  if aws iam list-open-id-connect-provider-tags --open-id-connect-provider-arn "$GH_PROVIDER" \
-       --query "Tags[?Key=='pg-lab'].Value" --output text 2>/dev/null | grep -q entrypoints; then
+  if [ -n "$(lab_provider 2>/dev/null)" ]; then
     aws iam delete-open-id-connect-provider --open-id-connect-provider-arn "$GH_PROVIDER" && say "  deleted the GitHub OIDC provider"
   fi
-  vpc=$(aws ec2 describe-vpcs --filters "$(tag_filter)" --query 'Vpcs[0].VpcId' --output text)
-  if [ "$vpc" != "None" ] && [ -n "$vpc" ]; then
+  for vpc in $(lab_vpcs); do
     # Idle Fargate services leave no interfaces, but a deleted load balancer takes minutes
     # to let go of its own.
     for _ in $(seq 1 90); do
@@ -151,7 +188,11 @@ teardown() {
       aws ec2 delete-internet-gateway --internet-gateway-id "$igw"
     done
     aws ec2 delete-vpc --vpc-id "$vpc" && say "  deleted the lab VPC"
-  fi
+  done
+  # A build that stopped between the two calls left a gateway that no VPC leads to.
+  for igw in $(lab_gateways); do
+    aws ec2 delete-internet-gateway --internet-gateway-id "$igw"
+  done
   # The first ECS cluster in an account creates ECS's service-linked role; leave the account
   # as the lab found it. Deleting one is a task AWS runs afterwards, and Elastic Load
   # Balancing's fails while the deleted load balancers are still being cleaned up - so wait
@@ -179,20 +220,29 @@ teardown() {
   if [ "${ELB_SLR_BEFORE:-yes}" = "no" ]; then
     delete_slr AWSServiceRoleForElasticLoadBalancing "Elastic Load Balancing"
   fi
-  [ -n "$WORK" ] && rm -rf "$WORK"
-  say "  done"
   set -e
 }
 
 if [ "${1:-}" = "--teardown" ]; then
-  teardown
+  teardown || exit 1
   exit 0
 fi
-if [ "$KEEP" != "1" ]; then
-  trap teardown EXIT
-fi
-teardown >/dev/null 2>&1 || true
-WORK=$(mktemp -d) # after the clean slate, which removes the previous run's
+
+WORK=$(mktemp -d)
+finish() {
+  local code=$?
+  rm -rf "$WORK"
+  if [ "$KEEP" = "1" ]; then
+    say ""
+    say "KEEP=1: the lab is still up, and its two load balancers go on costing. Tear it down with:"
+    say "  $AGAIN"
+  else
+    teardown || code=1
+  fi
+  exit "$code"
+}
+trap finish EXIT
+take_down >/dev/null 2>&1 || true # what an earlier run left
 
 retry() { # retry <attempts> <command...>: IAM is eventually consistent, so new roles fail at first
   local n="$1"; shift
@@ -280,7 +330,14 @@ say "  VPC with a routed, an unrouted and an ACL-filtered (443 only) subnet; sec
 
 # ── Load balancers ──────────────────────────────────────────────────────────
 # An application load balancer needs subnets in two zones.
-ELB_SLR_BEFORE=$(aws iam get-role --role-name AWSServiceRoleForElasticLoadBalancing >/dev/null 2>&1 && echo yes || echo no)
+# slr_there <role>: "no" only when AWS says that there is no such role. One it did not tell of may
+# be the account's own, and the teardown deletes what was not there before.
+slr_there() {
+  local said
+  said=$(aws iam get-role --role-name "$1" 2>&1 >/dev/null) || case "$said" in *NoSuchEntity*) echo no; return ;; esac
+  echo yes
+}
+ELB_SLR_BEFORE=$(slr_there AWSServiceRoleForElasticLoadBalancing)
 subnet_b() { aws ec2 create-subnet --vpc-id "$VPC" --cidr-block "$1" --availability-zone "${REGION}b" --tag-specifications "$(tags subnet "$2")" --query Subnet.SubnetId --output text; }
 SN_PUBLIC_B=$(subnet_b 10.42.4.0/24 public-b)
 SN_PRIVATE_B=$(subnet_b 10.42.5.0/24 private-b)
@@ -308,7 +365,7 @@ aws elbv2 create-listener --load-balancer-arn "$ALB_INT" --protocol HTTP --port 
 say "  load balancers: pub (internet-facing, :80 to an ECS service in a private subnet, /fn to a Lambda), int (internal)"
 
 # ── ECS ─────────────────────────────────────────────────────────────────────
-SLR_BEFORE=$(aws iam get-role --role-name AWSServiceRoleForECS >/dev/null 2>&1 && echo yes || echo no)
+SLR_BEFORE=$(slr_there AWSServiceRoleForECS)
 aws ecs create-cluster --cluster-name "$PREFIX" --tags key=pg-lab,value=entrypoints >/dev/null
 TD=$(retry 12 aws ecs register-task-definition --family "$PREFIX" --network-mode awsvpc --requires-compatibilities FARGATE \
   --cpu 256 --memory 512 --task-role-arn "$TASK_ROLE" \
@@ -676,8 +733,5 @@ if [ "$status" -eq 0 ]; then
 else
   say "  FAIL: the engine and AWS (or the routing rules) disagree above. Each FAIL is a"
   say "  false positive or a miss, found on real infrastructure."
-fi
-if [ "$KEEP" = "1" ]; then
-  say "  KEEP=1: the lab is still up. Tear it down with: ./scripts/entrypoints-lab-aws.sh --teardown"
 fi
 exit "$status"

@@ -457,9 +457,9 @@ arrived; a reading also stops when its caller goes away, as the gate does after 
 stops at its next step, and the plan is not answered from the part read: the gate reports an
 error, which fails the build whatever `allow-unknown` says.
 
-`make terraform-lab-aws` checks all of this on a real account, with AWS as the referee: it applies
-each plan after the gate has judged it and asks whether the internet then reaches the instance
-(see [Accuracy](accuracy.md#terraform-plans-refereed-after-apply)).
+`make terraform-lab-aws` checks five common changes on a real account, with AWS as the referee:
+it applies each plan after the gate has judged it and asks whether the internet then reaches the
+instance (see [Accuracy](accuracy.md#terraform-plans-refereed-after-apply)).
 
 **It has three outcomes, and the third is the point.** Every two-state gate gives a pipeline
 whose scanner output never arrived the same green tick as one that is genuinely clean. Here

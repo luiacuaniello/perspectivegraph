@@ -222,8 +222,8 @@ func TestConditionGatedEscalationIsNotARefutation(t *testing.T) {
 	if res.Decision == Denied {
 		t.Fatal("a grant blocked only by unevaluated request context must not be reported as refused")
 	}
-	if res.Decision != Inconclusive {
-		t.Fatalf("decision = %s, want inconclusive", res.Decision)
+	if res.Decision != Inconclusive || res.Err != nil {
+		t.Fatalf("decision = %s (%v), want inconclusive, from an answer", res.Decision, res.Err)
 	}
 	if !strings.Contains(res.Evidence, "aws:MultiFactorAuthPresent") {
 		t.Errorf("evidence must name the condition key that gated it, got %q", res.Evidence)
@@ -406,6 +406,9 @@ func TestOracleFailureIsInconclusiveNotDenied(t *testing.T) {
 	}
 	if res.Decision != Inconclusive {
 		t.Errorf("a failed simulation must be inconclusive, got %s", res.Decision)
+	}
+	if res.Err == nil {
+		t.Error("a failed simulation must say that no answer came back")
 	}
 }
 

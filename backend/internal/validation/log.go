@@ -328,7 +328,8 @@ func (s *Store) replayLog(b []byte) error {
 			// A torn tail is a sealed record cut short. A record the key never sealed is
 			// not one, wherever it sits: dropping it as torn would hide that someone wrote
 			// to the log without the key - or that it predates the key and was never sealed.
-			if i == last && !errors.Is(err, cryptostore.ErrPlaintext) {
+			// Nor is a sealed record when the key is missing.
+			if i == last && !errors.Is(err, cryptostore.ErrPlaintext) && !errors.Is(err, cryptostore.ErrSealed) {
 				break // torn tail from an interrupted append
 			}
 			return fmt.Errorf("validation: %s line %d: %w", s.path, i+1, err)

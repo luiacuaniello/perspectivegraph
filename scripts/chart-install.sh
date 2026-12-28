@@ -19,6 +19,12 @@
 # ones, and that the bus admits no pod but the backend, and the backend only with its
 # password.
 #
+# Without the two variables below it goes on to what comes after an install: an upgrade that
+# changes nothing leaves the pods alone, a new API token reaches the backend, and a triage
+# decision on the volume is still there after persistence was turned off, after HTTPS was
+# turned on inside the pod, and after the release was uninstalled and installed again. And an
+# install of an older chart can be upgraded to this one.
+#
 #   NODE_IMAGE=kindest/node:v1.33.12  bash scripts/chart-install.sh
 #   DATABASE=cloudnativepg            the database run by the CloudNativePG operator
 #   CONNECTOR=kubernetes              the backend reads the cluster it runs in
@@ -221,17 +227,20 @@ YAML
              --set connectors.interval=20s --set backend.analyzerInterval=10s)
 fi
 
+install_chart() { # install_chart [helm flags]
+  helm install "$RELEASE" "$CHART" \
+    --kube-context "kind-$CLUSTER" \
+    --set secrets.generate=true \
+    "${DB_ARGS[@]}" \
+    "${CONN_ARGS[@]}" \
+    --set backend.image.repository=perspectivegraph-backend \
+    --set backend.image.tag=charttest \
+    --set frontend.image.repository=perspectivegraph-dashboard \
+    --set frontend.image.tag=charttest \
+    "$@" --wait --timeout 360s >/dev/null
+}
 ok "helm install with default values and generated credentials (database: $DATABASE${CONNECTOR:+, connector: $CONNECTOR})"
-if ! helm install "$RELEASE" "$CHART" \
-      --kube-context "kind-$CLUSTER" \
-      --set secrets.generate=true \
-      "${DB_ARGS[@]}" \
-      "${CONN_ARGS[@]}" \
-      --set backend.image.repository=perspectivegraph-backend \
-      --set backend.image.tag=charttest \
-      --set frontend.image.repository=perspectivegraph-dashboard \
-      --set frontend.image.tag=charttest \
-      --wait --timeout 360s >/dev/null; then
+if ! install_chart; then
   echo "--- pods ---"
   kubectl --context "kind-$CLUSTER" get pods
   echo "--- container states ---"
@@ -281,7 +290,9 @@ sign_v2() { # sign_v2 <unix seconds> <path> <canonical query> <body>
 # Both halves of what the production profile refuses to start without, from the outside:
 # a caller with nothing is turned away, and one with the generated credentials is let in.
 ok "checking that the API and ingest refuse a caller without credentials"
-kc port-forward "svc/${RELEASE}-perspectivegraph-backend" 18090:8080 18091:8081 >/dev/null 2>&1 &
+# kubectl itself, not kc: of a function in the background, kill stops the shell alone, and
+# kubectl goes on holding the ports.
+kubectl --context "kind-$CLUSTER" port-forward "svc/${RELEASE}-perspectivegraph-backend" 18090:8080 18091:8081 >/dev/null 2>&1 &
 authpf=$!
 trap 'kill $authpf 2>/dev/null || true; wait $authpf 2>/dev/null || true; cleanup' EXIT
 for _ in $(seq 1 30); do curl -s -o /dev/null http://localhost:18090/healthz && break; sleep 1; done
@@ -396,7 +407,7 @@ if [ "$CONNECTOR" = "kubernetes" ]; then
   [ "$(kc auth can-i create pods --all-namespaces --as "$as" || true)" = no ] || die "the backend's account can create pods"
   ok "the backend's account lists pods, and can neither read secrets nor create pods"
 
-  kc port-forward "svc/${RELEASE}-perspectivegraph-backend" 18080:8080 >/dev/null 2>&1 &
+  kubectl --context "kind-$CLUSTER" port-forward "svc/${RELEASE}-perspectivegraph-backend" 18080:8080 >/dev/null 2>&1 &
   pf=$!
   trap 'kill $pf 2>/dev/null || true; wait $pf 2>/dev/null || true; cleanup' EXIT
   for _ in $(seq 1 30); do curl -s -o /dev/null http://localhost:18080/healthz && break; sleep 1; done
@@ -455,6 +466,117 @@ case "$reply" in
   "probe: asked") ok "the connection never got through" ;;
   *) die "a pod that is not the backend got an answer from NATS, or could not ask:\n$reply" ;;
 esac
+
+# What comes after the install. The render checks in ci.yml see one set of values at a time;
+# what a changed value does to running pods, and to a volume with records on it, only a
+# cluster can show.
+if [ "$DATABASE" = "bundled" ] && [ -z "$CONNECTOR" ]; then
+  upgrade() { # upgrade [helm flags]: with the values the release has, and these
+    if ! helm upgrade "$RELEASE" "$CHART" --kube-context "kind-$CLUSTER" --reuse-values "$@" --wait --timeout 300s >/dev/null; then
+      kc get pods
+      die "helm upgrade failed: $*"
+    fi
+  }
+  pf=""
+  hang_up() { kill "$pf" 2>/dev/null || true; wait "$pf" 2>/dev/null || true; }
+  trap 'hang_up; cleanup' EXIT
+  # The newest pod and not the Service, which may still have one that is on its way out.
+  reach() { # reach <component>: on localhost:18092, until the next call
+    local pod
+    hang_up
+    pod=$(kc get pods -l "app.kubernetes.io/component=$1" --sort-by=.metadata.creationTimestamp -o name | tail -1)
+    kubectl --context "kind-$CLUSTER" port-forward "$pod" 18092:8080 >/dev/null 2>&1 &
+    pf=$!
+    for _ in $(seq 1 30); do curl -s -o /dev/null http://localhost:18092/healthz && break; sleep 1; done
+  }
+  # Dies when the API, called as `reach` was, does not list the decision written below.
+  still_decided() { # still_decided <after what>
+    local list
+    list=$(curl -sS -m 10 http://localhost:18092/suppressions -H "Authorization: Bearer $API_TOKEN" 2>&1 || true)
+    case "$list" in
+      *kept-by-chart-install*) ok "the decision is still there after $1" ;;
+      *) die "the triage decision is not listed after $1:\n$list" ;;
+    esac
+  }
+
+  ok "upgrading without a change"
+  uids() { kc get pods -l "app.kubernetes.io/instance=$RELEASE" -o jsonpath='{.items[*].metadata.uid}'; }
+  before=$(uids)
+  upgrade
+  [ "$(uids)" = "$before" ] || die "an upgrade that changes nothing replaced a pod"
+
+  ok "changing the API token"
+  upgrade --set auth.apiTokens=chartprobe-new:admin
+  reach backend
+  got=$(status http://localhost:18092/graphql -H "Authorization: Bearer $API_TOKEN" -d "$query")
+  [ "$got" = 401 ] || die "the API still takes the old token (HTTP $got, want 401)"
+  API_TOKEN=chartprobe-new
+  got=$(status http://localhost:18092/graphql -H "Authorization: Bearer $API_TOKEN" -d "$query")
+  [ "$got" = 200 ] || die "the API does not take the new token (HTTP $got, want 200)"
+  ok "the API takes the new one, and no longer the old one"
+
+  ok "writing a triage decision to the volume"
+  upgrade --set persistence.enabled=true --set persistence.size=1Gi
+  reach backend
+  got=$(status http://localhost:18092/suppressions -H "Authorization: Bearer $API_TOKEN" \
+    -d '{"pathId":"kept-by-chart-install","reason":"accept-risk","owner":"chart-install"}')
+  [ "$got" = 200 ] || die "the API did not take a triage decision (HTTP $got)"
+  upgrade --set persistence.enabled=false
+  # Back on, and HTTPS inside the pod with it, under an authority nobody knows: the
+  # certificate itself. Asked through the dashboard, which has to check it against that.
+  certs=$(mktemp -d)
+  openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=chart-install \
+    -addext "subjectAltName=DNS:${RELEASE}-perspectivegraph-backend" -keyout "$certs/tls.key" -out "$certs/tls.crt" 2>/dev/null
+  kc create secret generic backend-tls --from-file="$certs/tls.key" --from-file="$certs/tls.crt" --from-file="ca.crt=$certs/tls.crt" >/dev/null
+  rm -r "$certs"
+  upgrade --set persistence.enabled=true --set backend.tls.enabled=true --set backend.tls.secretName=backend-tls
+  reach frontend
+  still_decided "persistence was off, asked through HTTPS in the pod"
+
+  # An install by an older chart, which named no strategy for the backend and put no mark on its
+  # Secret, comes to this one and moves to a Secret of the operator's own in one upgrade. Its pod
+  # waits for a database that is not there: what counts is what Helm and Kubernetes make of the
+  # objects. Helm 4 applies on the server, where the chart has to stop and name the command that
+  # lets the next try through.
+  ok "upgrading an install of the chart 1.44.1 with Helm $(helm version --short)"
+  old=$(mktemp -d)
+  for _ in 1 2 3; do
+    helm pull oci://ghcr.io/luiacuaniello/charts/perspectivegraph --version 1.44.1 --destination "$old" >/dev/null 2>&1 && break
+    sleep 5
+  done
+  older=(--kube-context "kind-$CLUSTER" --namespace older
+         --set persistence.enabled=true --set frontend.enabled=false
+         --set nats.enabled=false --set nats.externalUrl=nats://nats:4222
+         --set postgres.enabled=false --set postgres.externalHost=db --set postgres.auth.password=x)
+  helm install older "$old/perspectivegraph-1.44.1.tgz" --create-namespace "${older[@]}" --set secrets.generate=true >/dev/null ||
+    die "could not install the chart 1.44.1"
+  rm -r "$old"
+  kept() { kc -n older get secret older-perspectivegraph-secrets -o jsonpath='{.data.STORE_ENCRYPTION_KEY}'; }
+  key=$(kept)
+  move() { helm upgrade older "$CHART" "${older[@]}" --set secrets.existingSecret=mine 2>&1; }
+  if ! said=$(move); then
+    fix=$(grep '^kubectl ' <<<"$said") || die "the upgrade failed, and nothing says what to do:\n$said"
+    ok "the chart stopped, and said: $fix"
+    bash -c "${fix/kubectl /kubectl --context kind-$CLUSTER }" >/dev/null || die "what the chart said to run failed: $fix"
+    said=$(move) || die "the upgrade failed after what the chart said to run:\n$said"
+  fi
+  got=$(kc -n older get deployment older-perspectivegraph-backend -o jsonpath='{.spec.strategy}')
+  [ "$got" = '{"type":"Recreate"}' ] || die "after the upgrade the backend's strategy is $got"
+  { [ -n "$key" ] && [ "$(kept)" = "$key" ]; } || die "the move to another Secret took the chart's own away, and the encryption key with it"
+  helm uninstall older --kube-context "kind-$CLUSTER" --namespace older >/dev/null
+  kc delete namespace older --wait=false >/dev/null
+  ok "the old pod now stops first, and the chart's Secret is still there with its key"
+
+  # An uninstall leaves the volume, and the chart's Secret with it: that holds the key which
+  # opens the records, and the password of the database, whose own volume stays as well.
+  ok "uninstalling, and installing again under the same name"
+  helm uninstall "$RELEASE" --kube-context "kind-$CLUSTER" --wait --timeout 180s >/dev/null || die "helm uninstall failed"
+  install_chart --set persistence.enabled=true --set persistence.size=1Gi || { kc get pods; die "the second install failed"; }
+  reach backend
+  still_decided "an uninstall and a second install"
+  hang_up
+  trap cleanup EXIT
+fi
 
 count=$(kubectl --context "kind-$CLUSTER" get pods --no-headers | wc -l | tr -d ' ')
 ok "PASS - $count pod(s) running on ${NODE_IMAGE%%@*}"

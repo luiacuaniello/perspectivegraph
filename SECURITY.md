@@ -123,10 +123,12 @@ full trust-boundary and asset analysis and the operator checklist. The controls 
 - **`API_TOKENS` / OIDC** - bearer auth with role + per-application RBAC (tokens
   support expiry and `sha256$`-hashed-at-rest storage).
 - **`INGEST_HMAC_SECRET`** - signed ingestion so scanner data can't be forged.
-- **`STORE_ENCRYPTION_KEY`** - AES-256-GCM at-rest encryption of the governance
-  stores and the audit log, with a random key of 64 hex characters (a production
-  deployment refuses a passphrase). A record the key did not seal is refused;
-  `perspectivegraph seal-stores` seals, once, what was written before the key.
+- **`STORE_ENCRYPTION_KEY`** - AES-256-GCM at-rest encryption of the file-backed
+  governance stores and the audit log, with a random key of 64 hex characters (a
+  production deployment refuses a passphrase). A record the key did not seal is refused;
+  `perspectivegraph seal-stores` seals, once, what was written before the key. The graph,
+  and everything else in PostgreSQL but the details of the audit records, needs the
+  database's or the disk's own encryption.
 - **`EXPORT_SIGNING_KEY`** - Ed25519-signed OSCAL/SIEM exports a consumer can verify.
 - **`AUDIT_LOG_PATH`** - tamper-evident, hash-chained audit log of reads and writes
   (verify with `perspectivegraph verify-audit <file>`, or `verify-audit -postgres` when
@@ -161,25 +163,25 @@ deep `go test -fuzz`) hunts panics and unbounded work on malformed input locally
 Released images (`v0.3.0` onward, on `ghcr.io/luiacuaniello/`) are **signed with
 cosign keyless**, ship an **SPDX SBOM** (attested to the image and attached to the
 GitHub release), and carry a **SLSA build-provenance** attestation. Verify before you
-run them:
+run them. `IMG` is the release you run; the dashboard and database images
+(`perspectivegraph-dashboard`, `perspectivegraph-postgres`) verify the same way. The three
+commands check the signature (who built it, in which workflow), the SBOM attestation and the
+SLSA build provenance:
 
+<!-- x-release-please-start-version -->
 ```bash
-# The release you run; the dashboard and database images (perspectivegraph-dashboard,
-# perspectivegraph-postgres) verify the same way.
-IMG=ghcr.io/luiacuaniello/perspectivegraph:v1.44.1 # x-release-please-version
+IMG=ghcr.io/luiacuaniello/perspectivegraph:v1.44.1
 ID_RE="^https://github.com/luiacuaniello/perspectivegraph/.github/workflows/"
 ISSUER=https://token.actions.githubusercontent.com
 
-# 1. signature (who built it, in which workflow)
 cosign verify --certificate-identity-regexp "$ID_RE" --certificate-oidc-issuer "$ISSUER" "$IMG"
 
-# 2. SBOM attestation
 cosign verify-attestation --type spdxjson \
   --certificate-identity-regexp "$ID_RE" --certificate-oidc-issuer "$ISSUER" "$IMG"
 
-# 3. SLSA build provenance
 gh attestation verify "oci://$IMG" --repo luiacuaniello/perspectivegraph
 ```
+<!-- x-release-please-end -->
 
 The release **binaries** carry the same two guarantees as files attached to the release, so
 they can be checked with cosign alone and offline: `SHA256SUMS.sigstore.json` signs the

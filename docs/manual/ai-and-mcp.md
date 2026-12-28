@@ -56,10 +56,10 @@ A language model is weak at exactly what this engine is good at: it cannot enume
 of edges reliably, it does not run Dijkstra, and asked for "the attack paths in my account" it
 will produce plausible routes that do not exist. So the engine speaks
 [MCP](https://modelcontextprotocol.io) - an agent calls it and reasons over answers it could not
-have invented.
+have invented. In a checkout `make mcp` does the same as this:
 
 ```bash
-make mcp    # or: perspectivegraph mcp --api http://localhost:8080
+perspectivegraph mcp --api http://localhost:8080
 ```
 
 ```json

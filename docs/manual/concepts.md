@@ -79,8 +79,8 @@ to review, not something to copy.
 fixes is ranked by how much risk each removes, not by how many findings it touches.
 [Choke points](working-the-findings.md#choke-point-remediation-optimizer)
 
-**What-if.** Try a fix before making it: cut a hop in the dashboard and see which routes close and how
-much risk is left. [What-if](scoring.md#quantified-risk-what-if--compliance-export)
+**What-if.** Try a fix before making it: cut a hop in the dashboard and see how much risk is left and
+how many routes remain. [What-if](scoring.md#quantified-risk-what-if--compliance-export)
 
 **Suppression.** Taking a route off the board on purpose - accepted risk, false positive, a
 mitigating control, a duplicate - with a named owner, a note and, if you want, an expiry after which

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -8,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
+	"log/slog"
 	"math/big"
 	"net"
 	"net/http"
@@ -114,5 +116,30 @@ func TestHealthCheckSpeaksTLSAndVerifiesItsOwnCertificate(t *testing.T) {
 	t.Setenv("TLS_CERT_FILE", "")
 	if err := healthCheck(); err == nil {
 		t.Error("a plain-HTTP probe of an HTTPS listener reported healthy")
+	}
+}
+
+// One TLS file without the other served plain HTTP and said nothing, to an operator whose
+// configuration names a certificate.
+func TestOneTLSFileWithoutTheOtherIsAWarning(t *testing.T) {
+	prev := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	for _, c := range []struct {
+		cert, key, scheme string
+		warned            bool
+	}{
+		{"", "", "http", false},
+		{"tls.crt", "tls.key", "https", false},
+		{"tls.crt", "", "http", true},
+		{"", "tls.key", "http", true},
+	} {
+		var logged bytes.Buffer
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
+		if got := servedScheme(c.cert, c.key); got != c.scheme {
+			t.Errorf("cert %q, key %q: %s, want %s", c.cert, c.key, got, c.scheme)
+		}
+		if warned := strings.Contains(logged.String(), "level=WARN"); warned != c.warned {
+			t.Errorf("cert %q, key %q: warned %t, want %t: %s", c.cert, c.key, warned, c.warned, logged.String())
+		}
 	}
 }

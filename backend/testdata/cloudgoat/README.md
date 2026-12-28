@@ -101,25 +101,26 @@ A scenario directory contains:
 
 The shipped fixtures are **hand-authored** to model each scenario's published
 attack path faithfully - enough to guard against regressions. To validate against
-genuine ground truth, replace a scenario's fixtures with captures from a live lab:
+genuine ground truth, replace a scenario's fixtures with captures from a live lab. Start the
+vulnerable lab and record what the network feed reads:
 
 ```bash
-cloudgoat create ec2_ssrf                     # spin up the real vulnerable lab
-
-# network feed
+cloudgoat create ec2_ssrf
 aws ec2 describe-security-groups  > sg.json
 aws ec2 describe-instances        > inst.json
 aws ec2 describe-subnets          > subnets.json
 aws ec2 describe-route-tables     > rt.json
 aws ec2 describe-network-acls     > nacl.json
 aws iam list-instance-profiles    > profiles.json
-# → assemble into cloudnet-sample.json (keys: security_groups, instances,
-#   subnets, route_tables, network_acls, instance_profiles)
+```
 
-# identity feed
+Put those together in `cloudnet-sample.json`, under the keys `security_groups`, `instances`,
+`subnets`, `route_tables`, `network_acls` and `instance_profiles`. Then record the identity feed,
+and take the lab down, since it costs money while it is up:
+
+```bash
 aws iam get-account-authorization-details > iam-sample.json
-
-cloudgoat destroy ec2_ssrf                     # tear it down (keep costs at ~zero)
+cloudgoat destroy ec2_ssrf
 ```
 
 Then write `scenario.json`'s `expected_paths` from the lab's known escalation, and

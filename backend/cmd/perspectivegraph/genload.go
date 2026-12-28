@@ -1,13 +1,11 @@
 package main
 
 import (
-	"bytes"
-	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"net/http"
-	"os"
+	"strings"
 	"time"
 
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
@@ -25,15 +23,18 @@ import (
 // `fanout` nodes in the next rank with a pseudo-random exploit probability. The
 // first `seeds` rank-0 nodes are internet-exposed; the last `jewels` final-rank
 // nodes are crown jewels - so the analyzer finds seeds×jewels candidate routes.
+//
+// It is signed as the ingest command signs a report, with INGEST_HMAC_SECRET or the file
+// INGEST_HMAC_SECRET_FILE names.
 func runGenload(args []string) error {
 	fs := flag.NewFlagSet("genload", flag.ContinueOnError)
-	url := fs.String("url", "http://localhost:8081/ingest/events", "ingest events endpoint")
+	url := fs.String("url", "http://localhost:8081/ingest/events", "ingest events endpoint; signed with INGEST_HMAC_SECRET, or the file INGEST_HMAC_SECRET_FILE names")
 	seeds := fs.Int("seeds", 32, "internet-exposed seed nodes (rank 0)")
 	jewels := fs.Int("jewels", 16, "crown-jewel target nodes (final rank)")
 	layers := fs.Int("layers", 8, "graph depth (number of ranks)")
 	width := fs.Int("width", 500, "nodes per rank")
 	fanout := fs.Int("fanout", 4, "forward edges per node")
-	token := fs.String("token", os.Getenv("API_TOKEN"), "bearer token, if ingest auth is on")
+	_ = fs.String("token", "", "does nothing: the ingestion endpoint takes a signature, not a bearer token")
 	randSeed := fs.Int64("rand", 42, "PRNG seed (reproducible graphs)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -43,6 +44,10 @@ func runGenload(args []string) error {
 	}
 	if *seeds > *width || *jewels > *width {
 		return fmt.Errorf("seeds and jewels must each be ≤ width (%d)", *width)
+	}
+	secret, err := ingestSecret("")
+	if err != nil {
+		return err
 	}
 
 	nodes, edges := synthgraph.Build(*seeds, *jewels, *layers, *width, *fanout, *randSeed)
@@ -66,24 +71,13 @@ func runGenload(args []string) error {
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, *url, bytes.NewReader(body))
+	base := strings.TrimSuffix(strings.TrimSuffix(*url, "/"), "/ingest/events")
+	accepted, err := deliver(&http.Client{Timeout: 120 * time.Second}, base, "events", "", secret, 0, nil, body)
 	if err != nil {
 		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if *token != "" {
-		req.Header.Set("Authorization", "Bearer "+*token)
-	}
-	resp, err := (&http.Client{Timeout: 120 * time.Second}).Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		return fmt.Errorf("ingest returned %s", resp.Status)
 	}
 	fmt.Printf("genload: posted %d nodes + %d edges in %d events (%d KiB) → %s [%s]\n",
-		len(nodes), len(edges), len(events), len(body)/1024, *url, resp.Status)
+		len(nodes), len(edges), len(events), len(body)/1024, *url, accepted.Status)
 	fmt.Printf("  give the analyzer a pass, then query: { status { passes } attackPaths(limit:5){ id score } }\n")
 	return nil
 }

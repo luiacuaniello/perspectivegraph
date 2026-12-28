@@ -39,6 +39,8 @@ type Connector struct {
 	cluster string
 	account string
 	col     *k8s.Collector
+	// nothing, when set, is the error of a run that finds no dump (NewFromConfig).
+	nothing error
 }
 
 // New builds the connector over a transport. cluster names the cluster as the estate knows
@@ -65,6 +67,9 @@ func (c *Connector) Scope() string { return "cluster:" + c.cluster }
 func (c *Connector) Collect(ctx context.Context) ([]ontology.Event, error) {
 	raw, complete, err := c.t.Fetch(ctx)
 	if len(raw) == 0 {
+		if err == nil {
+			err = c.nothing
+		}
 		return nil, err
 	}
 	evs, perr := c.col.Parse(bytes.NewReader(raw), ingestion.Options{Cluster: c.cluster, Account: c.account})

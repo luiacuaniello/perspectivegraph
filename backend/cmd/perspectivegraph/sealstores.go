@@ -51,9 +51,9 @@ func runSealStores(args []string, out io.Writer) error {
 	}
 
 	cfg := config.Load()
-	sealer, err := cryptostore.New(cfg.StoreEncryptionKey)
+	sealer, err := storeSealer("seal-stores", cfg)
 	if err != nil {
-		return fmt.Errorf("seal-stores: %w", err)
+		return err
 	}
 	var db *sql.DB
 	if cfg.GovernanceBackend == "postgres" {

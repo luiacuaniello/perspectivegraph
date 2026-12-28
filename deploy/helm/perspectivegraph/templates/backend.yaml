@@ -5,10 +5,58 @@
   them, but only by name: an install nobody configured is not a trial nobody asked for.
 */}}
 {{- if and (include "perspectivegraph.production" .) (not (include "perspectivegraph.credentialsSourced" .)) }}
-{{- fail "backend.env is production, the default, and no credential is configured: the backend would refuse to start rather than serve /graphql, this environment's map of how to breach it, and /ingest, which lets anyone forge what the engine reasons over, without authentication. Name where the credentials come from: secrets.generate=true has the chart generate them and keep them across upgrades (helm install and helm upgrade only, not helm template, Argo CD or Flux); secrets.existingSecret names a Secret you manage, carrying API_TOKENS and INGEST_HMAC_SECRET; or set auth.apiTokens (or auth.oidc.jwksUrl with issuer and audience) and ingest.hmacSecret. For an unauthenticated trial inside a cluster you trust, set backend.env=demo" }}
+{{- fail "backend.env is production, the default, and no credential is configured: the backend would refuse to start rather than serve /graphql, this environment's map of how to breach it, and /ingest, which lets anyone forge what the engine reasons over, without authentication. Name where the credentials come from: secrets.generate=true has the chart generate them and keep them across upgrades (helm install and helm upgrade only, not helm template or Argo CD); secrets.existingSecret names a Secret you manage, carrying API_TOKENS and INGEST_HMAC_SECRET; or set auth.apiTokens (or auth.oidc.jwksUrl with issuer and audience) and ingest.hmacSecret. For an unauthenticated trial inside a cluster you trust, set backend.env=demo" }}
 {{- end }}
 {{- if and (ne .Values.service.type "ClusterIP") (not (include "perspectivegraph.credentialsConfigured" .)) }}
 {{- fail "service.type publishes the backend outside the cluster - /graphql is this environment's map of how to breach it, and /ingest lets anyone forge what the engine reasons over - and no credential is configured. Set auth.apiTokens or auth.oidc.jwksUrl, and ingest.hmacSecret or ingest.hmacSecrets; or supply them through secrets.existingSecret. To publish an open instance deliberately, set ingress.allowUnauthenticated: true." -}}
+{{- end }}
+{{- /* The pods read their credentials from a Secret, and wait for it without an end if nobody
+     creates it. One made by hand under the chart's own name is found, where Helm can look. */}}
+{{- if and (not .Values.secrets.existingSecret) (not (include "perspectivegraph.createsSecret" .)) (not (lookup "v1" "Secret" .Release.Namespace (include "perspectivegraph.secretName" .))) }}
+{{- fail (printf "secrets.create is false and secrets.existingSecret is empty, so the backend would wait for a Secret %s that nobody creates. Set secrets.existingSecret to the name of the Secret you manage, or secrets.create=true to have the chart write one from the values" (include "perspectivegraph.secretName" .)) }}
+{{- end }}
+{{- /* A volume that names no Secret is refused by Kubernetes, and by then the rest of the
+     release is there. */}}
+{{- if and .Values.backend.tls.enabled (not .Values.backend.tls.secretName) }}
+{{- fail "backend.tls.enabled is set without backend.tls.secretName. Name the Secret with the backend's certificate and its key, of type kubernetes.io/tls (tls.crt, tls.key)" }}
+{{- end }}
+{{- if and .Values.nats.tls.enabled (not .Values.nats.tls.secretName) }}
+{{- fail "nats.tls.enabled is set without nats.tls.secretName. Name the Secret with the authority of the NATS server in ca.crt, and for mutual TLS the backend's tls.crt and tls.key" }}
+{{- end }}
+{{- /*
+  Kubernetes takes 63 characters for the name of a Service. A StatefulSet has less room: its
+  name goes into a label of its pods, with 11 characters more, and a longer one gets no pod at
+  all. CloudNativePG takes 50 for a cluster. The chart's names begin with the release's, so
+  that is what has to be shorter. The StatefulSets are only held to it at an install: one
+  that runs already is left alone.
+*/}}
+{{- $limits := dict "-backend" 63 }}
+{{- if .Values.frontend.enabled }}{{ $_ := set $limits "-frontend" 63 }}{{ end }}
+{{- if .Values.nats.enabled }}{{ $_ := set $limits "-nats" (ternary 52 63 .Release.IsInstall) }}{{ end }}
+{{- if include "perspectivegraph.bundledPostgres" . }}{{ $_ := set $limits "-postgres" (ternary 52 63 .Release.IsInstall) }}{{ end }}
+{{- if include "perspectivegraph.cnpg" . }}{{ $_ := set $limits "-pg" 50 }}{{ end }}
+{{- $room := 53 }}
+{{- range $suffix, $limit := $limits }}
+{{- $room = min $room (sub $limit (len (printf "-%s%s" (include "perspectivegraph.name" $) $suffix))) }}
+{{- end }}
+{{- if gt (len .Release.Name) (int $room) }}
+{{- fail (printf "the release name %s has %d characters, and with these values the chart has room for %d: Kubernetes refuses the longer names made from it, or creates no pod for them. Use a shorter release name, or set nameOverride to something shorter than %s" .Release.Name (len .Release.Name) (int $room) (include "perspectivegraph.name" .)) }}
+{{- end }}
+{{- /*
+  A chart before 1.45.0 named no strategy, so Kubernetes filled in the settings of a rolling
+  update, and they are nobody's: Helm 4, which applies on the server, cannot take them out.
+  Kubernetes refuses them beside Recreate, after Helm has changed the objects before this one,
+  and again each time the upgrade is repeated. So the chart stops before anything has changed.
+*/}}
+{{- if include "perspectivegraph.stopsFirst" . }}
+{{- $live := lookup "apps/v1" "Deployment" .Release.Namespace (include "perspectivegraph.backendHost" .) }}
+{{- if dig "spec" "strategy" "rollingUpdate" "" $live }}
+{{- range dig "metadata" "managedFields" list $live }}
+{{- if and (eq .operation "Apply") (dig "fieldsV1" "f:spec" "f:template" "" .) (not (dig "fieldsV1" "f:spec" "f:strategy" "f:rollingUpdate" "" .)) }}
+{{- fail (printf "nothing was changed. With these values the old backend pod stops before the new one starts, and Kubernetes refuses that while the Deployment holds the settings of a rolling update that it filled in itself, which Helm cannot take out. Take them out once, and repeat the upgrade:\n\nkubectl -n %s patch deployment %s --type merge -p '{\"spec\":{\"strategy\":{\"type\":\"Recreate\",\"rollingUpdate\":null}}}'\n" $.Release.Namespace (include "perspectivegraph.backendHost" $)) }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- if and .Values.persistence.enabled (gt (int .Values.backend.replicas) 1) -}}
 {{- if ne .Values.governanceBackend "postgres" -}}
@@ -26,6 +74,25 @@ metadata:
     app.kubernetes.io/component: backend
 spec:
   replicas: {{ .Values.backend.replicas }}
+  {{- if include "perspectivegraph.stopsFirst" . }}
+  # The old pod stops before the new one starts, so an upgrade is a short gap. The files on the
+  # volume have one writer: two pods, each with its own copy in memory, would break the audit
+  # log's hash chain and drop each other's triage decisions. While crypto.sealExisting is on,
+  # an old pod would go on writing records without the key.
+  strategy:
+    type: Recreate
+  {{- else }}
+  # By default an upgrade first adds a pod and only then takes one away. With several, where the
+  # rule that spreads them over the nodes (values-ha.yaml) has no place for one more, the added
+  # pod is never scheduled, and the upgrade never ends: there, one may be taken away first.
+  # What Kubernetes would fill in is named as well, so that it is Helm's: Helm 4 applies on the
+  # server, where it can take out only what it has set, and Recreate allows no rollingUpdate.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 25%
+      maxUnavailable: {{ ternary 1 "25%" (gt (int .Values.backend.replicas) 1) }}
+  {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/instance: {{ .Release.Name }}
@@ -35,7 +102,18 @@ spec:
       labels:
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: backend
+      annotations:
+        # The backend reads its settings when it starts, so a changed one has to replace the
+        # pod: it changes the hash, or, in a Secret or an address, the number below it.
+        checksum/config: {{ (include "perspectivegraph.configParts" . | fromYaml).hashed | toYaml | sha256sum }}
+        {{- with include "perspectivegraph.revisions" . }}
+        perspectivegraph/revision: {{ . | quote }}
+        {{- end }}
     spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       # Its own service account, so a cloud role can be bound to the backend alone: an IAM
       # role through EKS Pod Identity or IRSA, which is how the AWS connector gets its
       # credentials. Both hand the pod a token of their own, scoped to AWS; the Kubernetes
@@ -56,7 +134,7 @@ spec:
       {{- end }}
       {{- if or (include "perspectivegraph.cnpg" .) .Values.postgres.enabled .Values.nats.enabled }}
       # Wait for the bundled infra to accept TCP before the backend starts, so it
-      # connects to Apache AGE on the first try instead of crash-looping on NATS or
+      # connects to its database on the first try instead of crash-looping on NATS or
       # silently falling back to the in-memory graph when Postgres is slow to boot.
       # (Only the bundled components are gated; external endpoints are assumed up.)
       {{- /* A CloudNativePG cluster is gated too: the chart deploys it, and its first
@@ -70,6 +148,10 @@ spec:
           # forget it, and one non-compliant init container refuses the whole pod.
           securityContext:
             {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          {{- with .Values.backend.waitResources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           command:
             - sh
             - -c
@@ -85,6 +167,10 @@ spec:
           # forget it, and one non-compliant init container refuses the whole pod.
           securityContext:
             {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          {{- with .Values.backend.waitResources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           command:
             - sh
             - -c
@@ -112,7 +198,7 @@ spec:
       {{- end }}
       containers:
         - name: perspectivegraph
-          image: "{{ .Values.backend.image.repository }}:{{ .Values.backend.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
+          image: {{ include "perspectivegraph.image" (list . .Values.backend.image.repository .Values.backend.image.tag) | quote }}
           imagePullPolicy: {{ .Values.backend.image.pullPolicy }}
           {{- with .Values.containerSecurityContext }}
           securityContext:
@@ -123,6 +209,12 @@ spec:
               containerPort: {{ .Values.service.apiPort }}
             - name: ingest
               containerPort: {{ .Values.service.ingestPort }}
+            {{- with include "perspectivegraph.metricsPort" . }}
+            # Named so that a PodMonitor can ask for it. Not in the Service: the series carry
+            # tenant names, and service.type can publish the Service outside the cluster.
+            - name: metrics
+              containerPort: {{ . }}
+            {{- end }}
           envFrom:
             - configMapRef:
                 name: {{ include "perspectivegraph.fullname" . }}-config
@@ -142,12 +234,6 @@ spec:
                 secretKeyRef:
                   name: {{ include "perspectivegraph.cnpgCluster" . }}-app
                   key: password
-            # The CA that signs the server's certificate, for sslmode verify-full. libpq's
-            # own variable, read by the driver: the server is checked against this CA and
-            # the host name, so a pod that took over the Service address could not pose as
-            # the database.
-            - name: PGSSLROOTCERT
-              value: /etc/perspectivegraph/pg-ca/ca.crt
             {{- else }}
             - name: POSTGRES_PASSWORD
               valueFrom:
@@ -155,46 +241,73 @@ spec:
                   name: {{ include "perspectivegraph.secretName" . }}
                   key: POSTGRES_PASSWORD
             {{- end }}
+            {{- if include "perspectivegraph.databaseCA" . }}
+            # The CA that signs the server's certificate, for sslmode verify-full. libpq's
+            # own variable, read by the driver: the server is checked against this CA and
+            # the host name, so a pod that took over the Service address could not pose as
+            # the database.
+            - name: PGSSLROOTCERT
+              value: /etc/perspectivegraph/pg-ca/ca.crt
+            {{- end }}
+            # A Secret of the operator's own (secrets.existingSecret) needs the keys that are in
+            # use, and no others: without a key that is optional here its feature is off. Two
+            # have to be there. Without POSTGRES_PASSWORD there is no database, and without
+            # STORE_ENCRYPTION_KEY, which can be empty, a key spelt wrongly would write the
+            # stores in plaintext. API_TOKENS and INGEST_HMAC_SECRET are left to the backend in
+            # production, where it refuses to start without any credential; in the demo profile
+            # it would start open, so there Kubernetes asks for them.
             - name: GITHUB_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: {{ include "perspectivegraph.secretName" . }}
                   key: GITHUB_TOKEN
+                  optional: true
             - name: GITLAB_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: {{ include "perspectivegraph.secretName" . }}
                   key: GITLAB_TOKEN
+                  optional: true
             - name: API_TOKENS
               valueFrom:
                 secretKeyRef:
                   name: {{ include "perspectivegraph.secretName" . }}
                   key: API_TOKENS
+                  {{- if include "perspectivegraph.production" . }}
+                  optional: true
+                  {{- end }}
             - name: INGEST_HMAC_SECRET
               valueFrom:
                 secretKeyRef:
                   name: {{ include "perspectivegraph.secretName" . }}
                   key: INGEST_HMAC_SECRET
+                  {{- if include "perspectivegraph.production" . }}
+                  optional: true
+                  {{- end }}
             - name: INGEST_HMAC_SECRETS
               valueFrom:
                 secretKeyRef:
                   name: {{ include "perspectivegraph.secretName" . }}
                   key: INGEST_HMAC_SECRETS
+                  optional: true
             - name: TICKET_WEBHOOK_URL
               valueFrom:
                 secretKeyRef:
                   name: {{ include "perspectivegraph.secretName" . }}
                   key: TICKET_WEBHOOK_URL
+                  optional: true
             - name: ANTHROPIC_API_KEY
               valueFrom:
                 secretKeyRef:
                   name: {{ include "perspectivegraph.secretName" . }}
                   key: ANTHROPIC_API_KEY
+                  optional: true
             - name: HF_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: {{ include "perspectivegraph.secretName" . }}
                   key: HF_TOKEN
+                  optional: true
             - name: STORE_ENCRYPTION_KEY
               valueFrom:
                 secretKeyRef:
@@ -205,9 +318,7 @@ spec:
                 secretKeyRef:
                   name: {{ include "perspectivegraph.secretName" . }}
                   key: EXPORT_SIGNING_KEY
-            # Optional, unlike the keys above: a Secret brought through
-            # secrets.existingSecret before tracing existed has no such key, and a
-            # required one would stop its pods from starting on the upgrade.
+                  optional: true
             - name: OTEL_EXPORTER_OTLP_HEADERS
               valueFrom:
                 secretKeyRef:
@@ -230,13 +341,16 @@ spec:
               value: /etc/perspectivegraph/tls/tls.key
             {{- end }}
             {{- if .Values.nats.tls.enabled }}
-            # NATS TLS: CA (server-auth) + client cert (mutual TLS) from nats.tls.secretName.
+            # NATS TLS: the CA the server's certificate is checked against, and the client
+            # certificate for mutual TLS, both from nats.tls.secretName.
             - name: NATS_TLS_CA
               value: /etc/perspectivegraph/nats-tls/ca.crt
+            {{- if .Values.nats.tls.clientCertificate }}
             - name: NATS_TLS_CERT
               value: /etc/perspectivegraph/nats-tls/tls.crt
             - name: NATS_TLS_KEY
               value: /etc/perspectivegraph/nats-tls/tls.key
+            {{- end }}
             {{- end }}
           # Liveness is a TCP connect ON PURPOSE, not GET /healthz. /healthz reports
           # DEGRADED (503) when the graph has fallen back to memory because Postgres is
@@ -250,6 +364,16 @@ spec:
             initialDelaySeconds: 20
             periodSeconds: 20
             failureThreshold: 3
+          {{- if .Values.crypto.sealExisting }}
+          # Sealing comes before the server listens, and a long audit log takes minutes. The
+          # liveness probe waits until this one has answered, for an hour at most; without it,
+          # it would stop the pod halfway, and the sealing would begin again.
+          startupProbe:
+            tcpSocket:
+              port: api
+            periodSeconds: 10
+            failureThreshold: 360
+          {{- end }}
           readinessProbe:
             httpGet:
               path: /healthz
@@ -279,7 +403,7 @@ spec:
               mountPath: /etc/perspectivegraph/nats-tls
               readOnly: true
             {{- end }}
-            {{- if include "perspectivegraph.cnpg" . }}
+            {{- if include "perspectivegraph.databaseCA" . }}
             - name: pg-ca
               mountPath: /etc/perspectivegraph/pg-ca
               readOnly: true
@@ -290,7 +414,7 @@ spec:
         {{- if .Values.persistence.enabled }}
         - name: data
           persistentVolumeClaim:
-            claimName: {{ include "perspectivegraph.fullname" . }}-data
+            claimName: {{ include "perspectivegraph.dataClaim" . }}
         {{- end }}
         {{- if .Values.backend.tls.enabled }}
         - name: tls
@@ -302,12 +426,12 @@ spec:
           secret:
             secretName: {{ .Values.nats.tls.secretName | quote }}
         {{- end }}
-        {{- if include "perspectivegraph.cnpg" . }}
+        {{- with include "perspectivegraph.databaseCA" . }}
         # Only the certificate: the Secret also holds the CA's private key, which the
         # backend has no use for and must not be able to read.
         - name: pg-ca
           secret:
-            secretName: {{ include "perspectivegraph.cnpgCluster" . }}-ca
+            secretName: {{ . }}
             items:
               - key: ca.crt
                 path: ca.crt

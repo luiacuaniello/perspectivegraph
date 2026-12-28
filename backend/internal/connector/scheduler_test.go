@@ -86,6 +86,22 @@ func TestErrorIsolation(t *testing.T) {
 	}
 }
 
+// A connector that could not be built keeps its place: each run fails with the reason, which
+// GET /connectors shows and the shipped alert counts.
+func TestAConnectorThatCouldNotBeBuiltFailsEveryRun(t *testing.T) {
+	s := NewScheduler(&capturePub{}, 0, Failing("k8s", errors.New("no such connector")))
+	s.collectAll(context.Background())
+	s.collectAll(context.Background())
+	if st := statusOf(s, "k8s"); st.LastOK || st.LastError != "no such connector" || st.Runs != 2 {
+		t.Errorf("status = %+v, want two runs that failed with the reason", st)
+	}
+	rec := httptest.NewRecorder()
+	metrics.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if want := `perspectivegraph_connector_runs_total{result="error",source="k8s"} 2`; !strings.Contains(rec.Body.String(), want) {
+		t.Errorf("/metrics does not have %s", want)
+	}
+}
+
 // TestLeaderGating: a non-leader replica must not pull at all.
 func TestLeaderGating(t *testing.T) {
 	pub := &capturePub{}

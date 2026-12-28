@@ -29,16 +29,24 @@ import (
 // reachability precision visible on real data: it lists both the internet-exposed
 // seeds AND the SG-open instances the route/NACL layer *suppressed* (with the reason),
 // which is exactly the false-positive removal that has to hold on a real account. With
-// -ingest it POSTs the discovered events into a running stack for full path scoring.
+// -ingest it POSTs the discovered events into a running stack for full path scoring, signed
+// as the ingest command signs a report.
 func runAwsCollect(args []string) error {
 	fs := flag.NewFlagSet("awscollect", flag.ContinueOnError)
 	region := fs.String("region", os.Getenv("AWS_REGION"), "AWS region to collect (defaults to $AWS_REGION)")
 	role := fs.String("role", "", "cross-account read-only role ARN to assume first; several, comma-separated, collect one account each")
-	ingest := fs.String("ingest", "", "if set, POST the discovered events to this ingest base URL for full path scoring")
-	token := fs.String("token", os.Getenv("API_TOKEN"), "bearer token if ingest auth is on")
+	ingest := fs.String("ingest", "", "if set, POST the discovered events to this ingest base URL for full path scoring; signed with INGEST_HMAC_SECRET, or the file INGEST_HMAC_SECRET_FILE names")
+	_ = fs.String("token", "", "does nothing: the ingestion endpoint takes a signature, not a bearer token")
 	asJSON := fs.Bool("json", false, "print the raw discovered events as JSON instead of a summary")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	var secret string
+	if *ingest != "" {
+		var err error
+		if secret, err = ingestSecret(""); err != nil {
+			return err
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -72,12 +80,8 @@ func runAwsCollect(args []string) error {
 			return err
 		}
 		client := &http.Client{Timeout: 60 * time.Second}
-		st, rb, err := apiRequest(client, http.MethodPost, *ingest+"/ingest/events", *token, body)
-		if err != nil {
-			return fmt.Errorf("POST /ingest/events: %w", err)
-		}
-		if st >= 300 {
-			return fmt.Errorf("POST /ingest/events returned %d: %s", st, string(rb))
+		if _, err := deliver(client, *ingest, "events", "", secret, 0, nil, body); err != nil {
+			return err
 		}
 		fmt.Printf("\n  ingested %d events → give the analyzer a pass, then query attackPaths.\n", len(events))
 	}

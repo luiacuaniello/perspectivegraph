@@ -41,6 +41,15 @@ func (a *API) adminWritable(r *http.Request) bool {
 	return false
 }
 
+// orEmpty is a board with nothing on it as [], not null, on which a script that walks the list
+// fails. The stores in the database return no list at all when there are no rows.
+func orEmpty[T any](list []T) []T {
+	if list == nil {
+		return []T{}
+	}
+	return list
+}
+
 // listSuppressions handles GET /suppressions - the triage board for the tenant
 // (includes expired entries so lapsed decisions stay visible). Viewer is enough.
 func (a *API) listSuppressions(w http.ResponseWriter, r *http.Request) {
@@ -63,7 +72,7 @@ func (a *API) listSuppressions(w http.ResponseWriter, r *http.Request) {
 		list = kept
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"suppressions": list,
+		"suppressions": orEmpty(list),
 		"persistent":   a.suppress.Persistent(),
 	})
 }

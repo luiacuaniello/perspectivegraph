@@ -47,29 +47,36 @@ make demo
 
 This pulls the published, signed images, loads sample output from the scanners and the cloud,
 and prints the top attack path with its fix. The dashboard is at http://localhost:3000, and
-`make down` removes everything. The demo has no authentication, so keep it on your machine.
+`make down-data` removes the containers and their data. The demo has no authentication, so keep
+it on your machine.
 
 ## Check your own account in 30 seconds
 
 You don't need to deploy anything for this. A single binary asks AWS's own policy evaluator
 which of your roles can end up as administrator, taking into account the service control
-policies, permission boundaries and condition keys that reading the policies alone would miss:
+policies, permission boundaries and condition keys that reading the policies alone would miss.
+This is the build for a Mac with Apple silicon. For another system, put `linux_amd64`,
+`linux_arm64` or `darwin_amd64` in place of `darwin_arm64`:
 
 ```bash
-# macOS on Apple silicon; for other systems use linux_amd64, linux_arm64 or darwin_amd64
 curl -sSL https://github.com/luiacuaniello/perspectivegraph/releases/latest/download/perspectivegraph_darwin_arm64.tar.gz | tar xz
 ./perspectivegraph redteam -roles -region eu-west-1
 ```
 
 Each check is an `iam:SimulatePrincipalPolicy` dry run, so it changes nothing and costs
 nothing. The only permissions it needs are that one and `iam:ListRoles`, both in
-`SecurityAudit`. Windows builds are on the
+`SecurityAudit`. It asks about the first 200 roles, and says so when the account has more:
+`-limit 0` asks about all of them. "No privesc" means that AWS allows the role none of the
+escalation techniques the tool knows, account-wide. One granted on named resources only does not
+show; the end of the output has the command that asks about it.
+
+Windows builds are on the
 [releases page](https://github.com/luiacuaniello/perspectivegraph/releases/latest). Every binary
 is signed with cosign and has SLSA provenance, and
 [two commands verify them](SECURITY.md#our-own-supply-chain) before you run anything.
 
 Add `-compare` and it also runs the engine on the same account, exiting non-zero wherever the
-two disagree. That is how the engine's
+two disagree, and when AWS did not answer or a role was left out. That is how the engine's
 [first real false positive](docs/manual/accuracy.md#the-engines-first-demonstrated-false-positive---found-then-closed)
 was found and fixed. If they disagree on your account,
 [please report it](https://github.com/luiacuaniello/perspectivegraph/issues/new?template=engine-vs-aws.yml).
@@ -111,11 +118,13 @@ covers every option.
 On Kubernetes, the chart is an
 [official package on Artifact Hub](https://artifacthub.io/packages/helm/perspectivegraph/perspectivegraph):
 
+<!-- x-release-please-start-version -->
 ```bash
 helm install perspectivegraph oci://ghcr.io/luiacuaniello/charts/perspectivegraph \
-  --set secrets.generate=true \
-  --version 1.44.1 # x-release-please-version
+  --version 1.44.1 \
+  --set secrets.generate=true
 ```
+<!-- x-release-please-end -->
 
 A default install requires authentication. `secrets.generate=true` creates the credentials and
 keeps them across upgrades, and [the chart's page](deploy/helm/perspectivegraph/README.md#install)
@@ -132,10 +141,10 @@ rollout needs on top.
 
 Ask a language model for the attack paths in your account and it will make up plausible ones.
 With `perspectivegraph mcp` the agent asks the engine instead, over
-[MCP](https://modelcontextprotocol.io):
+[MCP](https://modelcontextprotocol.io). The public demo needs no credentials:
 
 ```bash
-perspectivegraph mcp --api https://demo.a3thinker.it   # the public demo needs no credentials
+perspectivegraph mcp --api https://demo.a3thinker.it
 ```
 
 Every tool is read-only. The most useful one, `simulate_fix`, reruns the analysis with the edges
@@ -160,7 +169,8 @@ What is checked today:
   [the others](docs/manual/accuracy.md#the-labs-record-on-the-accuracy-page)) checks the
   engine's answers against what AWS actually does. They have caught real mistakes, a
   permissions boundary the engine ignored among them, and each one was fixed. The dashboard's
-  Accuracy page lists every question with AWS's answer, the engine's and the version asked.
+  Accuracy page lists what the labs that keep a record asked, with AWS's answer, the engine's
+  and the version asked. The two named here keep no record: they print their answers.
 - AWS is live and verified. Azure runs on fixtures only, and there is no GCP or OpenStack
   connector yet; the [roadmap](ROADMAP.md#coverage) says what is planned.
 

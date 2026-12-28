@@ -148,8 +148,9 @@ cat <<EOF
   Send a report    signed with secrets/ingest_hmac_secret, e.g. with the release's CLI:
                      INGEST_HMAC_SECRET_FILE=secrets/ingest_hmac_secret \\
                        perspectivegraph ingest -url https://$domain trivy trivy.json
-  Backups          a dump in ./backups every day. Copy them off this machine, and keep
-                   ./secrets apart from them: together they are the whole attack map.
+  Backups          a dump in ./backups every day. Copy them off this machine, and ./secrets
+                   and .env too, to another place: a dump and ./secrets together are the
+                   whole attack map.
   Restore          scripts/prod-restore.sh backups/<dump>
   Status           docker compose ps
 

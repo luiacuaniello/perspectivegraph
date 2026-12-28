@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help chart-install up up-full up-demo up-aws prod-init prod-restore prod-smoke demo demo-needs demo-build demo-run up-search down logs run-backend build-backend test test-race bench bench-age bench-storage bench-cloudgoat kubehound-lab mcp reachability-lab-aws redteam-aws boundary-lab-aws entrypoints-lab-aws public-access-lab-aws terraform-lab-aws tidy run-frontend install-frontend lockfile sync-pins docs-site seed seed-discovery seed-load clean
+.PHONY: help chart-install up up-full up-demo up-aws prod-init prod-restore prod-smoke demo demo-needs demo-build demo-run up-search down down-data logs run-backend build-backend test test-race bench bench-age bench-storage bench-cloudgoat kubehound-lab mcp reachability-lab-aws redteam-aws boundary-lab-aws entrypoints-lab-aws public-access-lab-aws terraform-lab-aws tidy run-frontend install-frontend lockfile sync-pins docs-site seed seed-discovery seed-load clean
 
 # CGO is disabled so the Go binaries link statically (Go's pure-Go DNS resolver
 # instead of the system one). This also sidesteps a macOS system-linker bug on
@@ -68,7 +68,7 @@ demo-run:
 	@echo "  verdicts (derived from the scores, so the calibration it produces is a"
 	@echo "  demonstration, not evidence)."
 	@echo ""
-	@echo "  Tear down when done: make down"
+	@echo "  Tear down when done: make down-data (make down keeps the data for the next start)"
 
 ## up-aws: the stack reading YOUR AWS account live, read-only (AWS_PROFILE, AWS_REGION, optional AWS_ROLE_ARN)
 up-aws:
@@ -90,9 +90,20 @@ prod-smoke:
 up-search:
 	docker compose --profile search up -d
 
-## down: stop and remove the WHOLE stack (infra + app + optional search/sso profiles, and the NATS container an older checkout ran)
+DOWN := docker compose --profile app --profile search --profile sso down --remove-orphans
+
+## down: stop and remove the WHOLE stack (infra + app + optional search/sso profiles, and the NATS container an older checkout ran); its data stays, for the next start
 down:
-	docker compose --profile app --profile search --profile sso down --remove-orphans
+	$(DOWN)
+
+## down-data: the same, and delete the stack's data for good - the graph, and what people decided and recorded about it. Asks first
+down-data:
+	@echo "This deletes the stack's Docker volumes: the graph, the suppressions, the tickets,"
+	@echo "the red-team verdicts, the history and the audit log. Without a backup they are gone."
+	@echo "On a machine set up by make prod-init, Caddy's certificates go too. ./backups stays."
+	@printf 'Type "delete" to go on: '; read -r answer; \
+	  [ "$$answer" = delete ] || { echo "Nothing was deleted."; exit 1; }
+	$(DOWN) --volumes
 
 ## logs: tail infra logs
 logs:
@@ -134,22 +145,19 @@ bench-storage:
 mcp:
 	cd backend && $(GO) run ./cmd/perspectivegraph mcp --api $(or $(API),http://localhost:8080)
 
-## reachability-lab-aws: prove the reachability claim on a REAL AWS account - two instances behind the SAME open security group, one routed to an internet gateway and one not; only the first may be flagged exposed. Free-tier sized, no NAT gateway, tears itself down. Needs an AWS profile (PROFILE=, REGION=).
+## reachability-lab-aws: prove the reachability claim on a REAL AWS account - two instances behind the SAME open security group, both with a public address, one routed to an internet gateway and one not. The engine reads the account, and the lab FAILS unless it calls the first exposed and not the second. Free-tier sized, no NAT gateway, tears itself down on exit. KEEP=1 leaves it up; --teardown cleans a leaked lab. Needs an AWS profile (PROFILE=, REGION=).
 reachability-lab-aws:
-	KEEP=1 ./scripts/reachability-lab-aws.sh
-	@echo ""
-	@echo "→ now collect:  cd backend && AWS_PROFILE=$(or $(PROFILE),pg-admin) $(GO) run ./cmd/perspectivegraph awscollect -region $(or $(REGION),eu-north-1)"
-	@echo "→ then tear down: ./scripts/reachability-lab-aws.sh --teardown"
+	./scripts/reachability-lab-aws.sh
 
-## boundary-lab-aws: prove the permission-boundary false positive stays closed, on a REAL account. Stands up two roles with the SAME privesc policy differing only in a permissions boundary, runs BOTH the engine and AWS's own evaluator over them, and FAILS if they disagree - the bounded role must not escalate, the unbounded control must. This is the lab that found the bug (the connector used to drop the boundary). Costs NOTHING on any account (IAM entities are free, no compute), creates no vulnerable infrastructure, and tears itself down on exit. KEEP=1 leaves it up; --teardown cleans a leaked lab. Needs an AWS profile (PROFILE=, REGION=).
+## boundary-lab-aws: prove the permission-boundary false positive stays closed, on a REAL account. Stands up two roles with the SAME privesc policy differing only in a permissions boundary, runs BOTH the engine and AWS's own evaluator over them, and FAILS unless both say that the unbounded control escalates and the bounded role does not. This is the lab that found the bug (the connector used to drop the boundary). Costs NOTHING on any account (IAM entities are free, no compute), creates no vulnerable infrastructure, and tears itself down on exit. KEEP=1 leaves it up; --teardown cleans a leaked lab. Needs an AWS profile (PROFILE=, REGION=).
 boundary-lab-aws:
 	./scripts/boundary-lab-aws.sh
 
-## entrypoints-lab-aws: check the 1.29.0 entry points on a REAL account, with AWS as the referee where it gives one - nine bucket policies against GetBucketPolicyStatus, function URLs against an unauthenticated request (403 = closed), ECS services in a routed, an unrouted and an ACL-filtered subnet, an internet-facing and an internal load balancer against an HTTP request to each, API Gateway routes (open, behind a JWT authorizer, behind a policy that denies everyone outside a network) against an unauthenticated request to each, a GitHub OIDC trust pinned to one repository. The engine reads it all as a SecurityAudit-only role. FAILS on any disagreement. Costs a few cents - the two load balancers bill by the hour for the minutes the lab is up; no instance, no NAT, functions never run, buckets empty and behind RestrictPublicBuckets - and tears itself down on exit. KEEP=1 leaves it up; --teardown cleans a leaked lab. Needs an AWS profile (PROFILE=, REGION=).
+## entrypoints-lab-aws: check the 1.29.0 entry points on a REAL account, with AWS as the referee where it gives one - ten bucket policies against GetBucketPolicyStatus, function URLs against an unauthenticated request (403 = closed), ECS services in a routed, an unrouted and an ACL-filtered subnet, an internet-facing and an internal load balancer against an HTTP request to each, API Gateway routes (open, behind a JWT authorizer, behind a policy that denies everyone outside a network) against an unauthenticated request to each, a GitHub OIDC trust pinned to one repository. The engine reads it all as a SecurityAudit-only role. FAILS on any disagreement. Costs a few cents - the two load balancers bill by the hour for the minutes the lab is up; no instance, no NAT, functions never run, buckets empty and behind RestrictPublicBuckets - and tears itself down on exit. KEEP=1 leaves it up; --teardown cleans a leaked lab. Needs an AWS profile (PROFILE=, REGION=).
 entrypoints-lab-aws:
 	./scripts/entrypoints-lab-aws.sh
 
-## public-access-lab-aws: check S3 Block Public Access on a REAL account - set on a bucket, and set on the whole account - with AWS as the referee: GetBucketPolicyStatus on each policy and an anonymous request to each bucket (403 = closed). FAILS on any disagreement, and if the engine, told nothing of the account's settings, does not err toward open. Free: two empty buckets, and no stranger ever gets in. Refuses to run where the account already has account-level Block Public Access, and deletes the one it sets. CONTROL=1 also lifts the account's setting for about a minute to show the referee answering "open"; --teardown cleans a leaked lab. Needs an AWS profile (PROFILE=, REGION=).
+## public-access-lab-aws: check S3 Block Public Access on a REAL account - set on a bucket, and set on the whole account - with AWS as the referee: GetBucketPolicyStatus on each policy and an anonymous request to each bucket (403 = closed). FAILS on any disagreement, and if the engine, told nothing of the account's settings, does not err toward open. Free: two empty buckets, and no stranger ever gets in. Runs only where AWS says that the account has no account-level Block Public Access; the one it sets closes every other public bucket of the account too, for the few minutes the lab is up, and is deleted on exit. CONTROL=1 also lifts the account's setting for about a minute to show the referee answering "open"; --teardown cleans a leaked lab. Needs an AWS profile (PROFILE=, REGION=).
 public-access-lab-aws:
 	./scripts/public-access-lab-aws.sh
 
@@ -256,7 +264,7 @@ seed-discovery:
 	@echo "  internet → web → PII db, internet → public-deployer → CAN_ESCALATE_TO → account-admin (IAM privesc),"
 	@echo "  and internet → Okta → no-MFA user → federated admin-role → account-admin (SSO federation)"
 
-## seed-validation: record sample red-team/BAS verdicts on every current path (outcome correlated with the predicted score, plus a detection report on confirmed ones) so precision/recall AND the calibration panel + diagnostics (Brier/ECE, segments, detection, diagnosis) light up
+## seed-validation: record sample red-team/BAS verdicts on about 40% of the current paths (outcome correlated with the predicted score, plus a detection report on confirmed ones) so precision/recall AND the calibration panel + diagnostics (Brier/ECE, segments, detection, diagnosis) light up
 seed-validation:
 	@echo "→ recording SYNTHETIC red-team/BAS verdicts on part of the paths → precision/recall + calibration diagnostics"
 	@# A BAS run tests some routes, not all of them, and its outcomes do not line up with the
@@ -293,19 +301,17 @@ seed-validation:
 seed-load:
 	cd backend && $(GO) run ./cmd/perspectivegraph genload --seeds 32 --jewels 16 --layers 8 --width 500 --fanout 4
 
-## scale-test: characterize the analyzer at a target graph size - generate a large synthetic graph, wait for a full analyzer pass, and report graph size + per-pass timing from /metrics. Tune with SEEDS/JEWELS/LAYERS/WIDTH/FANOUT; set ANALYZER_WORKERS on the backend for parallel pathfinding. Needs the stack up. See docs/SCALE.md.
+## scale-test: characterize the analyzer at a target graph size - generate a large synthetic graph, wait for a full analyzer pass, and report graph size + per-pass timing from /metrics (METRICS_URL=<url> for a backend with METRICS_ADDR set). Tune with SEEDS/JEWELS/LAYERS/WIDTH/FANOUT; set ANALYZER_WORKERS on the backend for parallel pathfinding. Needs the stack up. See docs/SCALE.md.
 scale-test:
 	@bash scripts/scale-test.sh
 
-## calibration-selftest: exercise + TEST the calibration diagnostics WITHOUT real infra. Draws verdicts from a known reality (SCENARIO=calibrated|overconfident|underconfident|correlated|low-resolution|detection) and prints the diagnosis it should produce. e.g. make calibration-selftest SCENARIO=correlated
+## calibration-selftest: exercise + TEST the calibration diagnostics WITHOUT real infra. Draws verdicts from a known reality (SCENARIO=calibrated|overconfident|underconfident|correlated|low-resolution|detection|per-basis) and prints the diagnosis it should produce. Needs no stack, and leaves a running one alone. e.g. make calibration-selftest SCENARIO=correlated
 calibration-selftest:
-	cd backend && $(GO) run ./cmd/perspectivegraph genverdicts --scenario $(or $(SCENARIO),calibrated) --count $(or $(COUNT),500) --reset
-	@echo "→ diagnosis for scenario '$(or $(SCENARIO),calibrated)':"
-	@curl -sS http://localhost:8080/validations | jq -c '.calibration | {samples,verdict,brier,brier_recalibrated,diagnosis}'
+	cd backend && $(GO) run ./cmd/perspectivegraph genverdicts --local --scenario $(or $(SCENARIO),calibrated) --count $(or $(COUNT),500)
 
-## import-verdicts: bridge a REAL red-team/BAS run into the calibration loop - map a tool-agnostic attack report (FILE=<report.json>, default the sample) onto the engine's live paths and record the verdicts. This is the on-ramp from a vulnerable target (CloudGoat via the AWS connector, a local Juice Shop, a manual pentest) to real calibration.
+## import-verdicts: bridge a REAL red-team/BAS run into the calibration loop - map a tool-agnostic attack report (FILE=<report.json>, from the folder you are in, default the sample) onto the engine's live paths and record the verdicts. This is the on-ramp from a vulnerable target (CloudGoat via the AWS connector, a local Juice Shop, a manual pentest) to real calibration.
 import-verdicts:
-	cd backend && $(GO) run ./cmd/perspectivegraph importverdicts --file $(or $(FILE),testdata/bas-report-sample.json)
+	cd backend && $(GO) run ./cmd/perspectivegraph importverdicts --file $(or $(abspath $(wildcard $(FILE))),$(FILE),testdata/bas-report-sample.json)
 	@echo "→ precision/recall + calibration after import:"
 	@curl -sS http://localhost:8080/validations | jq -c '{metrics: .metrics, calibration: (.calibration | {samples,verdict,diagnosis,detection})}'
 
@@ -321,19 +327,19 @@ chart-install:
 validate-harness-k8s:
 	@bash scripts/validate-harness-k8s.sh
 
-## validate-harness-aws: real-topology calibration on a LIVE AWS account using a CloudGoat scenario as independent ground truth. Briefly opens the scenario instance's SG to 0.0.0.0/0 so the engine sees a seed, snapshots the topology read-only, closes the window (an EXIT trap re-closes it even on failure), scores the path, and records your exploit's outcome (OUTCOME=confirmed|refuted). YOU deploy/destroy the scenario. Needs: CONFIRM=i-understand-internet-exposure, REGION, ROLE_ARN, an admin AWS_PROFILE, the stack up. See scripts/validate-harness-aws.sh.
+## validate-harness-aws: real-topology calibration on a LIVE AWS account using a CloudGoat scenario as independent ground truth. Briefly opens the scenario instance's SG to 0.0.0.0/0 so the engine sees a seed, snapshots the topology read-only, closes the window (an EXIT trap closes it on failure too; when AWS does not confirm that it is closed, the last lines say so and the exit code is 1), scores the path, and records your exploit's outcome (OUTCOME=confirmed|refuted). YOU deploy/destroy the scenario. Needs: CONFIRM=i-understand-internet-exposure, REGION, ROLE_ARN, an admin AWS_PROFILE, the stack up. See scripts/validate-harness-aws.sh.
 validate-harness-aws:
 	@bash scripts/validate-harness-aws.sh
 
-## validate-aws: run the LIVE AWS connector against a REAL read-only account (describe-* only, no writes) and print what it discovered - the internet-exposed seeds vs the SG-open instances the route/NACL layer SUPPRESSED (naming why). The first-contact check for reachability precision on real data. AWS_REGION=<region> required; ROLE_ARN=<arn> assumes a cross-account read-only role; INGEST_URL=<url> also pushes into a running stack for full path scoring. Read-only grant: SecurityAudit or ViewOnlyAccess. Needs AWS creds in the environment.
+## validate-aws: run the LIVE AWS connector against a REAL read-only account (describe-* only, no writes) and print what it discovered - the internet-exposed seeds vs the SG-open instances the route/NACL layer SUPPRESSED (naming why). The first-contact check for reachability precision on real data. AWS_REGION=<region> required; ROLE_ARN=<arn> assumes a cross-account read-only role; INGEST_URL=<url> also pushes into a running stack for full path scoring. Read-only grant: SecurityAudit. Needs AWS creds in the environment.
 validate-aws:
 	@bash scripts/validate-aws-readonly.sh
 
-## redteam-aws: grade the engine's privilege-escalation claims against AWS's OWN policy evaluator (iam:SimulatePrincipalPolicy) - the one authority independent of the engine that produced the scores. FREE and READ-ONLY: every check is a dry run, nothing is created, and no vulnerable infrastructure is needed. Unlike the engine's own policy reader, the simulation applies service control policies, permission boundaries and condition keys - so a principal the engine calls escalating but a boundary actually stops comes back DENIED, a genuine false positive found without exploiting anything. PRINCIPAL=<arn> settles one (comma-separated for several); default enumerates every role in the account. COMPARE=1 also runs the ENGINE over the same account and exits non-zero wherever the two disagree - each disagreement is a false positive or a miss. ROLE_ARN=<arn> assumes a read-only role first. Needs AWS creds and iam:SimulatePrincipalPolicy (+ iam:ListRoles for the sweep, and the connector's read-only grant for COMPARE).
+## redteam-aws: grade the engine's privilege-escalation claims against AWS's OWN policy evaluator (iam:SimulatePrincipalPolicy) - the one authority independent of the engine that produced the scores. FREE and READ-ONLY: every check is a dry run, nothing is created, and no vulnerable infrastructure is needed. Unlike the engine's own policy reader, the simulation applies service control policies, permission boundaries and condition keys - so a principal the engine calls escalating but a boundary actually stops comes back DENIED, a genuine false positive found without exploiting anything. PRINCIPAL=<arn> settles one (comma-separated for several); default asks about the account's roles, the first 200 of them, and LIMIT=0 about all. COMPARE=1 also runs the ENGINE over the same account and exits non-zero wherever the two disagree - each disagreement is a false positive or a miss - or when a role was left out. Exits non-zero too when AWS did not answer. ROLE_ARN=<arn> assumes a read-only role first. Uses the AWS credentials of your shell, or those of PROFILE=<name>, in REGION=<region> (default eu-north-1). Needs iam:SimulatePrincipalPolicy (+ iam:ListRoles for the sweep, and the connector's read-only grant for COMPARE).
 redteam-aws:
-	cd backend && AWS_PROFILE=$(or $(PROFILE),pg-admin) $(GO) run ./cmd/perspectivegraph redteam \
+	cd backend && $(if $(PROFILE),AWS_PROFILE=$(PROFILE)) $(GO) run ./cmd/perspectivegraph redteam \
 	  -region $(or $(REGION),$(AWS_REGION),eu-north-1) \
-	  $(if $(PRINCIPAL),-principal $(PRINCIPAL),-roles) $(if $(ROLE_ARN),-role $(ROLE_ARN),) $(if $(COMPARE),-compare,)
+	  $(if $(PRINCIPAL),-principal $(PRINCIPAL),-roles$(if $(LIMIT), -limit $(LIMIT))) $(if $(ROLE_ARN),-role $(ROLE_ARN),) $(if $(COMPARE),-compare,)
 
 ## ingest-real: zero-cost REAL ingest - Trivy-scan a genuinely vulnerable image (IMAGE=<image>, e.g. the running vulhub log4shell image) and wire the minimal topology so the real CVE sits on an internet->sensitive-asset path (real CVSS; real KEV/EPSS with THREATINTEL=on). REPORT=<trivy.json> uses a saved report instead of running trivy. Then exploit for real and `make import-verdicts`.
 ingest-real:

@@ -11,7 +11,8 @@ engine said, and whether they agreed - with the date, where it ran and the engin
 the run was made with.
 
 They are built into the binary (`internal/labrecord`) and shown on the dashboard's Accuracy
-page, so an instance shows how the rules of its own version were checked. Commit a record
+page, so an instance shows how the engine's rules were checked, and with which version: a
+record can be older than the instance. Commit a record
 only from a run you are willing to stand behind; a record with a disagreement is still a
 record, and the page shows it as one. A record must never carry an AWS account ID: the
 loader refuses a file with a twelve-digit number in it.

@@ -52,8 +52,9 @@ is the merge.
 
 ## What is not claimed
 
-State these before anyone has to find them. They are in the README's maturity
-section for the same reason.
+State these before anyone has to find them. The README's
+[*How much to trust it*](../README.md#how-much-to-trust-it) gives the short version, for the
+same reason.
 
 - **The scores are not field-calibrated.** They are expert estimates. What ships is
   the instrument to calibrate them against your environment, not a universal
@@ -125,9 +126,10 @@ reality actually settled. Below `minCalibrationSamples` the verdict is
 the mean matches the verdict is `calibrated-on-average`, which licenses no statement about
 what any particular score means - a score that orders nothing can match the base rate on
 average, and used to be called well-calibrated for it. An
-unmeasured outcome is excluded rather than imputed: `CalibrationGrade` admits only
-Confirmed and Refuted, since the most common path shape contains a hop no API can
-settle - whether an attacker gets code execution on the exposed host.
+outcome nobody measured is left out rather than guessed: the most common path shape
+contains a hop no API can settle - whether an attacker gets code execution on the exposed
+host - so the answers of AWS's policy simulator are not recorded as verdicts. A verdict
+you record as `partial` counts as half.
 
 None of the three can be read off the others, and a number is only measurable once the
 quantity behind it is named - which is the next section.
@@ -184,11 +186,10 @@ than procedural - there is no step anyone has to remember.
   per-basis Platt correction are reported as diagnostics; nothing multiplies a score by
   them. On a thin sample, silently rescaling is fitting noise - and it would also make
   every later verdict circular.
-- **The recalibrated Brier is cross-validated.** `BrierRecalibratedByBasis` is fitted and
-  scored under k-fold with a deterministic split, so a correction cannot flatter itself
-  on the bucket it was fitted to. Below the fold threshold it falls back to in-sample and
-  says so - which is the honest label, not a solved problem, and on a small store it is
-  the common case.
+- **The recalibrated Brier is measured on outcomes the correction has not seen.** That holds
+  for the single map at any number of outcomes, and for the one per evidence basis
+  (`brierRecalibratedByBasis`) from 20 outcomes on. With fewer, the second is measured on
+  the outcomes it was fitted to: do not read it on a small store.
 - **The KEV track breaks a circle with time.** A CVE in KEV is assigned its probability
   *by the formula that reads KEV*, so grading against KEV membership today would score
   the formula against its own input. `internal/kevholdout` seals a forecast for a CVE
@@ -199,7 +200,7 @@ than procedural - there is no step anyone has to remember.
 The three tracks are also never merged: path-scoped, target-scoped and edge-scoped
 verdicts grade different events, and pooling them would bias the report.
 
-Two residues are open rather than closed. The in-sample fallback above is real whenever
+Two residues are open rather than closed. The per-basis figure above says nothing while
 the store is small. And the exploitation lab specified in `deploy/redteam-lab` will need its
 own separation once it is built: if the scenarios that shape the heuristics are the
 scenarios that get exploited, the resulting calibration measures the fit, not the model.
@@ -208,10 +209,17 @@ scenarios that get exploited, the resulting calibration measures the fit, not th
 
 None of the above asks to be taken on trust. Note which question each command answers:
 
+- `make test` runs the Go suites. The dashboard's are `npm test`, in `frontend`.
+- `make bench-cloudgoat` answers **detection**: precision and recall against known-vulnerable
+  scenarios.
+- `make seed-validation` answers **calibration** and **discrimination**, on synthetic verdicts: it
+  proves the instrument, not the engine.
+- The last two look for known vulnerabilities in the dependencies and for insecure code.
+
 ```bash
-make test              # the Go suites (the dashboard's: cd frontend && npm test)
-make bench-cloudgoat   # DETECTION: precision/recall against known-vulnerable scenarios
-make seed-validation   # CALIBRATION + DISCRIMINATION on synthetic verdicts - proves the instrument, not the engine
-cd backend && go run golang.org/x/vuln/cmd/govulncheck@latest ./...
-cd backend && go run github.com/securego/gosec/v2/cmd/gosec@v2.29.0 -quiet -exclude=G104 ./...
+make test
+make bench-cloudgoat
+make seed-validation
+(cd backend && go run golang.org/x/vuln/cmd/govulncheck@latest ./...)
+(cd backend && go run github.com/securego/gosec/v2/cmd/gosec@v2.29.0 -quiet -exclude=G104 ./...)
 ```

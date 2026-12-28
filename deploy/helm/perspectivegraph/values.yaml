@@ -1,12 +1,18 @@
 # Default values for the PerspectiveGraph chart.
 
+# Pull secrets, for a registry that asks for a login: Secrets of this namespace, of type
+# kubernetes.io/dockerconfigjson. Every pod gets them, and the CloudNativePG cluster too.
+#   imagePullSecrets: [{ name: registry-login }]
+imagePullSecrets: []
+
 backend:
   image:
     repository: ghcr.io/luiacuaniello/perspectivegraph
     # Empty means the chart's own appVersion, so a chart installs the app it was built
     # and tested against. It was `latest`, which floats: chart 1.12.0 could deploy any
     # image ever pushed, and Artifact Hub's security report scanned that instead of the
-    # release. Set it to pin a different version - or better, to a @sha256 digest.
+    # release. Set it to pin a different version - or better, one with its digest:
+    # "vX.Y.Z@sha256:...", or the digest alone, "@sha256:...".
     tag: ""
     pullPolicy: IfNotPresent
   replicas: 1
@@ -34,14 +40,17 @@ backend:
   # permissive profile - an open API, unsigned ingest - for a trial inside a cluster you
   # trust, and it has to be asked for by name.
   env: production
-  logLevel: info
+  logLevel: info # debug | info | warn | error
   # text (human) or json (log pipelines). Production should be json.
   logFormat: text
   # Left empty => the backend's own default applies. Listed here so every key the
   # backend reads is reachable from values.yaml (see the parity test).
   corsAllowedOrigins: ""
-  # Move Prometheus /metrics off the API port, e.g. "127.0.0.1:9090". See
-  # docs/OPERATIONS.md - the series carry a tenant label.
+  # Move Prometheus /metrics off the API port, e.g. ":9090": the pod then has a port named
+  # metrics for a PodMonitor (deploy/observability), and the Service does not. Every pod in
+  # the cluster can read it unless networkPolicy.backendFrom says who may. On
+  # "127.0.0.1:9090" only a container in the same pod can. See docs/OPERATIONS.md - the
+  # series carry a tenant label.
   metricsAddr: ""
   # "on" | "off" | "" (follow the auth posture: on while open, off once authenticated).
   graphqlIntrospection: ""
@@ -51,7 +60,8 @@ backend:
   # nginx, so set it to the pod CIDR that holds both if you want rate limiting and lockout
   # per client rather than one for everybody who comes through them.
   trustedProxyCidrs: ""
-  # Different wrong credentials from one address before it is locked out (backend default 50).
+  # Different wrong credentials from one address before it is locked out (backend default 50,
+  # 0 turns the lockout off).
   authLockoutThreshold: ""
   exfilAlertThreshold: ""
   coverageStaleAfter: ""
@@ -86,15 +96,29 @@ backend:
   # needed). Off by default - usually TLS terminates at the ingress instead. When
   # enabled, secretName must reference a kubernetes.io/tls Secret (tls.crt/tls.key);
   # the readiness probe then uses HTTPS.
+  #
+  # The dashboard then calls the backend over HTTPS too, and checks its certificate:
+  #   caKey      - the key of that Secret with the authority that issued it. cert-manager
+  #                writes ca.crt for an authority of your own; for a self-signed certificate
+  #                name tls.crt. Empty: a public authority.
+  #   serverName - the name the certificate is for. Empty: the backend's Service,
+  #                <release>-perspectivegraph-backend.
+  # And the ingress reaches the backend over HTTPS: see ingress, below.
   tls:
     enabled: false
     secretName: ""
+    caKey: ca.crt
+    serverName: ""
   # Tiny utility image used by the dependency-wait initContainers (needs `nc`).
   # Pin to a digest in security-sensitive environments.
   # Pinned by digest like every other image this chart deploys, and like both
   # Dockerfiles. A tag is a pointer someone else can move; this is the one place the
   # chart still trusted one.
   waitImage: busybox:1.37@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028
+  # Requests/limits of those initContainers. Every container of the chart takes them - this
+  # one, frontend.resources, nats.resources, postgres.resources - because a namespace with a
+  # quota on cpu or memory, and no LimitRange with defaults, refuses a pod without them.
+  waitResources: {}
 
 frontend:
   # nginx runs as uid 101 in its image. These are values rather than fixed template text
@@ -126,6 +150,7 @@ frontend:
   # As for the backend: empty until there is more than one replica to spread.
   topologySpreadConstraints: []
   affinity: {}
+  resources: {}
 
 service:
   # ClusterIP keeps the backend inside the cluster, which is what the defaults assume.
@@ -160,16 +185,23 @@ postgres:
   graph: perspective
   # libpq sslmode for the DB connection (it carries the attack map). Empty picks a
   # safe default by context: "disable" for the bundled in-cluster Postgres (no TLS),
-  # "require" for a bring-your-own external DB. Set "verify-full" (and mount a CA via
-  # POSTGRES_DSN/sslrootcert) for cert verification on a managed instance.
+  # "require" for a bring-your-own external DB, which encrypts and does not check who
+  # answers. "verify-full" also checks the server's certificate and its name.
   sslMode: ""
+  # The authority that issued that certificate, when it is not a public one: a Secret with a
+  # key ca.crt, in PEM. Amazon RDS and Aurora need it, with
+  # https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem; so does Cloud SQL,
+  # where a certificate of the instance's own authority does not carry its host name, so
+  # that sslMode has to be "verify-ca". Not used under cloudnativepg, which has its own.
+  caSecret: ""
   auth:
     user: perspective
     # Empty: the bundled Postgres gets a random password, generated on install and kept
     # across upgrades - an existing install keeps the one it has (Postgres only reads it
     # when it first initialises its data directory, so a new one would lock the backend
-    # out). It used to default to "perspective", the same on every install. Rendering
-    # with `helm template` (Argo CD, Flux) cannot read the cluster and would draw a new
+    # out). To change it later, change it in the database first, with ALTER ROLE.
+    # It used to default to "perspective", the same on every install. Rendering
+    # with `helm template` (Argo CD does) cannot read the cluster and would draw a new
     # one each time: set it there, or use secrets.existingSecret. Required for an
     # external Postgres.
     password: ""
@@ -178,6 +210,7 @@ postgres:
     enabled: true
     size: 5Gi
     storageClass: ""
+  resources: {}
   # PostgreSQL run by the CloudNativePG operator, for a production database inside the
   # cluster: a primary with streaming replicas and automatic failover, TLS the backend
   # verifies (sslmode verify-full against the operator's CA), and - with the Barman Cloud
@@ -255,10 +288,11 @@ nats:
   # events straight onto the bus - past the ingest webhook's signature check - or deletes
   # the stream. The bundled server requires this user; the backend presents it. Empty
   # password: generated on install, kept in a Secret across upgrades (with `helm
-  # template` - Argo CD, Flux - set it, or existingSecret, as for postgres.auth.password).
+  # template`, or Argo CD, set it, or existingSecret, as for postgres.auth.password).
   # existingSecret: a Secret of yours with key NATS_PASSWORD. For an external NATS the
   # backend sends credentials only when user and password (or existingSecret) are set.
-  # After changing the password, restart NATS and the backend.
+  # `helm upgrade` with a new password restarts NATS and the backend. A new one in a Secret of
+  # yours, or rendered with `helm template`, does not: restart both.
   auth:
     enabled: true
     user: perspectivegraph
@@ -270,12 +304,16 @@ nats:
     enabled: true
     size: 2Gi
     storageClass: ""
+  resources: {}
   # App-level TLS to a TLS-enabled NATS (typically external; use a tls:// URL).
-  # secretName references a Secret with ca.crt (+ tls.crt/tls.key for mutual TLS);
-  # it's mounted and the backend trusts the CA / presents the client cert.
+  # secretName references a Secret with ca.crt, the authority the backend trusts, and
+  # tls.crt and tls.key, the client certificate it presents for mutual TLS. If NATS asks
+  # for none and the Secret holds ca.crt alone, set clientCertificate to false: the backend
+  # does not connect while it is told of a certificate that is not there.
   tls:
     enabled: false
     secretName: ""
+    clientCertificate: true
 
 # Optional OpenSearch full-text index. Leave url empty to disable.
 opensearch:
@@ -307,15 +345,16 @@ gitlab:
 # Agentless connectors (PULL ingestion). enabled is a list, e.g. ["aws","azure"];
 # empty ⇒ ingestion stays push-only. tenant tags pulled assets (multi-tenant
 # installs). The AWS connector defaults to fixtures; mode "sdk" reads AWS itself, with
-# the role the pod has or with the roles in roleArn. The Azure connector maps normalized
-# `az` state onto the cloudnet shape; fixtures default, "sdk" (azure-sdk-for-go) is the
-# wired extension point.
+# the role the pod has or with the roles in roleArn. The Azure connector reads no Azure
+# account yet: its one mode, fixtures, is for the project's own sample file.
 connectors:
   enabled: []
   interval: 15m
   timeout: 2m
   tenant: ""
   aws:
+    # fixtures reads sample files from fixturesDir, and the image carries none: for an account
+    # of yours, set sdk.
     mode: fixtures
     fixturesDir: ""
     # The Region to read. On EKS, with a role bound to the service account, empty is the
@@ -371,7 +410,9 @@ scrubIngest: true
 # With a key, a record it did not seal is refused, so the backend does not start on stores
 # written to the persistence volume before the key was set. sealExisting seals them at the
 # next start: set it for one upgrade, check the backend's log says the stores were sealed,
-# then set it back to false - left on, every start seals whatever plaintext it finds.
+# then set it back to false - left on, every start seals whatever plaintext it finds. While
+# it is on, an upgrade stops the old pods before it starts the new ones, and a new one has an
+# hour to seal a long audit log before it counts as failed.
 crypto:
   storeEncryptionKey: ""
   exportSigningKey: ""
@@ -386,10 +427,15 @@ ticket:
 # ── Security & governance ───────────────────────────────────────────────────
 # How the backend's credentials Secret is sourced. By default the chart creates it
 # from the values below. To manage it externally (External Secrets / Sealed
-# Secrets / Vault), set existingSecret to a Secret you provide carrying the same
-# keys (POSTGRES_PASSWORD, API_TOKENS, INGEST_HMAC_SECRET, GITHUB_TOKEN,
-# ANTHROPIC_API_KEY, HF_TOKEN, STORE_ENCRYPTION_KEY, EXPORT_SIGNING_KEY, …) - the
-# chart then stops creating its own and the backend reads yours instead.
+# Secrets / Vault), set existingSecret to a Secret you provide - the chart then stops
+# creating its own and the backend reads yours instead. values-production.yaml lists its
+# keys: which ones the pod needs to start, and what each of the others turns on.
+#
+# `helm upgrade` restarts the backend when a credential here changes. The chart cannot see
+# into a Secret of yours: after changing one there, run `kubectl rollout restart`.
+# `helm uninstall` leaves the chart's own Secret in the namespace, because the encryption
+# key in it opens stores that stay there too. It also stays when you set existingSecret
+# later: delete it once the backend runs on yours.
 secrets:
   create: true
   existingSecret: ""
@@ -400,12 +446,12 @@ secrets:
   # values-production.yaml` start without a Secret prepared by hand - add --set
   # secrets.existingSecret="" so the chart creates its own, and postgres.auth.password,
   # which only an external database knows (under postgres.cloudnativepg the operator
-  # generates it). The release notes say how to read them back.
+  # generates it). The notes Helm prints say how to read them back.
   #
-  # Only for `helm install` and `helm upgrade`, which can read the Secret they wrote. A
-  # render without the cluster - `helm template`, Argo CD, Flux - draws new values every
-  # time, and a new encryption key leaves the encrypted stores unreadable: there, keep the
-  # credentials in secrets.existingSecret instead.
+  # Only for `helm install` and `helm upgrade`, and for Flux, which runs them: they can read
+  # the Secret they wrote. A render without the cluster - `helm template`, Argo CD - draws
+  # new values every time, and a new encryption key leaves the encrypted stores unreadable:
+  # there, keep the credentials in secrets.existingSecret instead.
   generate: false
 
 # The backend's service account. Its own by default, holding no Kubernetes API token, so
@@ -494,11 +540,15 @@ ingest:
   # commit parameters changed. Turn it on only for a sender that cannot sign v2 yet.
   hmacAcceptV1: false
 
-# Durable governance state. The suppression / ticket / red-team-validation /
-# posture-history / audit-log stores are file-backed and single-writer; without a
-# volume they are in-memory and reset on every pod restart (and the tamper-evident
-# audit log never survives). Enabling this mounts a ReadWriteOnce PVC on the
-# backend - which is why backend.replicas MUST stay 1 while it is on.
+# Durable governance state, for governanceBackend "file". The suppression / ticket /
+# red-team-validation / posture-history / audit-log stores are file-backed and
+# single-writer; without a volume the first four are in-memory and reset on every pod
+# restart, and there is no audit log. Enabling this mounts a ReadWriteOnce PVC on the
+# backend - which is why backend.replicas MUST stay 1 while it is on, and why an upgrade
+# stops the pod before it starts the next.
+#
+# The volume claim outlives both `persistence.enabled: false` and `helm uninstall`: it
+# holds records nobody can produce again. Delete it by hand once you no longer need them.
 persistence:
   enabled: false
   size: 1Gi
@@ -527,25 +577,29 @@ disruptionBudget:
   enabled: false
   minAvailable: 1
 
+# Where the governance state lives: suppressions, tickets, verdicts, posture history and the
+# audit log.
+#
+#   file     - on the persistence PVC. One writer, so backend.replicas must stay 1 while
+#              persistence is on; the chart refuses to render otherwise.
+#   postgres - in the backend's database, shared by every replica, the audit log as a chain
+#              per tenant (an append serialises on its chain's advisory lock, so replicas
+#              extend the same chains instead of forking them). The schema is created and
+#              upgraded on startup, under an advisory lock so several replicas starting
+#              together cannot collide. This is what lifts the single-replica ceiling - set
+#              persistence.enabled: false alongside it, since nothing more is written to
+#              the PVC and its ReadWriteOnce mode would still pin the pods to one node.
+#
+# Changing it moves nothing: the other store starts with what it already has, which is
+# nothing the first time, and no command copies the records. Those written until then stay
+# where they are, and changing the value back finds them again.
+governanceBackend: file
+
 # Pod security context for the backend. The distroless image runs as the nonroot
 # user 65532; fsGroup makes a freshly-provisioned persistence PVC group-writable by
 # it (without it, the volume is root-owned and the first verdict/ticket/suppression
 # write fails - the reason persistence.enabled looked "durable" but silently broke).
 # runAsNonRoot pins the guarantee. Tune uid/gid to your cluster's PodSecurity policy.
-# Where triage decisions (suppressions) live.
-#
-#   file     - on the persistence PVC. One writer, so backend.replicas must stay 1 while
-#              persistence is on; the chart refuses to render otherwise.
-#   postgres - in POSTGRES_DSN, shared by every replica, and the audit log moves there
-#              with them, a chain per tenant (an append serialises on its chain's
-#              advisory lock, so replicas extend the same chains instead of forking
-#              them). The schema is created and upgraded on
-#              startup, under an advisory lock so several replicas starting together
-#              cannot collide. This is what lifts the single-replica ceiling - set
-#              persistence.enabled: false alongside it, since the PVC then holds nothing
-#              and its ReadWriteOnce mode would still pin the pods to one node.
-governanceBackend: file
-
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 65532
@@ -608,6 +662,12 @@ ingress:
   # it publishes both this environment's attack map and a writable ingest endpoint.
   allowUnauthenticated: false
   className: ""
+  # With backend.tls.enabled the chart adds what tells the controller to call the backend
+  # over HTTPS: the backend-protocol annotation of ingress-nginx, on an Ingress of its own
+  # for the backend's paths, because it counts for a whole Ingress and the dashboard serves
+  # HTTP; and the ssl-services one of F5 NGINX. F5 NGINX takes one Ingress a host: set
+  # nginx.org/ssl-services: <release>-perspectivegraph-backend here, and there is only one.
+  # Another controller may want its setting somewhere else.
   annotations: {}
   # The largest request body the ingress passes on. /ingest and /gate take scanner reports,
   # which the backend accepts up to 32 MiB; the nginx-based controllers refuse anything

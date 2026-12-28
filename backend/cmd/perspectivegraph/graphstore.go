@@ -342,6 +342,8 @@ func memoryFallback(cfg config.Config, err error) (graph.StoreFactory, string, e
 			"database, or set PG_ENV=demo to accept the in-memory fallback: %w", err)
 	}
 	slog.Warn("graph store UNAVAILABLE - falling back to IN-MEMORY stores (data is NOT persisted; set GRAPH_STRICT=true to fail instead)", "err", err)
+	// Every store has its "graph core:" line: it is the one a bug report is asked for.
+	slog.Info("graph core: in-memory (lost at the next restart)", "graph_store", cfg.GraphStore)
 	return func(context.Context, string) (graph.Store, error) {
 		return memory.New(), nil
 	}, backendMemoryDegraded, nil

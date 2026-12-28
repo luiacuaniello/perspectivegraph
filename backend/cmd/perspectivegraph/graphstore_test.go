@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +21,7 @@ import (
 	"github.com/luiacuaniello/perspectivegraph/internal/graph/age"
 	"github.com/luiacuaniello/perspectivegraph/internal/graph/relational"
 	"github.com/luiacuaniello/perspectivegraph/internal/metrics"
+	"github.com/luiacuaniello/perspectivegraph/internal/pgmigrate"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
 
@@ -475,9 +478,14 @@ func TestStoreFactoryWithoutADatabase(t *testing.T) {
 	gone := "host=127.0.0.1 port=1 user=x password=x dbname=x sslmode=disable connect_timeout=2"
 	var cl closers
 	defer cl.close()
+	logged := captureLog(t)
 	factory, backend, err := storeFactory(ctx, config.Config{PostgresDSN: gone, GraphStore: graphStoreTables}, &cl)
 	if err != nil || backend != backendMemoryDegraded {
 		t.Fatalf("storeFactory = %q, %v, want the in-memory fallback", backend, err)
+	}
+	// The line a bug report is asked for, as for the two stores in PostgreSQL.
+	if !strings.Contains(logged.String(), `msg="graph core: in-memory`) {
+		t.Errorf("no \"graph core:\" line says that the graph is in memory; logged:\n%s", logged.String())
 	}
 	if s, err := factory(ctx, graph.DefaultTenant); err != nil || s == nil {
 		t.Errorf("the fallback opened %v, %v", s, err)
@@ -528,5 +536,201 @@ func TestStoreFactoryOnPlainPostgreSQL(t *testing.T) {
 	cfg.GraphStore, cfg.GraphStrict = graphStoreAGE, true
 	if _, _, err := storeFactory(ctx, cfg, &cl); err == nil || !strings.Contains(err.Error(), "graph store is unavailable") {
 		t.Errorf("GRAPH_STORE=age without AGE = %v, want the store refused as unavailable", err)
+	}
+}
+
+// codeBlock is the one block of a documentation page, in the language lang, that contains the
+// text.
+func codeBlock(t *testing.T, page, lang, text string) string {
+	t.Helper()
+	b, err := os.ReadFile(page) // #nosec G304 -- a page of this repository
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found []string
+	for _, part := range strings.Split(string(b), "```"+lang+"\n")[1:] {
+		if block, _, _ := strings.Cut(part, "```"); strings.Contains(block, text) {
+			found = append(found, block)
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("%s has %d %s blocks with %q, want 1", page, len(found), lang, text)
+	}
+	return found[0]
+}
+
+// The operations guide says how to empty an AGE graph and how to remove one. Both are run here
+// as printed, on a database laid out as every default install is: the triage, the tickets and
+// the audit log are in the graph's own schema, which AGE's drop_graph deletes with all it holds.
+func TestTheGraphRemovalRecipesKeepTheDecisions(t *testing.T) {
+	const page, name = "../../../docs/OPERATIONS.md", "graphstore_test_recipe"
+	printed := func(text string) string {
+		return strings.ReplaceAll(codeBlock(t, page, "sql", text), "perspective", name)
+	}
+	empty, remove := printed("DETACH DELETE"), printed("drop_graph")
+
+	db, dsn := graphDB(t)
+	ctx := context.Background()
+	// The recipe leaves a schema of the graph's name behind, with the decisions in it.
+	t.Cleanup(func() { _, _ = db.Exec(`DROP SCHEMA IF EXISTS ` + name + ` CASCADE`) })
+	dropGraphAfter(t, db, name)
+	dropSchemaAfter(t, db, name+"_kept")
+	ageGraph(t, db, name)
+	store, err := age.Open(ctx, dsn, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertBatch(ctx, aNode("in-age"), nil); err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Close()
+
+	// The backend's own connection: "$user", public, where the user has the graph's name.
+	scoped := withSearchPath(t, dsn, name+",public")
+	gov, err := sql.Open("postgres", scoped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = gov.Close() })
+	if _, err := pgmigrate.Apply(ctx, gov); err != nil {
+		t.Fatal(err)
+	}
+	recordPG(t, gov, 3)
+	var tables int
+	inSchema := `SELECT count(*) FROM pg_tables WHERE schemaname = $1 AND tablename IN ('audit_chain', 'suppressions', 'tickets')`
+	if err := db.QueryRow(inSchema, name).Scan(&tables); err != nil || tables != 3 {
+		t.Fatalf("%d of the 3 tables are in the graph's schema (%v): this test would prove nothing", tables, err)
+	}
+
+	kept := func(after string) {
+		t.Helper()
+		t.Setenv("POSTGRES_DSN", scoped)
+		t.Setenv("STORE_ENCRYPTION_KEY", "")
+		var out bytes.Buffer
+		if err := runVerifyAudit([]string{"-postgres"}, &out); err != nil || !strings.Contains(out.String(), "audit chain OK: 3 records verified") {
+			t.Fatalf("after %s the audit log is not what it was: %v\n%s", after, err, out.String())
+		}
+		if n, err := pgmigrate.Apply(ctx, gov); err != nil || n != 0 {
+			t.Fatalf("after %s the next start makes %d tables again (%v): they were gone", after, n, err)
+		}
+	}
+
+	if _, err := db.ExecContext(ctx, empty); err != nil {
+		t.Fatalf("emptying the graph: %v", err)
+	}
+	if held, err := age.Holds(ctx, db, name); err != nil || held {
+		t.Errorf("the emptied graph still holds something (%v, %v)", held, err)
+	}
+	kept("emptying the graph")
+
+	if _, err := db.ExecContext(ctx, remove); err != nil {
+		t.Fatalf("removing the graph: %v", err)
+	}
+	var graphs int
+	if err := db.QueryRow(`SELECT count(*) FROM ag_catalog.ag_graph WHERE name = $1`, name).Scan(&graphs); err != nil || graphs != 0 {
+		t.Errorf("the graph is still in AGE's catalogue (%d, %v)", graphs, err)
+	}
+	kept("removing the graph")
+}
+
+// Up to 1.44.1 the upgrade notes gave drop_graph alone as the way to remove an AGE graph, and the
+// decisions went with it. They say now how to see that, and how to bring the decisions back from
+// a dump. Both are run here as printed, on a database that lost them that way, except for how a
+// client tool is reached: PERSPECTIVE_TEST_POSTGRES_TOOLS is the command that runs one beside the
+// server, "docker exec -i postgres" in CI.
+func TestTheDecisionsComeBackFromABackup(t *testing.T) {
+	const (
+		page, name = "../../../docs/UPGRADING.md", "graphstore_test_lost"
+		tablesMade = `SELECT min(applied_at) FROM schema_migrations`
+	)
+	codeBlock(t, page, "bash", tablesMade)
+	recipe := codeBlock(t, page, "bash", "before_removal")
+	tools := os.Getenv("PERSPECTIVE_TEST_POSTGRES_TOOLS")
+	if tools == "" {
+		t.Skip("PERSPECTIVE_TEST_POSTGRES_TOOLS is not set")
+	}
+	run := func(script string) {
+		t.Helper()
+		cmd := exec.Command("bash", "-euo", "pipefail", "-c", script) // #nosec G204 -- the page's own commands
+		cmd.Dir = t.TempDir()
+		out, err := cmd.CombinedOutput()
+		t.Logf("%s\n%s", script, out)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	server, dsn := graphDB(t)
+	ctx := context.Background()
+	for _, database := range []string{name, "before_removal"} {
+		drop := func() { _, _ = server.Exec(`DROP DATABASE IF EXISTS ` + database + ` WITH (FORCE)`) }
+		drop()
+		t.Cleanup(drop)
+	}
+	if _, err := server.ExecContext(ctx, `CREATE DATABASE `+name); err != nil {
+		t.Fatal(err)
+	}
+	dsn += " dbname=" + name // named twice, the last one counts
+	db, err := sql.Open("postgres", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	// A default install: the graph has the name of the database's user, so the tables are made in
+	// its schema, beside AGE's own.
+	ageGraph(t, db, "perspective")
+	store, err := age.Open(ctx, dsn, "perspective")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertBatch(ctx, aNode("in-age"), nil); err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Close()
+	start := func() (tables int) {
+		t.Helper()
+		made, err := pgmigrate.Apply(ctx, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return made
+	}
+	start()
+	recordPG(t, db, 3)
+	dump := filepath.Join(t.TempDir(), "pg-graph.dump")
+	run(tools + " pg_dump -U perspective --format=custom --no-owner " + name + " > " + dump) // as deploy/backup does
+
+	var removed, made time.Time
+	if err := db.QueryRowContext(ctx, `SELECT now()`).Scan(&removed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `SELECT ag_catalog.drop_graph('perspective', true)`); err != nil {
+		t.Fatal(err)
+	}
+	if start() == 0 {
+		t.Fatal("the tables outlived the graph: this test would prove nothing")
+	}
+	recordPG(t, db, 1)
+	if err := db.QueryRowContext(ctx, tablesMade).Scan(&made); err != nil || !made.After(removed) {
+		t.Errorf("the question in the notes does not show the loss: tables of %s, removal at %s (%v)", made, removed, err)
+	}
+
+	run(strings.NewReplacer("docker compose exec -T postgres", tools, // the stack around the database is not here
+		"docker compose stop", "true", "docker compose start", "true", "docker compose restart", "true",
+		"backups/pg-graph-20261219T030000Z.dump", dump, "perspectivegraph", name).Replace(recipe))
+
+	if tables := start(); tables != 0 {
+		t.Fatalf("the next start makes %d tables again: the decisions are not where the backend looks", tables)
+	}
+	t.Setenv("POSTGRES_DSN", dsn)
+	t.Setenv("STORE_ENCRYPTION_KEY", "")
+	var out bytes.Buffer
+	if err := runVerifyAudit([]string{"-postgres"}, &out); err != nil || !strings.Contains(out.String(), "audit chain OK: 3 records verified") {
+		t.Errorf("the audit log is not what it was: %v\n%s", err, out.String())
+	}
+	var since int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM public.audit_chain`).Scan(&since); err != nil || since != 1 {
+		t.Errorf("%d records from after the removal are in public, want 1 (%v)", since, err)
 	}
 }

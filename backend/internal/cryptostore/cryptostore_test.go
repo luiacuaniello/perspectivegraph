@@ -25,6 +25,19 @@ func TestNopIsPassthrough(t *testing.T) {
 	}
 }
 
+// Without the key, sealed data is refused and the reason is the missing key: the stores used
+// to pass it to their parser, which called a sound file corrupt.
+func TestNopRefusesWhatAKeySealed(t *testing.T) {
+	s, _ := New("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	sealed, err := s.Seal([]byte(`{"a":1}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := Nop().Open(sealed); !errors.Is(err, ErrSealed) || !strings.Contains(err.Error(), "STORE_ENCRYPTION_KEY") {
+		t.Errorf("Open without a key = %q, %v; want ErrSealed, which names the setting", out, err)
+	}
+}
+
 func TestAEADRoundTrip(t *testing.T) {
 	s, err := New("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
 	if err != nil {

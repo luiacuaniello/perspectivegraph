@@ -9,16 +9,26 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
+	"github.com/luiacuaniello/perspectivegraph/internal/auth"
 	"github.com/luiacuaniello/perspectivegraph/internal/validation"
 )
+
+// syntheticSource begins the source of every verdict this command makes. It is how it tells
+// its own from those a red team recorded, which it leaves alone.
+const syntheticSource = "genverdicts/"
 
 // runGenverdicts is a ground-truth *simulator* for the calibration loop: it lets you
 // exercise and TEST the calibration math + diagnostics in development, without real
 // vulnerable infrastructure or a BAS platform.
 //
-//	perspectivegraph genverdicts --scenario overconfident --count 400 --reset
+//	perspectivegraph genverdicts --local --scenario overconfident     # graded here, no engine
+//	perspectivegraph genverdicts --scenario overconfident --count 400 # posted, to see it on a dashboard
+//
+// Posted verdicts count in the accuracy report of the engine that gets them. So it posts
+// only to one that holds no others: beside real ones they would bury them.
 //
 // It does NOT fake calibration evidence. It draws verdicts from a *known* reality you
 // control (a scenario), so the instrument can be checked against ground truth - exactly
@@ -38,29 +48,53 @@ import (
 func runGenverdicts(args []string) error {
 	fs := flag.NewFlagSet("genverdicts", flag.ContinueOnError)
 	api := fs.String("api", "http://localhost:8080", "API base URL")
-	scenario := fs.String("scenario", "calibrated", "calibrated|overconfident|underconfident|correlated|low-resolution|detection")
-	count := fs.Int("count", 400, "synthetic verdicts to generate")
+	names := make([]string, len(validation.Scenarios))
+	for i, s := range validation.Scenarios {
+		names[i] = s.Name
+	}
+	scenario := fs.String("scenario", "calibrated", strings.Join(names, "|"))
+	count := fs.Int("count", 400, "synthetic verdicts to generate; 0 with -reset deletes and posts none")
+	local := fs.Bool("local", false, "grade the verdicts in this process and print the report: no engine is asked or changed")
 	token := fs.String("token", os.Getenv("API_TOKEN"), "bearer token, if API auth is on")
 	randSeed := fs.Int64("rand", 7, "PRNG seed (reproducible scenarios)")
-	reset := fs.Bool("reset", false, "delete the tenant's existing verdicts first (clean slate)")
+	reset := fs.Bool("reset", false, "first delete the verdicts an earlier run of this command left")
+	resetAll := fs.Bool("reset-all", false, "first delete every verdict of the tenant, those a red team recorded too")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *count < 1 {
-		return fmt.Errorf("count must be >= 1")
+	onlyDelete := *count == 0 && !*local && (*reset || *resetAll)
+	if *count < 1 && !onlyDelete {
+		return fmt.Errorf("count must be >= 1, or 0 with -reset to delete and post none")
 	}
 	verdicts, ok := validation.GenerateScenario(*scenario, *count, uint64(*randSeed)) // #nosec G115 -- PRNG seed
 	if !ok {
 		return fmt.Errorf("unknown scenario %q (see --help)", *scenario)
 	}
+	if *local {
+		return gradeHere(*scenario, verdicts)
+	}
 
 	client := &http.Client{Timeout: 30 * time.Second}
-	if *reset {
-		n, err := resetVerdicts(client, *api, *token)
-		if err != nil {
+	synthetic, others, err := existingVerdicts(client, *api, *token)
+	if err != nil {
+		return err
+	}
+	if len(others) > 0 && !*resetAll && !onlyDelete {
+		return fmt.Errorf("%s holds %d verdict(s) that did not come from this command, and synthetic ones would count beside them in its accuracy report: nothing was changed. Use -local, which needs no engine, or an engine of its own; -reset-all deletes those %d too",
+			*api, len(others), len(others))
+	}
+	if *reset || *resetAll {
+		gone := synthetic
+		if *resetAll {
+			gone = append(gone, others...)
+		}
+		if err := deleteVerdicts(client, *api, *token, gone); err != nil {
 			return fmt.Errorf("reset: %w", err)
 		}
-		fmt.Printf("genverdicts: deleted %d existing verdict(s)\n", n)
+		fmt.Printf("genverdicts: deleted %d existing verdict(s)\n", len(gone))
+	}
+	if onlyDelete {
+		return nil
 	}
 
 	posted, confirmed, detectedN := 0, 0, 0
@@ -68,7 +102,7 @@ func runGenverdicts(args []string) error {
 		body := map[string]any{
 			"pathId":         v.PathID,
 			"outcome":        string(v.Outcome),
-			"source":         "genverdicts/" + *scenario,
+			"source":         syntheticSource + *scenario,
 			"evidence":       "synthetic self-test verdict (NOT real)",
 			"predictedScore": v.PredictedScore,
 			"hops":           v.Hops,
@@ -99,6 +133,43 @@ func runGenverdicts(args []string) error {
 		*scenario, posted, confirmed, detectedN, *api)
 	fmt.Printf("  read the diagnosis: curl -s %s/validations | jq '.calibration | {verdict,brier,brier_recalibrated,diagnosis}'\n", *api)
 	return nil
+}
+
+// gradeHere grades the verdicts with the engine's own code, in a store of its own that ends with
+// the process, and prints the part of the report that says what the scenario did to the scores.
+func gradeHere(scenario string, verdicts []validation.SyntheticVerdict) error {
+	ctx := context.Background()
+	store, err := validation.New("")
+	if err != nil {
+		return err
+	}
+	for i, v := range verdicts {
+		if _, err := store.Put(ctx, validation.Record{
+			Tenant: auth.DefaultTenant, PathID: v.PathID, Outcome: v.Outcome, Source: syntheticSource + scenario,
+			PredictedScore: v.PredictedScore, Hops: v.Hops, CorrelatedHops: v.CorrelatedHops,
+			WeightBasis: v.WeightBasis, Detected: v.Detected, PredictedPriority: v.PredictedPriority,
+			// One after the other, because verdicts of the same instant are read in the order of
+			// their random ids, and the recalibrated figure would differ from run to run.
+			TestedAt: time.Unix(int64(i), 0),
+		}); err != nil {
+			return fmt.Errorf("verdict %d: %w", i, err)
+		}
+	}
+	cal, err := store.Calibration(ctx, auth.DefaultTenant)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("genverdicts[%s]: %d synthetic verdicts graded in this process, no engine asked or changed\n", scenario, len(verdicts))
+	out := json.NewEncoder(os.Stdout)
+	out.SetEscapeHTML(false)
+	return out.Encode(struct {
+		Samples           int                       `json:"samples"`
+		Verdict           string                    `json:"verdict"`
+		Brier             float64                   `json:"brier"`
+		BrierRecalibrated float64                   `json:"brier_recalibrated"`
+		Discrimination    validation.Discrimination `json:"discrimination"`
+		Diagnosis         string                    `json:"diagnosis"`
+	}{cal.Samples, cal.Verdict, cal.Brier, cal.BrierRecalibrated, cal.Discrimination, cal.Diagnosis})
 }
 
 // apiRequest performs one API call, backing off and retrying on 429 so a burst of
@@ -153,35 +224,49 @@ func postVerdict(client *http.Client, api, token string, body map[string]any) er
 	return nil
 }
 
-// resetVerdicts deletes all of the tenant's current verdicts, for a clean scenario run.
-func resetVerdicts(client *http.Client, api, token string) (int, error) {
+// existingVerdicts returns the ids of the verdicts the tenant holds: those this command made,
+// and the others.
+func existingVerdicts(client *http.Client, api, token string) (synthetic, others []string, err error) {
 	st, rb, err := apiRequest(client, http.MethodGet, api+"/validations", token, nil)
 	if err != nil {
-		return 0, err
+		return nil, nil, err
 	}
 	if st >= 300 {
-		return 0, fmt.Errorf("GET /validations returned %d", st)
+		return nil, nil, fmt.Errorf("GET /validations returned %d: %s", st, string(rb))
 	}
 	var list struct {
 		Validations []struct {
-			ID string `json:"id"`
+			ID     string `json:"id"`
+			Source string `json:"source"`
 		} `json:"validations"`
+		Metrics validation.Metrics `json:"metrics"`
 	}
 	if err := json.Unmarshal(rb, &list); err != nil {
-		return 0, err
+		return nil, nil, fmt.Errorf("GET /validations: %w", err)
 	}
-	n := 0
+	// The list goes by the token's applications, the accuracy report by the whole tenant.
+	if seen, held := len(list.Validations), list.Metrics.Tested+list.Metrics.Missed; seen < held {
+		return nil, nil, fmt.Errorf("this token sees %d of the %d verdicts %s holds, as one limited to some applications does: use one that is not", seen, held, api)
+	}
 	for _, v := range list.Validations {
-		if v.ID == "" {
-			continue
-		}
-		dst, _, err := apiRequest(client, http.MethodDelete, api+"/validations/"+v.ID, token, nil)
-		if err != nil {
-			return n, err
-		}
-		if dst < 300 {
-			n++
+		if strings.HasPrefix(v.Source, syntheticSource) {
+			synthetic = append(synthetic, v.ID)
+		} else {
+			others = append(others, v.ID)
 		}
 	}
-	return n, nil
+	return synthetic, others, nil
+}
+
+func deleteVerdicts(client *http.Client, api, token string, ids []string) error {
+	for _, id := range ids {
+		st, rb, err := apiRequest(client, http.MethodDelete, api+"/validations/"+id, token, nil)
+		if err != nil {
+			return err
+		}
+		if st >= 300 && st != http.StatusNotFound {
+			return fmt.Errorf("DELETE /validations/%s returned %d: %s", id, st, string(rb))
+		}
+	}
+	return nil
 }

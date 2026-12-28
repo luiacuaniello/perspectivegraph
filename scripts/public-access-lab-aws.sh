@@ -23,8 +23,12 @@
 # lifted and the referee asked again, so it is seen to answer "open" too - an empty bucket
 # anyone may list, for about a minute, before its policy is deleted.
 #
-# The lab refuses to run on an account that already has account-level Block Public Access,
-# so it never loosens one; the configuration it sets, it deletes on the way out.
+# The lab refuses to run on an account that already has account-level Block Public Access, or
+# where AWS does not say, so it never loosens one. The configuration it sets closes every other
+# public bucket of the account too, for the few minutes the lab is up. On the way out the lab
+# deletes its buckets, and that configuration once AWS says that they are gone: it is what keeps
+# strangers out of one of them. When AWS does not say that all of it is gone, the last lines tell
+# and the exit code is 1.
 #
 # Cost: nothing - two empty buckets and a handful of requests.
 #
@@ -34,16 +38,17 @@
 
 set -euo pipefail
 
-PROFILE="${PROFILE:-pg-admin}"
+PROFILE="${PROFILE:-${AWS_PROFILE:-pg-admin}}"
 REGION="${REGION:-eu-north-1}"
 PREFIX="${PREFIX:-pg-bpa-lab}"
 CONTROL="${CONTROL:-0}"
 
 export AWS_PROFILE="$PROFILE" AWS_REGION="$REGION" AWS_PAGER=""
 say() { printf '%s\n' "$*" >&2; }
+. "$(dirname "$0")/lab-teardown.sh"
+AGAIN="PROFILE=$PROFILE REGION=$REGION PREFIX=$PREFIX ./scripts/public-access-lab-aws.sh --teardown"
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-WORK=""
 ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
 # What the lab sets on the account: the two settings that close existing grants, and
 # BlockPublicAcls. BlockPublicPolicy stays off, or the lab could not put its policies.
@@ -52,50 +57,85 @@ LAB_ACCOUNT_JSON='{"BlockPublicAcls":true,"IgnorePublicAcls":true,"BlockPublicPo
 CLOSED='BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=false,RestrictPublicBuckets=true'
 RELAXED='BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=false,RestrictPublicBuckets=false'
 
-account_block() { # the account's configuration as JSON, or "none"
-  aws s3control get-public-access-block --account-id "$ACCOUNT" \
-    --query PublicAccessBlockConfiguration --output json 2>/dev/null || echo none
+# account_block: the account's configuration as JSON, or "none" when AWS says there is none.
+# Anything else AWS says is no answer, and fails with it. Read as "none", a question that was
+# refused or throttled would let the lab write over the protection of somebody's account, and
+# delete it on the way out.
+account_block() {
+  local answer err
+  err=$(mktemp)
+  if answer=$(aws s3control get-public-access-block --account-id "$ACCOUNT" \
+      --query PublicAccessBlockConfiguration --output json 2>"$err"); then
+    printf '%s\n' "$answer"
+  elif grep -q NoSuchPublicAccessBlockConfiguration "$err"; then
+    echo none
+  else
+    cat "$err" >&2
+    rm -f "$err"
+    return 1
+  fi
+  rm -f "$err"
 }
 
 same_json() { python3 -c 'import json,sys; sys.exit(0 if json.loads(sys.argv[1]) == json.loads(sys.argv[2]) else 1)' "$1" "$2"; }
 
+lab_account_block() { # says something only while the account's configuration is the lab's
+  local current
+  current=$(account_block) || return 1
+  if [ "$current" != "none" ] && same_json "$current" "$LAB_ACCOUNT_JSON"; then echo "set by the lab"; fi
+}
+lab_buckets() { aws s3api list-buckets --query "Buckets[?starts_with(Name, '${PREFIX}-')].Name" --output text; }
+
 # ── Teardown ────────────────────────────────────────────────────────────────
-# Buckets go first, with their policies, so that removing the account's setting afterwards
-# opens nothing. Only the configuration this lab sets is removed.
+# Buckets go first, with their policies, and the account's setting only once AWS says that they
+# are gone: a bucket that stays would be open to anyone without it. Only the configuration this
+# lab sets is removed.
 teardown() {
-  set +e
+  local b left=0
   say ""
   say "── tearing down ──────────────────────────────────────────────"
-  for b in $(aws s3api list-buckets --query "Buckets[?starts_with(Name, '${PREFIX}-')].Name" --output text); do
-    aws s3api delete-bucket-policy --bucket "$b" >/dev/null 2>&1
-    aws s3api delete-bucket --bucket "$b" >/dev/null && say "  deleted bucket $b"
+  for b in $(lab_buckets 2>/dev/null || true); do
+    aws s3api delete-bucket-policy --bucket "$b" >/dev/null 2>&1 || true
+    aws s3api delete-bucket --bucket "$b" >/dev/null 2>&1 && say "  deleted bucket $b" || true
   done
-  current=$(account_block)
-  if [ "$current" != "none" ] && same_json "$current" "$LAB_ACCOUNT_JSON"; then
-    aws s3control delete-public-access-block --account-id "$ACCOUNT" &&
-      say "  deleted the account's Block Public Access configuration (the lab's)"
-  elif [ "$current" != "none" ]; then
-    say "  the account has a Block Public Access configuration this lab did not set: left as it is"
+  if ! gone "buckets" lab_buckets; then
+    left=1
+  elif [ -n "$(lab_account_block 2>/dev/null || true)" ]; then
+    aws s3control delete-public-access-block --account-id "$ACCOUNT" >/dev/null 2>&1 &&
+      say "  deleted the account's Block Public Access configuration (the lab's)" || true
   fi
-  [ -n "$WORK" ] && rm -rf "$WORK"
+  gone "Block Public Access on the account" lab_account_block || left=1
+  if [ "$left" = 1 ]; then
+    say "  NOT CLEANED UP: what is named above may still be there. The lab's buckets are empty. Its"
+    say "  setting on the account closes every public bucket in it, one of the lab's too, so it"
+    say "  goes only after them. Run this again, with credentials that work:"
+    say "    $AGAIN"
+    return 1
+  fi
+  say "  verified: no bucket of the lab is left, nor its setting on the account (profile $PROFILE)"
 }
 
 if [ "${1:-}" = "--teardown" ]; then
-  teardown
+  teardown || exit 1
   exit 0
 fi
 
-existing=$(account_block)
+if ! existing=$(account_block); then
+  say "AWS did not say whether this account has account-level Block Public Access. The lab runs"
+  say "only where there is none, so that it never loosens one; nothing was changed."
+  exit 1
+fi
 if [ "$existing" != "none" ]; then
   say "This account already has account-level Block Public Access:"
   say "$existing"
   say "The lab runs only where there is none, so that it never loosens one; nothing was changed."
-  say "If it is a leaked lab's, ./scripts/public-access-lab-aws.sh --teardown removes it."
+  say "If it is a leaked lab's, this removes it:"
+  say "  $AGAIN"
   exit 2
 fi
 
 WORK=$(mktemp -d)
-trap teardown EXIT
+trap 'code=$?; rm -rf "$WORK"; teardown || code=1; exit "$code"' EXIT
 
 retry() { # retry <attempts> <command...>
   local n="$1"; shift
@@ -182,7 +222,9 @@ fi
 if [ "$CONTROL" = "1" ]; then
   say ""
   say "── control: the account's setting lifted ─────────────────────"
-  aws s3control delete-public-access-block --account-id "$ACCOUNT"
+  if [ -n "$(lab_account_block)" ]; then
+    aws s3control delete-public-access-block --account-id "$ACCOUNT"
+  fi
   verdict=""
   for _ in $(seq 1 12); do
     verdict=$(anon "$AB")

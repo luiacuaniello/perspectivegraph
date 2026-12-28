@@ -32,11 +32,21 @@
 #   * The production posture, set here so that it is reviewable and upgrades with the
 #     repository rather than living only in a generated .env. Each line takes a value from
 #     .env first, so any of it can be changed there.
+#   * A limit on what each container logs: Docker keeps everything by default, on the disk
+#     that also holds the database and the backups.
 #
 # Needs Docker Compose 2.24 or newer, for the `!reset` that withdraws the ports.
 
+# At most 50 MB of each container's log, the newest. `docker compose logs` reads all of it.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "5"
+
 services:
   caddy:
+    logging: *logging
     # Built here: Caddy's release compiled with this project's Go, on distroless
     # (deploy/caddy/Dockerfile says why).
     build:
@@ -68,6 +78,7 @@ services:
 
   postgres:
     ports: !reset []
+    logging: *logging
     environment:
       POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
       POSTGRES_PASSWORD: ""
@@ -76,6 +87,7 @@ services:
 
   backend:
     ports: !reset []
+    logging: *logging
     environment:
       POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
       INGEST_HMAC_SECRET_FILE: /run/secrets/ingest_hmac_secret
@@ -115,8 +127,14 @@ services:
 
   frontend:
     ports: !reset []
+    logging: *logging
+
+  # Runs only with the `search` profile.
+  opensearch:
+    logging: *logging
 
   backup:
+    logging: *logging
     # The database's own image, for a pg_dump of the same major version as the server.
     image: ghcr.io/luiacuaniello/perspectivegraph-postgres:v1.44.1 # x-release-please-version
     container_name: perspective-backup

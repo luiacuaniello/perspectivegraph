@@ -11,6 +11,9 @@
 #   AWS_REGION=eu-west-1 ROLE_ARN=arn:aws:iam::123456789012:role/pg-readonly make validate-aws
 #   AWS_REGION=eu-west-1 INGEST_URL=http://localhost:8081 make validate-aws   # + push to a running stack
 #
+# An engine that checks signatures needs INGEST_HMAC_SECRET (or INGEST_HMAC_SECRET_FILE) in the
+# environment here too: the push is signed with it.
+#
 # Credentials come from the standard AWS chain (env vars / `aws configure` profile /
 # SSO / instance role). Read-only grant: the AWS-managed SecurityAudit policy is
 # enough - it covers ec2:Describe*, iam:GetAccountAuthorizationDetails, and the

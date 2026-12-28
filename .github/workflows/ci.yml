@@ -161,7 +161,7 @@ jobs:
             -v "$PWD/deploy/postgres/init-age.sql:/docker-entrypoint-initdb.d/init-age.sql:ro" \
             perspectivegraph-postgres:ci
           for _ in $(seq 1 60); do
-            if docker exec postgres pg_isready -U perspective -d perspectivegraph >/dev/null 2>&1; then
+            if docker exec postgres pg_isready -h 127.0.0.1 -U perspective -d perspectivegraph >/dev/null 2>&1; then
               echo "postgres up"; exit 0
             fi
             sleep 2
@@ -194,6 +194,19 @@ jobs:
         run: |
           go test -run 'TestAGEStoreContract|TestRelationalStoreContract' -v ./internal/graph/...
           go test -count=1 -v ./internal/graph/graphcopy/...
+      # The recipes docs/OPERATIONS.md prints for emptying and removing an AGE graph, and the one
+      # docs/UPGRADING.md prints for decisions that an older recipe deleted with the graph, run as
+      # printed: the triage, the tickets and the audit log are in the graph's schema here, as on
+      # every install by default. The tests skip without AGE, so the step checks that they ran.
+      - name: Run the documented recipes for removing an AGE graph
+        env:
+          PERSPECTIVE_TEST_POSTGRES_TOOLS: docker exec -i postgres
+        run: |
+          set -euo pipefail
+          go test -count=1 -run 'TestTheGraphRemovalRecipesKeepTheDecisions|TestTheDecisionsComeBackFromABackup' \
+            -v ./cmd/perspectivegraph/ | tee recipes.log
+          grep -q -- '--- PASS: TestTheGraphRemovalRecipesKeepTheDecisions' recipes.log
+          grep -q -- '--- PASS: TestTheDecisionsComeBackFromABackup' recipes.log
       # Plain tables are the store for a PostgreSQL without AGE, which is what most managed ones
       # are: the store, and auto choosing it, on the base image the AGE image is built from,
       # pulled through the mirror above. The cmd test skips where AGE is installed, so the
@@ -220,6 +233,38 @@ jobs:
           go test -count=1 ./internal/graph/relational/...
           go test -count=1 -run TestStoreFactoryOnPlainPostgreSQL -v ./cmd/perspectivegraph/ | tee plain.log
           grep -q -- '--- PASS: TestStoreFactoryOnPlainPostgreSQL' plain.log
+      # Every other step connects as a superuser, so a right missing from the documentation would
+      # show nowhere. This one gives a role that owns nothing the grants docs/OPERATIONS.md
+      # prints, read from the page, on an empty database, and runs the graph's store and the
+      # migrations as that role. Then it restores a dump the way that page says, and the role has
+      # to find there what it wrote before the dump, and to go on writing.
+      - name: Run the stores with only the documented grants, then on a restored dump
+        run: |
+          set -euo pipefail
+          admin() { docker exec -i plain psql -e -v ON_ERROR_STOP=1 -U perspective -d "$1"; }
+          stores() {
+            export PERSPECTIVE_TEST_POSTGRES_DSN="host=localhost port=5434 user=app password=app dbname=$1 sslmode=disable"
+            export PERSPECTIVE_TEST_MIGRATE_DSN="postgres://app:app@localhost:5434/$1?sslmode=disable"
+            go test -count=1 -v -run 'TestRelationalStoreContract|TestASuppressionByOneReplicaIsVisibleToAnother' \
+              ./internal/graph/ ./internal/suppress/ | tee "$1.log"
+            # Both skip when no database answers, so check that they ran.
+            grep -q -- '--- PASS: TestRelationalStoreContract' "$1.log"
+            grep -q -- '--- PASS: TestASuppressionByOneReplicaIsVisibleToAnother' "$1.log"
+          }
+          echo "CREATE ROLE app LOGIN PASSWORD 'app'; CREATE DATABASE granted;" | admin perspectivegraph
+          grep '^GRANT ' "$GITHUB_WORKSPACE/docs/OPERATIONS.md" | grep -v ag_catalog |
+            sed 's/DATABASE perspectivegraph /DATABASE granted /; s/ TO perspective;/ TO app;/' | admin granted
+          stores granted
+          # The tests clean up behind them, so the dump gets something to hold.
+          as_app() { docker exec -i plain psql -v ON_ERROR_STOP=1 -qAt "postgres://app:app@127.0.0.1/$1" -c "$2"; }
+          as_app granted "CREATE SCHEMA kept; CREATE TABLE kept.nodes AS SELECT 'a-node' AS id;
+            INSERT INTO suppressions (tenant, path_id, reason, owner, created_at) VALUES ('kept', 'ap-1', 'accepted-risk', 'ci', now())"
+          docker exec plain pg_dump -U perspective --format=custom --dbname=granted --file=/tmp/granted.dump
+          docker exec plain createdb -U perspective -O app restored
+          docker exec plain pg_restore -U perspective --exit-on-error --dbname=restored /tmp/granted.dump
+          back=$(as_app restored "SELECT id, path_id FROM kept.nodes, suppressions WHERE tenant = 'kept'")
+          [ "$back" = 'a-node|ap-1' ] || { echo "::error::the restored database gives the role '$back', want what it wrote before the dump"; exit 1; }
+          stores restored
       # Leader election's mutual-exclusion / failover needs a real Postgres
       # advisory lock; run it against the same service DB.
       # Under the race detector, like the governance stores below: both are concurrency
@@ -352,9 +397,10 @@ jobs:
 
       # The ingress passes scanner reports to /ingest and /gate, and the nginx-based
       # controllers refuse a body over 1 MiB unless told otherwise - a 413 the engine never
-      # sees. The chart sets their annotations; an operator's own must still win, and an
-      # empty maxBodySize must leave the controller alone. (That the value matches the
-      # backend's limit is internal/config's TestProxiesPassEveryReportTheBackendAccepts.)
+      # sees. The chart sets their annotations; an operator's own must still win, a number of
+      # bytes must arrive as written, and an empty maxBodySize must leave the controller alone.
+      # (That the value matches the backend's limit is internal/config's
+      # TestProxiesPassEveryReportTheBackendAccepts.)
       - name: Ingress passes a scanner report
         run: |
           set -euo pipefail
@@ -377,8 +423,308 @@ jobs:
           render | check nginx.ingress.kubernetes.io/proxy-body-size=32m nginx.org/client-max-body-size=32m
           render --set-string 'ingress.annotations.nginx\.ingress\.kubernetes\.io/proxy-body-size=64m' \
             | check nginx.ingress.kubernetes.io/proxy-body-size=64m nginx.org/client-max-body-size=32m
+          render --set-json ingress.maxBodySize=33554432 \
+            | check nginx.ingress.kubernetes.io/proxy-body-size=33554432 nginx.org/client-max-body-size=33554432
           render --set ingress.maxBodySize= \
             | check '!nginx.ingress.kubernetes.io/proxy-body-size' '!nginx.org/client-max-body-size'
+
+      # The comment above secrets.existingSecret in the production profile is what somebody makes
+      # that Secret from. A key the pod needs and the comment does not name keeps the pod from
+      # starting, and one that nobody reads is work for nothing.
+      - name: The production profile names the keys of its Secret
+        run: |
+          python3 - <<'PY'
+          import re, subprocess, sys, yaml
+          chart = "deploy/helm/perspectivegraph"
+          profile = f"{chart}/values-production.yaml"
+          out = subprocess.run(["helm", "template", "pg", chart, "-f", profile], check=True, text=True, stdout=subprocess.PIPE).stdout
+          refs = {}
+          for d in yaml.safe_load_all(out):
+              if d and d["kind"] in ("Deployment", "StatefulSet"):
+                  for container in d["spec"]["template"]["spec"]["containers"]:
+                      for env in container.get("env") or []:
+                          ref = (env.get("valueFrom") or {}).get("secretKeyRef") or {}
+                          if ref.get("name") == "perspectivegraph-secrets":
+                              refs[ref["key"]] = ref.get("optional", False)
+          comment = re.search(r"# Source every secret from.*?\nsecrets:", open(profile).read(), re.S).group()
+          named = set(re.findall(r"\b[A-Z]+(?:_[A-Z]+)+\b", comment))
+          required = set(re.findall(r"^#   ([A-Z_]+) ", comment, re.M))
+          needed = {key for key, optional in refs.items() if not optional}
+          if needed != required:
+              sys.exit(f"the pod does not start without {sorted(needed)}, and the comment says {sorted(required)}")
+          if set(refs) != named:
+              sys.exit(f"read and not named: {sorted(set(refs) - named)}; named and not read: {sorted(named - set(refs))}")
+          print("needed:", *sorted(needed), "- for what is in use:", *sorted(set(refs) - needed))
+          PY
+
+      # Triage, tickets and the audit log are on a volume, and the key that opens them is in the
+      # chart's Secret, so both stay when the release goes. The files take one writer: the old pod
+      # stops before the new one starts. So it does while the stores are being sealed, which can
+      # last longer than the liveness probe waits. With several replicas an upgrade takes a pod
+      # away first: spread over the nodes, one more may have no place and stay Pending for ever.
+      # For the same reason a node whose taints keep the pod out is not counted. (What an upgrade
+      # does to a volume in a cluster is in scripts/chart-install.sh.)
+      - name: An upgrade keeps the records, and comes to an end
+        run: |
+          python3 - <<'PY'
+          import subprocess, sys, yaml
+          chart = "deploy/helm/perspectivegraph"
+          def render(*args):
+              out = subprocess.run(["helm", "template", "pg", chart, *args], check=True, text=True, stdout=subprocess.PIPE).stdout
+              docs = [d for d in yaml.safe_load_all(out) if d]
+              # The mark Helm reads, and the one Argo CD does.
+              marks = {"helm.sh/resource-policy": "keep", "argocd.argoproj.io/sync-options": "Prune=false,Delete=false"}
+              kept = {d["metadata"]["name"] for d in docs if marks.items() <= (d["metadata"].get("annotations") or {}).items()}
+              spec = next(d["spec"] for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"].endswith("-backend"))
+              return kept, spec.get("strategy"), spec["template"]["spec"]
+          def check(what, got, want):
+              if got != want:
+                  sys.exit(f"{what}: got {got}, want {want}")
+              print("ok:", what)
+          # No rollingUpdate beside it, not even a null: Helm 4 sends that as an empty block, which
+          # Kubernetes refuses.
+          stop_first = {"type": "Recreate"}
+          kept, strategy, _ = render("--set", "secrets.generate=true", "--set", "persistence.enabled=true")
+          check("the volume and the Secret outlive the release", kept, {"pg-perspectivegraph-data", "pg-perspectivegraph-secrets"})
+          check("the volume has one writer", strategy, stop_first)
+          _, strategy, _ = render("--set", "secrets.generate=true")
+          check("what Kubernetes fills in is Helm's, to take out again", strategy, {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": "25%", "maxUnavailable": "25%"}})
+          _, strategy, pod = render("--set", "secrets.generate=true", "--set", "governanceBackend=postgres", "--set", "crypto.sealExisting=true")
+          check("nobody writes in plaintext while the stores are sealed", strategy, stop_first)
+          probe = pod["containers"][0].get("startupProbe") or {}
+          check("minutes to seal them", probe.get("periodSeconds", 0) * probe.get("failureThreshold", 0) // 60, 60)
+          _, strategy, pod = render("-f", f"{chart}/values-production.yaml", "-f", f"{chart}/values-ha.yaml", "--set", "nats.externalUrl=nats://nats:4222")
+          check("an upgrade takes one replica away first", strategy, {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": "25%", "maxUnavailable": 1}})
+          check("tainted nodes are not places", [c.get("nodeTaintsPolicy") for c in pod["topologySpreadConstraints"]], ["Honor"])
+          PY
+
+      # The pods read their settings when they start, so a changed one has to change the pod
+      # template. A credential must not show there, not even as a hash: whoever may read pods
+      # could test guesses of it. And a render without the cluster draws new passwords every time,
+      # which must not restart the pods every time. (With a cluster, a changed credential restarts
+      # them too: scripts/chart-install.sh.)
+      - name: A changed setting reaches the pods, and no credential shows in them
+        run: |
+          python3 - <<'PY'
+          import subprocess, sys, yaml
+          def pods(*values):
+              args = [a for v in values for a in ("--set", v)]
+              out = subprocess.run(["helm", "template", "pg", "deploy/helm/perspectivegraph", *args], check=True, text=True, stdout=subprocess.PIPE).stdout
+              return [d["spec"]["template"] for d in yaml.safe_load_all(out) if d and d["kind"] in ("Deployment", "StatefulSet")]
+          given = ["auth.apiTokens=t:admin", "ingest.hmacSecret=s"]
+          for setting in ("graph.ttl=168h", "repoAllowlist={acme/app}", "backend.authLockoutThreshold=5"):
+              if pods(*given) == pods(*given, setting):
+                  sys.exit(f"{setting}: the pods stay as they are, with the old setting")
+          if pods("secrets.generate=true") != pods("secrets.generate=true"):
+              sys.exit("two renders of the same values differ in their pods, so every sync would restart them")
+          for credential in ("auth.apiTokens=%s:admin", "ingest.hmacSecret=%s", "postgres.auth.password=%s", "nats.auth.password=%s",
+                             "postgres.dsn=postgres://u:%s@db/x", "alert.webhookUrl=https://hooks.example.com/%s"):
+              if pods(*given, credential % "one") != pods(*given, credential % "two"):
+                  sys.exit(f"{credential}: the pod template tells one value from another")
+          print("ok")
+          PY
+
+      # With backend.tls the backend answers HTTPS only. So the dashboard calls it that way, with
+      # the directives of the image's own nginx.conf, and checks the certificate against the
+      # authority in the Secret, without getting the private key beside it. An ingress calls each
+      # Service as it speaks: the backend over HTTPS, the dashboard over HTTP.
+      - name: With HTTPS in the pod, the dashboard and the ingress use it
+        run: |
+          python3 - <<'PY'
+          import re, subprocess, sys, yaml
+          def render(*values):
+              args = [a for v in ("secrets.generate=true", "ingress.enabled=true", *values) for a in ("--set", v)]
+              out = subprocess.run(["helm", "template", "pg", "deploy/helm/perspectivegraph", *args], check=True, text=True, stdout=subprocess.PIPE).stdout
+              return [d for d in yaml.safe_load_all(out) if d]
+          def ingresses(docs):
+              found = []
+              for d in docs:
+                  if d["kind"] == "Ingress":
+                      names = {p["backend"]["service"]["name"].rsplit("-", 1)[1] for r in d["spec"]["rules"] for p in r["http"]["paths"]}
+                      a = d["metadata"]["annotations"]
+                      found.append((sorted(names), a.get("nginx.ingress.kubernetes.io/backend-protocol"), a.get("nginx.org/ssl-services")))
+              return found
+          def check(what, got, want):
+              if got != want:
+                  sys.exit(f"{what}: got {got}, want {want}")
+              print("ok:", what)
+          tls = ["backend.tls.enabled=true", "backend.tls.secretName=pg-tls"]
+          backend = "pg-perspectivegraph-backend"
+          docs = render(*tls)
+          conf = next(v for d in docs if d["kind"] == "ConfigMap" for v in d["data"].values() if "proxy_pass" in v)
+          check("the dashboard calls the backend over HTTPS", set(re.findall(r"proxy_pass\s+(\w+)://", conf)), {"https"})
+          got = dict(re.findall(r"^\s*(proxy_ssl_\w+)\s+(\S+);", conf, re.M))
+          check("with the image's directives", set(got), set(re.findall(r"^\s*(proxy_ssl_\w+)\s", open("frontend/nginx.conf").read(), re.M)))
+          check("it checks the certificate, for the Service's name", (got["proxy_ssl_verify"], got["proxy_ssl_name"]), ("on", backend))
+          pod = next(d["spec"]["template"]["spec"] for d in docs if d["metadata"]["name"].endswith("-frontend") and d["kind"] == "Deployment")
+          volume = next(v for v in pod["volumes"] if "secret" in v)
+          mount = next(m["mountPath"] for m in pod["containers"][0]["volumeMounts"] if m["name"] == volume["name"])
+          check("against the authority in the Secret, and no more of it", volume["secret"], {"secretName": "pg-tls", "items": [{"key": "ca.crt", "path": "ca.crt"}]})
+          check("at the path nginx reads", got["proxy_ssl_trusted_certificate"], f"{mount}/ca.crt")
+          check("the ingress, for ingress-nginx", ingresses(docs), [(["frontend"], None, None), (["backend"], "HTTPS", backend)])
+          check("the ingress, for F5 NGINX", ingresses(render(*tls, f"ingress.annotations.nginx\\.org/ssl-services={backend}")), [(["backend", "frontend"], None, backend)])
+          check("without it, one plain ingress", ingresses(render()), [(["backend", "frontend"], None, None)])
+          PY
+
+      # A zero, a million and an unquoted off are values somebody means, and the backend has to
+      # read them as written. A word or a time it does not know leaves it on its default, so the
+      # schema refuses it before anything is installed.
+      - name: Settings arrive as written, and the schema refuses what the backend cannot read
+        run: |
+          python3 - <<'PY'
+          import re, subprocess, sys, yaml
+          def render(value):
+              return subprocess.run(["helm", "template", "pg", "deploy/helm/perspectivegraph", "--set", "secrets.generate=true",
+                                     "--set", "connectors.kubernetes.clusterName=prod", "--set-json", value], text=True, capture_output=True)
+          for value, key, want in (
+              ("backend.authLockoutThreshold=0", "AUTH_LOCKOUT_THRESHOLD", "0"),
+              ("backend.exfilAlertThreshold=1000000", "EXFIL_ALERT_THRESHOLD", "1000000"),
+              ("auth.apiRateRps=1000000", "API_RATE_RPS", "1000000"),
+              ("ai.maxTokens=1000000", "AI_MAX_TOKENS", "1000000"),
+              ("backend.analyzerMaxHops=12", "ANALYZER_MAX_HOPS", "12"),
+              ("backend.graphqlIntrospection=false", "GRAPHQL_INTROSPECTION", "off"),
+              ('backend.graphqlIntrospection="on"', "GRAPHQL_INTROSPECTION", "on"),
+          ):
+              data = next(d["data"] for d in yaml.safe_load_all(render(value).stdout) if d and d["kind"] == "ConfigMap" and key in d["data"])
+              if data[key] != want:
+                  sys.exit(f"{value} reaches the backend as {key}={data[key]!r}, want {want!r}")
+          for value in ('connectors.enabled=["AWS"]', 'connectors.enabled=["k8s"]', 'connectors.aws.mode="live"', 'connectors.azure.mode="sdk"',
+                        'backend.logLevel="DEBUG"', 'backend.logFormat="logfmt"', 'alert.webhookFormat="teams"', 'backend.authLockoutThreshold="5x"',
+                        'backend.graphStrict="yse"', 'graph.ttl="7d"', 'auditRetention="90d"', 'nats.maxAge="15"', 'connectors.interval="-15m"'):
+              r = render(value)
+              if r.returncode == 0 or not re.search("must be one of|match pattern", r.stderr):
+                  sys.exit(f"{value}: the schema should refuse it: {r.stderr or 'it renders'}")
+          for value in ('connectors.enabled=["aws","azure","kubernetes"]', "connectors.enabled=[]", 'connectors.aws.mode="sdk"', 'backend.logLevel="debug"',
+                        'backend.logFormat="json"', 'alert.webhookFormat="generic"', 'backend.authLockoutThreshold="5"', 'backend.graphStrict="True"',
+                        'graph.ttl="168h"', 'graph.ttl=""', 'auditRetention="2160h"', 'auditReadsWindow="0"', 'connectors.interval="1h30m"', 'connectors.timeout="1.5m"'):
+              r = render(value)
+              if r.returncode:
+                  sys.exit(f"{value} is right, and does not render: {r.stderr}")
+          print("ok")
+          PY
+
+      # A registry with a login, a namespace with a quota, a database with an authority of its
+      # own and a Prometheus are ordinary, and each needs something of every pod or of one.
+      - name: The pods fit a private registry, a quota, a private CA and a Prometheus
+        run: |
+          python3 - <<'PY'
+          import re, subprocess, sys, yaml
+          chart = "deploy/helm/perspectivegraph"
+          cnpg = ["--api-versions", "postgresql.cnpg.io/v1/Cluster", "--set", "postgres.cloudnativepg.enabled=true"]
+          def render(*args):
+              out = subprocess.run(["helm", "template", "pg", chart, *args], check=True, text=True, stdout=subprocess.PIPE).stdout
+              return [d for d in yaml.safe_load_all(out) if d]
+          def pods(docs):
+              return {d["metadata"]["name"]: d["spec"]["template"]["spec"] for d in docs if d["kind"] in ("Deployment", "StatefulSet")}
+          def named(docs, kind, name):
+              return next(d["spec"] for d in docs if d["kind"] == kind and d["metadata"]["name"] == name)
+          def check(what, got, want):
+              if got != want:
+                  sys.exit(f"{what}: got {got}, want {want}")
+              print("ok:", what)
+          generated, login = ["--set", "secrets.generate=true"], ["--set", "imagePullSecrets[0].name=registry-login"]
+          for database in ([], cnpg):
+              docs = render(*generated, *login, *database)
+              specs = pods(docs) | {d["metadata"]["name"]: d["spec"] for d in docs if d["kind"] == "Cluster"}
+              check(f"a pull secret for {', '.join(sorted(specs))}", {n for n, s in specs.items() if s.get("imagePullSecrets") != [{"name": "registry-login"}]}, set())
+          digest = "@sha256:" + 64 * "0"
+          tags = [a for part in ("backend", "frontend", "postgres") for a in ("--set", f"{part}.image.tag={digest}")]
+          for database, images in (([], 3), (cnpg, 1)):
+              docs = render(*generated, *tags, *database)
+              names = [c["image"] for s in pods(docs).values() for c in s["containers"]] if not database else [i["image"] for d in docs if d["kind"] == "ImageCatalog" for i in d["spec"]["images"]]
+              check("images named by their digest alone", len([n for n in names if re.search(r"[a-z]" + digest + "$", n)]), images)
+          docs = render("-f", f"{chart}/values-production.yaml", "--set", "postgres.enabled=true", "--set-json", 'postgres.resources={"requests":{"cpu":"1","memory":"1Gi"}}')
+          bare = [f"{n}/{c['name']}" for n, s in pods(docs).items() for c in (s.get("initContainers") or []) + s["containers"]
+                  if not {"cpu", "memory"} <= set((c.get("resources") or {}).get("requests") or {})]
+          check("every container asks for cpu and memory", bare, [])
+          backend = "pg-perspectivegraph-backend"
+          docs = render("-f", f"{chart}/values-production.yaml", "--set", "networkPolicy.backendFrom[0].podSelector.matchLabels.app=prometheus", "--set", "postgres.caSecret=db-ca")
+          container = pods(docs)[backend]["containers"][0]
+          port = {p["name"]: p["containerPort"] for p in container["ports"]}.get("metrics")
+          check("a metrics port on the pod", port, 9090)
+          check("which the network policy opens", port in [p["port"] for p in named(docs, "NetworkPolicy", backend)["ingress"][-1]["ports"]], True)
+          check("and the Service does not have", [p["name"] for p in named(docs, "Service", backend)["ports"]], ["api", "ingest"])
+          volumes = {v["name"]: v.get("secret", {}).get("secretName") for v in pods(docs)[backend]["volumes"]}
+          mounts = [f"{m['mountPath']}/ca.crt" for m in container["volumeMounts"] if volumes[m["name"]] == "db-ca"]
+          check("the database's authority, where the driver looks", mounts, [e["value"] for e in container["env"] if e["name"] == "PGSSLROOTCERT"] or "PGSSLROOTCERT")
+          PY
+
+      # Installs that would never run: a release name so long that Kubernetes refuses the names
+      # made from it, pods that wait for a Secret nobody creates, TLS from a Secret without a
+      # name. And one that would: a DSN names the database, so it needs no host beside it.
+      - name: An install that could never run does not render
+        run: |
+          set -euo pipefail
+          render() { helm template "$@" deploy/helm/perspectivegraph --set auth.apiTokens=t:admin --set ingest.hmacSecret=s; }
+          stops() {
+            want=$1; shift
+            if out=$(render "$@" 2>&1); then echo "$*: rendered, and it should stop with: $want" >&2; exit 1; fi
+            grep -q "$want" <<<"$out" || { echo "$*: stopped for another reason: $out" >&2; exit 1; }
+            echo "ok: $want"
+          }
+          longest=$(printf 'r%.0s' {1..26})
+          render "$longest" | python3 -c '
+          import sys, yaml
+          room = {"StatefulSet": 52, "Service": 63}
+          long = [d["metadata"]["name"] for d in yaml.safe_load_all(sys.stdin) if d and len(d["metadata"]["name"]) > room.get(d["kind"], 253)]
+          sys.exit(f"too long for Kubernetes: {long}") if long else print("ok: 26 characters")'
+          stops 'has room for 26' "${longest}r"
+          stops 'has room for 26' perspectivegraph-production
+          stops 'Set secrets.existingSecret' pg --set secrets.create=false
+          stops 'without backend.tls.secretName' pg --set backend.tls.enabled=true
+          stops 'without nats.tls.secretName' pg --set nats.tls.enabled=true
+          # A Secret with the authority alone: the backend is told of no certificate that is not there.
+          tls=(--set nats.tls.enabled=true --set nats.tls.secretName=nats-tls)
+          for want in "ca.crt tls.crt tls.key " "ca.crt "; do
+            got=$(render pg "${tls[@]}" | sed -n 's,.*/nats-tls/,,p' | tr '\n' ' ')
+            [ "$got" = "$want" ] || { echo "TLS to NATS with the files $got, want $want" >&2; exit 1; }
+            tls+=(--set nats.tls.clientCertificate=false)
+          done
+          echo "ok: TLS to NATS, with a client certificate and without"
+          stops 'postgres.externalHost is required' pg --set postgres.enabled=false --set postgres.auth.password=p
+          render pg --set postgres.enabled=false --set postgres.dsn=postgres://app@db.internal/graph > /dev/null
+          echo "ok: a DSN and no host"
+
+      # The notes Helm prints are the one text everybody reads, and what they say depends on the
+      # values. It prints them from a cluster only, so here they are rendered inside an object
+      # of a copy of the chart.
+      - name: The notes Helm prints tell the truth about this install
+        run: |
+          set -euo pipefail
+          copy=$(mktemp -d)
+          cp -R deploy/helm/perspectivegraph/. "$copy"
+          { echo '{{- define "notes" }}'; cat "$copy/templates/NOTES.txt"; echo '{{ end }}'
+            echo 'kind: Notes'; echo 'text: {{ include "notes" . | quote }}'; } > "$copy/templates/notes.yaml"
+          notes() {
+            helm template pg "$copy" -n demo --show-only templates/notes.yaml --set secrets.generate=true "$@" |
+              python3 -c 'import sys, yaml; print(yaml.safe_load(sys.stdin)["text"])'
+          }
+          has() { grep -qF -- "$1" <<<"$out" || { echo "the notes should say: $1" >&2; echo "$out" >&2; exit 1; }; echo "ok: $1"; }
+          hasnt() { ! grep -qF -- "$1" <<<"$out" || { echo "the notes should not say: $1" >&2; echo "$out" >&2; exit 1; }; echo "ok, not said: $1"; }
+          out=$(notes)
+          has 'are kept in memory'
+          has 'There is no audit log at all'
+          has 'port-forward svc/pg-perspectivegraph-frontend 8080:80'
+          has 'port-forward svc/pg-perspectivegraph-backend 18080:8080 8081:8081'
+          has 'INGEST_URL=http://localhost:8081 '
+          for kept in persistence.enabled=true governanceBackend=postgres; do
+            out=$(notes --set "$kept")
+            hasnt 'are kept in memory'
+          done
+          out=$(notes --set backend.replicas=2)
+          hasnt 'persistence.enabled=true'
+          out=$(notes --set ingress.enabled=true --set ingress.host=pg.example.com --set ingress.tls.enabled=true)
+          has 'https://pg.example.com/graphql'
+          has 'INGEST_URL=https://pg.example.com '
+          hasnt 'http://'
+          has 'backend.trustedProxyCidrs is empty'
+          out=$(notes --set ingress.enabled=true --set backend.trustedProxyCidrs=10.0.0.0/8)
+          hasnt 'backend.trustedProxyCidrs is empty'
+          hasnt 'rollout restart'
+          out=$(notes --set secrets.existingSecret=mine --set nats.auth.existingSecret=bus)
+          has 'kubectl -n demo rollout restart deployment/pg-perspectivegraph-backend statefulset/pg-perspectivegraph-nats'
+          out=$(notes --set backend.tls.enabled=true --set backend.tls.secretName=pg-tls)
+          has 'kubectl -n demo rollout restart deployment/pg-perspectivegraph-backend deployment/pg-perspectivegraph-frontend'
 
       # On EKS, the webhook that binds a role to the service account edits the pod after the
       # chart: a container whose env does not name them gets the cluster's Region and, with IRSA,
@@ -417,6 +763,29 @@ jobs:
           check "the cluster, the pod, the pod, none"
           check "eu-west-1, the pod, the pod, arn:a" \
             --set connectors.aws.region=eu-west-1 --set connectors.aws.roleArn=arn:a
+
+      # docs/OPERATIONS.md, section 8, says which images to copy into a registry of your own. Its
+      # install command is rendered here as the page prints it, from the packaged chart: an image
+      # the page leaves out still names a public registry, which an isolated cluster cannot reach.
+      - name: The air-gapped install takes every image from the internal registry
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          helm package deploy/helm/perspectivegraph --destination "$work"
+          tar -xzf "$work"/perspectivegraph-*.tgz -C "$work"
+          python3 - docs/OPERATIONS.md > "$work/install.sh" <<'PY'
+          import re, sys
+          blocks = re.findall(r"```bash\n(.*?)```", open(sys.argv[1]).read(), re.S)
+          block = next(b for b in blocks if "helm install perspectivegraph ./perspectivegraph " in b)
+          print(block.replace("helm install", "helm template"))
+          PY
+          (cd "$work" && bash -eu install.sh) > "$work/rendered.yaml"
+          images=$(grep -oE 'image: .+' "$work/rendered.yaml" | sort -u)
+          echo "$images"
+          if grep -v 'registry\.internal/' <<<"$images"; then
+            echo "the air-gapped install asks another registry for the image above" >&2
+            exit 1
+          fi
 
       # The CSP pins a hash of the one inline script in index.html, and two nginx configs
       # serve the same SPA - the image's and the chart's. Either drifting shows up as a
@@ -481,7 +850,7 @@ jobs:
   # nothing exercised. This does not reach the declared floor - kind cannot boot a node
   # that old - so it brackets what is actually supportable instead of pretending.
   chart-install:
-    name: Helm install (kind ${{ matrix.k8s }}${{ matrix.database == 'cloudnativepg' && ', CloudNativePG' || '' }}${{ matrix.connector == 'kubernetes' && ', Kubernetes connector' || '' }})
+    name: Helm install (kind ${{ matrix.k8s }}${{ matrix.helm && ', Helm 4' || '' }}${{ matrix.database == 'cloudnativepg' && ', CloudNativePG' || '' }}${{ matrix.connector == 'kubernetes' && ', Kubernetes connector' || '' }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -490,8 +859,10 @@ jobs:
         include:
           - k8s: v1.33.12
             node: kindest/node:v1.33.12@sha256:3f5c8443c620245e4d355cfe09e96a91ead32ceaa569d3f1ca9edf0cb2fe2ff4
+          # Helm 4 applies on the server side, where an upgrade that Helm 3 gets through can fail.
           - k8s: v1.36.1
             node: kindest/node:v1.36.1@sha256:3489c7674813ba5d8b1a9977baea8a6e553784dab7b84759d1014dbd78f7ebd5
+            helm: v4.2.2
           # The database run by the CloudNativePG operator instead of the bundled pod: the
           # script installs the operator, and deletes the primary to prove a write still
           # lands. One Kubernetes version is enough - what varies here is the operator.
@@ -513,7 +884,7 @@ jobs:
 
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
-          version: v3.16.4
+          version: ${{ matrix.helm || 'v3.16.4' }}
 
       # kind is compiled from its module, not downloaded as a release binary. That was
       # helm/kind-action, and on 2026-09-14 github.com answered 504 for exactly one file -
@@ -785,6 +1156,8 @@ jobs:
           docker build -t perspectivegraph-caddy:ci deploy/caddy
       - name: The dashboard lets an SSO sign-in finish
         run: bash scripts/dashboard-csp-smoke.sh perspectivegraph-dashboard:ci
+      - name: The dashboard reaches a backend that serves HTTPS itself, and checks who answers
+        run: bash scripts/dashboard-tls-smoke.sh perspectivegraph-dashboard:ci perspectivegraph-backend:ci
       # Installed from a SHA-pinned action rather than curling an install script off
       # a moving branch and piping it to a shell. The old form re-fetched whatever
       # `main` happened to contain at that moment and executed it in CI: a scanner

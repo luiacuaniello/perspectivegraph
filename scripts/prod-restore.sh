@@ -11,7 +11,8 @@
 # The dump goes into a new database first, and only once pg_restore has finished without an
 # error does it take the old one's place - so a dump that turns out to be damaged costs a
 # few minutes of downtime and nothing else. The backend and the backups are stopped for the
-# duration, so nothing writes in between, and started again at the end.
+# duration, so nothing writes in between, and started again at the end. Then comes a backup, so
+# that the newest dump holds what was restored.
 #
 # PG_RESTORE_YES=1 skips the confirmation (scripts/prod-smoke.sh, which runs this on every
 # change: a restore never run is a hope, not a backup).
@@ -99,3 +100,10 @@ pg psql -q -v ON_ERROR_STOP=1 -d postgres \
   -c "DROP DATABASE \"$db\" WITH (FORCE)" \
   -c "ALTER DATABASE \"$tmp\" RENAME TO \"$db\""
 say "restored $dump"
+trap - EXIT
+restart
+# The service goes by the age of the newest dump, which is of what this has just replaced: on
+# its own it would leave that one the newest for up to BACKUP_HOURS.
+say "backing up what was restored"
+docker compose run --rm -T backup once </dev/null ||
+  die "the restore is done, but the backup after it failed. Repeat it: docker compose run --rm backup once"

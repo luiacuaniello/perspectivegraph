@@ -1,7 +1,8 @@
 // Package action is the feedback layer. It consumes critical attack paths and
-// turns them into something actionable: a console/PR-comment diagram today,
-// and (roadmap) GitHub PR comments, policy-invariant failures, and
-// auto-remediation patches.
+// turns them into something actionable: a line in the log, a comment on the GitHub
+// pull request or GitLab merge request that opened one, a commit status on GitHub,
+// and, when somebody asks for it, a pull request with the generated fix.
+// repoguard.go decides which repositories any of it may write to.
 package action
 
 import (
@@ -26,9 +27,15 @@ func (m MultiSink) OnCriticalPaths(ctx context.Context, tenant string, paths []a
 }
 
 // ConsoleSink renders critical paths to the log. It satisfies analyzer.Sink.
-type ConsoleSink struct{}
+type ConsoleSink struct {
+	// Draw prints a drawing of each path under its line, for a person at a terminal. It is
+	// not JSON, so it has no place in a log a pipeline reads.
+	Draw bool
+}
 
-func (ConsoleSink) OnCriticalPaths(_ context.Context, _ string, paths []analyzer.AttackPath) {
+func (c ConsoleSink) OnCriticalPaths(ctx context.Context, _ string, paths []analyzer.AttackPath) {
+	// The drawing belongs to the line, and goes with it where the log level leaves it out.
+	draw := c.Draw && slog.Default().Enabled(ctx, slog.LevelWarn)
 	for _, p := range paths {
 		slog.Warn("critical attack path detected",
 			"id", p.ID,
@@ -37,7 +44,9 @@ func (ConsoleSink) OnCriticalPaths(_ context.Context, _ string, paths []analyzer
 			"target", p.Target().Name,
 			"hops", len(p.Steps),
 		)
-		fmt.Print(RenderPath(p))
+		if draw {
+			fmt.Print(RenderPath(p))
+		}
 	}
 }
 

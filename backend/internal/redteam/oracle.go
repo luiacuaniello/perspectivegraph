@@ -87,6 +87,9 @@ func (a Assertion) Key() string {
 type Result struct {
 	Decision Decision `json:"decision"`
 	Evidence string   `json:"evidence,omitempty"`
+	// Err says that no answer came back at all: AWS refused the call, throttled it, or was
+	// not reached. An Inconclusive result without it is an answer that settles nothing.
+	Err error `json:"-"`
 }
 
 // Oracle settles a single assertion against reality. Implementations MUST be

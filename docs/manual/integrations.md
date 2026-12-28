@@ -14,47 +14,62 @@ Crucially a connector publishes onto the **same bus** as the webhooks, so it
 reuses the entire pipeline unchanged - identity resolution, the graph, the
 analyzer. The **`aws`** connector doesn't even add new parsing: it pulls the EC2
 `describe-*` network state and IAM authorization details and feeds them straight
-into the existing `cloudnet`/`iam` collectors. The **`azure`** connector adds a
-thin mapping layer - Azure's native model differs, so NSG CIDR rules become security
-groups, NSG **ASG** sources become SG-to-SG (the east-west micro-segmentation that
-lets the exposed tier reach the sensitive asset), VMs become instances bound to their
-NSGs and ASGs, and VNet peerings become VPC peerings, then the **same** `cloudnet`
-collector parses the result. The acquisition sits behind a
-swappable transport - **`fixtures`** (local JSON, so the whole pull pipeline is
-provable with zero credentials) and a live SDK path (`aws-sdk-go-v2` for AWS,
-read-only with optional cross-account `AssumeRole`; `azure-sdk-for-go` is the
-wired extension point for Azure).
+into the existing `cloudnet`/`iam` collectors. It has two modes: **`fixtures`** reads
+sample files, so the whole pull can be tried with no credentials, and **`sdk`** reads the
+account itself (`aws-sdk-go-v2`, read-only, with an optional cross-account `AssumeRole`).
+
+The **`azure`** connector reads no Azure account yet: it has `fixtures` mode only, for the
+project's own sample, `backend/testdata/azure-network-sample.json`. No Azure tool writes a file
+of that shape. What it shows is the mapping onto the **same** `cloudnet` collector: NSG CIDR
+rules become security groups, NSG **ASG** sources become SG-to-SG, VMs become instances bound
+to their NSGs and ASGs, and VNet peerings become VPC peerings.
+
+To see both pull with no cloud account, from the repository's root (`make run-backend` starts the
+engine in `backend/`, so the paths are relative to that folder):
 
 ```bash
-# Demo (no cloud account): pull from local describe-* / normalized JSON
 CONNECTORS_ENABLED=aws,azure AWS_CONNECTOR_MODE=fixtures AZURE_CONNECTOR_MODE=fixtures \
-  AWS_FIXTURES_DIR=./backend/testdata AZURE_FIXTURES_DIR=./backend/testdata
-curl -s localhost:8081/connectors | jq   # per-connector health: last run, last error, events
-
-# Live (read-only): assume a cross-account role and pull EC2 + IAM
-CONNECTORS_ENABLED=aws AWS_CONNECTOR_MODE=sdk AWS_REGION=us-east-1 \
-  AWS_ROLE_ARN=arn:aws:iam::<account>:role/PerspectiveGraphReadOnly
-# grant only: ec2:Describe*, iam:GetAccountAuthorizationDetails, iam:ListInstanceProfiles,
-# iam:GetPolicy + iam:GetPolicyVersion (to resolve permissions-boundary documents),
-# eks:ListClusters, eks:ListAccessEntries, eks:ListAssociatedAccessPolicies,
-# lambda:ListFunctions, lambda:GetFunctionUrlConfig, lambda:GetPolicy, lambda:ListTags,
-# ecs:ListClusters, ecs:ListServices, ecs:DescribeServices, ecs:DescribeTaskDefinition,
-# elasticloadbalancing:DescribeLoadBalancers, elasticloadbalancing:DescribeListeners,
-# elasticloadbalancing:DescribeTargetGroups, elasticloadbalancing:DescribeTargetHealth,
-# apigateway:GET (REST, HTTP and WebSocket APIs, their stages, routes and integrations)
-# (all covered by the AWS-managed SecurityAudit policy)
-# plus, for EKS Pod Identity, which SecurityAudit covers only since November 2026:
-# eks:ListPodIdentityAssociations, eks:DescribePodIdentityAssociation
-# - deploy/aws has this role ready to deploy; see "The read-only role" below.
-
-# Multi-account: one role per account, comma-separated, pulled in a single pass.
-CONNECTORS_ENABLED=aws AWS_CONNECTOR_MODE=sdk AWS_REGION=us-east-1 \
-  AWS_ROLE_ARN=arn:aws:iam::111111111111:role/PerspectiveGraphReadOnly,arn:aws:iam::222222222222:role/PerspectiveGraphReadOnly
-
-# See what the live connector discovers before wiring it in (describe-* only):
-AWS_REGION=us-east-1 ROLE_ARN=arn:aws:iam::<account>:role/PerspectiveGraphReadOnly \
-  make validate-aws       # internet-exposed seeds vs SG-open-but-suppressed, with reasons
+  AWS_FIXTURES_DIR=./testdata AZURE_FIXTURES_DIR=./testdata make run-backend
 ```
+
+`curl -s localhost:8081/connectors` in another terminal then says, for each connector, when it
+last ran, its last error and how many events it sent.
+
+A real account is read through a read-only role in it (`111111111111` stands for the account's
+id):
+
+```bash
+CONNECTORS_ENABLED=aws AWS_CONNECTOR_MODE=sdk AWS_REGION=us-east-1 \
+  AWS_ROLE_ARN=arn:aws:iam::111111111111:role/PerspectiveGraphReadOnly make run-backend
+```
+
+Several accounts are read in a single pass: name one role per account in `AWS_ROLE_ARN`,
+separated by commas. The role needs these permissions, and no others:
+
+```text
+ec2:Describe*
+iam:GetAccountAuthorizationDetails, iam:ListInstanceProfiles
+iam:GetPolicy, iam:GetPolicyVersion (the documents of permissions boundaries)
+eks:ListClusters, eks:ListAccessEntries, eks:ListAssociatedAccessPolicies
+lambda:ListFunctions, lambda:GetFunctionUrlConfig, lambda:GetPolicy, lambda:ListTags
+ecs:ListClusters, ecs:ListServices, ecs:DescribeServices, ecs:DescribeTaskDefinition
+elasticloadbalancing:DescribeLoadBalancers, elasticloadbalancing:DescribeListeners
+elasticloadbalancing:DescribeTargetGroups, elasticloadbalancing:DescribeTargetHealth
+apigateway:GET (REST, HTTP and WebSocket APIs, their stages, routes and integrations)
+eks:ListPodIdentityAssociations, eks:DescribePodIdentityAssociation
+```
+
+The AWS-managed `SecurityAudit` policy has them all, the last line only since November 2026.
+[`deploy/aws`](#the-read-only-role) has the role ready to deploy.
+
+To see what the connector finds before you turn it on (it only reads):
+
+```bash
+AWS_REGION=us-east-1 ROLE_ARN=arn:aws:iam::111111111111:role/PerspectiveGraphReadOnly make validate-aws
+```
+
+It lists what is exposed to the internet, and what a security group opens while something else
+keeps it closed, with the reasons.
 
 **Several accounts, one estate.** `AWS_ROLE_ARN` takes a list, and each account's assets
 are qualified with the account id AWS reports for its own credentials
@@ -72,6 +87,10 @@ it has the read-only policy; it does not have to trust itself. In an EKS pod wit
 roles in `AWS_CONNECTOR_ROLE_ARN`, which says the same as `AWS_ROLE_ARN` and wins over it: there EKS
 sets `AWS_ROLE_ARN` to the pod's own role. The chart does that for you, from
 `connectors.aws.roleArn`.
+
+**One Region.** The connector reads the Region in `AWS_REGION` and no other. What the account
+runs elsewhere is not in the graph until you
+[send it](connect-your-own.md#more-clusters-and-more-accounts).
 
 **STS.** The connector asks AWS STS (`sts.<region>.amazonaws.com`) which account it reads, and
 with a role to assume (`AWS_ROLE_ARN`, IRSA, a profile's `role_arn`) it signs in there too:
@@ -104,12 +123,17 @@ be read. The one choice is who may assume it:
 | Anywhere else: a VM, another account, a CI job | `TrustedPrincipalArn`, the role or user it runs as (`trusted_principal_arns`) | `AWS_ROLE_ARN` is the role's ARN. |
 | Across several accounts | In each other account, `TrustedPrincipalArn` is the backend's own role; on that role, `AssumableRoleArns` lists them (`assumable_role_arns`) | `AWS_ROLE_ARN` lists them all, comma-separated, and the backend's own role, if it may read, to read its account too. |
 
+For the first, on a cluster called `prod-eu`, with the release `perspective` in the namespace
+`perspectivegraph`:
+
 ```bash
 aws cloudformation deploy --stack-name perspectivegraph-readonly \
   --template-file deploy/aws/readonly-role.cfn.yaml --capabilities CAPABILITY_NAMED_IAM \
   --parameter-overrides TrustEksPodIdentity=true
-aws eks create-pod-identity-association --cluster-name <cluster> --namespace <namespace> \
-  --service-account <release>-perspectivegraph-backend --role-arn <the stack's RoleArn output>
+role=$(aws cloudformation describe-stacks --stack-name perspectivegraph-readonly \
+  --query "Stacks[0].Outputs[?OutputKey=='RoleArn'].OutputValue" --output text)
+aws eks create-pod-identity-association --cluster-name prod-eu --namespace perspectivegraph \
+  --service-account perspective-perspectivegraph-backend --role-arn "$role"
 ```
 
 There is no external ID: it guards a third party that assumes roles for many customers, and
@@ -122,7 +146,7 @@ ECS task - needs a policy of yours that allows `sts:AssumeRole` on the roles of 
 A backend on EKS Pod Identity that reads other accounts needs one more permission: EKS tags its
 session, and AWS passes the tags on to every role it assumes. So those roles have to trust it
 with `sts:TagSession` beside `sts:AssumeRole`, and its own role has to allow both. The two
-templates do, from 1.44.2. With roles of your own, add it, or make the association with
+templates do, from 1.45.0. With roles of your own, add it, or make the association with
 `--disable-session-tags`.
 
 Checked on a real account, at no cost (IAM only): a hub role and a target role from the
@@ -193,18 +217,22 @@ laptop, a VM in another cloud - it has no credentials of its own, and
 [`docker-compose.aws.yml`](../../docker-compose.aws.yml) hands it yours, read-only:
 
 ```bash
-AWS_PROFILE=<profile> AWS_REGION=eu-west-1 make up-aws
-AWS_PROFILE=<profile> AWS_REGION=eu-west-1 \
-  AWS_ROLE_ARN=arn:aws:iam::<account>:role/PerspectiveGraphReadOnly make up-aws   # read as the role
+AWS_PROFILE=my-profile AWS_REGION=eu-west-1 make up-aws
+```
+
+To read as the role above, and not as yourself:
+
+```bash
+AWS_PROFILE=my-profile AWS_REGION=eu-west-1 \
+  AWS_ROLE_ARN=arn:aws:iam::111111111111:role/PerspectiveGraphReadOnly make up-aws
 ```
 
 It mounts `~/.aws` read-only - a profile with keys, one that assumes a role, or an SSO profile
 you have logged in with - and passes credentials already in the environment (`aws-vault`,
 `granted`, `aws configure export-credentials`), which win over the profile as they do for the
 AWS CLI. Before starting it checks that the profile exists and that the backend can read the
-files; then it waits for the first pull and prints its outcome. Assume the role above rather
-than reading as yourself: the connector only reads, but a profile that can write is one that
-can write.
+files; then it waits for the first pull and prints its outcome. The role is the better choice:
+the connector only reads, but a profile that can write is one that can write.
 
 On Linux the backend's user (uid 65532) cannot open a credentials file that is yours and 600,
 which is how `aws configure` writes it - a bind mount keeps the host's owners and modes, where
@@ -225,7 +253,7 @@ hands it to the same collector, so what it finds is what the dump finds.
 helm install perspective oci://ghcr.io/luiacuaniello/charts/perspectivegraph \
   --set secrets.generate=true \
   --set 'connectors.enabled={kubernetes}' \
-  --set connectors.kubernetes.clusterName=prod-eu     # on EKS: the EKS cluster's name
+  --set connectors.kubernetes.clusterName=prod-eu
 ```
 
 - **Access.** The chart binds a ClusterRole to the backend's service account: `get` and
@@ -234,17 +262,18 @@ helm install perspective oci://ghcr.io/luiacuaniello/charts/perspectivegraph \
   connector's list of kinds the same. It is the one case in which the backend mounts a
   Kubernetes API token; it reads the API with it, verifying the server against the
   cluster's CA, and re-reads the token on every pull because Kubernetes rotates it.
-- **The name.** `clusterName` is required: names repeat across clusters, and on EKS it is
-  how the cluster's objects meet the AWS connector's Pod Identity associations and access
-  entries. `awsAccount` names the account its nodes run in, so a pod's escape to its node
-  meets the instance the AWS connector reads.
+- **The name.** `clusterName` is required: names repeat across clusters. On EKS give the EKS
+  cluster's own name, which is how the cluster's objects meet the AWS connector's Pod
+  Identity associations and access entries. `awsAccount` names the account its nodes run
+  in, so a pod's escape to its node meets the instance the AWS connector reads.
 - **What disappears.** A pull that read every kind is a complete snapshot of the cluster
   (`cluster:<name>`, the scope a posted dump declares with `?snapshot=`), so a pod, binding
   or service account that is gone leaves the graph at the next pull. A pull that could not
   read a kind - a 403 from a role edited by hand - still adds and refreshes what it read,
   but retracts nothing, and `GET /connectors` reports the kind it was refused.
 - **Other clusters.** It reads the cluster it runs in. For another one, send its dump with
-  `perspectivegraph ingest -cluster <name> -snapshot cluster:<name> k8s -` from a job there.
+  `perspectivegraph ingest -cluster <name> -account <id> -snapshot cluster:<name> k8s -` from a
+  job there; `-account` is for a cluster on EKS, and says what `awsAccount` says.
 
 Checked on a kind cluster with nothing posted to the engine: a workload behind an Ingress,
 whose service account was bound to `cluster-admin`, came out of the connector's pulls as
@@ -302,14 +331,10 @@ explicit owner tag always wins.
 The modern breach often starts before runtime - a tampered build, an unsigned
 image, a poisoned dependency. The **supply-chain collector** (`/ingest/supplychain`)
 stamps each image with its trust signals and bill of materials, assembled from
-the tools you already run:
-
-```bash
-syft "$IMG" -o cyclonedx-json > sbom.json
-cosign verify "$IMG"                                  && SIGNED=true  || SIGNED=false
-cosign verify-attestation --type slsaprovenance "$IMG" # SLSA build attestation
-curl -X POST "$INGEST/ingest/supplychain" -d "{\"image\":\"$IMG\",\"signed\":$SIGNED,\"slsa_level\":3,\"sbom\":$(cat sbom.json)}"
-```
+the tools you already run: `syft` writes the bill, and `cosign` says whether the image and its
+build attestation carry your signature.
+[The step for your CI](onboarding.md#supply-chain-provenance-cosign--slsa--sbom) is in the
+onboarding runbook.
 
 The image gets `signed` / `slsaLevel` / `sbomComponents`, and every SBOM
 component becomes a `Library`/`Package` the image **DEPENDS_ON** (the full bill,
@@ -319,7 +344,7 @@ package - read from its `purl`, so a Maven component is `groupId:artifactId` - a
 its version. Crucially, an **unsigned image is
 treated as a tampering vector**: the built-in invariant
 **`no-internet-to-unsigned-image`** fires when one is reachable from the internet,
-and the kill chain flags the image **⚠ unsigned** - so "this prod image isn't
+and the routes through it mark the image *unsigned* - so "this prod image isn't
 signed *and* sits on a path to the sensitive asset" surfaces as a policy violation,
 not a footnote. `sbom` accepts a plain component list or a CycloneDX document
 (raw `syft`/`trivy` output), so real tool output drops in unchanged.
@@ -334,7 +359,7 @@ ref is strong (`0.85`), a bare name is a weak correlation worth verifying
 (`0.6`), and a weaker join lowers the stitched edge's probability so a path
 resting on a shaky correlation scores below one built on a hard identity. The
 provenance rides on the node (`resolutionMethod` / `resolutionConfidence` /
-`resolutionAlias`) and surfaces in the kill chain as a **"⚠ heuristic join · N%"**
+`resolutionAlias`) and surfaces in the kill chain as an **inferred link · N%**
 badge - so an analyst can *see, and distrust,* a heuristic correlation instead
 of mistaking it for ground truth. A guess never replaces a fact: when one source
 states a link another inferred, the stated one stays whichever arrives first, and
@@ -348,10 +373,11 @@ vulnerabilities *known exploited in the wild*) and **FIRST EPSS** (the
 probability of exploitation in the next 30 days). KEV/EPSS reweight the `AFFECTS`
 edge so path scores reflect real exploitation likelihood, not a severity guess -
 and a KEV CVE on a *reachable, runtime-confirmed* path is the strongest
-prioritization signal there is: theoretical → exploited-somewhere → exploited-here.
+prioritization signal there is: theoretical → exploited-somewhere → exploited-here. The
+engine fetches both from CISA and FIRST, and keeps a copy:
 
 ```bash
-THREATINTEL=on make run-backend   # fetches live from CISA + FIRST (cached)
+THREATINTEL=on make run-backend
 ```
 
 Disabled by default (zero network); the `AFFECTS` edge then keeps its

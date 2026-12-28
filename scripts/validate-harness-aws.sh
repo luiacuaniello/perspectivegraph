@@ -9,8 +9,9 @@
 # briefly opens the scenario instance's security group to 0.0.0.0/0, lets the read-only
 # connector snapshot the topology (seconds), and IMMEDIATELY closes it again. The box is
 # therefore world-exposed only for the snapshot; the verdict's exploit uses the scenario's
-# own API credentials, not the network. An EXIT trap re-closes the window even if this
-# script dies.
+# own API credentials, not the network. An EXIT trap closes the window even if this script
+# dies. When AWS does not confirm that it is closed, the last lines say so, with the command
+# that closes it, and the exit code is 1.
 #
 #   YOU manage the CloudGoat lifecycle (cost + risk stay in your hands):
 #     cd ~/labs/cloudgoat && cloudgoat create iam_privesc_by_attachment
@@ -38,6 +39,7 @@ ANALYZER_WAIT=${ANALYZER_WAIT:-35}
 GO=${GO:-go}; export GOTOOLCHAIN=${GOTOOLCHAIN:-go1.27.5}
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
 say()  { printf '\n\033[1;36m== %s\033[0m\n' "$*"; }
 ok()   { printf '  \033[32mok\033[0m %s\n' "$*"; }
 warn() { printf '  \033[33m!\033[0m  %s\n' "$*"; }
@@ -79,36 +81,88 @@ ok "security group: $SG_ID"
 
 # The engine ids the internet-exposed seed by the instance's Name tag, so capture it: it is
 # how step 4 tells THIS scenario's path from any pre-existing graph data (a shared stack may
-# already hold demo or other real topology). Empty is tolerated (step 4 falls back).
-INSTANCE_NAME=$(aws ec2 describe-instances --region "$REGION" \
-  --filters "Name=instance.group-id,Values=$SG_ID" "Name=instance-state-name,Values=running" \
-  --query 'Reservations[0].Instances[0].Tags[?Key==`Name`].Value|[0]' --output text 2>/dev/null)
-[ "$INSTANCE_NAME" = "None" ] && INSTANCE_NAME=""
-ok "scenario seed: ${INSTANCE_NAME:-<unnamed - will match any new internet seed>}"
+# already hold demo or other real topology). Without it there is nothing to open the window for.
+if ! INSTANCE_NAME=$(aws ec2 describe-instances --region "$REGION" \
+    --filters "Name=instance.group-id,Values=$SG_ID" "Name=instance-state-name,Values=running" \
+    --query 'Reservations[0].Instances[0].Tags[?Key==`Name`].Value|[0]' --output text 2>"$TMP/aws.err"); then
+  AWS_SAID=$(cat "$TMP/aws.err")
+  die "AWS did not say which instance is behind $SG_ID: ${AWS_SAID#$'\n'}"
+fi
+case "$INSTANCE_NAME" in
+  "" | None) die "no running instance with a Name tag behind $SG_ID: step 4 finds the scenario's path by that name" ;;
+esac
+ok "scenario seed: $INSTANCE_NAME"
+
+# Built now: the first build takes minutes, and the window is open for what comes after it.
+(cd "$ROOT/backend" && "$GO" build -o "$TMP/pg" ./cmd/perspectivegraph) || die "CLI build failed"
 
 # ── Open the window, snapshot, and ALWAYS close it (trap) ────────────
+RULE=(--region "$REGION" --group-id "$SG_ID" --protocol tcp --port 22 --cidr 0.0.0.0/0)
+BY_HAND="${AWS_PROFILE:+AWS_PROFILE=$AWS_PROFILE }aws ec2"   # the reader's shell may have another profile
 WINDOW_OPEN=""
+WAS_THERE=""        # the rule was in the group before this run
+AWS_SAID=""
+# close_window says CLOSED only when AWS took the rule away, or answers that there is none.
+# A refusal can pass - a throttled call - so it asks three times.
 close_window() {
   [ -n "$WINDOW_OPEN" ] || return 0
-  aws ec2 revoke-security-group-ingress --region "$REGION" --group-id "$SG_ID" \
-    --protocol tcp --port 22 --cidr 0.0.0.0/0 >/dev/null 2>&1 || true
-  warn "internet window CLOSED (revoked 0.0.0.0/0 on $SG_ID:22)"
-  WINDOW_OPEN=""
+  local pause
+  for pause in 0 2 5; do
+    sleep "$pause"
+    if AWS_SAID=$(aws ec2 revoke-security-group-ingress "${RULE[@]}" 2>&1) ||
+      [[ "$AWS_SAID" == *InvalidPermission.NotFound* ]]; then
+      WINDOW_OPEN=""
+      warn "internet window CLOSED (revoked 0.0.0.0/0 on $SG_ID:22)"
+      if [ -n "$WAS_THERE" ]; then
+        warn "that rule was there before this run. If you need it, put it back:"
+        warn "  $BY_HAND authorize-security-group-ingress ${RULE[*]}"
+      fi
+      return 0
+    fi
+  done
+  return 1
 }
-cleanup() { close_window; rm -rf "$TMP"; }
+cleanup() {
+  local code=$?
+  # A second Ctrl-C would end the script here, and leave the machine open.
+  trap '' INT TERM HUP
+  rm -rf "$TMP"
+  if [ -n "$WINDOW_OPEN" ]; then warn "closing the internet window on $SG_ID:22; this can take a few seconds"; fi
+  if ! close_window; then
+    code=1
+    {
+      printf '  \033[31mx\033[0m  the internet window may still be OPEN: AWS did not confirm that 0.0.0.0/0 is gone from %s\n' "$SG_ID:22"
+      printf '     AWS said: %s\n' "${AWS_SAID#$'\n'}"
+      printf '     Close it now, with credentials that work:\n'
+      printf '       %s revoke-security-group-ingress %s\n' "$BY_HAND" "${RULE[*]}"
+    } >&2
+  fi
+  exit "$code"
+}
 trap cleanup EXIT
 
 say "2. open a brief internet window so the engine sees the instance as a seed"
-aws ec2 authorize-security-group-ingress --region "$REGION" --group-id "$SG_ID" \
-  --protocol tcp --port 22 --cidr 0.0.0.0/0 >/dev/null 2>&1 && WINDOW_OPEN=1 \
-  || warn "authorize returned non-zero (rule may already exist) - continuing"
+WINDOW_OPEN=1       # before the call: one whose answer is lost may have opened it
+if ! AWS_SAID=$(aws ec2 authorize-security-group-ingress "${RULE[@]}" 2>&1); then
+  case "$AWS_SAID" in
+    *InvalidPermission.Duplicate*)
+      WAS_THERE=1
+      warn "0.0.0.0/0 was already allowed on $SG_ID:22 - by an earlier run that was cut short, or by you" ;;
+    # AWS's own failure, not a refusal: the rule may be there all the same, so the window counts
+    # as open, and the trap closes it.
+    *"(Internal"* | *"Unavailable)"* | *"(RequestTimeout"* | *"An error occurred (5"[0-9][0-9]")"* | *"(reached max retries"*)
+      die "AWS broke off while opening the window: ${AWS_SAID#$'\n'}" ;;
+    *"An error occurred ("*)
+      WINDOW_OPEN=""
+      die "AWS refused to open the window: ${AWS_SAID#$'\n'}" ;;
+    *) die "AWS did not say whether the window opened: ${AWS_SAID#$'\n'}" ;;
+  esac
+fi
 ok "internet window OPEN on $SG_ID:22 (will close right after the snapshot)"
 
 say "3. read the REAL topology (read-only) and push it into the stack"
-$GO build -o "$TMP/pg" "$ROOT/backend/cmd/perspectivegraph" 2>/dev/null \
-  || (cd "$ROOT/backend" && $GO build -o "$TMP/pg" ./cmd/perspectivegraph) || die "CLI build failed"
 "$TMP/pg" awscollect -region "$REGION" -role "$ROLE_ARN" -ingest "$INGEST_URL" || die "awscollect failed"
-close_window   # exposure ends here - the snapshot is in; the box is private again
+close_window || exit 1   # exposure ends here - the snapshot is in; the box is private again
 
 # ── Score: did a complete internet → sensitive-asset path form? ──────
 say "4. wait for the analyzer, then find THIS scenario's path (by its real seed name)"
@@ -118,9 +172,6 @@ sleep "$ANALYZER_WAIT"
 # the wrong path. limit is generous so a low-priority scenario path is not cut off.
 ALL=$(curl -s -X POST "$API_URL/graphql" -H 'Content-Type: application/json' \
   -d '{"query":"{ attackPaths(limit:200){ id score priority nodes { name } } }"}')
-if [ -z "$INSTANCE_NAME" ]; then
-  die "no instance name to match on; cannot isolate the scenario's path from other graph data"
-fi
 PATHS=$(printf '%s' "$ALL" | jq -c --arg seed "$INSTANCE_NAME" \
   '[.data.attackPaths[] | select(([.nodes[].name] | index($seed)) != null) | {id, score, priority, route: ([.nodes[].name] | join(" -> "))}]')
 n=$(printf '%s' "$PATHS" | jq 'length')

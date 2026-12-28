@@ -181,9 +181,15 @@ func TestSealExistingSealsBeforeTheStoresOpen(t *testing.T) {
 func TestSealStoresNeedsAKeyAndTakesNoArguments(t *testing.T) {
 	plaintextStores(t)
 	t.Setenv("STORE_ENCRYPTION_KEY", "")
-	if err := runSealStores(nil, io.Discard); err == nil {
-		t.Error("seal-stores ran without a key")
+	if err := runSealStores(nil, io.Discard); err == nil || !strings.Contains(err.Error(), "STORE_ENCRYPTION_KEY is empty") {
+		t.Errorf("without a key: %v, want it to say that there is none", err)
 	}
+	// A key that is there and cannot be read is another matter than no key.
+	t.Setenv("STORE_ENCRYPTION_KEY_FILE", filepath.Join(t.TempDir(), "nowhere"))
+	if err := runSealStores(nil, io.Discard); err == nil || !strings.Contains(err.Error(), "STORE_ENCRYPTION_KEY_FILE is set to") {
+		t.Errorf("with a key file that cannot be read: %v, want it to name the file", err)
+	}
+	t.Setenv("STORE_ENCRYPTION_KEY_FILE", "")
 	t.Setenv("STORE_ENCRYPTION_KEY", strings.Repeat("ab", 32))
 	if err := runSealStores([]string{"/data/suppressions.json"}, io.Discard); err == nil {
 		t.Error("seal-stores took a path as an argument; the stores come from the environment")

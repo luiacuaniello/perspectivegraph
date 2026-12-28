@@ -3,11 +3,16 @@
 package config
 
 import (
+	"cmp"
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type Config struct {
@@ -401,6 +406,10 @@ type Config struct {
 	// same shape as the production and auth gates.
 	SecretErrors []string
 
+	// IgnoredSettings collects the settings whose value could not be used - GRAPH_TTL=7d -
+	// and what is used instead. main logs them, one line each, and the start goes on.
+	IgnoredSettings []IgnoredSetting
+
 	LogLevel string
 	// LogFormat is "text" (human, the demo default) or "json" (log pipelines).
 	LogFormat string
@@ -416,6 +425,9 @@ func Load() Config {
 	loadDotEnv(filepath.Join("..", ".env"))
 
 	sec := &secretReader{}
+	set := &settingReader{}
+	getbool, getint, getfloat := set.getbool, set.getint, set.getfloat
+	getdur, getdurOrOff := set.getdur, set.getdurOrOff
 	cfg := Config{
 		PostgresDSN: sec.get("POSTGRES_DSN", buildPostgresDSN(sec)),
 		GraphStore:  strings.ToLower(strings.TrimSpace(getenv("GRAPH_STORE", "auto"))),
@@ -520,14 +532,14 @@ func Load() Config {
 		AuditRetention:    getdur("AUDIT_RETENTION", 0),
 		AuditReadsWindow:  getdurOrOff("AUDIT_READS_WINDOW", time.Minute),
 		SuppressionsPath:  getenv("SUPPRESSIONS_PATH", ""),
-		GovernanceBackend: getenv("GOVERNANCE_BACKEND", "file"),
+		GovernanceBackend: set.oneOf("GOVERNANCE_BACKEND", getenv("GOVERNANCE_BACKEND", "file"), "file", "postgres"),
 		HistoryPath:       getenv("HISTORY_PATH", ""),
 		TicketsPath:       getenv("TICKETS_PATH", ""),
 		TicketWebhookURL:  sec.get("TICKET_WEBHOOK_URL", ""),
 		ValidationsPath:   getenv("VALIDATIONS_PATH", ""),
 
 		AlertWebhookURL:    sec.get("ALERT_WEBHOOK_URL", ""),
-		AlertWebhookFormat: getenv("ALERT_WEBHOOK_FORMAT", "slack"),
+		AlertWebhookFormat: set.oneOf("ALERT_WEBHOOK_FORMAT", getenv("ALERT_WEBHOOK_FORMAT", "slack"), "slack", "generic"),
 
 		IngestRateRPS: getfloat("INGEST_RATE_RPS", 30),
 		APIRateRPS:    getfloat("API_RATE_RPS", 60),
@@ -554,9 +566,10 @@ func Load() Config {
 		K8SAWSAccount:    getenv("K8S_AWS_ACCOUNT", ""),
 		K8SFixturesDir:   getenv("K8S_FIXTURES_DIR", ""),
 
-		CORSAllowedOrigins:   getlist("CORS_ALLOWED_ORIGINS", "http://localhost:5173,http://localhost:3000"),
-		TrustedProxyCIDRs:    getlist("TRUSTED_PROXY_CIDRS", ""),
-		GraphQLIntrospection: strings.ToLower(strings.TrimSpace(getenv("GRAPHQL_INTROSPECTION", ""))),
+		CORSAllowedOrigins: getlist("CORS_ALLOWED_ORIGINS", "http://localhost:5173,http://localhost:3000"),
+		TrustedProxyCIDRs:  getlist("TRUSTED_PROXY_CIDRS", ""),
+		GraphQLIntrospection: set.oneOf("GRAPHQL_INTROSPECTION",
+			strings.ToLower(strings.TrimSpace(getenv("GRAPHQL_INTROSPECTION", ""))), "", "on", "off"),
 
 		StoreEncryptionKey: sec.get("STORE_ENCRYPTION_KEY", ""),
 		StoreSealExisting:  getbool("STORE_SEAL_EXISTING", false),
@@ -565,13 +578,15 @@ func Load() Config {
 		AuthLockoutThreshold: getint("AUTH_LOCKOUT_THRESHOLD", 50),
 		ExfilAlertThreshold:  getint("EXFIL_ALERT_THRESHOLD", 0),
 
-		LogLevel:  getenv("LOG_LEVEL", "info"),
-		LogFormat: getenv("LOG_FORMAT", "text"),
+		LogLevel: set.oneOf("LOG_LEVEL", getenv("LOG_LEVEL", "info"), "info", "debug", "warn", "error"),
+		LogFormat: set.oneOf("LOG_FORMAT",
+			strings.ToLower(strings.TrimSpace(getenv("LOG_FORMAT", "text"))), "text", "json"),
 	}
 	if cfg.NATSURL == "" && cfg.NATSEmbeddedDir == "" {
 		cfg.NATSURL = "nats://localhost:4222"
 	}
 	cfg.SecretErrors = sec.errs
+	cfg.IgnoredSettings = set.ignored
 	return cfg
 }
 
@@ -587,8 +602,16 @@ func buildPostgresDSN(sec *secretReader) string {
 	// "verify-full" (encrypt + verify the server cert). For full control of the DSN
 	// (e.g. sslrootcert), set POSTGRES_DSN directly and this builder is bypassed.
 	sslmode := getenv("POSTGRES_SSLMODE", "disable")
-	return "host=" + host + " port=" + port + " user=" + user +
-		" password=" + pass + " dbname=" + db + " sslmode=" + sslmode
+	return "host=" + quoteDSN(host) + " port=" + quoteDSN(port) + " user=" + quoteDSN(user) +
+		" password=" + quoteDSN(pass) + " dbname=" + quoteDSN(db) + " sslmode=" + quoteDSN(sslmode)
+}
+
+// quoteDSN writes a value for the key=value string above, where a blank ends a bare value
+// and a backslash takes the next character as it is. In quotes, with those two escaped, a
+// password reaches the database as it was set. Only a line end behind it is dropped, as from a
+// secret's file: a Kubernetes Secret made with `echo` or from a file has one.
+func quoteDSN(v string) string {
+	return "'" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(trimSecret([]byte(v))) + "'"
 }
 
 func getenv(key, def string) string {
@@ -660,7 +683,29 @@ func getlist(key, def string) []string {
 	return out
 }
 
-func getbool(key string, def bool) bool {
+// IgnoredSetting is a setting whose value could not be used, so that its default is.
+type IgnoredSetting struct {
+	Key, Value string
+	Using      string // what is used instead
+	Want       string // what the setting takes
+}
+
+// settingReader reads the settings that are a number, a duration, a switch or one of a few
+// words. A value it cannot use is replaced by the default and noted: GRAPH_TTL=7d looks
+// right, and without a word about it pruning would be off for good. No setting that holds a
+// secret may be read here, because the note carries the value to the log.
+type settingReader struct{ ignored []IgnoredSetting }
+
+func (s *settingReader) ignore(key, value, using, want string) {
+	// None of these settings takes a long value, or an address. Such a one was meant for another
+	// setting, a token or a webhook's URL say, and is not written out.
+	if n := utf8.RuneCountInString(value); n > 12 || strings.Contains(value, "@") || strings.Contains(value, "://") {
+		value = fmt.Sprintf("(%d characters, not shown)", n)
+	}
+	s.ignored = append(s.ignored, IgnoredSetting{Key: key, Value: value, Using: using, Want: want})
+}
+
+func (s *settingReader) getbool(key string, def bool) bool {
 	if v, ok := os.LookupEnv(key); ok && v != "" {
 		switch strings.ToLower(v) {
 		case "1", "true", "yes", "on":
@@ -668,49 +713,95 @@ func getbool(key string, def bool) bool {
 		case "0", "false", "no", "off":
 			return false
 		}
+		s.ignore(key, v, strconv.FormatBool(def), "true or false")
 	}
 	return def
 }
 
 // getint parses an int env var, falling back to def on absence/parse error.
-func getint(key string, def int) int {
+func (s *settingReader) getint(key string, def int) int {
 	if v, ok := os.LookupEnv(key); ok && v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
 			return n
 		}
+		s.ignore(key, v, strconv.Itoa(def), "a whole number")
 	}
 	return def
 }
 
 // getfloat parses a float env var, falling back to def on absence/parse error.
 // A negative value is kept (callers treat <=0 as "disabled").
-func getfloat(key string, def float64) float64 {
+func (s *settingReader) getfloat(key string, def float64) float64 {
 	if v, ok := os.LookupEnv(key); ok && v != "" {
 		if f, err := strconv.ParseFloat(v, 64); err == nil {
 			return f
 		}
+		s.ignore(key, v, strconv.FormatFloat(def, 'g', -1, 64), "a number, without a unit")
 	}
 	return def
 }
 
 // getdur parses a positive duration; zero, negative or malformed values fall
-// back to the default (a non-positive interval would panic time.NewTicker).
-func getdur(key string, def time.Duration) time.Duration {
+// back to the default (a non-positive interval would panic time.NewTicker). Zero is
+// what is asked for where the default is zero: off.
+func (s *settingReader) getdur(key string, def time.Duration) time.Duration {
 	if v, ok := os.LookupEnv(key); ok && v != "" {
-		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+		if d, err := time.ParseDuration(v); err == nil && (d > 0 || d == def) {
 			return d
 		}
+		s.ignore(key, v, durationUsed(def), wantDuration(v, "more than zero, with its unit: 30s, 15m or 168h"))
 	}
 	return def
 }
 
 // getdurOrOff is getdur for a setting that zero turns off: "0" is zero, and a negative or
 // malformed value falls back to the default.
-func getdurOrOff(key string, def time.Duration) time.Duration {
+func (s *settingReader) getdurOrOff(key string, def time.Duration) time.Duration {
 	if v, ok := os.LookupEnv(key); ok && v != "" {
 		if d, err := time.ParseDuration(v); err == nil && d >= 0 {
 			return d
 		}
+		s.ignore(key, v, durationUsed(def), wantDuration(v, "0, or a number with its unit: 30s, 15m or 168h"))
+	}
+	return def
+}
+
+func durationUsed(def time.Duration) string {
+	if def == 0 {
+		return "0 (off)"
+	}
+	return def.String()
+}
+
+// inDays matches a duration in days or weeks, which most tools take and Go does not.
+var inDays = regexp.MustCompile(`(?i)^\s*(\d{1,5})\s*(d|days?|w|weeks?)\s*$`)
+
+// wantDuration says how to write v, a duration that could not be used: in hours, when it is
+// in days or weeks. Those are not read as hours, because an install that has carried
+// GRAPH_TTL=7d without effect would start to delete at an upgrade.
+func wantDuration(v, otherwise string) string {
+	m := inDays.FindStringSubmatch(v)
+	if m == nil {
+		return otherwise
+	}
+	hours, _ := strconv.Atoi(m[1])
+	hours *= 24
+	if strings.EqualFold(m[2][:1], "w") {
+		hours *= 7
+	}
+	return strconv.Itoa(hours) + "h: the longest unit is h"
+}
+
+// oneOf is v when it is one of the words a setting takes, def among them, and def when it is
+// not. A word counts as the docs write it: to read "Postgres" as postgres from one release
+// to the next would move an install's triage to another store.
+func (s *settingReader) oneOf(key, v, def string, others ...string) string {
+	if v == def || slices.Contains(others, v) {
+		return v
+	}
+	if v != "" {
+		words := strings.TrimPrefix(def+", "+strings.Join(others, ", "), ", ")
+		s.ignore(key, v, cmp.Or(def, "as if it were not set"), words)
 	}
 	return def
 }

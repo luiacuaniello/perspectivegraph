@@ -76,15 +76,15 @@ and each opens with a comment saying what it is for (`go doc ./internal/<package
 
 ## Dev loop
 
-```bash
-make up              # Postgres+AGE via docker compose
-make run-backend     # Go backend, the bus inside it (falls back to in-memory graph if no Postgres)
-make run-frontend    # Vite dev server on :5173
-make seed            # feed sample data → ranked attack paths appear
-make seed-discovery  # K8s + cloud-network + IAM + SSO topology (auto-discovered)
-make test            # Go tests (CGO disabled for static, portable binaries)
-make test-race       # the same tests under the race detector, as CI runs them (needs a C compiler)
-```
+| Command | What it does |
+|---|---|
+| `make up` | Starts Postgres+AGE with Docker Compose. |
+| `make run-backend` | Runs the Go backend with the bus inside it. Without Postgres it keeps the graph in memory. |
+| `make run-frontend` | Runs the Vite dev server on `:5173`. |
+| `make seed` | Feeds sample data, and ranked attack paths appear. |
+| `make seed-discovery` | Feeds a topology of Kubernetes, cloud network, IAM and SSO, which the collectors discover. |
+| `make test` | Runs the Go tests, with CGO off, as the released binaries are built. |
+| `make test-race` | Runs them under the race detector, as CI does. It needs a C compiler. |
 
 > The backend builds with `CGO_ENABLED=0` (see the Makefile) for static binaries
 > and Go's pure-Go resolver. Keep new dependencies pure-Go so this holds.
@@ -96,19 +96,23 @@ make test-race       # the same tests under the race detector, as CI runs them (
 
 ### Checks CI runs - run them locally before a PR
 
+The backend, with Go 1.27: build, vet and tests, the tests again under the race detector, which
+needs cgo and is slower, then known vulnerabilities in the dependencies and insecure code. The
+last line checks the Caddy that the single-VM recipe builds, a module of its own:
+
 ```bash
-# Backend (go1.27): build, vet, tests, dependency vulns, and SAST
 cd backend
 GOTOOLCHAIN=go1.27.5 CGO_ENABLED=0 go build ./... && go vet ./... && go test ./...
-GOTOOLCHAIN=go1.27.5 CGO_ENABLED=1 go test -race ./...   # the detector is cgo; slower
+GOTOOLCHAIN=go1.27.5 CGO_ENABLED=1 go test -race ./...
 go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 go run github.com/securego/gosec/v2/cmd/gosec@v2.29.0 -quiet -exclude=G104 ./...
-
-# The Caddy the single-VM recipe builds, a module of its own: dependency vulns
 (cd ../deploy/caddy && go run golang.org/x/vuln/cmd/govulncheck@latest ./...)
+```
 
-# Frontend: types, build, unit tests
-cd ../frontend && npx tsc --noEmit && npm run build && npm test
+The frontend, from the repository's folder: types, build and unit tests:
+
+```bash
+cd frontend && npx tsc --noEmit && npm run build && npm test
 ```
 
 CI also runs **gitleaks** (secret scan), `npm audit`, a Trivy image scan, and an
@@ -160,8 +164,10 @@ Every commit must carry a `Signed-off-by:` line. It is the
 are certifying is not behind a link - and it says, in short, that you wrote the change or
 otherwise have the right to submit it under this project's licence.
 
+`-s` adds the line, with the name and the address git has for you:
+
 ```bash
-git commit -s -m "fix: ..."     # appends the line using your git user.name / user.email
+git commit -s -m "fix: ..."
 ```
 
 A DCO rather than a CLA on purpose: a CLA is a document somebody's legal team has to
@@ -225,8 +231,8 @@ licence named without its text.
   digest also sit in files no Dependabot ecosystem reads, and a Go test fails until they
   match. On the pull request's branch, `make sync-pins` carries the pin across.
 - **Node is pinned once, and npm comes with it.** The only place Node is named is the
-  build stage of `frontend/Dockerfile`, by exact version and digest - Node 24.21.0, which
-  ships npm 11.19.0. CI's `setup-node` and `make lockfile` read it through
+  build stage of `frontend/Dockerfile`, by exact version and digest; the npm in use is the
+  one that Node ships. CI's `setup-node` and `make lockfile` read it through
   `scripts/node-image.sh`, so a Dependabot bump of that line is a complete one; to change
   Node by hand, change that line and nothing else. Nothing installs npm over it:
   `npm install -g npm@x` pins a version but fetches it unauthenticated, which is a
@@ -252,10 +258,9 @@ licence named without its text.
   (`feat:`, `fix:`, `docs:`, `chore:`, …) - they drive the automated CHANGELOG and
   versioning (release-please), as [RELEASES.md](RELEASES.md) describes. One fact per
   message line; explain the *why*.
-  Enable the bundled git hooks once so a bad commit message or a stray secret is
-  caught before it leaves your machine:
+  Enable the bundled git hooks once, so that a bad commit message is caught as you write it
+  and a stray secret before you push it:
 
   ```bash
-  git config core.hooksPath .githooks   # commit-msg (conventional) + pre-push (gitleaks)
+  git config core.hooksPath .githooks
   ```
-```

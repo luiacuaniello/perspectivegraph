@@ -28,17 +28,26 @@ tables or AGE) sets the fetch cost.
 
 ## Measure it
 
-With the stack up (`make up-full`):
+With the stack up (`make up-full`), once at the default size and once on a bigger graph:
 
 ```bash
-make scale-test                                  # default target size
-SEEDS=128 WIDTH=1200 LAYERS=12 make scale-test   # a bigger graph
+make scale-test
+SEEDS=128 WIDTH=1200 LAYERS=12 make scale-test
 ```
 
 `scripts/scale-test.sh` generates a synthetic graph with `genload`, waits for the analyzer
 to complete a full pass over it, and reports - measured from `/metrics` - the graph size,
 the critical-path count, and the **per-pass** analyzer and pathfinding times (as a delta
-over just the passes at that scale, so warm-up passes do not dilute the number).
+over just the passes since the load, so warm-up passes do not dilute the number). It waits
+ten minutes at most: `WAIT=1800` waits half an hour.
+
+Use an engine that is there for the test. The synthetic estate goes into its graph, and only
+`GRAPH_TTL` takes it out again. An engine set up like a production one needs two things more:
+
+- **Its metrics are on an address of their own** (`METRICS_ADDR`). Name it:
+  `METRICS_URL=http://localhost:9090/metrics make scale-test`.
+- **Its ingest is signed** (`INGEST_HMAC_SECRET`). Have the same secret in the environment of
+  the test, or `INGEST_HMAC_SECRET_FILE` with the path of the file that holds it.
 
 To compare parallelism, run it twice with different `ANALYZER_WORKERS` on the backend and
 compare `avg pass time`:
@@ -48,29 +57,34 @@ ANALYZER_WORKERS=1 docker compose --profile app up -d && make scale-test
 ANALYZER_WORKERS=8 docker compose --profile app up -d && make scale-test
 ```
 
+The second run finds its load in the graph already, and the engine runs no new pass over a graph
+that did not change. The test then reports the passes made since the backend started, and says
+so: they all read the whole graph, because the load was there when it started.
+
 ## Sample result
 
-A reference point (single laptop, in-container AGE store, default workers) to show the shape
-of the output - **not** a performance guarantee; run it on your hardware for numbers you can
-trust:
+A reference point (one laptop with an Apple M1, the graph in the backend's memory, default
+workers) to show the shape of the output - **not** a performance guarantee. The Compose stack
+keeps its graph in PostgreSQL, so reading it comes on top; run it on your hardware for numbers
+you can trust:
 
 ```
 $ SEEDS=40 JEWELS=24 LAYERS=8 WIDTH=500 FANOUT=4 make scale-test
 genload: posted 4000 nodes + 14000 edges in 8 events (1731 KiB) -> 202 Accepted
 
   -- scale result --------------------------------
-  graph:            4344 nodes, 2740 edges
-  critical paths:   60
-  avg pass time:    0.80 s   (over 2 passes at this scale)
-  avg pathfind:     0.01 s
-  ingest -> ready:  16 s wall
+  graph:            4000 nodes, 13959 edges
+  critical paths:   920
+  avg pass time:    0.76 s   (over 1 passes since the load)
+  avg pathfind:     0.07 s
+  ingest -> ready:  31 s wall
   knobs:            ANALYZER_WORKERS=auto  ANALYZER_INCREMENTAL=false
   ------------------------------------------------
 ```
 
-(The resident graph is smaller than what `genload` posts because duplicate nodes merge,
-and edges whose endpoints never arrive stay parked rather than landing - see
-`perspectivegraph_graph_pending_edges`.)
+The generator draws the end of each edge at random, so 41 of the 14,000 repeat another one, and
+the graph keeps one of each. Every other edge is there: `perspectivegraph_graph_pending_edges`,
+the edges that wait for a node nobody has sent, is 0.
 
 ## Writing an event
 

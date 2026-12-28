@@ -20,7 +20,7 @@ So the honest status of the seven randomization axes is:
 
 | Axis | Status | How |
 |---|---|---|
-| Subnet placement (public/private) | **covered, free** | `make reachability-lab-aws` - two instances behind the *same* open security group, only the routed one is flagged. Verified on a real account. |
+| Subnet placement (public/private) | **covered, free** | `make reachability-lab-aws` - two instances behind the *same* open security group, only the routed one is flagged. Its first form passed on a real account. |
 | Permission boundary | **covered, free** | `make boundary-lab-aws` - this is the one that produced the engine's first genuine false positive; the engine now evaluates boundaries and the lab is its regression test. |
 | Real privesc primitive | **covered, free** | `make redteam-aws` - the oracle answers both ways, so precision over escalation claims is an uncensored measurement. |
 | Resource scoping (`*` / single) | **covered, free** | `perspectivegraph redteam -principal <arn> -resource <arn>` puts the question to AWS over one resource instead of `*`. Without it a resource-scoped grant answers `implicitDeny` and is indistinguishable from no grant, so `-compare` reports the engine's `resource_scoped` claim as *unsettled* rather than refuting a question nobody asked. |
@@ -29,8 +29,8 @@ So the honest status of the seven randomization axes is:
 | IMDS posture (v1/v2) | **genuinely needs this lab** | Distinguishing p≈0.9 from p≈0.6 on the ASSUMES hop needs a real instance and a real SSRF. No API can settle "did the attacker get code execution". |
 
 That last row is the whole remaining justification for building this. It is also the hop
-that makes path *scores* uncalibratable by the oracle alone: every internet-origin path
-contains it, so those paths can be refuted but never confirmed, and a calibration set
+that makes path *scores* uncalibratable by the oracle alone: most internet-origin paths
+contain it, so those paths can be refuted but never confirmed, and a calibration set
 built from them is censored. See the guard in
 [`internal/redteam`](../../backend/internal/redteam) (`CalibrationGrade`).
 

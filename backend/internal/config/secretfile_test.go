@@ -130,10 +130,10 @@ func TestLoadReadsSecretsFromFiles(t *testing.T) {
 	if cfg.APITokens != "tok:admin" {
 		t.Errorf("APITokens = %q", cfg.APITokens)
 	}
-	if !strings.Contains(cfg.PostgresDSN, "password=pg-secret") {
+	if !strings.Contains(cfg.PostgresDSN, "password='pg-secret") {
 		t.Errorf("the password did not reach the DSN: %q", cfg.PostgresDSN)
 	}
-	if strings.Contains(cfg.PostgresDSN, "password=pg-secret\n") {
+	if strings.Contains(cfg.PostgresDSN, "password='pg-secret\n") {
 		t.Error("the DSN carries the file's trailing newline")
 	}
 }

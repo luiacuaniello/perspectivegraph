@@ -42,6 +42,8 @@ type transport interface {
 type Connector struct {
 	t     transport
 	feeds []feedBinding
+	// nothing, when set, is the error of a run that finds no feed at all (NewFromConfig).
+	nothing error
 }
 
 type feedBinding struct {
@@ -74,6 +76,7 @@ func (*Connector) Source() string { return "azure" }
 func (c *Connector) Collect(ctx context.Context) ([]ontology.Event, error) {
 	var out []ontology.Event
 	var errs []error
+	read := false
 	for _, b := range c.feeds {
 		raw, err := c.t.Fetch(ctx, b.feed)
 		if err != nil {
@@ -83,6 +86,7 @@ func (c *Connector) Collect(ctx context.Context) ([]ontology.Event, error) {
 		if len(raw) == 0 {
 			continue // feed not configured for this transport
 		}
+		read = true
 		mapped, err := b.mapper(raw)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("map %s: %w", b.feed, err))
@@ -94,6 +98,9 @@ func (c *Connector) Collect(ctx context.Context) ([]ontology.Event, error) {
 			continue
 		}
 		out = append(out, evs...)
+	}
+	if !read && len(errs) == 0 && c.nothing != nil {
+		errs = append(errs, c.nothing)
 	}
 	return out, errors.Join(errs...)
 }

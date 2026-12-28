@@ -251,6 +251,7 @@ func main() {
 	// tag is not always in front of whoever is reading the logs.
 	slog.Info("perspectivegraph starting", "version", buildVersion(), "go", runtime.Version())
 	metrics.BuildInfo.WithLabelValues(buildVersion(), runtime.Version()).Set(1)
+	reportIgnoredSettings(cfg.IgnoredSettings)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -516,8 +517,7 @@ func run(parent context.Context, cfg config.Config) error {
 
 	// The bus is a GatePublisher: a report naming a commit takes the gate lane.
 	var _ ingestion.GatePublisher = bus
-	ingestSrv := ingestion.NewServer(bus, ingestCollectors()...).
-		WithHMAC(hmac).WithAudit(auditRec).WithRateLimit(ingestLimiter).
+	ingestSrv := newIngestServer(bus, hmac, auditRec, ingestLimiter, ips).
 		WithConnectorStatus(func() any { return connSched.Status() }).
 		WithCoverage(coverageStore)
 	prOpener := action.NewGitHubPROpener(action.GitHubConfig{Token: cfg.GitHubToken, BaseURL: cfg.GitHubAPIURL, DryRun: cfg.GitHubDryRun, Allow: repoAllow})
@@ -574,10 +574,6 @@ func run(parent context.Context, cfg config.Config) error {
 	return cause
 }
 
-// buildConnectors assembles the enabled agentless connectors into a leader-gated
-// scheduler. Unknown names are skipped with a warning, and a connector that fails
-// to initialize is skipped (not fatal) so one misconfigured source can't block
-// boot. The scheduler is a no-op when nothing is enabled.
 // auditRetention prunes audit records older than the retention window, until ctx ends.
 //
 // Leader-gated for the same reason every other side effect is: N replicas pruning the
@@ -585,26 +581,25 @@ func run(parent context.Context, cfg config.Config) error {
 // is derived from the window rather than configured - a sixth of it, so a 90-day
 // retention checks in daily - and clamped so neither a very short nor a very long window
 // turns into a hot loop or a prune that effectively never runs.
-func auditRetention(ctx context.Context, log *audit.PGLog, window time.Duration, elector analyzer.Leader) {
-	every := window / 6
-	if every < time.Hour {
-		every = time.Hour
-	}
-	if every > 24*time.Hour {
-		every = 24 * time.Hour
-	}
-	ticker := time.NewTicker(every)
+//
+// It looks every few minutes whether a prune is due, so the first comes soon after a start:
+// a process that never lives as long as the cadence would otherwise never prune.
+func auditRetention(ctx context.Context, prune func(context.Context, time.Time) (int64, error), window time.Duration, elector analyzer.Leader) {
+	every := min(max(window/6, time.Hour), 24*time.Hour)
+	ticker := time.NewTicker(5 * time.Minute)
 	defer ticker.Stop()
+	var last time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if !elector.IsLeader(ctx) {
+			if time.Since(last) < every || !elector.IsLeader(ctx) {
 				continue
 			}
+			last = time.Now()
 			// What was pruned before a failure is gone all the same, so it is counted.
-			removed, err := log.PruneBefore(ctx, time.Now().Add(-window))
+			removed, err := prune(ctx, last.Add(-window))
 			if removed > 0 {
 				metrics.AuditPrunedRecords.Add(float64(removed))
 				slog.Info("audit retention: pruned records older than the window",
@@ -644,10 +639,19 @@ func auditAnchors(ctx context.Context, log *audit.PGLog, every time.Duration, el
 	}
 }
 
+// buildConnectors assembles the enabled agentless connectors into a leader-gated
+// scheduler. One misconfigured source can't block boot: a connector that cannot start, or
+// a name that is none, stays in the scheduler and fails every run with the reason, so that
+// GET /connectors, the metrics and the shipped alert say that it reads nothing. The
+// scheduler is a no-op when nothing is enabled.
 func buildConnectors(ctx context.Context, cfg config.Config, pub connector.Publisher, elector connector.Leader) *connector.Scheduler {
 	var conns []connector.Connector
+	failing := func(name string, err error) {
+		slog.Error("connector cannot start, so it reads nothing", "connector", name, "err", err)
+		conns = append(conns, connector.Failing(name, err))
+	}
 	for _, name := range cfg.ConnectorsEnabled {
-		switch name {
+		switch name = strings.ToLower(name); name {
 		case "aws":
 			c, err := awsconn.NewFromConfig(ctx, awsconn.Config{
 				Mode:        cfg.AWSConnectorMode,
@@ -656,7 +660,7 @@ func buildConnectors(ctx context.Context, cfg config.Config, pub connector.Publi
 				RoleARN:     cfg.AWSRoleARN,
 			})
 			if err != nil {
-				slog.Error("aws connector disabled", "err", err)
+				failing(name, err)
 				continue
 			}
 			slog.Info("aws connector enabled", "mode", c.Mode())
@@ -667,7 +671,7 @@ func buildConnectors(ctx context.Context, cfg config.Config, pub connector.Publi
 				FixturesDir: cfg.AzureFixturesDir,
 			})
 			if err != nil {
-				slog.Error("azure connector disabled", "err", err)
+				failing(name, err)
 				continue
 			}
 			slog.Info("azure connector enabled", "mode", c.Mode())
@@ -680,13 +684,13 @@ func buildConnectors(ctx context.Context, cfg config.Config, pub connector.Publi
 				FixturesDir: cfg.K8SFixturesDir,
 			})
 			if err != nil {
-				slog.Error("kubernetes connector disabled", "err", err)
+				failing(name, err)
 				continue
 			}
 			slog.Info("kubernetes connector enabled", "mode", c.Mode(), "cluster", cfg.K8SClusterName)
 			conns = append(conns, c)
 		default:
-			slog.Warn("unknown connector, skipping", "name", name)
+			failing(name, errors.New("CONNECTORS_ENABLED: no such connector, want aws, azure or kubernetes"))
 		}
 	}
 	return connector.NewScheduler(pub, cfg.ConnectorInterval, conns...).
@@ -915,6 +919,16 @@ func selfProbeTLS(certFile string) (*tls.Config, error) {
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(raw) // the leaf, and any chain the file carries
 	return &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool, ServerName: name}, nil
+}
+
+// reportIgnoredSettings names each setting whose value could not be used, and what is used
+// instead. The start goes on, as it always has: a refusal would stop an install that has
+// run with the default until today.
+func reportIgnoredSettings(ignored []config.IgnoredSetting) {
+	for _, s := range ignored {
+		slog.Error("setting ignored: its value cannot be used", "setting", s.Key, "value", s.Value,
+			"using", s.Using, "want", s.Want)
+	}
 }
 
 // setupLogging installs the process logger.

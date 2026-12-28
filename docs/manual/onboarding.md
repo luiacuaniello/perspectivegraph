@@ -9,12 +9,13 @@ installed in (the Kubernetes connector) - [connecting your own](connect-your-own
 each applies. Everything else your CI or cron runs and **POSTs** to the ingest endpoint, and
 that is what this runbook covers, source by source: the minimum to light up a real attack path.
 
-Set these once for every snippet below:
+Set these once for every snippet below: the ingest endpoint, the API, and the repository, as
+`owner/repo`, whose pull requests get the comments:
 
 ```bash
-export INGEST_URL=http://your-host:8081     # ingestion webhook
-export API_URL=http://your-host:8080        # GraphQL / dashboard BFF
-export SLUG=acme/payments-api               # forge "owner/repo" (for PR comments)
+export INGEST_URL=http://your-host:8081
+export API_URL=http://your-host:8080
+export SLUG=acme/payments-api
 ```
 
 ---
@@ -37,11 +38,11 @@ export SLUG=acme/payments-api               # forge "owner/repo" (for PR comment
 - You can **tag** your sensitive data stores (this is what makes them targets -
   see §3).
 
-Health check first:
+Health check first. Both answer `ok`:
 
 ```bash
-curl -s $INGEST_URL/healthz   # → ok
-curl -s $API_URL/healthz      # → ok
+curl -s $INGEST_URL/healthz
+curl -s $API_URL/healthz
 ```
 
 ### Authentication
@@ -52,10 +53,11 @@ request must be signed/authorized - otherwise you get `401`.
 - **Ingest** (`INGEST_HMAC_SECRET` set): every report must be signed. The binary does it -
   `perspectivegraph ingest <source> <file>`, the same release binary as the server (and as
   the `gate`), signs each request afresh, retries a 429 or a 5xx with a new signature, and
-  with `-wait` returns only once the report is in the graph:
+  with `-wait` returns only once the report is in the graph. `INGEST_HMAC_SECRET_FILE` in place
+  of `INGEST_HMAC_SECRET` names a file that holds the secret:
 
   ```bash
-  export INGEST_URL=https://pg.example.com INGEST_HMAC_SECRET=...   # or INGEST_HMAC_SECRET_FILE
+  export INGEST_URL=https://pg.example.com INGEST_HMAC_SECRET=...
   perspectivegraph ingest -slug acme/payments-api -sha "$GITHUB_SHA" -pr 42 trivy report.json
   kubectl get ingress,service,pod,serviceaccount,role,clusterrole,rolebinding,clusterrolebinding -A -o json \
     | perspectivegraph ingest -cluster prod-eu -snapshot cluster:prod-eu k8s -
@@ -68,17 +70,18 @@ request must be signed/authorized - otherwise you get `401`.
   Without the binary, sign with HMAC-SHA256 (v2) yourself and send the signature with the
   time you signed it. The signed text is five lines - `v2`, the unix time, the method, the
   path, the query, then the hex SHA-256 of the body - with the query's parameters **sorted
-  by name** and URL-encoded as sent. A reusable helper:
+  by name** and URL-encoded as sent. A reusable helper: `pgsign2` takes the path, the sorted
+  query and the file, and sets `PG_TS` and `PG_SIG`:
 
   ```bash
-  export INGEST_HMAC_SECRET=...   # the shared secret
-  pgsign2() {  # usage: pgsign2 <path> <sorted-query> <file>  → sets PG_TS and PG_SIG
+  export INGEST_HMAC_SECRET=...
+  pgsign2() {
     PG_TS=$(date +%s)
     local sum; sum=$(openssl dgst -sha256 -hex < "$3" | sed 's/^.*= //')
     PG_SIG=v2=$(printf 'v2\n%s\nPOST\n%s\n%s\n%s' "$PG_TS" "$1" "$2" "$sum" |
       openssl dgst -sha256 -hmac "$INGEST_HMAC_SECRET" -hex | sed 's/^.*= //')
   }
-  q='pr=42&sha=deadbeef&slug=acme%2Fpayments-api'   # parameters sorted by name
+  q='pr=42&sha=deadbeef&slug=acme%2Fpayments-api'
   pgsign2 /ingest/trivy "$q" report.json
   curl -sS -X POST "http://localhost:8081/ingest/trivy?$q" -H 'Content-Type: application/json' \
     -H "X-PerspectiveGraph-Timestamp: $PG_TS" -H "X-PerspectiveGraph-Signature-V2: $PG_SIG" \
@@ -86,7 +89,9 @@ request must be signed/authorized - otherwise you get `401`.
   ```
 
   Each signature is accepted once, within five minutes of its timestamp - sign every
-  request afresh. The v1 form (`X-PerspectiveGraph-Signature: sha256=` + the HMAC of the
+  request afresh. The timestamp is in whole seconds, so the same report signed twice within one
+  second has the same signature, and the second is refused with 401: wait for the next second.
+  `perspectivegraph ingest` does. The v1 form (`X-PerspectiveGraph-Signature: sha256=` + the HMAC of the
   body alone) is refused unless `INGEST_HMAC_ACCEPT_V1=true`; the `gate` subcommand, the
   GitHub Action, the Postman collection and `perspectivegraph ingest` all send v2 alone.
 
@@ -134,13 +139,16 @@ arrived yet are retried), but this is the logical flow:
 > Identifiers like `i-…` and `sg-…` are unique only *within* an account, so without it
 > two accounts that happen to share one merge into a single asset - and the engine then
 > reports paths running through a machine that does not exist. Identities need no flag
-> (an ARN already carries its account). Leave it off for a single-account estate and
-> every id stays exactly as it is today.
+> (an ARN already carries its account). Leave it off only when nothing else names the account.
+> The AWS connector always does: a machine it reads, and the same machine sent without the
+> account, are two assets, and no route passes from one to the other.
 >
 > **More than one Kubernetes cluster?** Add `?cluster=<name>` to each cluster's dump, and give
 > the merge gate the same name. Every cluster has a `prod` namespace, a `default` service
 > account and a `cluster-admin`, so without it two clusters describe one imaginary cluster, and
-> a route can enter one and end in the other's cluster-admin. One cluster needs no flag.
+> a route can enter one and end in the other's cluster-admin. One cluster needs no flag, but name
+> it from the first dump on if you will name it later: what was sent without the name stays
+> beside the named objects, as a second cluster.
 
 > **Complete snapshots: `?snapshot=`.** An ingest that describes a scope *in full* lets
 > the engine forget what that scope no longer contains - see
@@ -148,7 +156,10 @@ arrived yet are retried), but this is the logical flow:
 > and Semgrep (a repository named with `?repo=`) declare it on their own. For any other
 > source you say it: `?snapshot=cluster:prod` on a dump of the whole cluster,
 > `?snapshot=aws:123456789012/eu-west-1` on a whole account's network. Name only a scope
-> you really sent in full: what it omits is retracted. `?snapshot=none` declares a report
+> you really sent in full: what it omits is retracted. Name it from the first report on: what
+> was sent without a scope is not retracted by a complete snapshot that comes later, and stays
+> until `GRAPH_TTL` ([Keep it fresh](#keep-it-fresh-so-it-cant-drift-into-fiction)).
+> `?snapshot=none` declares a report
 > partial - a Trivy scan filtered by `--severity` or `--ignore-unfixed`, sent beside an
 > unfiltered feed of the same image. A pull request's scan (`slug`/`sha`/`pr`) is never
 > complete, and asking for it is refused.
@@ -207,28 +218,46 @@ tools you already run - no bespoke format:
 
 ```bash
 IMG="registry.example.com/payments-api:1.4.2"
-syft "$IMG" -o cyclonedx-json > sbom.json                          # SBOM (or: trivy image --format cyclonedx)
-cosign verify "$IMG" >/dev/null 2>&1 && SIGNED=true || SIGNED=false # signature
-# SLSA level from your attestation policy (cosign verify-attestation --type slsaprovenance "$IMG")
-curl -sS -X POST "$INGEST_URL/ingest/supplychain" -H 'Content-Type: application/json' -d '{
-  "image":       "'"$IMG"'",
-  "signed":      '"$SIGNED"',
-  "slsa_level":  3,
-  "provenance_builder": "github-actions",
-  "source_repo": "payments-api",
-  "sbom":        '"$(cat sbom.json)"'
-}'
+SIGNER=(--certificate-identity-regexp '^https://github\.com/acme/payments-api/'
+        --certificate-oidc-issuer https://token.actions.githubusercontent.com)
+
+syft "$IMG" -o cyclonedx-json > sbom.json
+
+SIGNED=null
+if cosign verify "${SIGNER[@]}" "$IMG" > /dev/null 2> cosign.log; then SIGNED=true
+elif grep -qE 'no (signatures found|matching (signatures|attestations))' cosign.log; then SIGNED=false
+fi
+cat cosign.log
+
+SLSA=null
+if cosign verify-attestation --type slsaprovenance "${SIGNER[@]}" "$IMG" > /dev/null; then SLSA=3; fi
+
+jq -cn --arg image "$IMG" --argjson signed "$SIGNED" --argjson slsa "$SLSA" --slurpfile sbom sbom.json \
+  '{image: $image, signed: $signed, slsa_level: $slsa, provenance_builder: "github-actions",
+    source_repo: "payments-api", sbom: $sbom[0]}' |
+  curl -sS -X POST "$INGEST_URL/ingest/supplychain" -H 'Content-Type: application/json' --data-binary @-
 ```
+
+- **`SIGNER`** is who signs your images - here, a GitHub Actions workflow of `acme/payments-api`.
+  cosign refuses to check a keyless signature without both flags. For an image signed with a key,
+  write `SIGNER=(--key cosign.pub)`.
+- **`signed`** is `true` when cosign accepts the signature, and `false` when it finds none by that
+  signer. When the check itself fails - a wrong flag, a registry that does not answer - it stays
+  `null`, "not assessed", and the message says why.
+- **`slsa_level`** is the level your build reaches. It is sent only when cosign accepts the
+  attestation.
+- A `null` changes nothing: what an earlier report said of the same image stays.
 
 `sbom` accepts the raw CycloneDX document above **or** a plain
 `[{"name","version","type","purl"}]` list. Each component becomes a
 `Library`/`Package` the image `DEPENDS_ON`. Include each component's `purl`: it gives
 a Maven or npm component the name Trivy uses (`org.apache.logging.log4j:log4j-core`,
-`@babel/traverse`), so it meets the CVE Trivy found on it instead of standing beside it. Set `signed:false` for an image whose
-signature you couldn't verify - if it's reachable from the internet, the
-`no-internet-to-unsigned-image` invariant fires (Violations view), and the kill
-chain marks it **⚠ unsigned**. Omit `signed` entirely for "not assessed" (no
-violation - unknown is not the same as unsigned).
+`@babel/traverse`), so it meets the CVE Trivy found on it instead of standing beside it.
+
+An image with `signed:false` that the internet reaches breaks the
+`no-internet-to-unsigned-image` invariant: Today counts it under *Policy invariants broken*, the
+API names it in `invariantViolations`, and its routes mark the image *unsigned*. An image that
+was not assessed breaks nothing: unknown is not the same as unsigned.
 
 ### Semgrep (SAST weaknesses + secrets)
 
@@ -241,6 +270,11 @@ semgrep --config auto --json --output semgrep.json
 curl -sS -X POST "$INGEST_URL/ingest/semgrep?repo=payments-api&slug=$SLUG&pr=42&sha=$(git rev-parse HEAD)" \
   -H 'Content-Type: application/json' --data-binary @semgrep.json
 ```
+
+A report outside a pull request - with `repo`, without `slug`, `pr` and `sha` - counts as the
+whole repository: findings it no longer lists are retracted. If you scan a repository in parts,
+give each part a scope of its own, `&snapshot=repository:payments-api/services/a`, or each scan
+takes back what the other found.
 
 ### Cloud Custodian (cloud inventory + IAM)
 
@@ -340,11 +374,11 @@ Point **falcosidekick**'s webhook output at the endpoint, or POST raw Falco JSON
 (or `container.id`); include `container.image` so the runtime container links to
 the scanned image (its ref must match Trivy's, after registry strip). In Kubernetes,
 keep Falco's `k8s.pod.name` and `k8s.ns.name`: the alert then lands on the pod the
-cluster dump describes, and marks its routes runtime-confirmed. With more than one
-cluster, post to `/ingest/falco?cluster=<name>`, the name you give that cluster's dump.
+cluster dump describes, and marks its routes runtime-confirmed. `cluster` is the name you
+give that cluster's dump: without it the alert does not meet the pod.
 
 ```bash
-curl -sS -X POST "$INGEST_URL/ingest/falco" -H 'Content-Type: application/json' -d '{
+curl -sS -X POST "$INGEST_URL/ingest/falco?cluster=prod-eu" -H 'Content-Type: application/json' -d '{
   "rule": "Terminal shell in container",
   "priority": "Warning",
   "output": "A shell was spawned in a container",
@@ -371,16 +405,24 @@ hand-stitched ids:
 
 Of a pod with several containers, only the first one's image is read.
 
+A report may weigh 32 MiB at most, and the dump of 1,500 pods comes close to that. Passed through
+`jq -c .` it is about three times smaller ([more](connect-your-own.md#on-a-laptop)).
+
 ```bash
 kubectl get ingress,service,pod,serviceaccount,role,clusterrole,rolebinding,clusterrolebinding \
   -A -o json > cluster.json
-curl -sS -X POST "$INGEST_URL/ingest/k8s" -H 'Content-Type: application/json' --data-binary @cluster.json
+curl -sS -X POST "$INGEST_URL/ingest/k8s?cluster=prod-eu&snapshot=cluster:prod-eu" \
+  -H 'Content-Type: application/json' --data-binary @cluster.json
 ```
+
+- **`cluster`** is the cluster's name: on EKS the EKS name, elsewhere one you choose. It keeps two
+  clusters' `prod/web-sa` two service accounts.
+- **`snapshot`** says that the dump is the whole cluster, so what the next one no longer holds
+  leaves the graph. Send both from the first dump on: what a dump without them brought stays
+  beside the named cluster until `GRAPH_TTL`.
 
 Include `role` in that list: a Role belongs to its namespace, and the engine keys it with the
 namespace, so a `deployer` in one namespace and a `deployer` in another keep their own rules.
-With more than one cluster, name each dump's cluster - `?cluster=prod-eu` - so that two clusters'
-`prod/web-sa` stay two service accounts.
 
 **On EKS, the routes continue into the AWS account, and back** (OWASP Kubernetes Top 10,
 K08 cluster-to-cloud lateral movement):
@@ -389,27 +431,43 @@ K08 cluster-to-cloud lateral movement):
   to that IAM role, keyed by ARN as the IAM feed keys it - so a pod's route continues into
   the role's escalations.
 - **Escape to the node.** Add `node` to the `kubectl get` list and send the dump with
-  `?account=<id>`: a pod that can escape its container (privileged, host namespaces,
-  `hostPath`, dangerous capabilities) reaches its node's EC2 instance, read from the node's
-  `providerID`, and from there the instance's role through IMDS, as the network feed draws it.
-- **aws-auth.** Add `kubectl get configmap aws-auth -n kube-system -o json`: each IAM role or
+  `account`, the account the nodes run in: a pod that can escape its container (privileged,
+  host namespaces, `hostPath`, dangerous capabilities) reaches its node's EC2 instance, read from
+  the node's `providerID`, and from there the instance's role through IMDS, as the network feed
+  draws it. Without `account` the instance is one that no other feed describes, and the route
+  ends there.
+- **aws-auth.** Put this config map of `kube-system` into the same dump: each IAM role or
   user it maps assumes the cluster roles its groups and username are bound to in *this*
-  cluster, and `system:masters` is cluster-admin. aws-auth names a role without its IAM path,
+  cluster, and `system:masters` is cluster-admin. Sent on its own it binds nothing, because the
+  bindings are in the dump. aws-auth names a role without its IAM path,
   so a role created under a path does not meet the IAM feed's node.
 - **Pod Identity and access entries** live in the EKS API, not in the cluster: the AWS
   connector reads them, or post an EKS bundle to `/ingest/eks` (see
   `backend/testdata/eks-sample.json`). Its cluster names must be the `?cluster=` the dumps are
   sent with. An access entry's `kubernetesGroups` are not read yet.
 
+The dump with the nodes and the map in it:
+
+```bash
+kubectl get ingress,service,pod,serviceaccount,role,clusterrole,rolebinding,clusterrolebinding,node \
+  -A -o json > objects.json &&
+  kubectl get configmap aws-auth -n kube-system -o json > aws-auth.json &&
+  jq -s '{kind: "List", items: (.[0].items + [.[1]])}' objects.json aws-auth.json > cluster.json &&
+  curl -sS -X POST "$INGEST_URL/ingest/k8s?cluster=prod-eu&snapshot=cluster:prod-eu&account=123456789012" \
+    -H 'Content-Type: application/json' --data-binary @cluster.json
+```
+
+On a cluster without `aws-auth` this stops at the second command: send `objects.json` then.
+
 **From a pull request, send what the pull request renders.** A change to a manifest is
 how most routes actually open - publish a Service, widen an RBAC rule - and until the
 merge gate could attribute that change to a commit it stayed silent on exactly the kind of
 work that opens a path. So the dump accepts the same `?slug=&sha=&pr=` the scanner
-endpoints take, and stamps the objects it CONTAINS with them:
+endpoints take, beside the cluster's name, and stamps the objects it CONTAINS with them:
 
 ```bash
 helm template . > rendered.json   # or: kustomize build . | yq -o json
-curl -sS -X POST "$INGEST_URL/ingest/k8s?slug=$SLUG&sha=$(git rev-parse HEAD)&pr=42" \
+curl -sS -X POST "$INGEST_URL/ingest/k8s?cluster=prod-eu&slug=$SLUG&sha=$(git rev-parse HEAD)&pr=42" \
   -H 'Content-Type: application/json' --data-binary @rendered.json
 ```
 
@@ -465,15 +523,19 @@ a public load balancer, which the rules above rightly call unexposed, is reached
 The node is keyed as Cloud Custodian's `aws.app-elb` report of the same load balancer, so the
 two meet.
 
+Assemble the bundle from `aws ec2 describe-security-groups`, `describe-instances` and
+`describe-vpc-peering-connections`; `backend/testdata/cloudnet-sample.json` has the shape. For
+more precision add `describe-subnets`, `describe-route-tables` and `describe-network-acls` as
+`subnets`, `route_tables` and `network_acls` (each instance carries its `SubnetId`).
+
 ```bash
-# Assemble a bundle from: aws ec2 describe-security-groups / describe-instances /
-# describe-vpc-peering-connections (see backend/testdata/cloudnet-sample.json).
-# Optional precision: add describe-subnets / describe-route-tables /
-# describe-network-acls as "subnets"/"route_tables"/"network_acls" (each instance
-# carries its "SubnetId").
-curl -sS -X POST "$INGEST_URL/ingest/cloudnet?account=123456789012" \
+curl -sS -X POST "$INGEST_URL/ingest/cloudnet?account=123456789012&snapshot=aws:123456789012/eu-west-1" \
   -H 'Content-Type: application/json' --data-binary @cloudnet.json
 ```
+
+`snapshot` says that the bundle is the whole network of that account in that Region; leave it
+out when it is a part. The scopes in this and the next recipes are the ones the AWS connector
+uses, so if you turn it on later, it takes over what you sent.
 
 ### IAM privilege-escalation graph (auto-discovered)
 
@@ -501,10 +563,11 @@ making it an entry point. AWS no longer accepts new trust policies of the open k
 created before still have them. Other issuers - an EKS cluster's own, Cognito - are not
 read yet.
 
+One call dumps every user, role, group and policy in the account:
+
 ```bash
-# One call dumps every user, role, group and policy in the account.
 aws iam get-account-authorization-details > iam.json
-curl -sS -X POST "$INGEST_URL/ingest/iam?account=123456789012" \
+curl -sS -X POST "$INGEST_URL/ingest/iam?account=123456789012&snapshot=aws:123456789012" \
   -H 'Content-Type: application/json' --data-binary @iam.json
 ```
 
@@ -548,10 +611,11 @@ The verdict is written either way, so removing a public URL takes the function o
 internet on the next pull. A function invoked through API Gateway is marked `invoked_by`;
 whether that is a way in is the API's to say, below.
 
+The bundle holds, per function, what `list-functions`, `get-function-url-config`, `get-policy`
+and `list-tags` return (`backend/testdata/lambda-sample.json`). The AWS connector assembles it.
+
 ```bash
-# Per function, what list-functions, get-function-url-config, get-policy and list-tags
-# return (see backend/testdata/lambda-sample.json). The AWS connector assembles it.
-curl -sS -X POST "$INGEST_URL/ingest/lambda" \
+curl -sS -X POST "$INGEST_URL/ingest/lambda?snapshot=aws:123456789012/eu-west-1/lambda" \
   -H 'Content-Type: application/json' --data-binary @lambda.json
 ```
 
@@ -579,11 +643,12 @@ token for it. The node lists the open routes (`open_routes`) and says why it is 
 way in (`exposure`). The verdict is written either way, so an API whose last open route gains
 an authorizer is retracted on the next pull.
 
+The bundle holds, per API, what `get-rest-apis`, `get-resources --embed methods` and `get-stages`
+return, or `get-apis`, `get-routes`, `get-integrations` and `get-stages` for HTTP and WebSocket
+APIs (`backend/testdata/apigateway-sample.json`). The AWS connector assembles it.
+
 ```bash
-# Per API, what get-rest-apis, get-resources --embed methods and get-stages return, or
-# get-apis, get-routes, get-integrations and get-stages for HTTP and WebSocket APIs
-# (see backend/testdata/apigateway-sample.json). The AWS connector assembles it.
-curl -sS -X POST "$INGEST_URL/ingest/apigateway?account=123456789012" \
+curl -sS -X POST "$INGEST_URL/ingest/apigateway?account=123456789012&snapshot=aws:123456789012/eu-west-1/apigateway" \
   -H 'Content-Type: application/json' --data-binary @apigateway.json
 ```
 
@@ -608,7 +673,9 @@ curl -sS -X POST "$INGEST_URL/ingest/sso" -H 'Content-Type: application/json' -d
 
 `mfa:false` weights the IdP→user hop as easily phishable; `internet_login`
 (default true) makes the IdP a seed. Build the payload from your IdP's API -
-e.g. Okta `/api/v1/users` + the AWS-federation app's role mappings.
+e.g. Okta `/api/v1/users` + the AWS-federation app's role mappings. When it holds the whole
+directory, add `?snapshot=okta:acme`: a user or a role mapping that is gone then leaves the
+graph with the next export.
 
 ---
 
@@ -660,11 +727,21 @@ balancer or database by its account and, when the export says it, its Region
 ```bash
 pgid() { printf '%s' "$2" | tr 'A-Z' 'a-z' | shasum | cut -c1-16 | sed "s|^|$1:|"; }
 
-pgid Image          "payments-api:1.4.2"                          # → Image:98b06dcdd2c1656f
-pgid Container      "prod/payments-7d9c8f"                        # → Container:ba8322df0e416b02
-pgid IAM_Role       "arn:aws:iam::123456789012:role/web-admin"    # → IAM_Role:519edff85bafd335
-pgid Library        "org.apache.logging.log4j:log4j-core|2.14.1"  # → Library:df15149df9910e54
-pgid VirtualMachine "account=123456789012|i-0web1"                # → VirtualMachine:ba33f006eb9f2f35
+pgid Image          "payments-api:1.4.2"
+pgid Container      "prod/payments-7d9c8f"
+pgid IAM_Role       "arn:aws:iam::123456789012:role/web-admin"
+pgid Library        "org.apache.logging.log4j:log4j-core|2.14.1"
+pgid VirtualMachine "account=123456789012|i-0web1"
+```
+
+These print:
+
+```text
+Image:98b06dcdd2c1656f
+Container:ba8322df0e416b02
+IAM_Role:519edff85bafd335
+Library:df15149df9910e54
+VirtualMachine:ba33f006eb9f2f35
 ```
 
 A Kubernetes object sent with `?cluster=<name>` is keyed `cluster=<name>|<key>`.
@@ -700,10 +777,11 @@ Feed the raw `kubectl get -o json`, AWS `describe-*` and
 `get-account-authorization-details` output and the topology appears.
 
 You can still hand-author edges via `/ingest/events` for anything the collectors
-don't cover (computing endpoint ids with the `pgid` helper from §4):
+don't cover (computing endpoint ids with the `pgid` helper from §4). Here the edge ends on the
+pod `payments-7d9c8f` of a dump that was sent with `?cluster=prod-eu`:
 
 ```bash
-LB=$(pgid LoadBalancer ingress-prod); C=$(pgid Container payments)
+LB=$(pgid LoadBalancer ingress-prod); C=$(pgid Container "cluster=prod-eu|prod/payments-7d9c8f")
 curl -sS -X POST "$INGEST_URL/ingest/events" -H 'Content-Type: application/json' -d '{
   "source": "topology", "kind": "relationship",
   "nodes": [{ "id": "'"$LB"'", "label": "LoadBalancer", "name": "ingress-prod",
@@ -711,6 +789,10 @@ curl -sS -X POST "$INGEST_URL/ingest/events" -H 'Content-Type: application/json'
   "edges": [{ "type": "EXPOSES", "from": "'"$LB"'", "to": "'"$C"'", "exploit_probability": 0.9 }]
 }'
 ```
+
+An edge is accepted even when one of its ends is not in the graph yet: it waits, and no route
+shows until that end arrives. `perspectivegraph_graph_pending_edges` on `/metrics` counts the
+edges that wait. If yours is one of them, the id is not the one the collector gave the asset.
 
 Edge types: `EXPOSES`, `ROUTES_TO`, `HOSTS`, `CONNECTS_TO`, `ASSUMES`,
 `HAS_PERMISSION`, `CAN_ESCALATE_TO`, `AUTHENTICATES`, `ESCAPES_TO`, `BUILT_FROM`,
@@ -740,31 +822,43 @@ curl -s -X POST "$API_URL/graphql" -H 'Content-Type: application/json' -d '{
 }' | jq
 ```
 
-`criticalPaths > 0` means correlation worked. Open the dashboard for the kill
-chains, the graph, and the **Remediation** plan. (See the Postman collection in
-this folder for ready-made queries.)
+`criticalPaths > 0` means correlation worked. Open the dashboard: **Attack paths** has each
+route with its kill chain, its graph and its fixes, and **Today** the fixes that cut the most
+risk. (The [Postman collection](../perspectivegraph.postman_collection.json) has ready-made
+queries.)
 
 ### Quantify risk, simulate fixes, export for compliance
 
-Once paths exist, four analyses turn "here are the routes" into decisions:
+Once paths exist, four analyses turn "here are the routes" into decisions.
+
+**Monte Carlo**: the probability that a sensitive asset is compromised, with a 95% interval, over
+the whole graph:
 
 ```bash
-# Monte Carlo: P(sensitive asset compromised) with a 95% CI, over the whole graph.
 curl -s -X POST "$API_URL/graphql" -H 'Content-Type: application/json' -d '{
   "query": "{ riskSimulation(iterations: 5000) { anyCompromiseProbability expectedCompromised crownJewels { name compromiseProbability ciLow ciHigh } } }"
 }' | jq
+```
 
-# K-shortest: the top routes to one sensitive asset (id or name), best first.
+**K-shortest**: the top routes to one sensitive asset, by id or name, best first:
+
+```bash
 curl -s -X POST "$API_URL/graphql" -H 'Content-Type: application/json' -d '{
   "query": "{ kShortestPaths(target: \"customers-db (PII)\", k: 5) { score nodes { name } } }"
 }' | jq
+```
 
-# What-if: cut an edge (from/to accept id or name) and see the residual risk.
+**What-if**: cut an edge and see the risk that is left. `from` and `to` take an id or a name:
+
+```bash
 curl -s -X POST "$API_URL/graphql" -H 'Content-Type: application/json' -d '{
   "query": "{ whatIf(cuts: [{from: \"public-deployer\", to: \"account-admin (effective)\", type: \"CAN_ESCALATE_TO\"}]) { removedEdges riskReduction expectedReduction afterRisk { anyCompromiseProbability } } }"
 }' | jq
+```
 
-# OSCAL: the posture as a NIST 800-53 assessment-results document for GRC tooling.
+**OSCAL**: the posture as a NIST 800-53 assessment-results document, for GRC tools:
+
+```bash
 curl -s "$API_URL/export/oscal" | jq '.["assessment-results"].results[0].findings[].title'
 ```
 
@@ -778,7 +872,8 @@ hops were weighted, and each `steps { weightBasis }` is `kev`/`epss`/`runtime`
 `THREATINTEL=on` to upgrade CVE hops from severity guesses to KEV/EPSS evidence -
 which raises the confidence of paths that rest on really-exploited CVEs. (Caveat:
 EPSS is a *marginal* exploitation rate, not a per-edge traversal probability - fed
-as-is on purpose so calibration corrects the bias; see README "Honest probabilities".)
+as-is on purpose so calibration corrects the bias; see
+[Honest probabilities](scoring.md#honest-probabilities-provenance-not-false-precision).)
 
 The bare product `∏p` is only the baseline; each path also exposes **three honest
 uncertainty views**: the correlation band `[score, scoreUpperBound]` (the
@@ -792,40 +887,41 @@ to trust them.
 ### Close the loop: verify a fix, then own it
 
 A remediation you can't trust is a scaffold. Each generated fix records the edge
-it cuts, so the API *verifies* it by simulating the removal - the plan shows
+it cuts, so the API *verifies* it by simulating the removal - `remediationPlan` answers
 `verification { verified pathsEliminated riskReductionPct expectedReduction }`, i.e.
 "this provably removes N paths and drops risk by X%", not just "here's a YAML". Each proof is a
 full what-if over the graph, so ask for them one fix at a time -
 `remediationPlan(title: "…") { verification { … } }` - rather than across the whole
 plan: one request may run at most 20 such analyses (what-ifs, verifications, custom
 risk simulations, k-shortest searches), and the rest of its heavy fields answer with an
-error. Then turn a path into an **owned, tracked ticket** so it actually gets done:
+error. Then turn a path into an **owned, tracked ticket** so it actually gets done. A path has one
+open ticket at a time; with `TICKET_WEBHOOK_URL` set, the ticket also goes to your tracker (Jira,
+GitHub, SOAR). When auth is on, opening and closing one needs `admin`. Here one is opened, all of
+them are listed, and one is closed:
 
 ```bash
-# Open a ticket (admin when auth is on). One open ticket per path; with
-# TICKET_WEBHOOK_URL set it's also POSTed to your tracker (Jira/GitHub/SOAR).
 curl -s -X POST "$API_URL/tickets" -H 'Content-Type: application/json' \
   -d '{"pathId":"ap-1a2b-3c4d","owner":"secops@acme"}' | jq
-curl -s "$API_URL/tickets" | jq                        # the work board
-curl -s -X POST "$API_URL/tickets/tk-abc123/close"      # mark it done
+curl -s "$API_URL/tickets" | jq
+curl -s -X POST "$API_URL/tickets/tk-abc123/close"
 ```
 
 ### Validate against reality (red-team / BAS)
 
 A modeled path is a hypothesis. Feed the verdict back so the engine earns trust
 with evidence - wire your BAS platform (Caldera, AttackIQ, SafeBreach…) or a
-human to post the result of testing a path:
+human to post the result of testing a path. `outcome` is `confirmed`, `refuted` or `partial`, with
+the id of the path, or `missed` for a real path the engine did not find, described in `route`.
+`source` is required. The second command shows the precision and the recall over what was tested:
 
 ```bash
-# outcome ∈ confirmed | refuted | partial (reference a path id), or missed
-# (a real path the engine didn't surface - describe it in route). source required.
 curl -s -X POST "$API_URL/validations" -H 'Content-Type: application/json' -d '{
   "pathId":"ap-1a2b-3c4d","outcome":"confirmed","source":"caldera","evidence":"atomic T1190"}' | jq
-curl -s "$API_URL/validations" | jq .metrics    # precision / recall over the tested subset
+curl -s "$API_URL/validations" | jq .metrics
 ```
 
-Each tested path then shows a **✓ validated real / ✗ refuted** badge, and the
-overview a **Validation** precision card. It's evidence on what was *actually*
+Each tested path then says **Proven by** or **Refuted by** and the source, and the
+**Accuracy** page shows the precision and the recall. It's evidence on what was *actually*
 tested - not a global precision/recall claim. Set `VALIDATIONS_PATH` to persist
 (the calibration report flags an `in-memory` dataset otherwise).
 
@@ -836,39 +932,44 @@ detection axis, and folds it all into one **diagnosis** -
 `recalibrate-first | structural (#6) | detection-axis (#7) | per-basis (P1) | low-resolution | inverted-order` -
 the answer to "and therefore what should we build?". You don't need real infra to exercise
 it: `make calibration-selftest SCENARIO=…` draws verdicts from a known reality and the
-gate must name the cause (also a deterministic CI test). A "Brier over time" trend on
-the Overview lets you watch the evidence accumulate.
+gate must name the cause (also a deterministic CI test). The **Accuracy** page draws the
+Brier score over time, under *Calibration details*, so you can watch the evidence accumulate.
 
 ### Triage a path you've decided about
 
 Not every path is a fire to fight - some you accept, some are false positives,
 some a control outside the graph already covers. Record that decision so the
-board reflects reality (and so the next analyst sees *who* decided and *why*):
+board reflects reality (and so the next analyst sees *who* decided and *why*). `reason` is
+`accept-risk`, `false-positive`, `mitigating-control` or `duplicate`, and `owner` is required. When
+auth is on, it needs `admin`:
 
 ```bash
-# Suppress a path (admin when API auth is on). reason ∈
-# accept-risk | false-positive | mitigating-control | duplicate. owner required.
 curl -s -X POST "$API_URL/suppressions" -H 'Content-Type: application/json' -d '{
   "pathId": "ap-1a2b-3c4d", "reason": "mitigating-control",
   "owner": "secops@acme", "note": "WAF blocks this", "ttlDays": 30 }' | jq
-
-curl -s "$API_URL/suppressions" | jq            # the triage board (incl. expired)
-curl -s -X DELETE "$API_URL/suppressions/ap-1a2b-3c4d"   # un-suppress
 ```
 
-`pathId` is the `attackPaths { id }` value (stable for a seed→sensitive-asset pair).
-Suppressed paths drop out of the overview's **active** count and the
+To list the decisions, the expired ones included, and to take one back:
+
+```bash
+curl -s "$API_URL/suppressions" | jq
+curl -s -X DELETE "$API_URL/suppressions/ap-1a2b-3c4d"
+```
+
+`pathId` is the `attackPaths { id }` value. It names one exact route, hop by hop: when a hop
+changes it is another route, with another id, and it is on the board until you decide about it.
+Suppressed paths drop out of the number of routes on **Today**, and the
 `riskSimulation` doesn't change - suppression is a *view* decision, not a graph
 edit. Set `SUPPRESSIONS_PATH` so decisions survive a restart (otherwise they are
-in-memory only). In the dashboard, use **⊘ suppress / triage** on any path and
-the **Show suppressed** toggle on the list.
+in-memory only). In the dashboard, use **⊘ Suppress / triage** on any path and
+the **Show suppressed** box above the list.
 
 From the keyboard, on the attack paths list: `j` and `k` move down and up the routes,
 Enter opens one, and `t` and `a` open the selected route's Triage and Assign. Those
 still take a second step: the key shows the options, and nothing is saved until you
 choose one. `?` lists every key, anywhere in the dashboard.
 
-> Tip: when a kill chain shows a **"⚠ heuristic join · N%"** badge, the link was
+> Tip: when a kill chain shows an **inferred link · N%** badge, the link was
 > *inferred* (e.g. container→image by tag/name, not digest) - verify it before
 > acting, or mark the path **false-positive** if the correlation is wrong.
 
@@ -905,12 +1006,11 @@ own cadence:
   For Custodian, run it on a cron and send the bundle with `perspectivegraph ingest custodian`.
   Re-sending is idempotent (deterministic ids + upserts).
 - **Kubernetes:** the cluster the engine runs in is read by the Kubernetes connector
-  (`connectors.enabled={kubernetes}`). Any other cluster: dump `kubectl get -o json` on a
-  daily cron there and send it with
-  `perspectivegraph ingest -cluster <name> -snapshot cluster:<name> k8s -`. Each re-send is
+  (`connectors.enabled={kubernetes}`). Any other cluster sends its dump from cron, every 30
+  minutes say, with [this line](connect-your-own.md#on-one-machine). Each re-send is
   idempotent, so drift in exposure surfaces as new/closed paths between runs.
 - **Runtime (continuous):** point falcosidekick's HTTP output at
-  `/ingest/falco`.
+  `/ingest/falco?cluster=<name>`, with the name of that cluster's dump.
 
 Start narrow - one app with a known internet entry point and a known sensitive
 store - confirm a path end-to-end, *then* widen the scanners' scope.
@@ -927,26 +1027,28 @@ until the credentials have a source - `--set secrets.generate=true` generates th
 unauthenticated trial, for a cluster you trust. For anything reachable beyond one, add
 `--set persistence.enabled=true`
 so suppressions, tickets, validations, MTTR history and the **audit log** persist
-across restarts. All of those except the audit log can live in Postgres instead
-(`GOVERNANCE_BACKEND=postgres`, shared by every replica); the audit log is a
-single-writer hash chain, so the chart refuses to render with `backend.replicas > 1`
-while persistence is on, and the post-install notes flag any control you left off. Full hardening recipe: the "Hardening a real deployment"
-section of the README above.
+across restarts, in files that one replica writes: the chart refuses to render with
+`backend.replicas > 1` while persistence is on. For more replicas, leave persistence off and
+keep all of them in Postgres (`governanceBackend: postgres`), where every replica shares
+them. The post-install notes flag any control you left off. The full recipe is in
+[Hardening a real deployment](kubernetes.md#hardening-a-real-deployment-beyond-a-trusted-cluster).
 
 ### Keep it fresh (so it can't drift into fiction)
 
 Complete snapshots (`GRAPH_SWEEP`, on by default) already retract what an image scan or
 an account pull no longer lists; feeds that cannot vouch for a whole scope - a Falco
-alert, a Custodian filter, a partial dump - need a TTL. Once feeds run on a cadence, set **`GRAPH_TTL`** to a few feed-cycles (e.g.
+alert, a Custodian filter, a pull request's scan, a report sent without a scope - need a TTL.
+Once feeds run on a cadence, set **`GRAPH_TTL`** to a few feed-cycles (e.g.
 `168h`). Each observation stamps `last_seen`; the analyzer then removes anything
 not re-seen within the window, so a deleted pod or torn-down security group stops
 producing a **phantom path** instead of lingering forever. Make the TTL
 comfortably longer than your slowest feed's interval, so one briefly-missed scan
 doesn't evict a still-present asset. Watch it via `status { prunedNodes
-prunedEdges lastPrunedAt }`, the dashboard footer (*“pruned N stale”*), or
+prunedEdges lastPrunedAt }`, the dashboard's status line at the top (*“pruned N stale”*), or
 `perspectivegraph_graph_pruned_{nodes,edges}_total`. The graph is **derived**
-state - rebuildable by re-ingesting the feeds - so a lost graph database is a
-re-seed, not data loss; back Postgres up (`pg_dump`) for history.
+state: re-ingesting the feeds rebuilds it. Suppressions, tickets, verdicts, history and the
+audit log are not, so back up where they are kept: the database with
+`GOVERNANCE_BACKEND=postgres`, the backend's volume with files.
 
 ### Manage on trends, not snapshots
 
@@ -962,5 +1064,6 @@ curl -s -X POST "$API_URL/graphql" -H 'Content-Type: application/json' -d '{
 Each path also exposes `openForSeconds` (the dashboard's *“open 5d”* badge) and
 `reopens` (*“⟳ reopened N×”* - a path that came back after being fixed, i.e. a
 deploy reintroduced it). **MTTR** is the mean *resolved − first_seen* over paths
-that closed - the accountability number for management reporting. The overview
-plots the trend as a sparkline: chase a rising line, show a board a falling one.
+that closed - the accountability number for management reporting. The dashboard draws
+neither the MTTR nor the trend, so read them here: `trend` holds the last 2,000 samples,
+at most one a minute, about 33 hours.

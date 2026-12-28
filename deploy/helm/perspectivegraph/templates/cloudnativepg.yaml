@@ -14,7 +14,7 @@
 {{- fail "postgres.dsn is set together with postgres.cloudnativepg.enabled: the backend would follow the DSN and never reach the cluster the chart creates. Unset postgres.dsn - under CloudNativePG the chart builds the connection itself." }}
 {{- end }}
 {{- if not (.Capabilities.APIVersions.Has "postgresql.cnpg.io/v1/Cluster") }}
-{{- fail "postgres.cloudnativepg.enabled needs the CloudNativePG operator: the cluster does not serve postgresql.cnpg.io/v1 Cluster. Install the operator first (https://cloudnative-pg.io/docs/installation_upgrade). Rendering with `helm template` for Argo CD or Flux, pass --api-versions postgresql.cnpg.io/v1/Cluster" }}
+{{- fail "postgres.cloudnativepg.enabled needs the CloudNativePG operator: the cluster does not serve postgresql.cnpg.io/v1 Cluster. Install the operator first (https://cloudnative-pg.io/docs/1.30/installation_upgrade/). Rendering with `helm template`, pass --api-versions postgresql.cnpg.io/v1/Cluster" }}
 {{- end }}
 {{- $cnpg := .Values.postgres.cloudnativepg }}
 # The image, declared through a catalog rather than spec.imageName. The operator reads the
@@ -31,7 +31,7 @@ metadata:
 spec:
   images:
     - major: {{ $cnpg.image.major }}
-      image: "{{ $cnpg.image.repository | default .Values.postgres.image.repository }}:{{ $cnpg.image.tag | default .Values.postgres.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
+      image: {{ include "perspectivegraph.image" (list . ($cnpg.image.repository | default .Values.postgres.image.repository) ($cnpg.image.tag | default .Values.postgres.image.tag)) | quote }}
 ---
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
@@ -82,6 +82,10 @@ spec:
     {{- end }}
   {{- with $cnpg.resources }}
   resources:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .Values.imagePullSecrets }}
+  imagePullSecrets:
     {{- toYaml . | nindent 4 }}
   {{- end }}
   {{- with $cnpg.serviceAccountAnnotations }}

@@ -4,6 +4,29 @@
 groups:
   - name: perspectivegraph
     rules:
+      - alert: PerspectiveGraphDown
+        # Every other rule reads what a running backend says of itself, so they are all quiet
+        # when none runs. This one asks for any backend at all, whatever the scrape job is
+        # called: it also fires when Prometheus does not reach them.
+        expr: absent(perspectivegraph_build_info)
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: No PerspectiveGraph backend has answered a scrape for 5m
+          description: perspectivegraph_build_info is missing, so either no backend runs or Prometheus cannot reach /metrics. Check the backend's last log lines and the scrape job's targets.
+
+      - alert: PerspectiveGraphRunsInMemory
+        # The database could not be opened at start, and the graph began empty: "no attack
+        # paths" says nothing until the feeds have come in again, and all of it is lost at the
+        # next restart. A demo kept in memory on purpose fires this too: leave it out there.
+        expr: perspectivegraph_graph_store_info{backend="memory-degraded"} == 1
+        labels:
+          severity: critical
+        annotations:
+          summary: Backend {{ $labels.instance }} keeps the graph in memory, without its database
+          description: The backend could not open its database at start and fell back to memory. Its log has the reason, under "graph store UNAVAILABLE". Correct the POSTGRES_* settings or the database, then restart it. GRAPH_STRICT=true makes a start without the database fail instead.
+
       - alert: PerspectiveGraphAnalyzerStalled
         # The analyzer is what keeps attack paths current. At each tick the replica holding a
         # tenant counts it current - a pass, or a graph unchanged since the last one - so a
@@ -41,6 +64,21 @@ groups:
           summary: Connector {{ $labels.source }} is failing
           description: perspectivegraph_connector_runs_total{result="error"} is increasing; check GET /connectors for the last error.
 
+      - alert: PerspectiveGraphIngestRefused
+        # A report that cannot be read is refused, and so is one signed with an old secret. The
+        # sender is told, but a pipeline that ignores the answer goes on as if it had arrived, and
+        # the report is missing from the graph: so the first one fires this. Two kinds count here
+        # and are missing from nowhere: a signed request that its sender repeats as it was, because
+        # the first answer got lost, and what a stranger sends without a signature. The reason in
+        # the log tells them apart. One over the rate limit is counted apart: its sender has to try
+        # again.
+        expr: sum by (source) (increase(perspectivegraph_ingest_requests_total{result="refused"}[1h])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: Reports sent to /ingest/{{ $labels.source }} are being refused
+          description: "The backend's log has a line for each, 'ingest: report not accepted', with the address it came from and the reason."
+
       - alert: PerspectiveGraphIngestErrors
         # Feeds that fail to normalize are silently missing from the graph.
         expr: sum(rate(perspectivegraph_normalize_events_total{result!="ok"}[10m])) > 0.1
@@ -49,7 +87,7 @@ groups:
           severity: warning
         annotations:
           summary: Ingested events are failing to normalize
-          description: A scanner feed may be malformed; inspect perspectivegraph_normalize_events_total{result!="ok"}.
+          description: Reports were accepted and cannot be written to the graph; perspectivegraph_normalize_events_total{result!="ok"} counts the attempts. Check the backend's log and the database.
 
       - alert: PerspectiveGraphAuthDenialSpike
         # A burst of refused credentials can be credential stuffing against the API or
@@ -95,6 +133,18 @@ groups:
         annotations:
           summary: Edges keep waiting for assets nothing describes (tenant {{ $labels.tenant }})
           description: perspectivegraph_graph_pending_edges has grown for 6h. Find the feed that names the missing assets, or add the scan that describes them.
+
+      - alert: PerspectiveGraphPendingEdgesStay
+        # The same feed, sent again and again, raises the count once and holds it there: it
+        # does not grow, and its edges never become routes either. The second half leaves out
+        # a replica that no longer analyses the tenant, whose count stands still.
+        expr: max by (tenant) (min_over_time(perspectivegraph_graph_pending_edges[1h]) > 0 and rate(perspectivegraph_analyzer_checks_total[15m]) > 0)
+        for: 24h
+        labels:
+          severity: info
+        annotations:
+          summary: "{{ $value }} edges have waited for a day for assets nothing describes (tenant {{ $labels.tenant }})"
+          description: perspectivegraph_graph_pending_edges has not been 0 for a day. Find the feed that names the missing assets, or add the scan that describes them.
 
       - alert: PerspectiveGraphDeadLettering
         # Poison events dropped after the redelivery cap point at a persistent bad feed. As

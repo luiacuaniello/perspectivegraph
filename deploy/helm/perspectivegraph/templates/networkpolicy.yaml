@@ -99,6 +99,10 @@ spec:
           protocol: TCP
         - port: {{ $.Values.service.ingestPort }}
           protocol: TCP
+        {{- with include "perspectivegraph.metricsPort" $ }}
+        - port: {{ . }}
+          protocol: TCP
+        {{- end }}
 ---
 {{- end }}
 {{- end }}

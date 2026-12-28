@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -32,10 +33,8 @@ import (
 // replayed nor pointed at another commit, and an engine can stop accepting v1 altogether.
 // That needs an engine of 1.20 or later.
 //
-// Each attempt is signed afresh. A v2 signature is accepted once, so resending the same one
-// after a timeout or a 503 - which may have come after the engine accepted it - would be
-// refused as a replay. -wait holds until the engine has applied the report to the graph,
-// for a job whose next step reads it.
+// Each attempt is signed afresh (deliver). -wait holds until the engine has applied the report
+// to the graph, for a job whose next step reads it.
 func runIngest(args []string, stdin io.Reader, stdout io.Writer) error {
 	fs := flag.NewFlagSet("ingest", flag.ContinueOnError)
 	base := fs.String("url", envOr("INGEST_URL", "http://localhost:8081"), "ingestion base URL (INGEST_URL)")
@@ -55,7 +54,12 @@ func runIngest(args []string, stdin io.Reader, stdout io.Writer) error {
 	timeout := fs.Duration("timeout", 2*time.Minute, "how long -wait waits")
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), "usage: perspectivegraph ingest [flags] <source> <file|->")
-		fmt.Fprintln(fs.Output(), "  source: the collector, as in /ingest/{source} - trivy, semgrep, k8s, custodian, falco, iam, cloudnet, ...")
+		var names []string
+		for _, c := range ingestCollectors() {
+			names = append(names, c.Source())
+		}
+		slices.Sort(names)
+		fmt.Fprintf(fs.Output(), "  source: the collector, as in /ingest/{source}, one of\n    %s;\n    or events, for reports in the engine's own format\n", strings.Join(names, ", "))
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -90,19 +94,9 @@ func runIngest(args []string, stdin io.Reader, stdout io.Writer) error {
 	}
 
 	client := &http.Client{Timeout: time.Minute}
-	var accepted ingestReply
-	for attempt := 0; ; attempt++ {
-		var retryable bool
-		accepted, retryable, err = sendReport(client, *base, source, *tenant, key, q, body)
-		if err == nil {
-			break
-		}
-		if !retryable || attempt >= *retries {
-			return err
-		}
-		// Never less than a second: the v2 signature carries the time in whole seconds, and
-		// one re-signed within the same second would be the same signature.
-		time.Sleep(time.Duration(1<<min(attempt, 3)) * time.Second)
+	accepted, err := deliver(client, *base, source, *tenant, key, *retries, q, body)
+	if err != nil {
+		return err
 	}
 	fmt.Fprintf(stdout, "ingested %s: %d event(s) accepted", source, accepted.Events)
 	if accepted.Batch != "" {
@@ -130,6 +124,7 @@ func runIngest(args []string, stdin io.Reader, stdout io.Writer) error {
 type ingestReply struct {
 	Events int    `json:"accepted_events"`
 	Batch  string `json:"batch"`
+	Status string `json:"-"` // the HTTP status, e.g. "202 Accepted"
 }
 
 // ingestSecret is the flag, else INGEST_HMAC_SECRET, else the file INGEST_HMAC_SECRET_FILE
@@ -177,17 +172,51 @@ func readReport(path string, stdin io.Reader) ([]byte, error) {
 	return body, nil
 }
 
-// sendReport makes one attempt. retryable says whether another could succeed: a network
-// error, a 429 or a 5xx may pass; a refused signature, an unknown collector or a report the
-// collector cannot parse will not.
-func sendReport(client *http.Client, base, source, tenant, secret string, q url.Values, body []byte) (ingestReply, bool, error) {
+// next is what an attempt that failed calls for.
+type next int
+
+const (
+	giveUp    next = iota // a wrong secret, an unknown source, a report that does not parse: the answer stays the same
+	tryAgain              // a network error, a 429 or a 5xx: it may pass
+	signAgain             // the engine has accepted this very signature before
+)
+
+// deliver sends one report to an engine's ingestion endpoint, for every command that does, and
+// tries again when that can help: up to retries times after a network error, a 429 or a 5xx.
+//
+// Each attempt is signed afresh. A v2 signature is accepted once, so resending the same one
+// after a timeout or a 503 - which may have come after the engine accepted it - would be
+// refused as a replay. For the same reason no two attempts share a second: the signature
+// carries the time in whole seconds, and the same report signed twice within one is the same
+// signature. That happens to two jobs of a pipeline that send the same report, too. Nothing is
+// wrong then, so the one refused waits for the next second, whatever retries says - a bounded
+// number of times, for an engine that would never have it.
+func deliver(client *http.Client, base, source, tenant, secret string, retries int, q url.Values, body []byte) (ingestReply, error) {
+	const maxSignAgain = 10
+	for failed, refused := 0, 0; ; {
+		accepted, then, err := sendReport(client, base, source, tenant, secret, q, body)
+		switch {
+		case then == tryAgain && failed < retries:
+			time.Sleep(time.Duration(1<<min(failed, 3)) * time.Second)
+			failed++
+		case then == signAgain && refused < maxSignAgain:
+			time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second)))
+			refused++
+		default:
+			return accepted, err
+		}
+	}
+}
+
+// sendReport makes one attempt, and says what to do next if it failed.
+func sendReport(client *http.Client, base, source, tenant, secret string, q url.Values, body []byte) (ingestReply, next, error) {
 	endpoint := strings.TrimSuffix(base, "/") + "/ingest/" + url.PathEscape(source)
 	if len(q) > 0 {
 		endpoint += "?" + q.Encode()
 	}
 	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return ingestReply{}, false, err
+		return ingestReply{}, giveUp, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if tenant != "" {
@@ -201,19 +230,27 @@ func sendReport(client *http.Client, base, source, tenant, secret string, q url.
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return ingestReply{}, true, fmt.Errorf("POST /ingest/%s: %w", source, err)
+		return ingestReply{}, tryAgain, fmt.Errorf("POST /ingest/%s: %w", source, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	rb, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
 	if resp.StatusCode >= 300 {
-		retryable := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
+		then := giveUp
 		msg := strings.TrimSpace(string(rb))
-		if resp.StatusCode == http.StatusUnauthorized && secret == "" {
+		switch {
+		case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
+			then = tryAgain
+		case resp.StatusCode == http.StatusUnauthorized && secret == "":
 			msg += " - the endpoint requires a signature: set INGEST_HMAC_SECRET"
+		// The words every engine that checks v2 uses, before and since its refusals carry a code.
+		case resp.StatusCode == http.StatusUnauthorized && strings.Contains(msg, "this signature was already used"):
+			then = signAgain
+		case resp.StatusCode == http.StatusNotFound && !strings.HasPrefix(msg, "unknown collector"):
+			msg += " - is this the ingestion address? It is port 8081 by default; the API's port answers like this"
 		}
-		return ingestReply{}, retryable, fmt.Errorf("POST /ingest/%s returned %d: %s", source, resp.StatusCode, msg)
+		return ingestReply{}, then, fmt.Errorf("POST /ingest/%s returned %d: %s", source, resp.StatusCode, msg)
 	}
-	var out ingestReply
+	out := ingestReply{Status: resp.Status}
 	_ = json.Unmarshal(rb, &out) // an older engine says less; what was accepted still was
-	return out, false, nil
+	return out, giveUp, nil
 }

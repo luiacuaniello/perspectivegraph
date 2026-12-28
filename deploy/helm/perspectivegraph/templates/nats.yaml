@@ -52,12 +52,20 @@ spec:
       annotations:
         # A new configuration rolls the server. Not the password: a hash of it here would
         # be readable by anyone allowed to read pods, who is not always allowed to read
-        # Secrets. After changing nats.auth.password, restart NATS and the backend.
+        # Secrets.
         checksum/config: {{ printf "%s|%s" .Values.nats.auth.user (toString .Values.nats.auth.enabled) | sha256sum }}
+        {{- with include "perspectivegraph.natsRevision" . }}
+        # What a new nats.auth.password changes instead, here and on the backend.
+        perspectivegraph/revision: {{ . | quote }}
+        {{- end }}
     spec:
       # No Kubernetes API token: nothing in this pod calls the API, and a token mounted by
       # default is a credential an attacker inside the container gets for free.
       automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       # The `restricted` Pod Security Standard, minus readOnlyRootFilesystem - which it
       # does not require, and which this container DOES need (JetStream writes its store).
       #
@@ -121,6 +129,10 @@ spec:
               port: 8222
             initialDelaySeconds: 3
             periodSeconds: 5
+          {{- with .Values.nats.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
       volumes:
         - name: config
           configMap:
@@ -169,7 +181,11 @@ metadata:
   labels:
     {{- include "perspectivegraph.labels" . | nindent 4 }}
     app.kubernetes.io/component: nats
+  {{- with include "perspectivegraph.natsRevision" . }}
+  annotations:
+    perspectivegraph/revision: {{ . | quote }}
+  {{- end }}
 type: Opaque
 stringData:
-  NATS_PASSWORD: {{ include "perspectivegraph.stableSecret" (list . (include "perspectivegraph.natsAuthSecret" .) "NATS_PASSWORD" .Values.nats.auth.password) | quote }}
+  NATS_PASSWORD: {{ include "perspectivegraph.natsPassword" . | quote }}
 {{- end }}

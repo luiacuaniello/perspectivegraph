@@ -1,4 +1,5 @@
 {{- define "perspectivegraph.dashboardConfig" }}
+{{- $scheme := ternary "https" "http" .Values.backend.tls.enabled }}
     server {
       listen 8080;
       server_name _;
@@ -24,6 +25,17 @@
       # end (backend.trustedProxyCidrs).
       proxy_set_header Host            $host;
       proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      {{- if .Values.backend.tls.enabled }}
+
+      # The backend serves HTTPS itself. nginx checks a certificate only when it is told to:
+      # who issued it, through up to four intermediates, and the name it is for. As in the
+      # image's nginx.conf.
+      proxy_ssl_verify              on;
+      proxy_ssl_verify_depth        4;
+      proxy_ssl_trusted_certificate {{ ternary "/etc/perspectivegraph/backend-ca/ca.crt" "/etc/ssl/certs/ca-certificates.crt" (ne (include "perspectivegraph.backendCAKey" .) "") }};
+      proxy_ssl_server_name         on;
+      proxy_ssl_name                {{ .Values.backend.tls.serverName | default (include "perspectivegraph.backendHost" .) }};
+      {{- end }}
 
       # Probed by kubelet several times a minute: answered from memory, so it never reads
       # the SPA off disk and never fills the access log. It says only "nginx is
@@ -39,7 +51,7 @@
       }
 
       location /graphql {
-        proxy_pass http://{{ include "perspectivegraph.backendHost" . }}:{{ .Values.service.apiPort }}/graphql;
+        proxy_pass {{ $scheme }}://{{ include "perspectivegraph.backendHost" . }}:{{ .Values.service.apiPort }}/graphql;
         # As in the image's nginx.conf: the API sets the GraphiQL page's own policy, and
         # the dashboard's added beside it would refuse the page's pinned files. Headers of
         # its own here keep the server-level set, CSP with it, off this location.
@@ -47,32 +59,32 @@
         add_header X-Frame-Options        DENY           always;
       }
       location /export/ {
-        proxy_pass http://{{ include "perspectivegraph.backendHost" . }}:{{ .Values.service.apiPort }}/export/;
+        proxy_pass {{ $scheme }}://{{ include "perspectivegraph.backendHost" . }}:{{ .Values.service.apiPort }}/export/;
       }
       location /suppressions {
-        proxy_pass http://{{ include "perspectivegraph.backendHost" . }}:{{ .Values.service.apiPort }}/suppressions;
+        proxy_pass {{ $scheme }}://{{ include "perspectivegraph.backendHost" . }}:{{ .Values.service.apiPort }}/suppressions;
       }
       location /tickets {
-        proxy_pass http://{{ include "perspectivegraph.backendHost" . }}:{{ .Values.service.apiPort }}/tickets;
+        proxy_pass {{ $scheme }}://{{ include "perspectivegraph.backendHost" . }}:{{ .Values.service.apiPort }}/tickets;
       }
       location /validations {
-        proxy_pass http://{{ include "perspectivegraph.backendHost" . }}:{{ .Values.service.apiPort }}/validations;
+        proxy_pass {{ $scheme }}://{{ include "perspectivegraph.backendHost" . }}:{{ .Values.service.apiPort }}/validations;
       }
       location /auth/config {
-        proxy_pass http://{{ include "perspectivegraph.backendHost" . }}:{{ .Values.service.apiPort }}/auth/config;
+        proxy_pass {{ $scheme }}://{{ include "perspectivegraph.backendHost" . }}:{{ .Values.service.apiPort }}/auth/config;
       }
       location /auth/me {
-        proxy_pass http://{{ include "perspectivegraph.backendHost" . }}:{{ .Values.service.apiPort }}/auth/me;
+        proxy_pass {{ $scheme }}://{{ include "perspectivegraph.backendHost" . }}:{{ .Values.service.apiPort }}/auth/me;
       }
       location /ai/ {
-        proxy_pass http://{{ include "perspectivegraph.backendHost" . }}:{{ .Values.service.apiPort }}/ai/;
+        proxy_pass {{ $scheme }}://{{ include "perspectivegraph.backendHost" . }}:{{ .Values.service.apiPort }}/ai/;
       }
       location /remediation/ {
-        proxy_pass http://{{ include "perspectivegraph.backendHost" . }}:{{ .Values.service.apiPort }}/remediation/;
+        proxy_pass {{ $scheme }}://{{ include "perspectivegraph.backendHost" . }}:{{ .Values.service.apiPort }}/remediation/;
       }
       # The merge gate's comparison: its body is a scanner report, often past nginx's 1 MiB.
       location /gate/ {
-        proxy_pass http://{{ include "perspectivegraph.backendHost" . }}:{{ .Values.service.apiPort }}/gate/;
+        proxy_pass {{ $scheme }}://{{ include "perspectivegraph.backendHost" . }}:{{ .Values.service.apiPort }}/gate/;
         client_max_body_size 32m;
       }
       location / {
@@ -118,6 +130,10 @@ spec:
       # No Kubernetes API token: nothing in this pod calls the API, and a token mounted by
       # default is a credential an attacker inside the container gets for free.
       automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       # Pod Security Standards `restricted` refuses a pod without these, and a cluster
       # enforcing it is common wherever this would be deployed - so without them the
       # dashboard is not merely unhardened, it is unschedulable. fsGroup is what makes the
@@ -137,7 +153,7 @@ spec:
       {{- end }}
       containers:
         - name: dashboard
-          image: "{{ .Values.frontend.image.repository }}:{{ .Values.frontend.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
+          image: {{ include "perspectivegraph.image" (list . .Values.frontend.image.repository .Values.frontend.image.tag) | quote }}
           imagePullPolicy: {{ .Values.frontend.image.pullPolicy }}
           {{- with .Values.frontend.containerSecurityContext }}
           securityContext:
@@ -162,6 +178,10 @@ spec:
             initialDelaySeconds: 10
             periodSeconds: 20
             failureThreshold: 3
+          {{- with .Values.frontend.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           volumeMounts:
             - name: nginx-conf
               mountPath: /etc/nginx/conf.d/default.conf
@@ -172,6 +192,11 @@ spec:
               mountPath: /var/run
             - name: cache
               mountPath: /var/cache/nginx
+            {{- if include "perspectivegraph.backendCAKey" . }}
+            - name: backend-ca
+              mountPath: /etc/perspectivegraph/backend-ca
+              readOnly: true
+            {{- end }}
       volumes:
         - name: nginx-conf
           configMap:
@@ -180,6 +205,16 @@ spec:
           emptyDir: {}
         - name: cache
           emptyDir: {}
+        {{- with include "perspectivegraph.backendCAKey" . }}
+        # Only the authority: the Secret also holds the backend's private key, which the
+        # dashboard has no use for and must not be able to read.
+        - name: backend-ca
+          secret:
+            secretName: {{ $.Values.backend.tls.secretName | quote }}
+            items:
+              - key: {{ . | quote }}
+                path: ca.crt
+        {{- end }}
 ---
 apiVersion: v1
 kind: Service

@@ -28,11 +28,13 @@ replicated database with continuous backups.
 
 ## Install
 
+<!-- x-release-please-start-version -->
 ```bash
-git clone --branch v1.44.1 https://github.com/luiacuaniello/perspectivegraph.git # x-release-please-version
+git clone --branch v1.44.1 https://github.com/luiacuaniello/perspectivegraph.git
 cd perspectivegraph
 make prod-init DOMAIN=perspectivegraph.example.com
 ```
+<!-- x-release-please-end -->
 
 `make prod-init` (it runs [`scripts/prod-init.sh`](../../scripts/prod-init.sh)):
 
@@ -75,14 +77,18 @@ connect to it, so there is no bus credential to generate.
 Caddy serves the dashboard and its API, and passes `POST /ingest/*` - the signed write path -
 to the backend. The ingest server's other routes (its health and the connectors' status) are
 not exposed. Every port `docker-compose.yml` binds to `127.0.0.1` is withdrawn, so on the
-machine itself nothing else listens either; reach the inside with `docker compose exec`:
+machine itself nothing else listens either; reach the inside with `docker compose exec`. In this
+order: the health of everything, the backend's log, the connectors' status and the database:
 
 ```bash
-docker compose ps                                                  # health of everything
-docker compose logs -f backend                                     # JSON logs
-docker compose exec frontend wget -qO- http://backend:8081/connectors  # connector status
-docker compose exec postgres psql -U perspective perspectivegraph   # the database
+docker compose ps
+docker compose logs -f backend
+docker compose exec frontend wget -qO- http://backend:8081/connectors
+docker compose exec postgres psql -U perspective perspectivegraph
 ```
+
+Docker keeps the newest 50 MB, at most, of what each container logs. Send the log elsewhere if
+you need it for longer.
 
 The production posture lives in `docker-compose.vm.yml`, where it can be reviewed and is
 upgraded with the repository: the governance state (triage, tickets, verdicts, lockouts, the
@@ -111,8 +117,6 @@ that secret and the address:
 ```bash
 export INGEST_HMAC_SECRET_FILE=/path/to/ingest_hmac_secret
 perspectivegraph ingest -url https://perspectivegraph.example.com trivy trivy.json
-kubectl get ingress,service,pod,serviceaccount,role,clusterrole,rolebinding,clusterrolebinding -A -o json |
-  perspectivegraph ingest -url https://perspectivegraph.example.com -cluster prod-eu k8s -
 ```
 
 The CLI is a single binary on the [releases page](https://github.com/luiacuaniello/perspectivegraph/releases/latest),
@@ -121,28 +125,15 @@ ghcr.io/luiacuaniello/perspectivegraph:<version> ingest ...` needs nothing insta
 GitHub Actions the [merge gate](ci-gate.md) does the posting. Which sources to send, and in
 what order, is the [onboarding runbook](onboarding.md).
 
-**AWS, read live.** On EC2 the backend can read the account with the instance's own role. Add
-to `.env`:
+**AWS accounts and Kubernetes clusters.** The backend reads an account itself: on EC2 with the
+instance's role, elsewhere with a profile from `~/.aws`. A cluster sends its dump, by cron.
+[Connect your own infrastructure](connect-your-own.md#on-one-machine) has the settings and the
+commands for each.
 
-```bash
-CONNECTORS_ENABLED=aws
-AWS_CONNECTOR_MODE=sdk
-AWS_REGION=eu-west-1
-```
-
-and give the instance's role the read-only policy from
-[the read-only role](integrations.md#the-read-only-role) (or set `AWS_ROLE_ARN` to that role,
-deployed with the instance's role as its trusted principal). The backend runs in a container,
-one network hop further from the instance metadata service than the instance itself, and
-IMDSv2's default hop limit of 1 drops its answers - so raise it to 2, keeping tokens required:
-
-```bash
-aws ec2 modify-instance-metadata-options --instance-id <id> \
-  --http-tokens required --http-put-response-hop-limit 2
-```
-
-Off AWS, add [`docker-compose.aws.yml`](../../docker-compose.aws.yml) to `COMPOSE_FILE` in
-`.env` to hand the backend a profile from the machine's `~/.aws`, read-only.
+**What nothing reports any more** can stay in the graph, with its routes: no later report takes
+back a cluster or an account that you stop sending. Set `GRAPH_TTL=168h` in `.env`, and what no
+source has reported for a week is removed. Give it more than the longest time between two reports
+of one source ([keeping the graph fresh](running.md#operating-it-freshness-backup--dr)).
 
 ## Backups
 
@@ -150,7 +141,9 @@ The `backup` container dumps the database into `./backups` every day, as `pg_dum
 format, and keeps the newest 14 (`BACKUP_HOURS` and `BACKUP_KEEP` in `.env`). With the
 governance state in Postgres, one dump is everything the engine holds. The dumps are written
 mode 600, as you, and `docker compose ps` shows the container unhealthy when the newest dump
-is more than a day and an hour old - a backup that silently stopped is visible.
+is more than a day and an hour old - a backup that silently stopped is visible. A dump that
+fails is tried again after five minutes, then after ten, and so on. A restart of the container
+takes no extra dump: the next one is due a day after the newest.
 
 Take one now, before an upgrade for instance:
 
@@ -162,9 +155,11 @@ docker compose run --rm backup once
 disk. Copy `./backups` elsewhere, encrypted: a dump is the whole attack map. A tool that
 encrypts what it stores, such as restic, does both in one.
 
-**Keep `./secrets` too, and apart from the dumps.** `STORE_ENCRYPTION_KEY` seals the audit
-chain inside every dump: restored without it, the graph comes back and the audit trail does
-not open. Stored together, the two are the attack map and the key to its history in one place.
+**Keep `./secrets` and `.env` too, and apart from the dumps.** `.env` holds every setting you
+added: connectors, SSO, the repository allowlist, retention. `STORE_ENCRYPTION_KEY`, one of the
+secrets, seals the audit chain inside every dump: restored without it, the graph comes back and
+the audit trail does not open. Stored together, the dumps and the secrets are the attack map and
+the key to its history in one place.
 
 ## Restore
 
@@ -174,8 +169,8 @@ make prod-restore DUMP=backups/pg-graph-20261009T030000Z.dump
 
 [`scripts/prod-restore.sh`](../../scripts/prod-restore.sh) asks before it changes anything,
 then stops the backend and the backups, restores the dump into a new database, re-attaches
-AGE's catalog to the restored AGE graphs, swaps the new database in for the old one and
-starts everything again. A dump that turns out to be damaged stops it before the swap, with
+AGE's catalog to the restored AGE graphs, swaps the new database in for the old one, starts
+everything again and makes a backup, so that the newest dump holds what was restored. A dump that turns out to be damaged stops it before the swap, with
 the old database untouched.
 
 The re-attaching is not optional for a graph still kept in Apache AGE, and it is why a plain
@@ -186,17 +181,24 @@ graph in plain tables, the default since 1.44.0, needs none of it.
 [Backup & restore](../OPERATIONS.md#4-backup--restore-the-graph-is-sensitive-data) has the
 same steps for a database you run yourself.
 
-**On a new machine**: clone the same release, copy `./secrets` into the checkout, run
-`make prod-init` with the same `DOMAIN` (it keeps the secrets it finds), then
-`make prod-restore` with the dump.
+**On a new machine**:
+
+1. Clone the same release, and copy `./secrets` and `.env` into the checkout.
+2. In `.env`, set `BACKUP_UID` and `BACKUP_GID` to what `id -u` and `id -g` print on this
+   machine. The backup container runs as that user, and cannot write `./backups` as another.
+3. Put in place what lies outside the checkout: the DNS name, and for AWS the instance's role
+   and hop limit, or the `~/.aws` it reads.
+4. Run `make prod-init`, which keeps the secrets and the `.env` it finds, then
+   `make prod-restore` with the dump.
 
 ## Upgrade
 
-Read [UPGRADING](../UPGRADING.md) for the versions in between, take a backup, then:
+Read [UPGRADING](../UPGRADING.md) for the versions in between. Then take a backup and move to the
+release, with its version in place of `vX.Y.Z`:
 
 ```bash
 docker compose run --rm backup once
-git fetch --tags && git checkout vX.Y.Z       # the release you are moving to
+git fetch --tags && git checkout vX.Y.Z
 make prod-init
 ```
 

@@ -28,7 +28,7 @@ var commands = []struct{ name, does string }{
 	{"ingestreal", "scan a real vulnerable image with Trivy and place it on a path"},
 	{"andprobe", "count the hops on critical paths that need several prerequisites at once"},
 	{"genload", "post a large synthetic estate, to measure how the engine scales"},
-	{"genverdicts", "post synthetic verdicts from a known scenario, to exercise calibration"},
+	{"genverdicts", "grade (-local) or post synthetic verdicts from a known scenario, to exercise calibration"},
 	{"version", "print which release this binary is"},
 	{"help", "print this, or `help <command>` for that command's flags"},
 }

@@ -1,13 +1,18 @@
 package config
 
 import (
+	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
+
+	"go.yaml.in/yaml/v3"
 )
 
 // A configuration key is only real if an operator can actually set it on the deployment
@@ -147,6 +152,7 @@ func liveConfigKeys(t *testing.T) map[string]bool {
 	for _, k := range []string{
 		"POSTGRES_USER", "POSTGRES_DB", "POSTGRES_HOST", "POSTGRES_PORT", // read via buildPostgresDSN's helpers
 		"COMPOSE_PROJECT_NAME", "DOCKER_BUILDKIT",
+		"BACKEND_TLS_NAME", "BACKEND_CA_FILE", // the dashboard's, read by frontend/backend-tls.sh
 	} {
 		live[k] = true
 	}
@@ -232,6 +238,24 @@ func TestEverySecretAcceptsAFileVariant(t *testing.T) {
 	}
 }
 
+// Who runs this in an isolated network writes firewall rules from section 8 of the runbook. So
+// a setting that holds an address the engine calls, or the key to a service outside, has to be
+// named there.
+func TestTheRunbookNamesEverySettingThatReachesOut(t *testing.T) {
+	_, section, _ := strings.Cut(mustRead(t, repoRoot(t), "docs", "OPERATIONS.md"), "\n## 8. ")
+	section, _, found := strings.Cut(section, "\n## 9. ")
+	if !found {
+		t.Fatal("docs/OPERATIONS.md has no section 8 followed by a section 9: point this test at the list of what can leave")
+	}
+	reachesOut := regexp.MustCompile(`_(URL|DSN|ENDPOINT|TOKEN|API_KEY)$`)
+	for _, k := range keysReadByTheBackend(t) {
+		// The engine writes DASHBOARD_URL into its messages, as a link. It never opens it.
+		if reachesOut.MatchString(k) && k != "DASHBOARD_URL" && !strings.Contains(section, "`"+k+"`") {
+			t.Errorf("section 8 of docs/OPERATIONS.md does not say what %s opens", k)
+		}
+	}
+}
+
 // stripComments removes whole-line comments so a key named in prose cannot pass for a
 // key an operator can actually set.
 func stripComments(s string) string {
@@ -296,5 +320,105 @@ func TestProductionExampleCoversTheSecurityKnobs(t *testing.T) {
 		sort.Strings(dead)
 		t.Errorf(".env.production.example sets %d key(s) the backend does not read:\n  %s",
 			len(dead), strings.Join(dead, "\n  "))
+	}
+}
+
+// The manual quotes words from the dashboard: a button, a badge, a section. Who does not find
+// one there looks for a screen that is gone, so each has to be in a component too. A page that
+// quotes a new one adds it here.
+func TestTheManualQuotesLabelsTheDashboardHas(t *testing.T) {
+	root := repoRoot(t)
+	read := func(dir, ext string) string {
+		var all strings.Builder
+		err := filepath.WalkDir(filepath.Join(root, filepath.FromSlash(dir)), func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || filepath.Ext(path) != ext || strings.Contains(path, ".test.") {
+				return err
+			}
+			b, err := os.ReadFile(path)
+			all.Write(b)
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(strings.Fields(all.String()), " ") // a label can be split over two lines
+	}
+	manual, dashboard := read("docs/manual", ".md"), read("frontend/src", ".tsx")
+	for _, label := range []string{
+		"⊘ Suppress / triage", "Show suppressed", "Open fix PR", "Copy link", "Look for other routes",
+		"Proven by", "Refuted by", "Refuted by tests", "inferred link", "ATT&CK techniques on these routes",
+		"Calibration details", "Triage order",
+	} {
+		if !strings.Contains(manual, label) {
+			t.Errorf("no page of the manual quotes %q any more: take it off this list, or correct the page that should", label)
+		}
+		if !strings.Contains(dashboard, label) {
+			t.Errorf("the manual quotes %q, and no component of the dashboard shows it", label)
+		}
+	}
+}
+
+// docker-compose.yml and the security page say it of every service. The one that went without
+// was the one that runs as root, over the volume that holds what people decided.
+func TestEveryComposeServiceDropsNewPrivileges(t *testing.T) {
+	type service struct {
+		SecurityOpt []string `yaml:"security_opt"`
+	}
+	services := map[string]service{}
+	for _, file := range []string{"docker-compose.yml", "docker-compose.vm.yml"} {
+		var recipe struct {
+			Services map[string]service `yaml:"services"`
+		}
+		if err := yaml.Unmarshal([]byte(mustRead(t, repoRoot(t), file)), &recipe); err != nil {
+			t.Fatalf("%s: %v", file, err)
+		}
+		for name, s := range recipe.Services {
+			s.SecurityOpt = append(s.SecurityOpt, services[name].SecurityOpt...) // a second file adds to the first
+			services[name] = s
+		}
+	}
+	if len(services) < 7 {
+		t.Fatalf("read %d services from the compose files: %v", len(services), slices.Sorted(maps.Keys(services)))
+	}
+	for name, s := range services {
+		if !slices.Contains(s.SecurityOpt, "no-new-privileges:true") {
+			t.Errorf("the service %s does not set no-new-privileges:true", name)
+		}
+	}
+}
+
+// `make down` is also how people restart the stack, so it keeps the volumes. Only down-data
+// deletes them, and only after the word it asks for.
+func TestOnlyDownDataDeletesTheVolumes(t *testing.T) {
+	if _, err := exec.LookPath("make"); err != nil {
+		t.Skip("no make on this host (CI's ubuntu-latest has it)")
+	}
+	bin := t.TempDir()
+	calls := filepath.Join(bin, "calls")
+	stub := "#!/bin/sh\necho \"$*\" >> '" + calls + "'\n"
+	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(stub), 0o755); err != nil { // #nosec G306 -- a stub the test runs
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		target, answer string
+		runs, deletes  bool
+	}{
+		{"down", "", true, false},
+		{"down-data", "delete\n", true, true},
+		{"down-data", "yes\n", false, false},
+		{"down-data", "", false, false},
+	} {
+		_ = os.Remove(calls)
+		cmd := exec.Command("make", "-C", repoRoot(t), c.target) // #nosec G204 -- the targets listed above
+		cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		cmd.Stdin = strings.NewReader(c.answer)
+		out, err := cmd.CombinedOutput()
+		ran, _ := os.ReadFile(calls)
+		if (err == nil) != c.runs || (len(ran) > 0) != c.runs {
+			t.Errorf("make %s, answered %q: docker ran with %q, error %v\n%s", c.target, c.answer, ran, err, out)
+		}
+		if got := strings.Contains(string(ran), "--volumes") || strings.Contains(string(ran), " -v"); got != c.deletes {
+			t.Errorf("make %s, answered %q: deletes the volumes = %t, want %t (docker %s)", c.target, c.answer, got, c.deletes, ran)
+		}
 	}
 }

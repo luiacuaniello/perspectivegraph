@@ -37,6 +37,12 @@ var magic = []byte("PGSEAL1\n")
 var ErrPlaintext = errors.New("cryptostore: data is not sealed with STORE_ENCRYPTION_KEY - it was written " +
 	"before the key was set, or by someone who does not hold it")
 
+// ErrSealed is what Open returns, with encryption off, for data that is sealed: the key was
+// lost on the way, to another host say. Passed through, it failed in the store's own parser,
+// which called a sound file corrupt.
+var ErrSealed = errors.New("cryptostore: data is sealed, and no key is set - set STORE_ENCRYPTION_KEY " +
+	"(or STORE_ENCRYPTION_KEY_FILE) to the key it was written with")
+
 // IsSealed reports whether blob is a sealed blob: one that starts with the prefix Seal
 // writes. It says nothing about whether the key at hand opens it.
 func IsSealed(blob []byte) bool { return bytes.HasPrefix(blob, magic) }
@@ -51,8 +57,13 @@ type Sealer interface {
 type nopSealer struct{}
 
 func (nopSealer) Seal(b []byte) ([]byte, error) { return b, nil }
-func (nopSealer) Open(b []byte) ([]byte, error) { return b, nil }
-func (nopSealer) Enabled() bool                 { return false }
+func (nopSealer) Open(b []byte) ([]byte, error) {
+	if IsSealed(b) {
+		return nil, ErrSealed
+	}
+	return b, nil
+}
+func (nopSealer) Enabled() bool { return false }
 
 // Nop is the passthrough sealer (encryption disabled).
 func Nop() Sealer { return nopSealer{} }

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 
 	_ "github.com/lib/pq"
@@ -45,18 +46,32 @@ func runVerifyAudit(args []string, out io.Writer) error {
 		return errors.New("verify-audit: -tenant needs -postgres: a file-backed log is one chain")
 	}
 
-	sealer, err := cryptostore.New(os.Getenv("STORE_ENCRYPTION_KEY"))
+	cfg := config.Load()
+	sealer, err := storeSealer("verify-audit", cfg)
 	if err != nil {
-		return fmt.Errorf("verify-audit: %w", err)
+		return err
 	}
 
 	if !*postgres {
 		if fs.NArg() == 0 {
 			return errors.New("verify-audit: need a log file path, or -postgres to read the chain from the governance database")
 		}
-		records, invalid := audit.Verify(fs.Arg(0), audit.WithSealer(sealer))
+		// The library takes a missing file for a log not written yet, which it is at a
+		// start. Here somebody asked about this file, and "OK" would hide a mistyped path or
+		// a deleted log.
+		path := fs.Arg(0)
+		if _, err := os.Stat(path); err != nil {
+			if cfg.GovernanceBackend == "postgres" {
+				return fmt.Errorf("verify-audit: %w - GOVERNANCE_BACKEND=postgres keeps the log in the database: verify-audit -postgres", err)
+			}
+			return fmt.Errorf("verify-audit: %w", err)
+		}
+		records, invalid := audit.Verify(path, audit.WithSealer(sealer))
 		if invalid != nil {
-			return fmt.Errorf("audit chain INVALID after %d records: %w", records, invalid)
+			return notVerified(records, invalid)
+		}
+		if records == 0 {
+			return fmt.Errorf("verify-audit: no records in %s: the log is new, or somebody emptied it", path)
 		}
 		fmt.Fprintf(out, "audit chain OK: %d records verified\n", records)
 		return nil
@@ -77,12 +92,28 @@ func runVerifyAudit(args []string, out io.Writer) error {
 		tenants = []string{tenant.Normalize(*only)}
 	}
 	reports, invalid := audit.VerifyChainsPG(ctx, db, tenants, audit.WithSealer(sealer))
+	return reportChains(out, reports, invalid, *only != "")
+}
+
+// reportChains says what the walk of the database's chains covered, or why it is no "OK".
+func reportChains(out io.Writer, reports []audit.ChainReport, invalid error, oneTenant bool) error {
 	records := 0
 	for _, r := range reports {
 		records += r.Records
 	}
 	if invalid != nil {
-		return fmt.Errorf("audit chain INVALID after %d records: %w", records, invalid)
+		return notVerified(records, invalid)
+	}
+	// As for a file. Retention does not come to this: it writes a record of what it pruned.
+	if records == 0 {
+		return errors.New("verify-audit: no records in this database: the log is new, or somebody emptied it")
+	}
+	// The system chain is walked with the one tenant's, and its records say nothing of whether
+	// that tenant has any, or is a name mistyped.
+	for _, r := range reports {
+		if oneTenant && r.Tenant != "" && r.Records == 0 && r.Pruned == nil {
+			return fmt.Errorf("verify-audit: no records of tenant %q: it has none yet, or the name is another one; those from before the chains were per tenant are in the legacy chain, which verify-audit -postgres covers", r.Tenant)
+		}
 	}
 
 	fmt.Fprintf(out, "audit chain OK: %d records verified, in %d chain(s)\n", records, len(reports))
@@ -92,10 +123,36 @@ func runVerifyAudit(args []string, out io.Writer) error {
 	for _, r := range reports {
 		fmt.Fprintf(out, "  %s: %d record(s)%s\n", chainName(r), r.Records, prunedNote(r.Pruned))
 	}
-	if *only != "" {
+	if oneTenant {
 		fmt.Fprintln(out, "  the records written before the chains were per tenant are in the legacy chain: verify-audit -postgres covers it")
 	}
 	return nil
+}
+
+// storeSealer is the sealer of STORE_ENCRYPTION_KEY, read as the server reads it: a deployment
+// may hand the key over as a file. A file that cannot be read is an error here as it is there,
+// or a command would go on as if there were no key. cmd names the command in the errors.
+func storeSealer(cmd string, cfg config.Config) (cryptostore.Sealer, error) {
+	for _, e := range cfg.SecretErrors {
+		if strings.HasPrefix(e, "STORE_ENCRYPTION_KEY") {
+			return nil, errors.New(cmd + ": " + e)
+		}
+	}
+	sealer, err := cryptostore.New(cfg.StoreEncryptionKey)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", cmd, err)
+	}
+	return sealer, nil
+}
+
+// notVerified is why a chain did not verify. One that is sealed, with no key to open it, or that
+// could not be read to its end was not checked, and is not called invalid.
+func notVerified(records int, err error) error {
+	var unread *audit.NotRead
+	if errors.Is(err, cryptostore.ErrSealed) || errors.As(err, &unread) {
+		return fmt.Errorf("verify-audit: the audit chain could not be checked: %w", err)
+	}
+	return fmt.Errorf("audit chain INVALID after %d records: %w", records, err)
 }
 
 // chainName is how verify-audit names a chain.

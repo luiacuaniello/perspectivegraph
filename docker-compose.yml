@@ -43,7 +43,9 @@ services:
       # install keeps its graph in plain tables, and leaves that one empty.
       - ./deploy/postgres/init-age.sql:/docker-entrypoint-initdb.d/init-age.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-perspective} -d ${POSTGRES_DB:-perspectivegraph}"]
+      # Over TCP, as the backend connects: on a first start the image runs a server for its
+      # own setup, which answers on the socket alone and stops again.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-perspective} -d ${POSTGRES_DB:-perspectivegraph}"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -56,6 +58,8 @@ services:
     command: ["sh", "-c", "mkdir -p /govdata && chown -R 65532:65532 /govdata"]
     volumes:
       - perspective-govdata:/govdata
+    security_opt:
+      - no-new-privileges:true
     restart: "no"
     profiles: ["app"]
 
@@ -85,9 +89,9 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-perspective}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-perspective}
       POSTGRES_DB: ${POSTGRES_DB:-perspectivegraph}
-      # The bundled Postgres has no TLS, so the demo uses sslmode=disable. Point
-      # this at a managed/external DB and set "require" (encrypt) or "verify-full"
-      # (encrypt + verify cert) - the connection carries the attack map.
+      # The bundled Postgres has no TLS. For a database of your own set POSTGRES_DSN, which
+      # replaces these six, with sslmode=verify-full in it: the connection carries the attack
+      # map.
       POSTGRES_SSLMODE: ${POSTGRES_SSLMODE:-disable}
       # auto: plain tables, unless Apache AGE (deprecated, gone in 2.0.0) holds the graph.
       GRAPH_STORE: ${GRAPH_STORE:-auto}
@@ -132,7 +136,7 @@ services:
       # Opt-in credential-origin seeds (IAM users as leakable-credential seeds); off = internet-origin only.
       SEED_IAM_USERS: ${SEED_IAM_USERS:-false}
       # Staleness pruning: nodes/edges not re-observed within GRAPH_TTL are
-      # removed (leader-only) so departed assets can't produce phantom paths.
+      # removed, so departed assets can't produce phantom paths.
       # Empty/0 disables it (the default).
       GRAPH_TTL: ${GRAPH_TTL:-}
       # Complete snapshots retract what their source no longer lists (a fixed CVE, a
@@ -163,24 +167,25 @@ services:
       # anonymous callers are rejected. See .env.example before setting it.
       API_ANONYMOUS_ROLE: ${API_ANONYMOUS_ROLE:-}
       # Triage/suppression persistence (optional). Empty → in-memory only. To
-      # persist, point this at a path on a writable volume (the backend rootfs is
-      # read-only) and mount one, e.g. a named volume at /var/lib/perspectivegraph.
+      # persist, name a file under /var/lib/perspectivegraph, the volume this service
+      # mounts: the rest of the backend's filesystem is read-only.
       SUPPRESSIONS_PATH: ${SUPPRESSIONS_PATH:-}
       GOVERNANCE_BACKEND: ${GOVERNANCE_BACKEND:-file}
-      # Temporal history persistence (path age / MTTR / trend). Same volume note
-      # as above. Empty → in-memory only (resets on restart).
+      # Temporal history persistence (path age / MTTR / trend), under the same folder.
+      # Empty → in-memory only (resets on restart).
       HISTORY_PATH: ${HISTORY_PATH:-}
       # Remediation ticketing: local board persistence + optional dispatch to an
-      # external tracker. Same writable-volume note for TICKETS_PATH.
+      # external tracker. TICKETS_PATH goes under the same folder.
       TICKETS_PATH: ${TICKETS_PATH:-}
       TICKET_WEBHOOK_URL: ${TICKET_WEBHOOK_URL:-}
       # Red-team / BAS validation verdicts + probability calibration. Defaults ON here
       # (the perspective-govdata volume), so a calibration program's verdicts accumulate
-      # across restarts. Set VALIDATIONS_PATH= to disable (back to in-memory).
+      # across restarts. An empty value keeps this default.
       VALIDATIONS_PATH: ${VALIDATIONS_PATH:-/var/lib/perspectivegraph/validations.json}
       # Tamper-evident audit log (writes AND reads of the attack map). Empty →
-      # disabled. The rootfs is read-only; /tmp is a tmpfs, or mount a volume for
-      # durability. Verify the hash chain with: perspectivegraph verify-audit <path>
+      # disabled. A file under /var/lib/perspectivegraph outlives the container; /tmp
+      # does not. Verify the hash chain with: perspectivegraph verify-audit <path>.
+      # Not used with GOVERNANCE_BACKEND=postgres, which keeps the log in the database.
       AUDIT_LOG_PATH: ${AUDIT_LOG_PATH:-}
       # Retention for that chain. Empty → kept forever. Prunes only with
       # GOVERNANCE_BACKEND=postgres (oldest first, checkpointed so the rest still
@@ -214,7 +219,10 @@ services:
       API_RATE_RPS: ${API_RATE_RPS:-}
       AI_RATE_PER_MIN: ${AI_RATE_PER_MIN:-}
       COVERAGE_STALE_AFTER: ${COVERAGE_STALE_AFTER:-}
-      GRAPH_STRICT: ${GRAPH_STRICT:-}
+      # On, because this stack always has its database: without it the backend stops, and
+      # Docker starts it again until the database answers. After a reboot both start at once.
+      # false: go on with an empty graph in memory instead, which the next restart loses.
+      GRAPH_STRICT: ${GRAPH_STRICT:-true}
       POSTGRES_DSN: ${POSTGRES_DSN:-}
       NATS_STREAM: ${NATS_STREAM:-}
       NATS_SUBJECT: ${NATS_SUBJECT:-}
@@ -307,6 +315,13 @@ services:
     environment:
       # The page calls it at the end of an SSO sign-in, so the page's policy must allow it.
       OIDC_TOKEN_URL: ${OIDC_TOKEN_URL:-}
+      # The backend is called over https once it serves that itself, with both TLS files set.
+      # Its certificate is checked: BACKEND_TLS_NAME is the name it is for, and
+      # BACKEND_CA_FILE, a file mounted into this service, the authority that issued it, for
+      # one that is not public.
+      BACKEND_SCHEME: ${TLS_CERT_FILE:+${TLS_KEY_FILE:+https}}
+      BACKEND_CA_FILE: ${BACKEND_CA_FILE:-}
+      BACKEND_TLS_NAME: ${BACKEND_TLS_NAME:-}
     depends_on:
       backend:
         condition: service_healthy

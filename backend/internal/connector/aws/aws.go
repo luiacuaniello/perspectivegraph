@@ -70,6 +70,8 @@ type Connector struct {
 	role string
 	// tap, when set, is handed each feed's raw JSON once it has parsed (Config.Tap).
 	tap func(feed Feed, account string, raw []byte)
+	// nothing, when set, is the error of a run that finds no feed at all (NewFromConfig).
+	nothing error
 }
 
 type feedBinding struct {
@@ -111,6 +113,7 @@ func (c *Connector) Collect(ctx context.Context) ([]ontology.Event, error) {
 	// through, so what was in the way has most likely passed.
 	account, unnamed := c.t.Account(ctx)
 	settled := unnamed == nil
+	read := false
 	for _, b := range c.feeds {
 		raw, ferr := c.t.Fetch(ctx, b.feed)
 		if ferr != nil {
@@ -119,6 +122,7 @@ func (c *Connector) Collect(ctx context.Context) ([]ontology.Event, error) {
 		if len(raw) == 0 {
 			continue // not read, or not configured for this transport
 		}
+		read = true
 		if !settled {
 			account, unnamed = c.t.Account(ctx)
 			settled = true
@@ -144,6 +148,9 @@ func (c *Connector) Collect(ctx context.Context) ([]ontology.Event, error) {
 	// the feeds' errors say why.
 	if settled && unnamed != nil {
 		errs = append(errs, fmt.Errorf("AWS did not say which account this is, so its instances, VPCs and APIs have no account id: %w", unnamed))
+	}
+	if !read && len(errs) == 0 && c.nothing != nil {
+		errs = append(errs, c.nothing)
 	}
 	return out, errors.Join(errs...)
 }

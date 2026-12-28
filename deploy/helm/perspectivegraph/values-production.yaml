@@ -10,7 +10,7 @@
 #
 # SECRETS: this file holds NO secrets. It points `secrets.existingSecret` at a
 # Secret you manage (External Secrets / Sealed Secrets / Vault) carrying the keys
-# listed below - the way that works under Argo CD and Flux too. To let the chart create
+# listed below - the way that works under Argo CD too. To let the chart create
 # the Secret instead, set `secrets.existingSecret: ""` and either pass each value with
 # --set (never commit them), or add `secrets.generate: true` and the chart generates every
 # one left empty, keeping them across `helm upgrade` - all but the database's password,
@@ -21,14 +21,23 @@ backend:
   # Refuse to start unless both the API and ingest are authenticated.
   env: production
   # 1 because persistence is on below: the file-backed governance stores and audit chain
-  # are single-writer. To scale out, add -f values-ha.yaml, which moves both into Postgres
-  # and turns the PVC off (the chart refuses the combination that would not work).
+  # are single-writer, and the chart refuses more. values-ha.yaml adds replicas by keeping
+  # both in PostgreSQL. It starts there with nothing: the files stay behind on their volume,
+  # and no command copies them. So where replicas may come later, start with the settings of
+  # that file for governanceBackend and persistence.
   replicas: 1
   logLevel: info
   # A production deployment ships its logs somewhere that parses them.
   logFormat: json
-  # Off the public API port; scrape it from inside the cluster.
-  metricsAddr: "127.0.0.1:9090"
+  # /metrics off the API port, on a port of the pod named metrics, for a PodMonitor
+  # (deploy/observability in the repository). Neither the Service nor the ingress has it.
+  # Every pod in the cluster can read it, tenant names included, unless
+  # networkPolicy.backendFrom says who may.
+  metricsAddr: ":9090"
+  # The network the ingress controller and the dashboard are on, usually the cluster's pod
+  # CIDR. Without it every visitor has the address of one of those two, and 50 different wrong
+  # tokens from one person lock out everybody.
+  # trustedProxyCidrs: 10.244.0.0/16
   # Sized from the measured curve in docs/SCALE.md ("Sizing the backend"): the 10k-node
   # row. Raise both with the graph.
   #
@@ -40,12 +49,22 @@ backend:
     requests: { cpu: "500m", memory: "512Mi" }
     limits: { memory: "2Gi" }
   # In-pod HTTPS. Leave off if you terminate TLS at the ingress (below); enable for
-  # a zero-proxy / service-mesh-passthrough setup, pointing at a kubernetes.io/tls Secret.
+  # a zero-proxy / service-mesh-passthrough setup, pointing at a kubernetes.io/tls Secret
+  # that also holds its authority in ca.crt (values.yaml has the other ways).
   tls:
     enabled: false
     secretName: ""
   # Pin the wait helper image by digest in security-sensitive clusters.
   waitImage: busybox:1.37@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028
+  # Here and below for the dashboard and NATS: small requests, no limits. A pod with none is
+  # the first to go when a node runs out of memory, and a namespace with a quota refuses it.
+  # A quota on limits asks for those too.
+  waitResources:
+    requests: { cpu: "10m", memory: "16Mi" }
+
+frontend:
+  resources:
+    requests: { cpu: "10m", memory: "32Mi" }
 
 # Bring your own managed, encrypted PostgreSQL - any will do, the graph goes into plain
 # tables (the bundled demo image has no TLS, so it cannot satisfy sslMode: verify-full) -
@@ -59,6 +78,10 @@ postgres:
   externalPort: 5432
   graph: perspective
   sslMode: verify-full # encrypt + verify the cert (the connection carries the attack map)
+  # A Secret whose ca.crt holds the authority that signs that certificate. Amazon RDS, Aurora
+  # and Cloud SQL have one of their own, and without it the backend does not start
+  # (values.yaml, postgres.caSecret).
+  caSecret: ""
   auth:
     user: perspective
     database: perspectivegraph
@@ -72,6 +95,8 @@ nats:
   tls:
     enabled: false
     secretName: "" # Secret with ca.crt (+ tls.crt/tls.key for mutual TLS to external NATS)
+  resources:
+    requests: { cpu: "50m", memory: "128Mi" }
 
 # Data hygiene on by default.
 scrubIngest: true
@@ -82,11 +107,16 @@ crypto:
   storeEncryptionKey: ""
   exportSigningKey: ""
 
-# Source every secret from a Secret YOU manage. It must carry (as needed):
-# POSTGRES_PASSWORD, API_TOKENS, INGEST_HMAC_SECRET, STORE_ENCRYPTION_KEY,
-# EXPORT_SIGNING_KEY, and any GITHUB_TOKEN / ANTHROPIC_API_KEY / HF_TOKEN you use.
+# Source every secret from a Secret YOU manage. Without one of these keys the pod does not
+# start:
+#   POSTGRES_PASSWORD (not needed with postgres.cloudnativepg)
+#   STORE_ENCRYPTION_KEY (there, and empty, to leave the stores unencrypted)
+# The backend itself does not start in production without API_TOKENS or auth.oidc, and
+# without INGEST_HMAC_SECRET or, for one per tenant, INGEST_HMAC_SECRETS. The others are for
+# what you use: EXPORT_SIGNING_KEY, GITHUB_TOKEN, GITLAB_TOKEN, TICKET_WEBHOOK_URL,
+# ANTHROPIC_API_KEY, HF_TOKEN, OTEL_EXPORTER_OTLP_HEADERS. Watch the spelling: a key that is
+# not found is a feature that is off.
 secrets:
-  create: false
   existingSecret: perspectivegraph-secrets
 
 # Authentication is mandatory here. API_TOKENS (and any OIDC secret bits) come from
@@ -110,7 +140,9 @@ ingest:
   hmacSecret: "" # from the Secret (or use hmacSecrets for the per-tenant form)
 
 # Durable governance state: the tamper-evident audit log and the calibration /
-# suppression / ticket / history stores survive restarts. Requires backend.replicas: 1.
+# suppression / ticket / history stores survive restarts. Requires backend.replicas: 1,
+# and an upgrade stops that pod before it starts the next: for that moment neither the
+# dashboard nor /ingest gets an answer.
 persistence:
   enabled: true
   size: 2Gi
@@ -123,8 +155,9 @@ graph:
 
 # Only the backend may reach the bundled NATS (and a bundled Postgres). Name the ingress
 # controller's namespace in backendFrom to close the backend to the rest of the cluster
-# too - it authenticates its callers either way. The bundled NATS requires a password
-# the chart generates; rendering with `helm template` (Argo CD, Flux), bring your own
+# too - it authenticates its callers either way, except on the metrics port. Name the
+# namespace of your Prometheus there as well. The bundled NATS requires a password
+# the chart generates; rendering with `helm template` (Argo CD does), bring your own
 # instead: nats.auth.existingSecret, a Secret with key NATS_PASSWORD.
 networkPolicy:
   enabled: true

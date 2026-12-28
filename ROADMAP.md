@@ -12,7 +12,8 @@ wired for production; *(not started)* is exactly that.
 contract, the operational endpoints, the environment variables and the CLI, all governed
 by [API stability](docs/API-STABILITY.md) and machine-guarded in CI. It does **not** say
 the model has been validated in the field: nobody has yet run this over a real estate,
-tested the paths it surfaced and fed the verdicts back, and the README opens by saying so.
+tested the paths it surfaced and fed the verdicts back, and the README
+[says so](README.md#how-much-to-trust-it).
 Those are separate claims, and everything below is what is still open.
 
 Contributions to any of these are welcome - open an issue first so we can agree on
@@ -99,7 +100,7 @@ attacked - from an authority independent of the engine.
   earned its keep: the permission-boundary false positive above was found this way and
   then fixed. *(done - see `internal/redteam`)*
 - **Exploited outcomes, for the path scores themselves.** The IAM oracle deliberately
-  does **not** rescale `S(P)`, and cannot: every internet-origin path contains a hop no
+  does **not** rescale `S(P)`, and cannot: most internet-origin paths contain a hop no
   API can settle - whether an attacker gets code execution on the exposed host - so
   those verdicts are one-sided and a calibration set built from them is censored. What
   the oracle measures honestly is escalation *precision*, where both outcomes are
