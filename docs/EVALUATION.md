@@ -129,11 +129,11 @@ report and the cloud/IAM topology, or there is nothing to correlate into a path.
 ```bash
 curl -s localhost:8080/graphql -H 'Content-Type: application/json' \
   -H "Authorization: Bearer $API_TOKEN" \
-  -d '{"query":"{ ingestCoverage { source events nodes lastSeen stale } }"}' | jq
+  -d '{"query":"{ ingestCoverage { source events nodes lastSeen stale failing } }"}' | jq
 ```
 
-Any source you expected showing `stale: true` or no events is an ingestion problem, not a
-security finding.
+Any source you expected showing `stale: true`, `failing: true` or no events is an ingestion
+problem, not a security finding.
 
 **What it proves.** Whether findings from tools that do not talk to each other join into a
 route across network, identity and supply chain.

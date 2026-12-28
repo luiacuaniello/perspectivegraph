@@ -14,7 +14,7 @@
 //
 // Every field read here exists in real AWS/Custodian exports: EC2
 // InstanceId/PublicIpAddress/IamInstanceProfile/Tags, ALB
-// LoadBalancerName/Scheme/Tags, IAM RoleName/AttachedManagedPolicies, S3
+// LoadBalancerName/Scheme/Tags, IAM RoleName and its policies (hasAdminPolicy), S3
 // Name/Tags/Acl grants/Policy/c7n:PublicAccessBlock, the account's Block Public Access
 // (aws.account, c7n:s3-public-block), RDS DBInstanceIdentifier/PubliclyAccessible/TagList.
 //
@@ -47,7 +47,6 @@ package custodian
 
 import (
 	"cmp"
-	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
@@ -78,17 +77,24 @@ type Collector struct{}
 func New() *Collector             { return &Collector{} }
 func (*Collector) Source() string { return "custodian" }
 
-func (c *Collector) Parse(r io.Reader, _ ingestion.Options) ([]ontology.Event, error) {
+func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event, error) {
 	var b bundle
-	if err := json.NewDecoder(r).Decode(&b); err != nil {
+	if err := ingestion.Decode(r, ingestion.Document(&b, "policies")); err != nil {
 		return nil, fmt.Errorf("decode custodian bundle: %w", err)
 	}
+	// The account may come with the bundle or with the request. Where the two differ, one of
+	// them would file these resources under an account they are not in.
+	if b.AccountID != "" && opts.Account != "" && b.AccountID != opts.Account {
+		return nil, fmt.Errorf("custodian bundle: its account_id is %q and the account given with it is %q", b.AccountID, opts.Account)
+	}
+	b.AccountID = cmp.Or(b.AccountID, opts.Account)
 
 	g := &builder{nodes: map[string]ontology.Node{}, appOf: map[string]string{}, regionOf: map[string]string{},
 		account: b.AccountID, region: b.Region, profileRole: map[string]string{}}
 	// The account's Block Public Access settings bear on every bucket in it, so they are
 	// read before any bucket is judged, wherever the account's policy sits in the bundle.
 	g.accountBlock = accountPublicAccessBlock(b.AccountID, b.Policies)
+	ignored := map[string]int{}
 	for _, pol := range b.Policies {
 		for _, res := range pol.Resources {
 			switch strings.ToLower(pol.Resource) {
@@ -107,8 +113,14 @@ func (c *Collector) Parse(r io.Reader, _ ingestion.Options) ([]ontology.Event, e
 			// kept because bundles assembled by hand from these docs used it.
 			case "aws.app-elb", "app-elb", "aws.elb", "elb", "aws.elbv2", "loadbalancer":
 				g.loadBalancer(res)
+			case "aws.account", "account": // read above
+			default:
+				ignored[cmp.Or(pol.Resource, "(no type given)")]++
 			}
 		}
+	}
+	if opts.Notes != nil {
+		opts.Notes.Ignored = ignored
 	}
 	g.linkInstanceRoles() // after every policy: the profiles may come after the instances
 	g.inferEdges()
@@ -219,8 +231,11 @@ func (b *builder) ec2(r map[string]any) {
 	if b.account != "" {
 		props[ontology.PropAccount] = b.account
 	}
-	if ip := str(r["PublicIpAddress"]); ip != "" {
-		props[ontology.PropInternetExposed] = true
+	// This verdict and those of the other resources are written either way, so what was closed
+	// is retracted by the next export - and only where the field that decides came: an export
+	// without it says nothing.
+	if ip, read := publicIP(r); read {
+		props[ontology.PropInternetExposed] = ip != ""
 		props["public_ip"] = ip
 	}
 	if app := tg["app"]; app != "" {
@@ -240,6 +255,19 @@ func (b *builder) ec2(r map[string]any) {
 		b.pending = append(b.pending, instanceLink{vm: nodeID, profileARN: arn, profileName: name,
 			httpTokens: str(tokens["HttpTokens"])})
 	}
+}
+
+// publicIP is an instance's public address, or that of one of its interfaces, and whether the
+// export says which it has: AWS leaves the field out where there is none, and lists the
+// interfaces either way.
+func publicIP(r map[string]any) (ip string, read bool) {
+	ip = str(r["PublicIpAddress"])
+	for _, raw := range slice(r["NetworkInterfaces"]) {
+		ni, _ := raw.(map[string]any)
+		association, _ := ni["Association"].(map[string]any)
+		ip = cmp.Or(ip, str(association["PublicIp"]))
+	}
+	return ip, ip != "" || r["NetworkInterfaces"] != nil
 }
 
 // profileNameConfidence is how far the name convention is trusted when the export says
@@ -315,11 +343,14 @@ func (b *builder) iamRole(r map[string]any) {
 			b.mapProfile(str(m["Arn"]), str(m["InstanceProfileName"]), arn)
 		}
 	}
-	if hasAdminPolicy(r) {
-		// An admin role is itself a crown jewel: owning it is owning the account.
-		props[ontology.PropCrownJewel] = true
-		props["admin"] = true
-		b.admin = append(b.admin, nodeID)
+	// An admin role is itself a crown jewel: owning it is owning the account.
+	// Only a report that lists all of a role's policies can say that it is none.
+	if admin := hasAdminPolicy(r); admin || r["AttachedManagedPolicies"] != nil || r["c7n:AttachedPolicies"] != nil {
+		props[ontology.PropCrownJewel] = admin
+		props["admin"] = admin
+		if admin {
+			b.admin = append(b.admin, nodeID)
+		}
 	}
 	b.upsert(ontology.Node{ID: nodeID, Label: ontology.LabelIAMRole, Name: roleName, Properties: props})
 }
@@ -409,6 +440,7 @@ func (b *builder) bucket(r map[string]any) {
 		props["app"] = app
 	}
 	ingestion.MarkCrownJewelFromTags(props, tg)
+	props[ontology.PropTaggedNotSensitive] = ingestion.NotSensitiveFromTags(tg)
 	id := ontology.NewID(ontology.LabelBucket, name)
 	b.upsert(ontology.Node{ID: id, Label: ontology.LabelBucket, Name: name, Properties: props})
 
@@ -510,13 +542,14 @@ func (b *builder) database(r map[string]any) {
 	if region != "" {
 		props["region"] = region
 	}
-	if boolish(r["PubliclyAccessible"]) { // real RDS field
-		props[ontology.PropInternetExposed] = true
+	if public := r["PubliclyAccessible"]; public != nil { // real RDS field
+		props[ontology.PropInternetExposed] = boolish(public)
 	}
 	if app := tg["app"]; app != "" {
 		props["app"] = app
 	}
 	ingestion.MarkCrownJewelFromTags(props, tg)
+	props[ontology.PropTaggedNotSensitive] = ingestion.NotSensitiveFromTags(tg)
 	// An RDS identifier, like a load balancer's name, is unique only within one account
 	// and Region: prod-db in two accounts, or in two Regions of one account, is two
 	// databases, and keyed by name they were one, with each other's exposure,
@@ -541,8 +574,8 @@ func (b *builder) loadBalancer(r map[string]any) {
 		props["region"] = region
 		b.regionOf[nodeID] = region
 	}
-	if strings.EqualFold(str(r["Scheme"]), "internet-facing") {
-		props[ontology.PropInternetExposed] = true
+	if scheme := str(r["Scheme"]); scheme != "" {
+		props[ontology.PropInternetExposed] = strings.EqualFold(scheme, "internet-facing")
 	}
 	if app := tg["app"]; app != "" {
 		props["app"] = app
@@ -581,15 +614,19 @@ func nameFrom(tags map[string]string, fallback string) string {
 	return fallback
 }
 
-// hasAdminPolicy reports whether the role has the AdministratorAccess managed
-// policy attached (real field: AttachedManagedPolicies[].PolicyName/PolicyArn,
-// present when the export enriches roles with their policies).
+// hasAdminPolicy reports whether the role has the AdministratorAccess managed policy
+// attached. Custodian lists a role without its policies; its has-specific-managed-policy
+// filter adds them, all of them (c7n:AttachedPolicies) and the ones it looked for
+// (c7n:MatchedPolicies). AttachedManagedPolicies is where GetAccountAuthorizationDetails has
+// them. An entry is {PolicyName, PolicyArn}, or the ARN alone.
 func hasAdminPolicy(r map[string]any) bool {
-	for _, raw := range slice(r["AttachedManagedPolicies"]) {
-		p, _ := raw.(map[string]any)
-		if strings.EqualFold(str(p["PolicyName"]), "AdministratorAccess") ||
-			strings.HasSuffix(str(p["PolicyArn"]), "policy/AdministratorAccess") {
-			return true
+	for _, field := range []string{"AttachedManagedPolicies", "c7n:AttachedPolicies", "c7n:MatchedPolicies"} {
+		for _, raw := range slice(r[field]) {
+			p, _ := raw.(map[string]any)
+			if strings.EqualFold(str(p["PolicyName"]), "AdministratorAccess") ||
+				strings.HasSuffix(cmp.Or(str(p["PolicyArn"]), str(raw)), "policy/AdministratorAccess") {
+				return true
+			}
 		}
 	}
 	return false

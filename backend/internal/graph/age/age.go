@@ -35,6 +35,7 @@ import (
 	"log/slog"
 	"math"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -313,6 +314,18 @@ func (s *Store) upsertBatch(ctx context.Context, nodes []ontology.Node, edges []
 		if _, err := tx.ExecContext(ctx, `SET LOCAL enable_hashjoin = off`); err != nil {
 			return err
 		}
+		if origin != nil {
+			late, swept, err := s.late(ctx, tx, *origin, nodes, edges)
+			if err != nil || swept {
+				return err
+			}
+			for _, lw := range vertices {
+				for _, v := range lw.vertices {
+					v.late, v.since = late[nodeKey(v.id)], late
+				}
+			}
+			held = slices.DeleteFunc(held, func(h heldEdge) bool { return late[edgeKey(h.edge)] })
+		}
 		changed, err := s.writeVertices(ctx, tx, vertices)
 		if err != nil {
 			return err
@@ -563,6 +576,7 @@ func (s *Store) Snapshot(ctx context.Context) (graph.Snapshot, error) {
 		snap, err = s.readGraph(ctx, tx)
 		return err
 	})
+	graph.Settle(snap.Nodes)
 	return snap, err
 }
 
@@ -693,6 +707,7 @@ func (s *Store) SnapshotSince(ctx context.Context, since int64) (graph.Delta, er
 		}
 		return erows.Err()
 	})
+	graph.Settle(d.Nodes)
 	return d, err
 }
 
@@ -748,8 +763,10 @@ func (s *Store) CriticalPaths(ctx context.Context, maxHops int) ([]graph.RawPath
 	inner := fmt.Sprintf(
 		`MATCH p=(a)-[*1..%d]->(b) `+
 			// The network verdict, where there is one, decides exposure (ontology.Node.InternetExposed).
-			`WHERE (coalesce(a.network_exposed, a.internet_exposed) = true OR a.credential_exposed = true OR a.public_access = true) `+
-			`AND b.crown_jewel = true AND id(a) <> id(b) `+
+			`WHERE (coalesce(a.network_exposed, a.internet_exposed) = true OR a.credential_exposed = true OR a.public_access = true `+
+			// A pull request's word is stored apart (graph.ProposedFlag).
+			`OR a.proposed_internet_exposed = true OR a.proposed_credential_exposed = true OR a.proposed_public_access = true) `+
+			`AND (b.crown_jewel = true OR b.proposed_crown_jewel = true) AND id(a) <> id(b) `+
 			`RETURN nodes(p), relationships(p) LIMIT %d`, maxHops, maxPathsReturned)
 	q, err := s.cypherSQL(inner, `ns agtype, rs agtype`, nil)
 	if err != nil {
@@ -766,19 +783,27 @@ func (s *Store) CriticalPaths(ctx context.Context, maxHops int) ([]graph.RawPath
 			return err
 		}
 		defer rows.Close()
+		found := 0
 		for rows.Next() {
 			var ns, rs string
 			if err := rows.Scan(&ns, &rs); err != nil {
 				return err
 			}
-			if rp, ok := parseRawPath(ns, rs); ok {
+			found++
+			rp, ok := parseRawPath(ns, rs)
+			if !ok {
+				continue
+			}
+			// The query goes by the flags as stored, which claims may have taken back.
+			graph.Settle(rp.Nodes)
+			if rp.Nodes[0].IsSeed() && rp.Nodes[len(rp.Nodes)-1].Bool(ontology.PropCrownJewel) {
 				out = append(out, rp)
 			}
 		}
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		if len(out) >= maxPathsReturned {
+		if found >= maxPathsReturned {
 			slog.Warn("db pathfinder hit the path LIMIT; results may be incomplete - lower ANALYZER_MAX_HOPS or disable ANALYZER_DB_PATHS",
 				"limit", maxPathsReturned)
 		}
@@ -818,6 +843,10 @@ func (s *Store) Prune(ctx context.Context, before time.Time) (graph.PruneStats, 
 			return err
 		}
 		// An assertion nobody repeated within the TTL is as stale as the element it named.
+		claims, err := s.unclaimed(ctx, tx, `p.seen_at < $1`, `o.seen_at < $1`, before)
+		if err != nil {
+			return err
+		}
 		// #nosec G202 -- the table reference is two quoted identifiers built from a validated graph name
 		if _, err := tx.ExecContext(ctx, `DELETE FROM `+s.provRef()+` WHERE seen_at < $1`, before); err != nil {
 			return fmt.Errorf("prune provenance: %w", err)
@@ -837,13 +866,32 @@ func (s *Store) Prune(ctx context.Context, before time.Time) (graph.PruneStats, 
 			return fmt.Errorf("prune edges of stale nodes: %w", err)
 		}
 		// #nosec G202 -- as above
-		if res, err = tx.ExecContext(ctx, `DELETE FROM `+vertices+` v WHERE `+stale("v"), cutoff); err != nil {
+		rows, err := tx.QueryContext(ctx, `DELETE FROM `+vertices+` v WHERE `+stale("v")+`
+			RETURNING agtype_access_operator(v.properties, '"id"'::agtype)::text`, cutoff)
+		if err != nil {
 			return fmt.Errorf("prune nodes: %w", err)
 		}
-		n, _ = res.RowsAffected()
-		stats.Nodes = int(n)
-		if stats.Nodes+stats.Edges == 0 {
-			return nil
+		var gone []string
+		for rows.Next() {
+			var id sql.NullString
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return fmt.Errorf("prune nodes: %w", err)
+			}
+			stats.Nodes++
+			gone = append(gone, id.String)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("prune nodes: %w", err)
+		}
+		// Who answered for a node goes with it, however late the answer came.
+		// #nosec G202 -- as above
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+s.provRef()+` WHERE kind = 'c' AND a = ANY($1)`, pq.Array(gone)); err != nil {
+			return fmt.Errorf("prune claims of stale nodes: %w", err)
+		}
+		if stats.Claims, err = s.withdraw(ctx, tx, claims); err != nil || !stats.Removed() {
+			return err
 		}
 		if err := s.bumpRemovals(ctx, tx); err != nil {
 			return err

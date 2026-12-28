@@ -207,16 +207,18 @@ func (a *API) calibrationTypes(t *schemaTypes) {
 	// was given", with the given part stated.
 	ingestSourceType := graphql.NewObject(graphql.ObjectConfig{
 		Name:        "IngestSource",
-		Description: "One collector's contribution to this tenant's graph: when it was last heard from and how much it delivered. A stale source means the engine is answering from data that has stopped arriving.",
+		Description: "One collector's or connector's contribution to this tenant's graph: when it was last heard from and how much it delivered. A stale or failing source means the engine is answering from data that has stopped arriving.",
 		Fields: graphql.Fields{
-			"source":    &graphql.Field{Type: graphql.String, Description: "Collector name (trivy, falco, iam, …).", Resolve: field[coverage.Source](func(c coverage.Source) any { return c.Source })},
-			"firstSeen": &graphql.Field{Type: graphql.String, Description: "When this source was first heard from (RFC3339).", Resolve: field[coverage.Source](func(c coverage.Source) any { return c.First.UTC().Format(time.RFC3339) })},
-			"lastSeen":  &graphql.Field{Type: graphql.String, Description: "When it last delivered (RFC3339).", Resolve: field[coverage.Source](func(c coverage.Source) any { return c.Last.UTC().Format(time.RFC3339) })},
-			"events":    &graphql.Field{Type: graphql.Int, Description: "Accepted ingest calls.", Resolve: field[coverage.Source](func(c coverage.Source) any { return c.Events })},
+			"source":    &graphql.Field{Type: graphql.String, Description: "Collector or connector name (trivy, falco, iam, aws, …).", Resolve: field[coverage.Source](func(c coverage.Source) any { return c.Source })},
+			"firstSeen": &graphql.Field{Type: graphql.String, Description: "When this source was first heard from (RFC3339). Null for a connector that never read anything.", Resolve: field[coverage.Source](func(c coverage.Source) any { return heardAt(c.First) })},
+			"lastSeen":  &graphql.Field{Type: graphql.String, Description: "When it last delivered (RFC3339). Null for a connector that never read anything.", Resolve: field[coverage.Source](func(c coverage.Source) any { return heardAt(c.Last) })},
+			"events":    &graphql.Field{Type: graphql.Int, Description: "Events accepted.", Resolve: field[coverage.Source](func(c coverage.Source) any { return c.Events })},
 			"nodes":     &graphql.Field{Type: graphql.Int, Description: "Assets contributed.", Resolve: field[coverage.Source](func(c coverage.Source) any { return c.Nodes })},
 			"edges":     &graphql.Field{Type: graphql.Int, Description: "Relationships contributed.", Resolve: field[coverage.Source](func(c coverage.Source) any { return c.Edges })},
-			"stale":     &graphql.Field{Type: graphql.Boolean, Description: "Silent for longer than the staleness window: this source is describing an older estate than the rest.", Resolve: field[coverage.Source](func(c coverage.Source) any { return c.Stale })},
+			"stale":     &graphql.Field{Type: graphql.Boolean, Description: "Silent for longer than the staleness window: this source is describing an older estate than the rest. Never true for falco, which speaks when something happens: its silence is a quiet day.", Resolve: field[coverage.Source](func(c coverage.Source) any { return c.Stale })},
 			"silentFor": &graphql.Field{Type: graphql.String, Description: "How long it has been silent, when stale.", Resolve: field[coverage.Source](func(c coverage.Source) any { return c.Silent })},
+			"failing":   &graphql.Field{Type: graphql.Boolean, Description: "The last run of this connector failed, or read only a part: what it did not read is missing, or as old as its last good run. Always false for a source that sends its reports itself.", Resolve: field[coverage.Source](func(c coverage.Source) any { return c.Failing })},
+			"lastError": &graphql.Field{Type: graphql.String, Description: "Why, while it is failing. Empty for a caller limited to some applications: it can name accounts and roles.", Resolve: field[coverage.Source](func(c coverage.Source) any { return c.Error })},
 		},
 	})
 
@@ -276,6 +278,14 @@ func (a *API) calibrationTypes(t *schemaTypes) {
 	t.calibrationTrendPointType = calibrationTrendPointType
 	t.labCheckType = labCheckType
 	t.labRunType = labRunType
+}
+
+// heardAt is a moment a source was heard from, or null.
+func heardAt(at time.Time) any {
+	if at.IsZero() {
+		return nil
+	}
+	return at.UTC().Format(time.RFC3339)
 }
 
 func (a *API) calibrationQueries(t *schemaTypes) graphql.Fields {

@@ -1,6 +1,7 @@
 package aws
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -50,19 +51,23 @@ type eksAccessPolicy struct {
 	} `json:"accessScope"`
 }
 
+// errNotGranted comes back beside a feed that leaves out what only a recent permission lets a
+// role read. The feed was read in part, and that is no failure of the pass.
+var errNotGranted = errors.New("a permission is missing")
+
 // fetchEKS reads every cluster in the region. All of it is inside SecurityAudit, but Pod
 // Identity - eks:ListPodIdentityAssociations and eks:DescribePodIdentityAssociation - only
 // since November 2026 (v95), so a refusal there is logged and the rest of the cluster still
 // comes back: one missing permission must not hide every access entry. Any other failure
-// costs what it hides of that cluster, and comes back beside the feed, which is then read in
-// part.
+// costs what it hides of that cluster, and comes back beside the feed. Either way the feed is
+// read in part: the roles a cluster's pods had when they could be read are not retracted.
 func (t *sdkTransport) fetchEKS(ctx context.Context) ([]byte, error) {
 	if t.eks == nil {
 		return nil, nil
 	}
-	var b eksBundle
+	b := eksBundle{Clusters: []eksCluster{}}
 	var next *string
-	var unread error
+	var unread, denied error
 	for {
 		out, err := t.eks.ListClusters(ctx, &eks.ListClustersInput{NextToken: next})
 		if err != nil {
@@ -77,6 +82,7 @@ func (t *sdkTransport) fetchEKS(ctx context.Context) ([]byte, error) {
 				slog.Warn("aws connector: Pod Identity associations not read; grant eks:ListPodIdentityAssociations "+
 					"and eks:DescribePodIdentityAssociation to see the IAM roles this cluster's pods assume",
 					"cluster", name, "err", err)
+				denied = errNotGranted
 			} else if err != nil {
 				unread = errors.Join(unread, fmt.Errorf("pod identity associations of eks cluster %s: %w", name, err))
 			}
@@ -93,14 +99,11 @@ func (t *sdkTransport) fetchEKS(ctx context.Context) ([]byte, error) {
 		}
 		next = out.NextToken
 	}
-	if len(b.Clusters) == 0 {
-		return nil, nil // no clusters in this region: nothing to describe, nothing to retract
-	}
 	raw, err := json.Marshal(b)
 	if err != nil {
 		return nil, err
 	}
-	return raw, unread
+	return raw, cmp.Or(unread, denied)
 }
 
 func (t *sdkTransport) podIdentities(ctx context.Context, cluster string) ([]eksPodIdentity, error) {

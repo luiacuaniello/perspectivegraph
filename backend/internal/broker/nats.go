@@ -39,11 +39,15 @@ func dlqSubjectFor(stream string) string {
 	return dlqPrefix + "." + sanitizeToken(stream)
 }
 
-// maxDeliver caps redeliveries of a failing event. Edge upserts fail (and Nak)
-// until their endpoint nodes arrive, which normally resolves within a couple
-// of passes - an event still failing after this many attempts is poison and is
-// terminated instead of looping forever.
-const maxDeliver = 8
+// maxDeliver caps the deliveries of a failing event: over redeliveryBackoff they last an
+// hour. What makes an event fail is most often a database that is away - a restart, a
+// failover, a managed service's upgrade - and 8 deliveries were spent within four minutes of
+// it, and reports answered 202 were dead-lettered. An event still failing after an hour is
+// poison, and is terminated instead of looping for ever.
+const maxDeliver = 65
+
+// olderMaxDeliver is what releases up to 1.44 allowed.
+const olderMaxDeliver = 8
 
 // redeliveryBackoff spaces out retries of a failing event; attempts beyond the
 // list reuse the last delay.
@@ -119,8 +123,10 @@ type Broker struct {
 	kv atomic.Pointer[kvHolder]
 	// sweeper applies complete snapshots once their batch is applied (snapshot.go).
 	sweeper Sweeper
-	// ns is the server Embedded started, which Close stops; nil after Connect.
-	ns *server.Server
+	// ns is the server Embedded started, which Close stops; nil after Connect. storeFull
+	// says that its disk took no writes when last tried; watchStore's alone once it runs.
+	ns        *server.Server
+	storeFull bool
 }
 
 type kvHolder struct{ jetstream.KeyValue }
@@ -159,8 +165,9 @@ type Options struct {
 	// dead-lettered one is kept, before JetStream discards it. <=0 means DefaultMaxAge.
 	MaxAge time.Duration
 	// OnClosed is called once if the connection closes for good while the broker is
-	// still in use - not when Close is called. The process should stop: nothing it
-	// ingests reaches the graph any more, and nothing will reconnect it.
+	// still in use - not when Close is called - or an embedded server gives up its store.
+	// The process should stop: nothing it ingests reaches the graph any more, and nothing
+	// will reconnect it.
 	OnClosed func(error)
 }
 
@@ -473,9 +480,9 @@ func (b *Broker) deliver(ctx context.Context, handler func(context.Context, onto
 			tracing.String("messaging.system", "nats"),
 			tracing.String("messaging.destination.name", msg.Subject()))
 		defer span.End()
-		attempt := uint64(1)
+		attempt, received, durable := uint64(1), time.Time{}, ""
 		if meta, merr := msg.Metadata(); merr == nil {
-			attempt = meta.NumDelivered
+			attempt, received, durable = meta.NumDelivered, meta.Timestamp, meta.Consumer
 		}
 		span.SetAttributes(tracing.Int64("messaging.delivery.attempt", int64(attempt)))
 		var ev ontology.Event
@@ -487,6 +494,7 @@ func (b *Broker) deliver(ctx context.Context, handler func(context.Context, onto
 			_ = msg.Term() // poison message - do not redeliver
 			return
 		}
+		ev.Received = received
 		span.SetAttributes(tracing.String("perspectivegraph.source", ev.Source), tracing.String("perspectivegraph.tenant", ev.Tenant),
 			tracing.Int("perspectivegraph.nodes", len(ev.Nodes)), tracing.Int("perspectivegraph.edges", len(ev.Edges)))
 		stop := keepInProgress(msg, progressEvery)
@@ -496,7 +504,7 @@ func (b *Broker) deliver(ctx context.Context, handler func(context.Context, onto
 			span.RecordError(err)
 			metrics.NormalizeEvents.WithLabelValues("error").Inc()
 			delay, giveUp := retryOrDeadLetter(attempt)
-			if giveUp {
+			if giveUp || !b.comesAgain(ctx, durable, attempt) {
 				slog.Error("handler failed, giving up after max deliveries - dead-lettering",
 					"source", ev.Source, "attempts", attempt, "err", err)
 				b.deadLetter(ctx, msg.Data())
@@ -615,6 +623,39 @@ func retryOrDeadLetter(attempt uint64) (delay time.Duration, giveUp bool) {
 		return 0, true
 	}
 	return backoffFor(attempt), false
+}
+
+// comesAgain reports whether JetStream will deliver an event again after this attempt. All
+// replicas share the two consumers, and each puts its own release's number of deliveries on
+// them when it connects: during a rolling upgrade an older one that reconnects lowers it.
+// JetStream stops at that number without a dead letter or a word. So this release's number
+// is put back in time, and where that cannot be done the event is given up on the last
+// delivery that somebody receives.
+func (b *Broker) comesAgain(ctx context.Context, durable string, attempt uint64) bool {
+	if attempt < olderMaxDeliver-1 {
+		return true
+	}
+	cons, err := b.js.Consumer(ctx, b.stream, durable)
+	if err != nil {
+		return true // the bus is away, and delivers the event again when it is back
+	}
+	limit := cons.CachedInfo().Config.MaxDeliver
+	if limit <= 0 || limit >= maxDeliver {
+		return true
+	}
+	for _, c := range b.consumerConfigs() {
+		if c.Durable == durable {
+			_, err = b.js.CreateOrUpdateConsumer(ctx, b.stream, c)
+		}
+	}
+	if err != nil {
+		slog.Warn("an older replica lowered the number of deliveries on the event bus, and it cannot be put back",
+			"consumer", durable, "deliveries", limit, "err", err)
+		return attempt < uint64(limit) // #nosec G115 -- positive, checked above
+	}
+	slog.Info("an older replica lowered the number of deliveries on the event bus: put back",
+		"consumer", durable, "was", limit, "now", maxDeliver)
+	return true
 }
 
 // backoffFor returns the redelivery delay after the given (1-based) attempt.

@@ -181,15 +181,19 @@ type savedCommits struct {
 	Nodes  []string `json:"nodes"`
 }
 
-// restPayload is a pass's second step: the rest of what the API serves.
+// restPayload is a pass's second step: the rest of what the API serves. An earlier release
+// that reads it does not know Beside and Decided, and serves the pass without.
 type restPayload struct {
 	Violations   []policy.Violation `json:"violations"`
 	Risk         RiskSimulation     `json:"risk"`
 	Shared       bool               `json:"shared"`
 	Passes       int64              `json:"passes"`
+	AlertEnd     time.Time          `json:"alert_end"`
 	PrunedNodes  int                `json:"pruned_nodes"`
 	PrunedEdges  int                `json:"pruned_edges"`
 	LastPrunedAt time.Time          `json:"last_pruned_at"`
+	Beside       []AttackPath       `json:"beside,omitempty"`  // listed with the first step's
+	Decided      []string           `json:"decided,omitempty"` // of all listed, those decided on
 }
 
 // encodePayload is a payload as it is stored: JSON, gzip-compressed. A large tenant's paths
@@ -364,8 +368,13 @@ func (s *Service) followTenant(ctx context.Context, tenant string, h PassHeads) 
 			paths = api.gate.Paths
 		}
 		r := api.rest
-		st.latest, st.violations, st.risk = paths, r.Violations, r.Risk
+		st.latest, st.violations, st.risk = withBeside(oncePerID(slices.Clone(paths)), r.Beside), r.Violations, r.Risk
+		st.decided = make(map[string]bool, len(r.Decided))
+		for _, id := range r.Decided {
+			st.decided[id] = true
+		}
 		st.analyzedAt, st.version, st.shared, st.passes = api.analyzedAt, api.version, r.Shared, r.Passes
+		st.alertEnd = r.AlertEnd
 		st.prunedNodes, st.prunedEdges, st.lastPrunedAt = r.PrunedNodes, r.PrunedEdges, r.LastPrunedAt
 		st.apiSeq, movedAPI = api.seq, true
 	}

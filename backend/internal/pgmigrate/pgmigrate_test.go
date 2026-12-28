@@ -3,8 +3,10 @@ package pgmigrate
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -219,6 +221,54 @@ func TestRefusesADatabaseMigratedByANewerRelease(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the error does not mention %q, so the operator cannot tell what happened: %v", want, err)
 		}
+	}
+}
+
+// The MTTR of a database that an earlier release filled goes on from what it was: 0018 counts
+// the repairs in the closed paths. A path that a clock set back closed before it opened counts
+// as a repair that took no time.
+func TestTheRepairsSoFarAreCounted(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	if _, err := Apply(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	exec(`DROP TABLE history_repairs`)
+	exec(`DELETE FROM schema_migrations WHERE version = 18`)
+	t0 := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	path := `INSERT INTO history_paths (tenant, id, first_seen, last_seen, open, resolved_at) VALUES ($1, $2, $3, $3, $4, $5)`
+	exec(path, "acme", "p1", t0, false, t0.Add(2*time.Hour))
+	exec(path, "acme", "p2", t0, false, t0.Add(90*time.Minute))
+	exec(path, "acme", "p3", t0, false, t0.Add(-time.Hour))
+	exec(path, "acme", "p4", t0, true, nil)
+	exec(path, "globex", "p1", t0, true, nil)
+
+	if n, err := Apply(ctx, db); err != nil || n != 1 {
+		t.Fatalf("applied %d migrations (%v), want 0018 alone", n, err)
+	}
+	rows, err := db.QueryContext(ctx, `SELECT tenant, repairs, seconds FROM history_repairs`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var got []string
+	for rows.Next() {
+		var tenant string
+		var repairs int
+		var seconds float64
+		if err := rows.Scan(&tenant, &repairs, &seconds); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, fmt.Sprintf("%s: %d in %v s", tenant, repairs, seconds))
+	}
+	if want := []string{"acme: 3 in 12600 s"}; !slices.Equal(got, want) || rows.Err() != nil {
+		t.Errorf("the repairs counted are %q (%v), want %q", got, rows.Err(), want)
 	}
 }
 

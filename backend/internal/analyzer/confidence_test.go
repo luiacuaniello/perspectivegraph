@@ -9,6 +9,7 @@ import (
 func TestWeightBasisOf(t *testing.T) {
 	cve := ontology.Node{ID: "CVE:x", Label: ontology.LabelCVE, Properties: map[string]any{ontology.PropCVSS: 9.8}}
 	cveNoScore := ontology.Node{ID: "CVE:y", Label: ontology.LabelCVE}
+	cveZero := ontology.Node{ID: "CVE:z", Label: ontology.LabelCVE, Properties: map[string]any{ontology.PropCVSS: 0.0}}
 	role := ontology.Node{ID: "IAM:r", Label: ontology.LabelIAMRole}
 	hot := ontology.Node{ID: "C:1", Label: ontology.LabelContainer, Properties: map[string]any{ontology.PropRuntimeAlert: true}}
 
@@ -23,6 +24,8 @@ func TestWeightBasisOf(t *testing.T) {
 		{"runtime evidence", ontology.Edge{Type: ontology.EdgeExposes}, hot, role, "runtime", 0.8},
 		{"cvss-anchored vuln", ontology.Edge{Type: ontology.EdgeAffects}, ontology.Node{}, cve, "cvss", 0.5},
 		{"bare severity guess", ontology.Edge{Type: ontology.EdgeExploits}, ontology.Node{}, cveNoScore, "severity", 0.3},
+		{"a score of 0 is none, into the CVE", ontology.Edge{Type: ontology.EdgeAffects}, ontology.Node{}, cveZero, "severity", 0.3},
+		{"a score of 0 is none, out of the CVE", ontology.Edge{Type: ontology.EdgeExploits}, cveZero, role, "severity", 0.3},
 		{"topology heuristic", ontology.Edge{Type: ontology.EdgeExposes}, role, role, "heuristic", 0.3},
 	}
 	for _, tc := range cases {

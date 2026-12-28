@@ -82,10 +82,11 @@ var (
 
 	// BrokerConnected is 1 while the NATS connection is up. It goes to 0 during a
 	// reconnect, when events are still accepted by nobody: ingest returns 502 and the
-	// consumer waits. Alert on it staying 0, not on a single dip.
+	// consumer waits. So it does while the disk of an embedded bus is full. Alert on it
+	// staying 0, not on a single dip.
 	BrokerConnected = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "perspectivegraph_broker_connected",
-		Help: "1 while the connection to the NATS event bus is up, 0 while it is reconnecting or closed.",
+		Help: "1 while the connection to the NATS event bus is up, 0 while it is reconnecting or closed, or while the disk of an embedded bus is full.",
 	})
 
 	AnalyzerPasses = prometheus.NewCounter(prometheus.CounterOpts{
@@ -119,7 +120,7 @@ var (
 
 	AnalyzerPathfindSeconds = prometheus.NewHistogram(prometheus.HistogramOpts{
 		Name:    "perspectivegraph_analyzer_pathfind_seconds",
-		Help:    "Duration of just the critical-path search within a pass (parallel per-seed Dijkstra).",
+		Help:    "Duration of just the critical-path search within a pass (parallel per-seed Dijkstra), and of the search behind the routes somebody suppressed or refuted.",
 		Buckets: passBuckets,
 	})
 
@@ -132,8 +133,8 @@ var (
 	})
 
 	// Snapshot acquisition cost and mode: a full re-read of the graph vs an
-	// incremental delta patched onto the in-process cache (the scale win on a
-	// large, slowly-changing graph).
+	// incremental delta patched onto the in-process cache (Service.WithIncremental,
+	// which the engine does not turn on).
 	AnalyzerSnapshotSeconds = prometheus.NewHistogram(prometheus.HistogramOpts{
 		Name:    "perspectivegraph_analyzer_snapshot_seconds",
 		Help:    "Duration of acquiring the graph snapshot for a pass (full read or delta patch).",
@@ -190,7 +191,7 @@ var (
 
 	GraphSwept = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "perspectivegraph_graph_swept_total",
-		Help: "Graph elements a complete snapshot retracted, by kind: node and edge removed, parked (an edge another source still asserts, set to wait for a node that was removed).",
+		Help: "Graph elements a complete snapshot retracted, by kind: node and edge removed, parked (an edge another source still asserts, set to wait for a node that was removed), claim (what the source had said of an asset that stays, such as that it is public).",
 	}, []string{"kind"})
 	GraphSweeps = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "perspectivegraph_graph_sweeps_total",

@@ -80,6 +80,9 @@ the engine reports paths through a machine that exists in neither. An account wh
 has expired costs that account's assets for the pass and nothing more - the others are
 still collected, and `GET /connectors` reports the error, under that account's role. No AWS
 Organization is needed, only a role in each account that the engine's own role or user may assume.
+Up to four accounts are read at a time, and all of them within `CONNECTOR_TIMEOUT` (two minutes
+unless set). A pass that runs out of time says so in its error. With more than four accounts each
+pass begins with others, so that the time does not run out on the same ones every time.
 
 Only the accounts of the roles you name are read. To read the engine's own account beside them, name
 a role there that may read it. That can be the role the engine runs with, as on EKS, ECS or EC2, if
@@ -105,7 +108,8 @@ IAM role a service account's pods get) and **access entries** (which IAM princip
 the cluster, with which access policy): `AmazonEKSClusterAdminPolicy` reaches the cluster's
 cluster-admin outright, `AmazonEKSAdminPolicy` and `AmazonEKSEditPolicy` read secrets, a way
 there. Neither shows in the cluster's own objects. Without the two Pod Identity permissions
-the connector logs a warning and still reads the access entries. For these to meet the
+the connector logs a warning, still reads the access entries, and retracts nothing it knows of
+EKS until it has them. For these to meet the
 cluster's dump, send the dump with `?cluster=<the EKS cluster name>`.
 
 ### The read-only role
@@ -166,9 +170,8 @@ lead to it. A Region without Lambda or ECS costs nothing. Where one read is refu
 services, the load balancers, the instance profiles, a function's tags, an EKS cluster's
 access entries - the rest of the pull goes on and the run counts as an error: `GET
 /connectors` says what was not read, and nothing that feed no longer lists is retracted until
-it is read in full. What that feed did list in such a run, an asset or a link such as an
-instance's role, stays in the graph even once it is gone from AWS, until `GRAPH_TTL` (off by
-default) prunes it.
+it is read in full. That read also retracts what such a run did list, an asset or a link such as
+an instance's role, once it is gone from AWS.
 
 **Load balancers.** In most AWS estates the internet arrives at a load balancer and the
 workloads sit behind it in private subnets, which the network rules rightly call unexposed -
@@ -191,7 +194,9 @@ an attacker reaches it. Of the stage variables, only those an integration names 
 
 Connectors are **leader-only** (replicas don't multiply API calls), interval-driven
 (`CONNECTOR_INTERVAL`), and observable via `GET /connectors` plus
-`perspectivegraph_connector_*` Prometheus metrics. SDK mode uses the standard AWS
+`perspectivegraph_connector_*` Prometheus metrics. Every other replica looks every ten seconds
+whether it has to take over, and reads at once when it does. Until then its `GET /connectors`
+says `"readBy":"another replica"`. SDK mode uses the standard AWS
 credential chain (env / shared profile / IRSA / instance role). The network pull also
 reads route tables, NACLs, subnets and each instance's addresses, so an SG open to
 `0.0.0.0/0` on an instance in a **private** subnet (NAT / transit-gateway egress), with no
@@ -273,7 +278,8 @@ helm install perspective oci://ghcr.io/luiacuaniello/charts/perspectivegraph \
   but retracts nothing, and `GET /connectors` reports the kind it was refused.
 - **Other clusters.** It reads the cluster it runs in. For another one, send its dump with
   `perspectivegraph ingest -cluster <name> -account <id> -snapshot cluster:<name> k8s -` from a
-  job there; `-account` is for a cluster on EKS, and says what `awsAccount` says.
+  job there ([the cron line](connect-your-own.md#on-one-machine)); `-account` is for a cluster on
+  EKS, and says what `awsAccount` says.
 
 Checked on a kind cluster with nothing posted to the engine: a workload behind an Ingress,
 whose service account was bound to `cluster-admin`, came out of the connector's pulls as
@@ -324,7 +330,9 @@ Sensitive-asset classification isn't purely tag-driven either: an untagged
 customer, payment, credential, …) is **inferred** a sensitive asset and marked
 `crown_jewel_basis="inferred:<signal>"` - so a missed tag doesn't hide a target,
 and the guess is auditable (the dashboard shows *sensitive asset (inferred)*). An
-explicit owner tag always wins.
+explicit owner tag wins over the guess. One that says the store is not sensitive -
+`crown-jewel=false`, or `classification=public` - takes the guess back for as long as it
+is there. It does not take back what a classifier found.
 
 ## Supply-chain provenance (SBOM, signing, SLSA)
 
@@ -341,7 +349,9 @@ component becomes a `Library`/`Package` the image **DEPENDS_ON** (the full bill,
 not just the vulnerable parts Trivy flags). A component Trivy also reports is the
 same node, carrying the CVE Trivy found: it is keyed by the name Trivy gives the
 package - read from its `purl`, so a Maven component is `groupId:artifactId` - and
-its version. Crucially, an **unsigned image is
+its version. What the two tools write in two ways is read as one: a Python name with
+`_`, `.` or `-`, and the version of Go's standard library, `v1.21.0` or `go1.21.0`.
+Crucially, an **unsigned image is
 treated as a tampering vector**: the built-in invariant
 **`no-internet-to-unsigned-image`** fires when one is reachable from the internet,
 and the routes through it mark the image *unsigned* - so "this prod image isn't
@@ -363,7 +373,9 @@ provenance rides on the node (`resolutionMethod` / `resolutionConfidence` /
 badge - so an analyst can *see, and distrust,* a heuristic correlation instead
 of mistaking it for ground truth. A guess never replaces a fact: when one source
 states a link another inferred, the stated one stays whichever arrives first, and
-an inferred write only confirms it is still there.
+an inferred write only confirms it is still there. Where both the tag and the digest of
+the image a workload runs are known, the workload is joined to both, so a scan of either
+name meets it.
 
 ## Threat-intel: KEV + EPSS (optional)
 
@@ -382,3 +394,7 @@ THREATINTEL=on make run-backend
 
 Disabled by default (zero network); the `AFFECTS` edge then keeps its
 severity-derived weight.
+
+The feeds are read again about every 6 hours, also for the CVEs already in the graph. A CVE
+that enters KEV today raises its paths without a new scan. A feed that cannot be read changes
+nothing: the graph keeps what it knows of each CVE, and a warning in the log names the feed.

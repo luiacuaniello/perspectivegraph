@@ -2,6 +2,7 @@ package impact
 
 import (
 	"crypto/sha256"
+	"math"
 	"sync"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/analyzer"
@@ -108,6 +109,7 @@ func (l *Ledger) ObservePass(tenant string, snap graph.Snapshot, paths []analyze
 	}
 
 	if lt.watched {
+		lt.rename(paths)
 		for _, p := range paths {
 			key := pairKey(p)
 			before, existed := lt.prev[key]
@@ -151,6 +153,25 @@ func (l *Ledger) ObservePass(tenant string, snap graph.Snapshot, paths []analyze
 	}
 	lt.prev = now
 	lt.watched = true
+}
+
+// rename moves what is kept of a route under the ids of its two ends to its key: it was kept
+// before anything said which workload they are replicas of, and the next replica is known by
+// that alone.
+func (lt *ledgerTenant) rename(paths []analyzer.AttackPath) {
+	for _, p := range paths {
+		key, ids := pairKey(p), pairOf(p.Source().ID, p.Target().ID)
+		score, ok := lt.prev[ids]
+		if !ok || key == ids {
+			continue
+		}
+		lt.prev[key] = math.Max(lt.prev[key], score)
+		for _, st := range lt.commits {
+			if a, ok := st.routes[ids]; ok {
+				st.routes[key] = a
+			}
+		}
+	}
 }
 
 // Verdict is how a critical path stands with one commit it runs through.

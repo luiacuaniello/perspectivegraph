@@ -143,8 +143,8 @@ the analysis architecture.
   remediation checks. Cost is `O(graph size) x O(1/interval)` regardless of how little
   changed, and the Monte Carlo simulation dominates it: 3.0 s for a pass's 2,000
   iterations on a 4,000-node graph ([measured](docs/SCALE.md#simulating-risk)). The
-  fix is to recompute only what a graph delta actually affects. Incremental
-  *snapshotting* exists (it cuts the fetch cost); incremental *analysis* does not.
+  fix is to recompute only what a graph delta actually affects. That needs a delta
+  that misses nothing: the time each asset was written, which the stores do not keep.
   This is the real work behind "excellent performance at very high node counts", and
   it is not done. *(not started)*
 - **Bounded remediation verification.** The what-if proof re-runs the simulation per

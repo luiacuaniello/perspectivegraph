@@ -108,6 +108,7 @@
   GRAPH_TTL: {{ .Values.graph.ttl | quote }}
   GRAPH_STORE: {{ .Values.graph.store | default "auto" | quote }}
   GRAPH_SWEEP: {{ .Values.graph.sweep | quote }}
+  FALCO_ALERT_WINDOW: {{ .Values.graph.alertWindow | quote }}
   OIDC_ISSUER: {{ .Values.auth.oidc.issuer | quote }}
   OIDC_AUDIENCE: {{ .Values.auth.oidc.audience | quote }}
   OIDC_JWKS_URL: {{ .Values.auth.oidc.jwksUrl | quote }}

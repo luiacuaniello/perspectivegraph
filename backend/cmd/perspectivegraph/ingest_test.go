@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,9 @@ import (
 
 	"github.com/luiacuaniello/perspectivegraph/internal/auth"
 	"github.com/luiacuaniello/perspectivegraph/internal/ingestion"
+	"github.com/luiacuaniello/perspectivegraph/internal/ingestion/custodian"
+	"github.com/luiacuaniello/perspectivegraph/internal/ingestion/k8s"
+	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
 
 // engine stands in for the ingestion endpoint with the engine's own verifier in front -
@@ -276,6 +280,59 @@ func TestIngestReadsStdin(t *testing.T) {
 		t.Errorf("path %q", (*seen)[0].URL.Path)
 	}
 }
+
+// The command says what became of the report. A dump sent as a whole cluster and lacking
+// what every cluster has is an error in the end, though the engine took what it holds: a
+// cron job whose kubectl was refused has nobody to read its output. What a source does not
+// read is said and is no error.
+func TestIngestSaysWhatBecameOfTheReport(t *testing.T) {
+	t.Setenv("INGEST_HMAC_SECRET", "")
+	t.Setenv("INGEST_HMAC_SECRET_FILE", "")
+	srv := httptest.NewServer(ingestion.NewServer(taker{}, k8s.New(), custodian.New()).Handler())
+	defer srv.Close()
+	const pod = `{"kind":"Pod","metadata":{"name":"web","namespace":"shop"}}`
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		body    string
+		out     string
+		wantErr string // "" = the command succeeds
+	}{
+		{"a part of a cluster", []string{"-cluster", "prod", "k8s"}, `{"items":[` + pod + `]}`,
+			"ingested k8s: 1 event(s) accepted, 2 node(s), 1 edge(s)\n", ""},
+		{"not the whole cluster it was sent as", []string{"-cluster", "prod", "-snapshot", "cluster:prod", "k8s"}, `{"items":[` + pod + `]}`,
+			"ingested k8s: 1 event(s) accepted, 2 node(s), 1 edge(s)\n",
+			"not the whole of cluster:prod: it has no Service, no ServiceAccount, no ClusterRole, no ClusterRoleBinding"},
+		{"what kubectl prints when it is refused everything", []string{"-cluster", "prod", "-snapshot", "cluster:prod", "k8s"}, `{"kind":"List","items":[]}`,
+			"", "returned 400: the dump sent as the whole of cluster:prod holds no object"},
+		{"types the source does not read", []string{"custodian"},
+			`{"policies":[{"resource":"aws.rds-cluster","resources":[{},{}]},{"resource":"aws.efs","resources":[{}]}]}`,
+			"ingested custodian: 1 event(s) accepted, 0 node(s), 0 edge(s)\n" +
+				"left out, of types this source does not read: aws.efs (1), aws.rds-cluster (2)\n", ""},
+		{"nothing in it", []string{"custodian"}, `{"policies":[]}`,
+			"ingested custodian: 1 event(s) accepted, 0 node(s), 0 edge(s)\n" +
+				"warning: the report put nothing on the graph: it is empty, or not one that custodian reads\n", ""},
+		{"a remark of the engine's", []string{"events"}, `{"nodes":[{"id":"a","label":"Container"}],"edgez":[]}`,
+			"ingested events: 1 event(s) accepted, 1 node(s), 0 edge(s)\n" +
+				"warning: nothing reads the field(s) \"edgez\"\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			err := runIngest(append([]string{"-url", srv.URL, "-retries", "0"}, append(tc.args, report(t, tc.body))...), nil, &out)
+			if out.String() != tc.out {
+				t.Errorf("printed %q, want %q", out.String(), tc.out)
+			}
+			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Errorf("err = %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// taker is a bus that takes everything and keeps nothing.
+type taker struct{}
+
+func (taker) Publish(context.Context, ontology.Event) error { return nil }
 
 // A report the endpoint would refuse is refused here, before it is sent: over the size
 // limit, or empty.

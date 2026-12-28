@@ -363,6 +363,17 @@ func TestDiscoversReachability(t *testing.T) {
 	}
 }
 
+// describe-instances lists instances inside reservations. A bundle that took the reservations
+// for instances had none that could be read, and is refused rather than taken for an account
+// that has no instances.
+func TestReservationsAreNotInstances(t *testing.T) {
+	_, err := New().Parse(strings.NewReader(`{"security_groups":[],"instances":[{"ReservationId":"r-1",
+		"Instances":[{"InstanceId":"i-1","SecurityGroups":[{"GroupId":"sg-1"}]}]}]}`), ingestion.Options{})
+	if err == nil || !strings.Contains(err.Error(), ".Reservations[].Instances[]") {
+		t.Fatalf("err = %v, want a refusal that says how to take the instances out", err)
+	}
+}
+
 // The reason the account dimension exists. Instance ids are unique within an account,
 // not across them, so ingesting two accounts that each have an i-shared has to produce
 // two machines. Keyed on the id alone they merged into one node - and a merged node
@@ -431,6 +442,46 @@ func TestWithoutAnAccountTheIdsAreUnchanged(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("no machine parsed")
+	}
+}
+
+// An instance says which autoscaling group replaces it, by the tag AWS puts on it, so that a
+// route through it can outlive it. Two groups of one name - the same stack in two accounts or
+// two Regions - stay two.
+func TestInstancesNameTheGroupThatReplacesThem(t *testing.T) {
+	workloads := func(account string) []string {
+		const bundle = `{ "provider": "aws", "instances": [
+		  { "InstanceId": "i-1", "VpcId": "vpc-eu", "Tags": [ { "Key": "aws:autoscaling:groupName", "Value": "web" } ] },
+		  { "InstanceId": "i-2", "VpcId": "vpc-eu", "Tags": [ { "Key": "Name", "Value": "web-2" }, { "Key": "aws:autoscaling:groupName", "Value": "web" } ] },
+		  { "InstanceId": "i-3", "VpcId": "vpc-us", "Tags": [ { "Key": "aws:autoscaling:groupName", "Value": "web" } ] },
+		  { "InstanceId": "i-4", "Tags": [ { "Key": "aws:autoscaling:groupName", "Value": "web" } ] },
+		  { "InstanceId": "i-5", "VpcId": "vpc-eu", "Tags": [ { "Key": "Name", "Value": "bastion" } ] } ] }`
+		evs, err := New().Parse(strings.NewReader(bundle), ingestion.Options{Account: account})
+		if err != nil {
+			t.Fatal(err)
+		}
+		byID := map[string]ontology.Node{}
+		for _, n := range evs[0].Nodes {
+			byID[n.ID] = n
+		}
+		var out []string
+		for _, id := range []string{"i-1", "i-2", "i-3", "i-4", "i-5"} {
+			w, written := byID[ontology.ScopedID(ontology.LabelVirtualMachine, account, id)].Properties[ontology.PropWorkload]
+			if !written {
+				w = "-"
+			}
+			out = append(out, w.(string))
+		}
+		return out
+	}
+	for account, want := range map[string][]string{
+		"": {"vpc-eu/AutoScalingGroup/web", "vpc-eu/AutoScalingGroup/web", "vpc-us/AutoScalingGroup/web", "AutoScalingGroup/web", "-"},
+		"111111111111": {"account=111111111111/vpc-eu/AutoScalingGroup/web", "account=111111111111/vpc-eu/AutoScalingGroup/web",
+			"account=111111111111/vpc-us/AutoScalingGroup/web", "account=111111111111/AutoScalingGroup/web", "-"},
+	} {
+		if got := workloads(account); !slices.Equal(got, want) {
+			t.Errorf("account %q: the workloads are %q, want %q", account, got, want)
+		}
 	}
 }
 

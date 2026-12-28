@@ -37,7 +37,7 @@ import (
 type attestation struct {
 	Image             string          `json:"image"`
 	Signed            *bool           `json:"signed"`             // pointer: nil = not assessed
-	SLSALevel         int             `json:"slsa_level"`         // 0..4
+	SLSALevel         *int            `json:"slsa_level"`         // 0..4
 	ProvenanceBuilder string          `json:"provenance_builder"` // e.g. "github-actions"
 	SourceRepo        string          `json:"source_repo"`        // repo short name (reuses BUILT_FROM)
 	Slug              string          `json:"slug"`               // forge slug
@@ -77,8 +77,8 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 		if a.Signed != nil {
 			imgProps[ontology.PropSigned] = *a.Signed
 		}
-		if a.SLSALevel > 0 {
-			imgProps[ontology.PropSLSALevel] = a.SLSALevel
+		if a.SLSALevel != nil {
+			imgProps[ontology.PropSLSALevel] = *a.SLSALevel
 		}
 		if a.ProvenanceBuilder != "" {
 			imgProps[ontology.PropProvenanceBuilder] = a.ProvenanceBuilder
@@ -113,7 +113,7 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 			if scanned := ingestion.ScannerName(comp.PURL); scanned != "" {
 				pkg = scanned
 			}
-			compID := ingestion.ComponentID(label, pkg, comp.Version)
+			compID := ingestion.ComponentID(label, pkg, comp.Version, comp.PURL)
 			name := pkg
 			if comp.Version != "" {
 				name = pkg + "@" + comp.Version

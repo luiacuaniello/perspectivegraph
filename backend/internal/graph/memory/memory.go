@@ -6,6 +6,7 @@ package memory
 import (
 	"context"
 	"fmt"
+	"maps"
 	"sort"
 	"sync"
 	"time"
@@ -36,8 +37,11 @@ type Store struct {
 	// last did. An element absent from these maps was never given an origin and is never
 	// swept. Parked edges are tracked here too, so a sweep can retract one that never
 	// landed.
-	nodeOrigins map[string]origins
-	edgeOrigins map[edgeKey]origins
+	nodeOrigins  map[string]origins
+	edgeOrigins  map[edgeKey]origins
+	claimOrigins map[claimKey]origins
+	// swept is when the last snapshot applied to each scope was taken.
+	swept map[originKey]time.Time
 	// removals moves whenever anything leaves the graph (graph.RemovalEpocher).
 	removals int64
 }
@@ -45,6 +49,9 @@ type Store struct {
 type originKey struct{ source, scope string }
 
 type origins map[originKey]time.Time
+
+// claimKey names a claim: a property of a node (graph.ClaimKeys).
+type claimKey struct{ node, key string }
 
 type parked struct {
 	edge ontology.Edge
@@ -54,13 +61,15 @@ type parked struct {
 // New returns an empty in-memory store.
 func New() *Store {
 	return &Store{
-		nodes:       make(map[string]ontology.Node),
-		edges:       make(map[edgeKey]ontology.Edge),
-		pending:     make(map[edgeKey]parked),
-		pendingByID: make(map[string]map[edgeKey]struct{}),
-		now:         time.Now,
-		nodeOrigins: make(map[string]origins),
-		edgeOrigins: make(map[edgeKey]origins),
+		nodes:        make(map[string]ontology.Node),
+		edges:        make(map[edgeKey]ontology.Edge),
+		pending:      make(map[edgeKey]parked),
+		pendingByID:  make(map[string]map[edgeKey]struct{}),
+		now:          time.Now,
+		nodeOrigins:  make(map[string]origins),
+		edgeOrigins:  make(map[edgeKey]origins),
+		claimOrigins: make(map[claimKey]origins),
+		swept:        make(map[originKey]time.Time),
 	}
 }
 
@@ -72,12 +81,11 @@ func (s *Store) UpsertNode(_ context.Context, n ontology.Node) error {
 }
 
 func (s *Store) upsertNodeLocked(n ontology.Node) {
-	if existing, ok := s.nodes[n.ID]; ok {
-		// Merge properties so observations from different collectors accumulate.
-		n.Properties = graph.MergeProps(existing.Properties, n.Properties)
-		if n.Name == "" {
-			n.Name = existing.Name
-		}
+	// Merge properties so observations from different collectors accumulate.
+	existing := s.nodes[n.ID]
+	n.Properties = graph.MergeProps(existing.Properties, n.Properties)
+	if n.Name == "" {
+		n.Name = existing.Name
 	}
 	s.nodes[n.ID] = n
 }
@@ -104,10 +112,30 @@ func (s *Store) UpsertBatchFrom(_ context.Context, o graph.Origin, nodes []ontol
 func (s *Store) upsertBatchLocked(nodes []ontology.Node, edges []ontology.Edge, o *graph.Origin) {
 	now := s.now()
 	s.sweepPendingLocked(now)
+	if o != nil && o.OvertakenBy(s.swept[originKey{o.Source, graph.WholeScope(o.Scope)}], now) {
+		return
+	}
+	late := func(os origins) bool { // reports whether o's source has asserted the element since o
+		for k, t := range os {
+			if o != nil && k.source == o.Source && o.OvertakenBy(t, now) {
+				return true
+			}
+		}
+		return false
+	}
 	for _, n := range nodes {
+		claims := graph.ClaimKeys(n.Properties)
+		if stored, ok := s.nodes[n.ID]; ok && o != nil {
+			n = graph.Fill(stored, n, late(s.nodeOrigins[n.ID]), func(key string) bool {
+				return late(s.claimOrigins[claimKey{n.ID, key}])
+			})
+		}
 		s.upsertNodeLocked(n)
 		if o != nil {
 			note(s.nodeOrigins, n.ID, *o)
+			for _, key := range claims {
+				note(s.claimOrigins, claimKey{n.ID, key}, *o)
+			}
 		}
 	}
 	for _, p := range s.takePendingLocked(nodes) {
@@ -116,11 +144,12 @@ func (s *Store) upsertBatchLocked(nodes []ontology.Node, edges []ontology.Edge, 
 		}
 	}
 	for _, e := range edges {
-		if !s.landLocked(e) {
+		k := edgeKey{e.Type, e.From, e.To}
+		if !late(s.edgeOrigins[k]) && !s.landLocked(e) {
 			s.parkLocked(e, now)
 		}
 		if o != nil {
-			note(s.edgeOrigins, edgeKey{e.Type, e.From, e.To}, *o)
+			note(s.edgeOrigins, k, *o)
 		}
 	}
 }
@@ -145,13 +174,19 @@ func (s *Store) Sweep(_ context.Context, source, scope string, taken time.Time) 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	key := originKey{source, scope}
+	if key := (originKey{source, scope}); taken.After(s.swept[key]) {
+		s.swept[key] = taken
+	}
 	withdraw := func(os origins) bool { // reports whether nothing asserts the element any more
-		if t, ok := os[key]; ok && t.Before(taken) {
-			delete(os, key)
-			return len(os) == 0
+		withdrawn := false
+		for _, sc := range graph.SweptScopes(scope) {
+			key := originKey{source, sc}
+			if t, ok := os[key]; ok && t.Before(taken) {
+				delete(os, key)
+				withdrawn = true
+			}
 		}
-		return false
+		return withdrawn && len(os) == 0
 	}
 
 	var stats graph.SweepStats
@@ -196,10 +231,33 @@ func (s *Store) Sweep(_ context.Context, source, scope string, taken time.Time) 
 			}
 		}
 	}
+	unclaimed := map[string][]string{}
+	for k, os := range s.claimOrigins {
+		if withdraw(os) {
+			delete(s.claimOrigins, k)
+			unclaimed[k.node] = append(unclaimed[k.node], k.key)
+		}
+	}
+	stats.Claims = s.withdrawLocked(unclaimed)
 	if stats.Removed() {
 		s.removals++
 	}
 	return stats, nil
+}
+
+// withdrawLocked takes claims that nobody stands by any more off the nodes that are still
+// there, by node id, and returns how many it took.
+func (s *Store) withdrawLocked(claims map[string][]string) int {
+	taken := 0
+	for id, keys := range claims {
+		if n, ok := s.nodes[id]; ok {
+			changes, of := graph.Withdraw(n.Properties, keys)
+			n.Properties = graph.MergeProps(n.Properties, changes)
+			s.nodes[id] = n
+			taken += of
+		}
+	}
+	return taken
 }
 
 // RemovalEpoch implements graph.RemovalEpocher.
@@ -332,7 +390,7 @@ func (s *Store) Snapshot(_ context.Context) (graph.Snapshot, error) {
 		Edges: make([]ontology.Edge, 0, len(s.edges)),
 	}
 	for _, n := range s.nodes {
-		snap.Nodes = append(snap.Nodes, n)
+		snap.Nodes = append(snap.Nodes, graph.Settled(n))
 	}
 	for _, e := range s.edges {
 		snap.Edges = append(snap.Edges, e)
@@ -351,7 +409,7 @@ func (s *Store) SnapshotSince(_ context.Context, since int64) (graph.Delta, erro
 	var d graph.Delta
 	for _, n := range s.nodes {
 		if ls, ok := graph.LastSeen(n.Properties); ok && ls >= since {
-			d.Nodes = append(d.Nodes, n)
+			d.Nodes = append(d.Nodes, graph.Settled(n))
 		}
 	}
 	for _, e := range s.edges {
@@ -390,15 +448,23 @@ func (s *Store) Prune(_ context.Context, before time.Time) (graph.PruneStats, er
 		}
 	}
 	// An assertion nobody repeated within the TTL is as stale as the element it named.
+	maps.DeleteFunc(s.claimOrigins, func(k claimKey, _ origins) bool { return removed[k.node] })
 	pruneOrigins(s.nodeOrigins, before)
 	pruneOrigins(s.edgeOrigins, before)
-	if stats.Nodes+stats.Edges > 0 {
+	unclaimed := map[string][]string{}
+	for _, k := range pruneOrigins(s.claimOrigins, before) {
+		unclaimed[k.node] = append(unclaimed[k.node], k.key)
+	}
+	stats.Claims = s.withdrawLocked(unclaimed)
+	maps.DeleteFunc(s.swept, func(_ originKey, t time.Time) bool { return t.Before(before) })
+	if stats.Removed() {
 		s.removals++
 	}
 	return stats, nil
 }
 
-func pruneOrigins[K comparable](m map[K]origins, before time.Time) {
+// pruneOrigins forgets the origins from before the cutoff, and returns what is left with none.
+func pruneOrigins[K comparable](m map[K]origins, before time.Time) (none []K) {
 	for k, os := range m {
 		for o, t := range os {
 			if t.Before(before) {
@@ -407,8 +473,10 @@ func pruneOrigins[K comparable](m map[K]origins, before time.Time) {
 		}
 		if len(os) == 0 {
 			delete(m, k)
+			none = append(none, k)
 		}
 	}
+	return none
 }
 
 func (s *Store) Ping(context.Context) error { return nil }

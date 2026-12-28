@@ -70,6 +70,8 @@ export function hopReason(step: Step, from?: Node, to?: Node): string | null {
       return "IAM privilege escalation: it can grant itself more (PassRole, policy attachment, a new policy version)";
     case "ESCAPES_TO":
       return "a privileged or host-mounted container";
+    case "HOSTS":
+      return from?.label === "Image" ? "two names of one image: the tag had this digest when it was scanned" : null;
     case "ASSUMES":
       return from?.internetExposed ? "its trust policy admits principals from outside" : null;
     default:

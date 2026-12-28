@@ -81,13 +81,13 @@ and the Monte Carlo risk model, which need the full edge set.
 
 ### Scaling the analyzer
 
-A pass costs more as the graph grows ([measured](../SCALE.md#how-the-cost-grows)). Three
-layers cut that cost - skip the pass, share it out among the cores, read only what
-changed - in increasing order of how much they assume:
+A pass costs more as the graph grows ([measured](../SCALE.md#how-the-cost-grows)). Two
+layers cut that cost: skip the pass when nothing changed, and share it out among the cores.
 
 - **Change-detection (always on).** The analyzer skips a pass entirely when the
-  store's write version hasn't moved since the last one - a steady graph costs
-  nothing but a version read (a periodic forced rescan bounds staleness for the
+  store's write version hasn't moved since the last one and the same listed paths
+  are suppressed or refuted - a steady graph costs
+  little more than a version read (a periodic forced rescan bounds staleness for the
   multi-replica case, where another replica's writes don't move *this* process's
   counter).
 - **Parallel pathfinding (on by default).** Each internet-exposed seed runs an
@@ -98,18 +98,9 @@ changed - in increasing order of how much they assume:
   count - parallelism is a speedup, never a behavior change (asserted by
   `TestParallelMatchesSequential`). On a 10k-node / 64-seed synthetic graph the
   `BenchmarkPathfindWorkers` benchmark shows ~2.9× at 8 workers.
-- **Incremental snapshotting (opt-in, `ANALYZER_INCREMENTAL`).** Instead of
-  re-reading the whole graph each pass, the analyzer keeps it resident and patches
-  it with just the elements observed since the last pass - a store `DeltaStore`
-  capability (`SnapshotSince`, filtered on the same `last_seen` the pruner uses, so
-  only the changed slice leaves Postgres). It still recomputes *all* paths (an
-  attack path can change non-locally), but skips the dominant fetch +
-  deserialization cost on a large AGE graph. Correctness is fenced: a full re-read
-  rebuilds the cache on the first pass, right after a prune (deltas carry no
-  deletions), periodically as a drift safety net, and on any delta error - and
-  `TestIncrementalMatchesFullSnapshot` asserts the delta path reports the same
-  paths as a one-shot full read. Graph size, snapshot mode (`full|delta`), and
-  pathfinding latency are all exported to `/metrics`.
+
+Each pass reads the whole graph. Graph size, the time to read it and
+pathfinding latency are all exported to `/metrics`.
 
 For load-testing the whole pipeline end-to-end, `perspectivegraph genload` (and
 `make seed-load`) POSTs a large synthetic attack surface to the ingest webhook.
@@ -244,7 +235,7 @@ honest re-ranking you want: a **runtime-confirmed path to PII at 36%** outranks 
 
 **A fact about the route makes it P1**, whatever the blend says - the blend weighs
 exploitability at a third, and alone it could not put a live attack into
-AdministratorAccess above P2. The facts: a **runtime alert** on the route; an asset **open
+AdministratorAccess above P2. The facts: a **runtime alert** on the route, for a day after it fired (`FALCO_ALERT_WINDOW`); an asset **open
 to anyone**; a **KEV** weakness on a route an attacker is likely (≥ 50%) to complete; or a
 route that is likely (≥ 80%), on evidence rather than default weights, into a
 high-value (not name-inferred) asset. `priorityReason` says which, in one sentence. Inside
@@ -266,8 +257,9 @@ are candidates to suppress as false positives, not work still to do.
 
 **Every route has a link**: `#paths/<path id>` opens the dashboard on it, and **Copy link** in
 the detail puts that link on the clipboard for a ticket or a chat. Path ids are derived from
-the route itself, so a link stays good while the route stays open; one whose route has since
-closed - fixed, or outside the application scope shown - says so instead of quietly showing
+the assets on the route, a pod by the workload that runs it, so a link stays good while the
+route is listed, rollouts included; one whose route is not listed any more - fixed, behind
+a likelier one, or outside the application scope shown - says so instead of quietly showing
 another route.
 
 ## Quantified risk, what-if & compliance export

@@ -90,7 +90,8 @@ Three things an agent would otherwise find out by getting them wrong:
   `suppressed`. An engine that predates paging still serves the first page, and says so when
   asked for the second.
 - **`routes_to_target` returns each route with its hops.** The engine ranks the best route from
-  each entry point to each target; the alternates this tool finds are in no ranking, so
+  each entry point to each target, and after a suppressed or refuted one the next best; the
+  other alternates this tool finds are in no ranking, so
   `explain_attack_path` cannot look them up. Their hops go straight to `simulate_fix`.
 - **A failed call says whether to try again.** A refused token will be refused again and only
   whoever launched the server can change it; a rate limit and an engine that is down pass.

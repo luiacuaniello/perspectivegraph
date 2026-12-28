@@ -124,9 +124,8 @@ services:
       # default in-process Dijkstra. Off by default (variable-length enumeration
       # is unbounded in the worst case; safe-rails: statement_timeout + LIMIT).
       ANALYZER_DB_PATHS: ${ANALYZER_DB_PATHS:-false}
-      # Scale knobs: per-seed pathfinding parallelism (0 = auto = CPUs; result is
-      # identical) and incremental snapshotting (patch a resident graph with the
-      # per-pass delta instead of re-reading it all - off by default).
+      # Scale knob: per-seed pathfinding parallelism (0 = auto = CPUs; result is
+      # identical). ANALYZER_INCREMENTAL is ignored; true logs a warning at start.
       ANALYZER_WORKERS: ${ANALYZER_WORKERS:-0}
       ANALYZER_INCREMENTAL: ${ANALYZER_INCREMENTAL:-false}
       # Attacker-profile mixture priors (commodity/criminal/apt); empty = defaults.
@@ -142,6 +141,8 @@ services:
       # Complete snapshots retract what their source no longer lists (a fixed CVE, a
       # terminated instance). false keeps everything until GRAPH_TTL. See .env.example.
       GRAPH_SWEEP: ${GRAPH_SWEEP:-true}
+      # How long a Falco alert counts as live, from the time it fired.
+      FALCO_ALERT_WINDOW: ${FALCO_ALERT_WINDOW:-24h}
       # Set to http://opensearch:9200 when running with --profile search.
       OPENSEARCH_URL: ${OPENSEARCH_URL:-}
       THREATINTEL: ${THREATINTEL:-off}

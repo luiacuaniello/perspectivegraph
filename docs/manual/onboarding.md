@@ -60,12 +60,17 @@ request must be signed/authorized - otherwise you get `401`.
   export INGEST_URL=https://pg.example.com INGEST_HMAC_SECRET=...
   perspectivegraph ingest -slug acme/payments-api -sha "$GITHUB_SHA" -pr 42 trivy report.json
   kubectl get ingress,service,pod,serviceaccount,role,clusterrole,rolebinding,clusterrolebinding -A -o json \
-    | perspectivegraph ingest -cluster prod-eu -snapshot cluster:prod-eu k8s -
+    > cluster.json && perspectivegraph ingest -cluster prod-eu -snapshot cluster:prod-eu k8s cluster.json
   ```
 
   `-repo`, `-slug`, `-sha`, `-pr`, `-account`, `-cluster` and `-snapshot` are the query
   parameters the endpoint reads, and `-tenant` selects a per-tenant secret. It sends only
   the v2 signature, so it needs an engine of 1.20 or later.
+
+  It prints how many nodes and edges the engine took from the report, and what it left out.
+  A line that begins with `warning:` is about something that was taken and does not do what
+  you may expect. It ends with an error when the report is refused, and when a dump sent as a
+  whole cluster lacks a kind that every cluster has.
 
   Without the binary, sign with HMAC-SHA256 (v2) yourself and send the signature with the
   time you signed it. The signed text is five lines - `v2`, the unix time, the method, the
@@ -134,6 +139,7 @@ arrived yet are retried), but this is the logical flow:
 | 9 | EKS access | `POST /ingest/eks` | **cluster ↔ account**: Pod Identity (service account → IAM role), access entries (IAM principal → cluster-admin) |
 | 10 | Lambda | `POST /ingest/lambda` | **serverless entry points**: functions anyone can invoke → their execution role |
 | 11 | API Gateway | `POST /ingest/apigateway` | **API entry points**: routes that answer without credentials → the functions and load balancers behind them |
+| 12 | Data classification | `POST /ingest/dataclass` | **sensitive assets**: the buckets and databases in which Macie or a DLP tool found sensitive data |
 
 > **Ingesting more than one cloud account?** Add `?account=<id>` to the cloud sources.
 > Identifiers like `i-…` and `sg-…` are unique only *within* an account, so without it
@@ -163,6 +169,11 @@ arrived yet are retried), but this is the logical flow:
 > partial - a Trivy scan filtered by `--severity` or `--ignore-unfixed`, sent beside an
 > unfiltered feed of the same image. A pull request's scan (`slug`/`sha`/`pr`) is never
 > complete, and asking for it is refused.
+>
+> A dump sent as a whole cluster (`cluster:<name>`) is checked, because kubectl writes what it
+> could read and leaves out the rest. An empty one is refused. One that lacks a kind every
+> cluster has - pods, services, service accounts, roles or bindings - adds what it holds,
+> retracts nothing, and the answer names what is missing (`incomplete`).
 
 
 Sources 6–8 are the **discovery** collectors: they extract the network/exposure
@@ -172,6 +183,12 @@ hand-stitched ids.
 ---
 
 ## 2. Per-source snippets
+
+The answer to a report says what the engine took from it: `nodes` and `edges`. When it has
+`warnings`, read them: they name what was taken and does not do what you may expect.
+
+A report is one JSON document. A file that holds two is refused: send each by itself. Only Falco's
+alerts may follow one another in one file.
 
 ### Trivy (dependency / image CVEs)
 
@@ -193,6 +210,12 @@ trivy image --format json --output trivy.json registry.example.com/payments-api:
 curl -sS -X POST "$INGEST_URL/ingest/trivy?slug=$SLUG&pr=42&sha=$(git rev-parse HEAD)" \
   -H 'Content-Type: application/json' --data-binary @trivy.json
 ```
+
+A scan of files, such as `trivy fs .`, knows only the folder, and that is `.` for most
+projects. Add `repo`: with `?repo=payments-api` the asset is `./payments-api`, and
+`./payments-api/backend` for a scan of the folder `backend`. Without `repo` it takes the name in
+`slug`. With neither, all scans of `.` are one asset, and `warnings` says so. No workload runs a
+folder, so scan the image you build from it too: the routes go through the image.
 
 ### CI build provenance (the link that connects code findings)
 
@@ -253,6 +276,8 @@ jq -cn --arg image "$IMG" --argjson signed "$SIGNED" --argjson slsa "$SLSA" --sl
 `Library`/`Package` the image `DEPENDS_ON`. Include each component's `purl`: it gives
 a Maven or npm component the name Trivy uses (`org.apache.logging.log4j:log4j-core`,
 `@babel/traverse`), so it meets the CVE Trivy found on it instead of standing beside it.
+It also says which package is Python's: `typing_extensions` in a scan and `typing-extensions` in an
+SBOM are then one.
 
 An image with `signed:false` that the internet reaches breaks the
 `no-internet-to-unsigned-image` invariant: Today counts it under *Policy invariants broken*, the
@@ -271,6 +296,9 @@ curl -sS -X POST "$INGEST_URL/ingest/semgrep?repo=payments-api&slug=$SLUG&pr=42&
   -H 'Content-Type: application/json' --data-binary @semgrep.json
 ```
 
+Without `repo`, the repository has the name in `slug`. With neither, the findings of all such
+reports are on one repository, `unknown-repo`, and `warnings` says so.
+
 A report outside a pull request - with `repo`, without `slug`, `pr` and `sha` - counts as the
 whole repository: findings it no longer lists are retracted. If you scan a repository in parts,
 give each part a scope of its own, `&snapshot=repository:payments-api/services/a`, or each scan
@@ -281,7 +309,7 @@ takes back what the other found.
 The collector consumes a **bundle** that groups Custodian's per-policy
 `resources.json` outputs by resource type. Assemble it like this (real AWS field
 shapes - EC2 `PublicIpAddress`/`IamInstanceProfile`/`Tags`, ALB `Scheme`, IAM
-`AttachedManagedPolicies`, S3 ACL grants, RDS `PubliclyAccessible`):
+`c7n:AttachedPolicies`, S3 ACL grants, RDS `PubliclyAccessible`):
 
 ```bash
 curl -sS -X POST "$INGEST_URL/ingest/custodian" -H 'Content-Type: application/json' -d '{
@@ -303,7 +331,7 @@ curl -sS -X POST "$INGEST_URL/ingest/custodian" -H 'Content-Type: application/js
     ]},
     { "policy": "iam-admin", "resource": "aws.iam-role", "resources": [
       { "RoleName": "payments-role", "Arn": "arn:aws:iam::123456789012:role/payments-role",
-        "AttachedManagedPolicies": [
+        "c7n:AttachedPolicies": [
         {"PolicyName":"AdministratorAccess","PolicyArn":"arn:aws:iam::aws:policy/AdministratorAccess"} ] }
     ]},
     { "policy": "s3-classified", "resource": "aws.s3", "resources": [
@@ -311,6 +339,22 @@ curl -sS -X POST "$INGEST_URL/ingest/custodian" -H 'Content-Type: application/js
     ]}
   ]
 }'
+```
+
+**These types are read:** `aws.ec2`, `aws.iam-profile`, `aws.iam-role`, `aws.app-elb`, `aws.elb`,
+`aws.s3`, `aws.rds` and `aws.account`. Resources of any other type are left out, and the answer
+counts them by type (`ignored`). The account can also come with the request, as `?account=<id>`; a
+bundle whose `account_id` is another one is refused.
+
+**Have Custodian add the roles' policies.** It lists a role without them, and an administrator
+role is known by its `AdministratorAccess` policy. This policy exports the roles that have it:
+
+```yaml
+- name: iam-admin
+  resource: aws.iam-role
+  filters:
+    - type: has-specific-managed-policy   # writes c7n:AttachedPolicies
+      value: AdministratorAccess
 ```
 
 **Keep the resources' own fields.** A load balancer's name and an RDS identifier are unique only
@@ -377,6 +421,10 @@ keep Falco's `k8s.pod.name` and `k8s.ns.name`: the alert then lands on the pod t
 cluster dump describes, and marks its routes runtime-confirmed. `cluster` is the name you
 give that cluster's dump: without it the alert does not meet the pod.
 
+An alert about a process that runs in no container has `host` in the place of the container. It
+belongs to the machine, and Falco names that in the alert's `hostname`: keep it. Without it, the
+alerts of all machines are on one asset, `host`, and `warnings` says so.
+
 ```bash
 curl -sS -X POST "$INGEST_URL/ingest/falco?cluster=prod-eu" -H 'Content-Type: application/json' -d '{
   "rule": "Terminal shell in container",
@@ -389,6 +437,12 @@ curl -sS -X POST "$INGEST_URL/ingest/falco?cluster=prod-eu" -H 'Content-Type: ap
   }
 }'
 ```
+
+An alert counts as live for 24 hours (`FALCO_ALERT_WINDOW`) from the `time` it carries, or from its
+arrival when it carries none, as here. Until then the routes through its container are P1. After
+that they go back to their own priority, and the container keeps the last alert: its rule, its
+priority and its time. An alert already older than that when it arrives never counts as live, and
+neither does one of priority Informational or Debug.
 
 ### Kubernetes topology (auto-discovered exposure)
 
@@ -403,14 +457,16 @@ hand-stitched ids:
 
 ![A route read from a cluster dump. An Ingress is exposed to the internet, and so is a Service of type LoadBalancer or NodePort: an attack path starts there. The Ingress ROUTES_TO the Service its rule names; the Service EXPOSES the Pods its selector matches; the Pod ASSUMES the ServiceAccount its spec names, and HOSTS its image, where a scan adds its CVEs; the ServiceAccount ASSUMES the Role or ClusterRole a binding grants it.](../diagrams/kubernetes-route.svg)
 
-Of a pod with several containers, only the first one's image is read.
+Every container that keeps running in a pod counts, sidecars and debug containers included. An
+init container that ends before the others start does not. The pod's `status` says which digest each
+one runs, so a scan of that digest meets a pod that names only a tag.
 
 A report may weigh 32 MiB at most, and the dump of 1,500 pods comes close to that. Passed through
 `jq -c .` it is about three times smaller ([more](connect-your-own.md#on-a-laptop)).
 
 ```bash
 kubectl get ingress,service,pod,serviceaccount,role,clusterrole,rolebinding,clusterrolebinding \
-  -A -o json > cluster.json
+  -A -o json > cluster.json &&
 curl -sS -X POST "$INGEST_URL/ingest/k8s?cluster=prod-eu&snapshot=cluster:prod-eu" \
   -H 'Content-Type: application/json' --data-binary @cluster.json
 ```
@@ -527,6 +583,16 @@ Assemble the bundle from `aws ec2 describe-security-groups`, `describe-instances
 `describe-vpc-peering-connections`; `backend/testdata/cloudnet-sample.json` has the shape. For
 more precision add `describe-subnets`, `describe-route-tables` and `describe-network-acls` as
 `subnets`, `route_tables` and `network_acls` (each instance carries its `SubnetId`).
+
+`describe-instances` lists the instances inside reservations; the bundle takes the instances
+alone. This makes a small one:
+
+```bash
+aws ec2 describe-security-groups > sg.json &&
+  aws ec2 describe-instances > instances.json &&
+  jq -n --slurpfile sg sg.json --slurpfile i instances.json \
+    '{security_groups: $sg[0].SecurityGroups, instances: [$i[0].Reservations[].Instances[]]}' > cloudnet.json
+```
 
 ```bash
 curl -sS -X POST "$INGEST_URL/ingest/cloudnet?account=123456789012&snapshot=aws:123456789012/eu-west-1" \
@@ -677,6 +743,41 @@ e.g. Okta `/api/v1/users` + the AWS-federation app's role mappings. When it hold
 directory, add `?snapshot=okta:acme`: a user or a role mapping that is gone then leaves the
 graph with the next export.
 
+### Data classification (Macie or a DLP tool)
+
+A tool that looks inside your data stores knows best which of them are sensitive. What it says
+counts for more than a tag, and more than a guess from the name. Send one record for each store:
+
+```bash
+curl -sS -X POST "$INGEST_URL/ingest/dataclass?account=123456789012" \
+  -H 'Content-Type: application/json' -d '{
+  "source": "macie",
+  "records": [
+    { "asset": "customer-exports", "kind": "SensitiveData:S3Object/Personal" },
+    { "asset": "payments-db", "label": "Database", "region": "eu-west-1", "kind": "pci" }
+  ]
+}'
+```
+
+- **`asset`** is the name of the store in the cloud: the bucket, or the database instance.
+- **`label`** is `Bucket` or `Database`. `S3` and `RDS` mean the same, and without a label the
+  store is a bucket. Another word is refused.
+- **`kind`** marks the store as sensitive when it is `pii`, `phi`, `pci`, `financial`,
+  `cardholder`, `personal`, `secret`, `credential`, `sensitive`, `confidential` or `restricted`,
+  or the plural of one, or the type that Macie gives a finding of sensitive data. `public` and
+  `internal` say that the store is not sensitive, and take back what the same `source` said
+  before. Another word does not mark the store, and `warnings` names it.
+- A **database** needs its `region`, and its `account`: in the record, or once for the report as
+  above.
+
+This makes the report from `findings.json`, the answer of `aws macie2 get-findings`. Macie's
+findings about the settings of a bucket say nothing of its data, so they are left out:
+
+```bash
+jq '{source: "macie", records: [.findings[] | select(.category == "CLASSIFICATION")
+  | {asset: .resourcesAffected.s3Bucket.name, kind: .type}]}' findings.json > dataclass.json
+```
+
 ---
 
 ### Terraform plans (the merge gate only)
@@ -703,9 +804,12 @@ dashboard.** They are derived for you, but only if your data carries the signal:
   `classification` / `data-classification` / `data` / `sensitivity` =
   `pii | sensitive | confidential | restricted | secret`, or literally
   `crown-jewel=true`; or an IAM role with the `AdministratorAccess` policy.
+  The report of [a classifier](#data-classification-macie-or-a-dlp-tool) marks a store too.
+  An untagged store with a telling name (`customer-exports`) is marked as a guess. To take
+  the guess back, tag the store `crown-jewel=false`, or set one of those keys to `public`.
 
 If your real export doesn't carry these, set them directly on a node via
-`/ingest/events` (see §5).
+`/ingest/events` (see §5). To take one back, send the node again with `false` and the same `source`.
 
 ---
 
@@ -719,7 +823,8 @@ node id*. The collectors compute it as:
 ```
 
 The key is what makes the asset unique in the system that owns it, its parts joined
-with `|`: an image by its ref, a role by its ARN, a pod by `namespace/pod`, a package by
+with `|`: an image by its ref without the registry (with `:latest` where it has no tag, and
+`name@sha256:…` where it has a digest), a role by its ARN, a pod by `namespace/pod`, a package by
 the name Trivy reports and its version, an instance by its account as well, and a load
 balancer or database by its account and, when the export says it, its Region
 (`account=…|region=…|name`). Use this helper to compute an id when you reference a node by hand:
@@ -751,7 +856,13 @@ Practical rules:
 - Use the **same image ref** in Trivy, build provenance and Falco. Registry
   prefixes are stripped automatically (`registry/…/payments-api:1.4.2` ≡
   `payments-api:1.4.2`), and Docker Hub `library/` is normalized - but anything
-  more exotic must match exactly.
+  more exotic must match exactly. No tag means `latest`.
+- **Scan the ref your workloads run.** A digest and a tag meet when something says that they
+  are one image: a workload's ref that has both (`payments-api:1.4.2@sha256:…`), the pod's
+  status, or Trivy's scan of the tag. When the tag moves on, only a scan of the digest still
+  speaks of the image a pinned workload runs.
+- One name and tag in two registries is one image on the board. Give two different builds two
+  names or two tags. A scan of one never takes away what a scan of the other found.
 - Keep Semgrep `repo` == build provenance `repository` == supply-chain `source_repo`. A
   repository is keyed by that name alone, so two repositories with the same name under
   different owners are one node: if your estate has them, use `owner/name` in all three.
@@ -761,6 +872,10 @@ Practical rules:
 - Give a classification of a **database** its `account` (per record, or `?account=` for
   the report) and its `region`: a database name is unique only within one account and
   Region. Buckets need neither.
+- A pod you post yourself, to `/ingest/events`: give its node a `workload` property that
+  names what replaces it, such as `prod/Deployment/payments`. A path goes by the workload, so
+  it keeps its id, and what you decided about it, when the pod is replaced. The Kubernetes
+  dump sets it for you.
 - Prefer setting markers through the native source (Custodian tags) so you don't
   have to hand-compute ids at all.
 
@@ -809,6 +924,21 @@ label into Cypher. Enforcement used to live in the AGE store alone, so the in-me
 backend accepted anything; it now sits at the ingest door and again at the single writer
 into the graph, where a value that arrives by another route is dropped and logged rather
 than stored.
+
+**A value that can never be right is refused too.** The answer names the element, counted from
+0 - `.nodes[1]` is the second node - and nothing of that body is taken:
+
+- a node without an `id`, an edge without a `from` or a `to`;
+- a flag, such as `internet_exposed` or `crown_jewel`, that is not `true` or `false`. In quotes,
+  `"true"` is a text;
+- an `exploit_probability` below 0 or above 1. Write `0.5` for 50%;
+- an event with neither `nodes` nor `edges`, but with a field that nothing reads: a misspelt
+  name, or another document.
+
+**What may be a slip is taken, and `warnings` in the answer names it**: a field that nothing
+reads, and an edge without an `exploit_probability`, or with 0, which counts as 0.01. For a note
+of your own, begin the name of the field with `_`, as in `"_comment"`. An `observed_at` that is
+still to come counts as the time at which the engine takes the event.
 
 ---
 
@@ -956,8 +1086,9 @@ curl -s "$API_URL/suppressions" | jq
 curl -s -X DELETE "$API_URL/suppressions/ap-1a2b-3c4d"
 ```
 
-`pathId` is the `attackPaths { id }` value. It names one exact route, hop by hop: when a hop
-changes it is another route, with another id, and it is on the board until you decide about it.
+`pathId` is the `attackPaths { id }` value. It names one route, asset by asset: when an asset on
+it changes it is another route, with another id, and it is on the board until you decide about it.
+A pod counts as the workload that runs it, so a rollout does not change the id.
 Suppressed paths drop out of the number of routes on **Today**, and the
 `riskSimulation` doesn't change - suppression is a *view* decision, not a graph
 edit. Set `SUPPRESSIONS_PATH` so decisions survive a restart (otherwise they are
@@ -989,6 +1120,10 @@ Work down this list; it is almost always one of these:
    rejected per-source, an unknown collector name 404s.
 6. **Data is in but stale** - give it one `ANALYZER_INTERVAL`; the analyzer only
    recomputes when the graph changed.
+7. **Ingest returns 400, or takes 0 nodes** - look at the file you sent. One with none of the
+   fields its source reads is refused, and the message names them: a SARIF file sent as a
+   Semgrep report, `aws iam list-roles` sent to `/ingest/iam`, a proxy's error. With
+   `"nodes": 0` the shape was right, and it held nothing this source reads.
 
 ---
 
@@ -1036,8 +1171,8 @@ them. The post-install notes flag any control you left off. The full recipe is i
 ### Keep it fresh (so it can't drift into fiction)
 
 Complete snapshots (`GRAPH_SWEEP`, on by default) already retract what an image scan or
-an account pull no longer lists; feeds that cannot vouch for a whole scope - a Falco
-alert, a Custodian filter, a pull request's scan, a report sent without a scope - need a TTL.
+an account pull no longer lists; feeds that cannot vouch for a whole scope - the container of a
+Falco alert, a Custodian filter, a pull request's scan, a report sent without a scope - need a TTL.
 Once feeds run on a cadence, set **`GRAPH_TTL`** to a few feed-cycles (e.g.
 `168h`). Each observation stamps `last_seen`; the analyzer then removes anything
 not re-seen within the window, so a deleted pod or torn-down security group stops
@@ -1063,7 +1198,8 @@ curl -s -X POST "$API_URL/graphql" -H 'Content-Type: application/json' -d '{
 
 Each path also exposes `openForSeconds` (the dashboard's *“open 5d”* badge) and
 `reopens` (*“⟳ reopened N×”* - a path that came back after being fixed, i.e. a
-deploy reintroduced it). **MTTR** is the mean *resolved − first_seen* over paths
-that closed - the accountability number for management reporting. The dashboard draws
+deploy reintroduced it). **MTTR** is the mean *resolved − first_seen* over every time a path
+closed, and `resolvedPaths` counts those: a path that came back and was fixed again counts
+twice. It is the accountability number for management reporting. The dashboard draws
 neither the MTTR nor the trend, so read them here: `trend` holds the last 2,000 samples,
 at most one a minute, about 33 hours.

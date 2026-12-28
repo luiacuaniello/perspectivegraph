@@ -109,7 +109,7 @@ cat <<EOF
   avg pass time:    $(avg "$pass_dsum" "$pass_dcnt")   (over $pass_dcnt passes since $since)
   avg pathfind:     $(avg "$pf_dsum" "$pf_dcnt")
   ingest -> ready:  $ready
-  knobs:            ANALYZER_WORKERS=${ANALYZER_WORKERS:-auto}  ANALYZER_INCREMENTAL=${ANALYZER_INCREMENTAL:-false}
+  knobs:            ANALYZER_WORKERS=${ANALYZER_WORKERS:-auto}
   ------------------------------------------------
 EOF
 [ -z "$note" ] || printf '%s\n' "$note"

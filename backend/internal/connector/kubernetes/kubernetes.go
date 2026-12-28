@@ -62,8 +62,8 @@ func (*Connector) Source() string { return "kubernetes" }
 func (c *Connector) Scope() string { return "cluster:" + c.cluster }
 
 // Collect reads the cluster and parses it. What could be read is returned even when a
-// kind could not - with the error, and without the snapshot, so it adds and refreshes but
-// retracts nothing.
+// kind could not - with the error, and as a part of the scope instead of a snapshot of it,
+// so it adds and refreshes but retracts nothing.
 func (c *Connector) Collect(ctx context.Context) ([]ontology.Event, error) {
 	raw, complete, err := c.t.Fetch(ctx)
 	if len(raw) == 0 {
@@ -76,9 +76,11 @@ func (c *Connector) Collect(ctx context.Context) ([]ontology.Event, error) {
 	if perr != nil {
 		return nil, errors.Join(err, fmt.Errorf("parse: %w", perr))
 	}
-	if complete && err == nil {
-		for i := range evs {
+	for i := range evs {
+		if complete && err == nil {
 			evs[i].Snapshot = &ontology.Snapshot{Scope: c.Scope()}
+		} else {
+			evs[i].PartialOf = c.Scope()
 		}
 	}
 	return evs, err

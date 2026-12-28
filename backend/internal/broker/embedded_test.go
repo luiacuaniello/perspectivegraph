@@ -2,12 +2,15 @@ package broker
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/luiacuaniello/perspectivegraph/internal/graph"
+	"github.com/luiacuaniello/perspectivegraph/internal/graph/memory"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
 
@@ -56,6 +59,53 @@ func TestAnEmbeddedBusKeepsWhatItAcceptedAcrossARestart(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("the event published before the restart was not delivered after it")
+	}
+}
+
+// A report the store refuses comes back once a newer one has been applied. It keeps the time
+// at which the bus received it, by which the store tells that it is the older of the two.
+func TestAReportThatHadToWaitDoesNotUndoANewerOne(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	b := embedded(t, ctx, t.TempDir(), Options{})
+	defer b.Close()
+	for _, open := range []bool{true, false} {
+		if err := b.Publish(ctx, ontology.Event{Source: "k8s", Nodes: []ontology.Node{{ID: "svc", Label: ontology.LabelContainer,
+			Name: "svc", Properties: map[string]any{"open": open}}}}); err != nil {
+			t.Fatalf("publish: %v", err)
+		}
+	}
+
+	store := memory.New()
+	away, applied := true, make(chan bool, 2)
+	go func() {
+		_ = b.Consume(ctx, func(ctx context.Context, ev ontology.Event) error {
+			open := ev.Nodes[0].Bool("open")
+			if open && away {
+				away = false
+				return errors.New("the database is away")
+			}
+			err := graph.ApplyEvent(ctx, store, ev)
+			applied <- open
+			return err
+		})
+	}()
+	for _, want := range []bool{false, true} {
+		select {
+		case open := <-applied:
+			if open != want {
+				t.Fatalf("the reports were applied in the order they were sent: this test needs the first one last")
+			}
+		case <-ctx.Done():
+			t.Fatal("the reports were not applied")
+		}
+	}
+	snap, err := store.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Nodes[0].Bool("open") {
+		t.Error("the report that had to wait was written over the one sent after it")
 	}
 }
 

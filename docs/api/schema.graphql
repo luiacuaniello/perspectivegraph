@@ -209,7 +209,9 @@ type IngestBatch {
 type IngestSource {
   edges: Int
   events: Int
+  failing: Boolean
   firstSeen: String
+  lastError: String
   lastSeen: String
   nodes: Int
   silentFor: String
@@ -261,6 +263,9 @@ type Node {
   resolutionConfidence: Float
   resolutionMethod: String
   runtimeAlert: Boolean
+  runtimeAlertAt: String
+  runtimePriority: String
+  runtimeRule: String
   sbomComponents: Int
   secretsScrubbed: Boolean
   severity: String

@@ -6,9 +6,11 @@ package ingestion
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
@@ -63,6 +65,49 @@ type Options struct {
 	// LiveRegion is the Region they were read in: they say nothing of what a change has in
 	// another. Empty, it is the one the API Gateway feed names.
 	LiveRegion string
+
+	// Snapshot is the scope the sender declares the report complete for (?snapshot=), and
+	// empty when it declares none. What the report omits of that scope is taken away, so a
+	// collector that can tell a report which cannot be complete refuses it, or says so in
+	// Notes.Incomplete.
+	Snapshot string
+
+	// Notes, when set, takes what a collector has to say of a report besides its events.
+	Notes *Notes
+}
+
+// Notes is what a collector says of a report besides its events, for whoever sent it.
+type Notes struct {
+	// Incomplete says why a report declared complete cannot be. It is then taken for what it
+	// holds, and takes nothing away.
+	Incomplete string
+	// Ignored counts the resources of types the collector does not read, by type.
+	Ignored map[string]int
+	// Warnings are remarks on what was taken and does not do what its sender may expect.
+	Warnings []string
+}
+
+// Warn adds a remark. There may be nobody to read it - a connector's own reads, the gate -
+// and no notes to put it in.
+func (n *Notes) Warn(format string, args ...any) {
+	if n != nil {
+		n.Warnings = append(n.Warnings, fmt.Sprintf(format, args...))
+	}
+}
+
+// Quoted lists words a sender chose, for a message to it: each once, and of many the first.
+func Quoted(words []string) string {
+	const most = 10
+	words = slices.Compact(slices.Sorted(slices.Values(words)))
+	var out []string
+	for _, w := range words[:min(len(words), most)] {
+		out = append(out, strconv.Quote(ontology.Truncate(w)))
+	}
+	list := strings.Join(out, ", ")
+	if more := len(words) - most; more > 0 {
+		list += fmt.Sprintf(" and %d more", more)
+	}
+	return list
 }
 
 // PRProps returns the PR-context node properties carried by these options, or

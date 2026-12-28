@@ -3,6 +3,7 @@ package impact
 import (
 	"bytes"
 	"context"
+	"maps"
 	"os"
 	"reflect"
 	"testing"
@@ -150,6 +151,59 @@ func TestALinkBetweenTwoAssetsOfTheEstateIsJudged(t *testing.T) {
 	}
 }
 
+// replica is a pod of the workload shop/web that the internet reaches: an entry which every
+// roll-out puts another in the place of.
+func replica(id string, props map[string]any) ontology.Node {
+	all := map[string]any{ontology.PropInternetExposed: true, ontology.PropWorkload: "shop/Deployment/web"}
+	maps.Copy(all, props)
+	return node(id, ontology.LabelContainer, all)
+}
+
+// The pods a change comes with are the workload's, whatever they are called: a route from
+// another replica to the same asset is the route that was there. One from a workload the
+// estate had not is opened once, however many replicas it has.
+func TestAnotherReplicaOfAnEntryOpensNoRoute(t *testing.T) {
+	admin := node("admin", ontology.LabelIAMRole, map[string]any{ontology.PropCrownJewel: true})
+	runs := func(ids ...string) (out []ontology.Edge) {
+		for _, id := range ids {
+			out = append(out, edge(id, "admin", ontology.EdgeAssumes, 0.5))
+		}
+		return out
+	}
+	dump := func(edges []ontology.Edge, nodes ...ontology.Node) []ontology.Event {
+		return []ontology.Event{{Source: "k8s", Kind: ontology.KindAsset, Nodes: append(nodes, admin), Edges: edges}}
+	}
+	base := graph.Snapshot{Nodes: []ontology.Node{replica("web-1", nil), admin}, Edges: runs("web-1")}
+
+	res := evaluate(t, base, dump(runs("web-2", "web-3"), replica("web-2", stamp), replica("web-3", stamp)))
+	if len(res.Blocking) != 0 || res.Preexisting != 1 {
+		t.Errorf("the next roll-out: %d blocking, %d preexisting, want the one route that was there", len(res.Blocking), res.Preexisting)
+	}
+	worse := runs("web-2", "web-3")
+	worse[1].ExploitProbability = 0.8
+	res = evaluate(t, base, dump(worse, replica("web-2", stamp), replica("web-3", stamp)))
+	if len(res.Blocking) != 1 || res.Blocking[0].Change != Worsened || res.Blocking[0].PreviousScore != 0.5 || res.Preexisting != 0 {
+		t.Errorf("a likelier hop on one replica: %+v, %d preexisting, want the route worsened from 0.5", res.Blocking, res.Preexisting)
+	}
+	uneven := graph.Snapshot{Nodes: append([]ontology.Node{replica("web-0", nil)}, base.Nodes...), Edges: append([]ontology.Edge{edge("web-0", "admin", ontology.EdgeAssumes, 0.8)}, base.Edges...)}
+	res = evaluate(t, uneven, dump(worse, replica("web-2", stamp), replica("web-3", stamp)))
+	if len(res.Blocking) != 0 || res.Preexisting != 1 {
+		t.Errorf("a hop as likely as on the likeliest replica before: %+v, %d preexisting, want the one route that was there", res.Blocking, res.Preexisting)
+	}
+	res = evaluate(t, graph.Snapshot{Nodes: []ontology.Node{admin}}, dump(runs("web-2", "web-3"), replica("web-2", stamp), replica("web-3", stamp)))
+	if len(res.Blocking) != 1 || res.Blocking[0].Change != Introduced {
+		t.Errorf("a new workload of two replicas: %+v, want one route introduced", res.Blocking)
+	}
+
+	// The estate may have been read before anything said which workload a pod is of: the pod
+	// itself is then what tells the route.
+	old := graph.Snapshot{Nodes: []ontology.Node{node("web-1", ontology.LabelContainer, map[string]any{ontology.PropInternetExposed: true}), admin}, Edges: runs("web-1")}
+	res = evaluate(t, old, dump(runs("web-1"), replica("web-1", stamp)))
+	if len(res.Blocking) != 0 || res.Preexisting != 1 {
+		t.Errorf("a pod whose workload is only known now: %d blocking, %d preexisting, want the one route that was there", len(res.Blocking), res.Preexisting)
+	}
+}
+
 // When the estate already carries the commit - persisted by an earlier run, or posted to
 // the webhook by another step - the comparison is against a graph that contains the
 // change, and it cannot tell its routes from the ones that were there. It then counts
@@ -242,6 +296,26 @@ func TestReRenderingUnchangedManifestsOpensNothing(t *testing.T) {
 	}
 	if len(res.Blocking) != 0 {
 		t.Errorf("an unchanged render blocks on %d route(s): %+v", len(res.Blocking), res.Blocking)
+	}
+}
+
+// A change can close a route as well as open one. It is judged as the estate will be once it
+// is merged - also at a second look, when the graph has the commit already and every route
+// through it counts.
+func TestAChangeThatClosesARouteDoesNotCountIt(t *testing.T) {
+	service := func(public bool) []ontology.Event {
+		return []ontology.Event{{Source: "kubernetes", Kind: ontology.KindAsset, Nodes: []ontology.Node{
+			{ID: "svc", Label: ontology.LabelLoadBalancer, Name: "svc", Properties: map[string]any{
+				ontology.PropRepoSlug: slug, ontology.PropCommitSHA: sha, ontology.PropInternetExposed: public}},
+			node("ledger", ontology.LabelDatabase, map[string]any{ontology.PropCrownJewel: true}),
+		}, Edges: []ontology.Edge{edge("svc", "ledger", ontology.EdgeRoutesTo, 0.9)}}}
+	}
+	recorded := normalized(t, service(true))
+	if res := evaluate(t, recorded, service(true)); len(res.Blocking) != 1 {
+		t.Fatalf("setup: blocking = %+v, want the route the change opened", res.Blocking)
+	}
+	if res := evaluate(t, recorded, service(false)); !res.Analysed || len(res.Blocking) != 0 {
+		t.Errorf("analysed=%v blocking=%+v: the change makes the service internal", res.Analysed, res.Blocking)
 	}
 }
 

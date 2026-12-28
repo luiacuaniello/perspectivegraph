@@ -205,6 +205,29 @@ func TestADirectAccessBucketGetsAPublicAccessBlock(t *testing.T) {
 	}
 }
 
+// The advice names the package to upgrade. Where the path has none before the CVE, as from a
+// feed that does not say, it cannot.
+func TestTheHintNamesThePackage(t *testing.T) {
+	lib := ontology.Node{Label: ontology.LabelLibrary, Name: "golang.org/x/net@0.7.0"}
+	image := ontology.Node{Label: ontology.LabelImage, Name: "acme/edge:1"}
+	cve := func(fixed string) ontology.Node {
+		return ontology.Node{Label: ontology.LabelCVE, Name: "CVE-2023-44487", Properties: map[string]any{ontology.PropFixedVersion: fixed}}
+	}
+	for _, tc := range []struct {
+		nodes []ontology.Node
+		want  string
+	}{
+		{[]ontology.Node{image, lib, cve("0.17.0")}, "Upgrade `golang.org/x/net@0.7.0` to `0.17.0` to remediate `CVE-2023-44487`."},
+		{[]ontology.Node{image, lib, cve("")}, "Patch or remove `golang.org/x/net@0.7.0` to remediate `CVE-2023-44487`."},
+		{[]ontology.Node{image, cve("0.17.0")}, "Upgrade the affected dependency to `0.17.0` to remediate `CVE-2023-44487`."},
+		{[]ontology.Node{cve("")}, "Patch or remove the affected dependency to remediate `CVE-2023-44487`."},
+	} {
+		if got := Hints(analyzer.AttackPath{Nodes: tc.nodes}); len(got) != 1 || got[0] != tc.want {
+			t.Errorf("hints = %q, want %q", got, tc.want)
+		}
+	}
+}
+
 // A role open to anyone gets a hint - its right trust policy names principals only its
 // owner knows - and a role that is not open gets none.
 func TestOnlyAnOpenRoleGetsTheTrustHint(t *testing.T) {

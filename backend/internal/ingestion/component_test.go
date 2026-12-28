@@ -1,6 +1,43 @@
 package ingestion
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
+)
+
+// A package that Trivy and an SBOM write in two ways is one node. Two packages stay two, and
+// an id that a scan gave before stays: a decision on a route through it would be lost.
+func TestAPackageIsOneHoweverItIsWritten(t *testing.T) {
+	type pkg struct{ name, version, purl string }
+	id := func(p pkg) string { return ComponentID(ontology.LabelLibrary, p.name, p.version, p.purl) }
+	for _, tc := range []struct {
+		scan, sbom pkg
+		one        bool
+	}{
+		{pkg{"typing_extensions", "4.8.0", "pkg:pypi/typing-extensions@4.8.0"}, pkg{"typing-extensions", "4.8.0", "pkg:pypi/typing-extensions@4.8.0"}, true},
+		{pkg{"ruamel.yaml", "0.17.21", "pkg:pypi/ruamel.yaml@0.17.21"}, pkg{"ruamel-yaml", "0.17.21", "pkg:pypi/ruamel-yaml@0.17.21"}, true},
+		{pkg{"stdlib", "v1.21.0", "pkg:golang/stdlib@v1.21.0"}, pkg{"stdlib", "go1.21.0", "pkg:golang/stdlib@1.21.0"}, true},
+		{pkg{"stdlib", "1.21.0", ""}, pkg{"stdlib", "go1.21.0", "pkg:golang/stdlib@1.21.0"}, true}, // an older Trivy
+		{pkg{"typing_extensions", "4.8.0", "pkg:pypi/typing-extensions@4.8.0"}, pkg{"typing-extensions", "4.9.0", "pkg:pypi/typing-extensions@4.9.0"}, false},
+		{pkg{"lodash.merge", "4.6.2", "pkg:npm/lodash.merge@4.6.2"}, pkg{"lodash-merge", "4.6.2", "pkg:npm/lodash-merge@4.6.2"}, false},
+	} {
+		if one := id(tc.scan) == id(tc.sbom); one != tc.one {
+			t.Errorf("%v and %v are one package: %v, want %v", tc.scan, tc.sbom, one, tc.one)
+		}
+	}
+	for _, p := range []pkg{
+		{"stdlib", "v1.21.0", "pkg:golang/stdlib@v1.21.0"},
+		{"golang.org/x/net", "v0.17.0", "pkg:golang/golang.org/x/net@v0.17.0"},
+		{"python-multipart", "0.0.6", "pkg:pypi/python-multipart@0.0.6"},
+		{"Flask-Cors", "3.0.10", "pkg:pypi/flask-cors@3.0.10"},
+		{"typing_extensions", "4.8.0", ""},
+	} {
+		if got, want := id(p), ontology.NewID(ontology.LabelLibrary, p.name, p.version); got != want {
+			t.Errorf("%v is %s, and was %s", p, got, want)
+		}
+	}
+}
 
 // A scanner names some packages with their namespace: Trivy reports Log4j as
 // org.apache.logging.log4j:log4j-core, where an SBOM component says log4j-core and keeps

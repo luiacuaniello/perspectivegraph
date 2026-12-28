@@ -136,6 +136,19 @@ func TestARouteBetweenWhatItsEndsWereIsAnOldOne(t *testing.T) {
 			t.Errorf("%s: %+v, %v: want %d", c.name, got, err, c.want)
 		}
 	}
+
+	// So is one that an attacker holds from the start, where any that stood for it was held.
+	public := jewel("bucket-2")
+	public.Properties[ontology.PropPublicAccess] = true
+	after := graph.Snapshot{Nodes: []ontology.Node{public}}
+	stood := func(string) []string { return []string{"bucket-0", "bucket-1"} }
+	for want, held := range []bool{true, false} {
+		one := jewel("bucket-1")
+		one.Properties[ontology.PropPublicAccess] = held
+		if got, err := NewRoutes(context.Background(), graph.Snapshot{Nodes: []ontology.Node{jewel("bucket-0"), one}}, after, stood, 1e-9); err != nil || len(got) != want {
+			t.Errorf("a public asset, one that stood for it public %v: %+v, %v: want %d", held, got, err, want)
+		}
+	}
 }
 
 // Two hops on one cause count once, as in the score of a path.

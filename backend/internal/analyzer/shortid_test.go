@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
 
 // These ids leave the product. They are embedded in the id: of the generated Sigma rule
@@ -93,7 +95,7 @@ func TestPathIDKeepsDistinctRoutesDistinct(t *testing.T) {
 	for _, g := range groups {
 		seen := map[string][]string{}
 		for _, seq := range g {
-			id := pathID(seq)
+			id := pathID(assets(seq...))
 			if prev, clash := seen[id]; clash {
 				t.Errorf("pathID collapses %v and %v to %q - suppressing one would suppress the other", prev, seq, id)
 			}
@@ -102,10 +104,19 @@ func TestPathIDKeepsDistinctRoutesDistinct(t *testing.T) {
 	}
 }
 
+// assets are nodes known by their ids alone.
+func assets(ids ...string) []ontology.Node {
+	nodes := make([]ontology.Node, len(ids))
+	for i, id := range ids {
+		nodes[i] = ontology.Node{ID: id, Label: ontology.LabelContainer, Name: "any"}
+	}
+	return nodes
+}
+
 // Determinism: path ids are stored keys, so the same route must always produce the same
 // id - across runs, and across the two builders that make them.
 func TestPathIDIsDeterministic(t *testing.T) {
-	seq := []string{"LoadBalancer:edge-alb", "Container:payments", "IAM_Role:payments-admin"}
+	seq := assets("LoadBalancer:edge-alb", "Container:payments", "IAM_Role:payments-admin")
 	first := pathID(seq)
 	for i := 0; i < 100; i++ {
 		if got := pathID(seq); got != first {
@@ -122,5 +133,40 @@ func TestPathIDIsDeterministic(t *testing.T) {
 func TestPathIDHandlesTheEmptyRoute(t *testing.T) {
 	if got := pathID(nil); got == "" || strings.Contains(got, "--") {
 		t.Errorf("pathID(nil) = %q", got)
+	}
+}
+
+// An id is a stored key: every suppression, ticket and verdict recorded so far is looked up
+// by it. So a route none of whose assets is replaced by its controller keeps the id it has
+// always had, byte for byte. The values are those the code before the workload keys gave.
+func TestPathIDsRecordedBeforeWorkloadsAreKept(t *testing.T) {
+	for _, tc := range []struct {
+		want string
+		ids  []string
+	}{
+		{"ap-edge-alb-payments-admin-e9c7c767", []string{"LoadBalancer:edge-alb", "Container:payments", "IAM_Role:payments-admin"}},
+		{"ap-3f1c9a0b7d2e4f56-ffeeddccbbaa9988-73acbdda", []string{"LoadBalancer:3f1c9a0b7d2e4f56", "Container:9f8c0d1e2a3b4c5d", "Image:00112233aabbccdd", "Database:ffeeddccbbaa9988"}},
+		{"ap-0123456789abcdef-0123456789abcdef-b8e39141", []string{"Storage_Bucket:0123456789abcdef"}},
+		{"ap-lb-payments-admin-f9bf9332", []string{"lb", "svc", "payments-admin-emea-production-role"}},
+		{"ap-rôle-café-支払い管理者ロール-d1d523f7", []string{"LoadBalancer:rôle-café", "IAM_Role:支払い管理者ロール"}},
+	} {
+		if got := pathID(assets(tc.ids...)); got != tc.want {
+			t.Errorf("the id of %v = %q, want %q", tc.ids, got, tc.want)
+		}
+	}
+}
+
+// An asset that goes by its workload is named in the id by the workload's name, without what the
+// name of a group may hold and the tag of a rule may not.
+func TestPathIDNamesTheWorkload(t *testing.T) {
+	for workload, want := range map[string]string{
+		"cluster=eu/prod/Deployment/api":        "ap-api-admin-",
+		"vpc-1/AutoScalingGroup/web tier (été)": "ap-web-tier---t---admin-",
+	} {
+		pod := ontology.Node{ID: "Container:9f8c0d1e2a3b4c5d", Label: ontology.LabelContainer,
+			Properties: map[string]any{ontology.PropWorkload: workload}}
+		if got := pathID([]ontology.Node{pod, assets("IAM_Role:admin")[0]}); !strings.HasPrefix(got, want) {
+			t.Errorf("the id of a route from a replica of %q is %q, want it to begin with %q", workload, got, want)
+		}
 	}
 }

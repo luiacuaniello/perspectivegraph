@@ -233,7 +233,8 @@ func (p *trustPrincipal) UnmarshalJSON(b []byte) error {
 
 func (c *Collector) Parse(r io.Reader, _ ingestion.Options) ([]ontology.Event, error) {
 	var d authDetails
-	if err := json.NewDecoder(r).Decode(&d); err != nil {
+	// Not Policies, which list-policies returns by itself: policies nobody holds say nothing.
+	if err := ingestion.Decode(r, ingestion.Document(&d, "UserDetailList", "GroupDetailList", "RoleDetailList")); err != nil {
 		return nil, fmt.Errorf("decode get-account-authorization-details: %w", err)
 	}
 
@@ -291,8 +292,8 @@ func (c *Collector) Parse(r io.Reader, _ ingestion.Options) ([]ontology.Event, e
 		// credential leaks, what does it reach" - which is how CloudGoat-style IAM
 		// privesc scenarios (a leaked user + AssumeRole/attach-policy to admin) become
 		// scored paths. Service-linked roles are excluded (they are not leakable creds).
+		props[ontology.PropCredentialExposed] = seedIAMUsers.Load()
 		if seedIAMUsers.Load() {
-			props[ontology.PropCredentialExposed] = true
 			props["seed_basis"] = "credential-exposed (IAM user; assumes a leaked credential)"
 		}
 
@@ -301,9 +302,7 @@ func (c *Collector) Parse(r io.Reader, _ ingestion.Options) ([]ontology.Event, e
 			docs = append(docs, groupDocs[grp]...)
 			read = read && groupRead[grp]
 		}
-		if read {
-			props[ontology.PropPoliciesRead] = true
-		}
+		props[ontology.PropPoliciesRead] = read
 		effective := capByBoundary(allowedActions(docs), u.PermissionsBoundary, managed, props)
 
 		g.upsert(ontology.Node{ID: id, Label: ontology.LabelUser, Name: u.UserName, Properties: props})
@@ -327,19 +326,16 @@ func (c *Collector) Parse(r io.Reader, _ ingestion.Options) ([]ontology.Event, e
 		}
 		ingestion.MarkCrownJewelFromTags(props, tags)
 		// A role anyone can assume is, in effect, internet-reachable. Without a condition
-		// on that trust it is more than reachable: anyone holds it.
-		if everyone, unconditionally := trustsEveryone(ro.AssumeRolePolicyDocument); everyone {
-			props[ontology.PropInternetExposed] = true
-			props["public_trust"] = true
-			if unconditionally {
-				props[ontology.PropPublicAccess] = true
-			}
+		// on that trust it is more than reachable: anyone holds it. Written either way, so a
+		// trust that was closed is retracted; an export without it says nothing.
+		if len(ro.AssumeRolePolicyDocument.Statement) > 0 {
+			everyone, unconditionally := trustsEveryone(ro.AssumeRolePolicyDocument)
+			props[ontology.PropInternetExposed], props["public_trust"] = everyone, everyone
+			props[ontology.PropPublicAccess] = unconditionally
 		}
 
 		docs, read := documents(ro.RolePolicyList, ro.AttachedManagedPolicies, managed)
-		if read {
-			props[ontology.PropPoliciesRead] = true
-		}
+		props[ontology.PropPoliciesRead] = read
 		effective := capByBoundary(allowedActions(docs), ro.PermissionsBoundary, managed, props)
 
 		// A trust in a public OIDC issuer is a door from wherever that issuer's users are.

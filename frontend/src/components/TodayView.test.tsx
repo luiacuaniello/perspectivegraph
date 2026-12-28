@@ -217,6 +217,25 @@ describe("TodayView numbers", () => {
     expect(shares.reduce((a, v) => a + v, 0)).toBe(61);
   });
 
+  // The trend counts a route whatever somebody decided on it; the open routes do not count a
+  // suppressed one, and count the next one behind a refuted one.
+  it("says which way the number moved, and that no decision moves it", () => {
+    const history = (...counts: number[]) => ({
+      trend: counts.map((criticalPaths, i) => ({ at: `2026-09-0${i + 1}T00:00:00Z`, criticalPaths, riskPct: 50 })),
+      openPaths: 0, resolvedPaths: 0, persistent: true,
+    });
+    for (const activePaths of [12, 14, 15]) {
+      const { unmount } = renderToday({ posture: { ...posture, activePaths }, history: history(9, 14, 14) });
+      expect(screen.queryByText(/than the last analysis/)).toBeNull();
+      unmount();
+    }
+    const first = renderToday({ history: history(14) });
+    expect(screen.queryByText(/than the last analysis/)).toBeNull();
+    first.unmount();
+    renderToday({ history: history(14, 12) });
+    expect(screen.getByText(/2 fewer than the last analysis/)).toBeInTheDocument();
+  });
+
   it("reports what detection caught as a fact about the estate", () => {
     renderToday({
       calibration: {
@@ -247,6 +266,17 @@ describe("ingest coverage", () => {
     expect(screen.getByText(/silent 3d/)).toBeInTheDocument();
   });
 
+  // A connector that fails from its first run is not silent for a day, and has read nothing.
+  it("does not count a connector whose last run failed as reporting", () => {
+    renderToday({
+      coverage: [{ source: "aws", firstSeen: "", lastSeen: null, events: 0, nodes: 0, edges: 0, stale: false, silentFor: "", failing: true, lastError: "no credentials" }],
+      posture: { ...posture, activePaths: 0, criticalPaths: 0 },
+    });
+    expect(screen.queryByText(/all reporting/)).not.toBeInTheDocument();
+    expect(screen.getByText(/some sources are not reporting/i)).toBeInTheDocument();
+    expect(screen.getByText("last run failed")).toHaveAttribute("title", "no credentials");
+  });
+
   // The case the feature exists for: nothing found AND a source has gone quiet. A green
   // board over a region no collector reached is not good news, and saying so is the only
   // defence against a false negative, which is otherwise invisible.
@@ -257,7 +287,7 @@ describe("ingest coverage", () => {
       paths: [],
       plan: [],
     });
-    expect(screen.getByText(/gone quiet/i)).toBeInTheDocument();
+    expect(screen.getByText(/some sources are not reporting/i)).toBeInTheDocument();
     expect(screen.getByText(/cannot show you a route it never sent/i)).toBeInTheDocument();
   });
 
@@ -265,7 +295,7 @@ describe("ingest coverage", () => {
   // silence that could be hiding something, not about silence as such.
   it("does not cry wolf while routes are on the board", () => {
     renderToday({ coverage: sources(true) });
-    expect(screen.queryByText(/gone quiet/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/not reporting/i)).not.toBeInTheDocument();
   });
 
   it("renders nothing when no source has ever reported", () => {

@@ -239,7 +239,7 @@ func explainPath(api *API) Tool {
 			"estimates), and the MITRE ATT&CK technique. Use this before explaining or acting on a route - the hop " +
 			"provenance is what tells you which parts of the story are evidence and which are assumption.",
 		InputSchema: obj(map[string]any{
-			"path_id": map[string]any{"type": "string", "description": "The `id` of a route from list_attack_paths. An id lasts as long as its route: one that has since been closed is reported as no longer open, and list_attack_paths gives the current ones."},
+			"path_id": map[string]any{"type": "string", "description": "The `id` of a route from list_attack_paths. A route keeps its id while it goes through the same assets. One that has left the ranking is reported so, and list_attack_paths gives the current ones."},
 		}, "path_id"),
 		OutputSchema: explainPathOutput(),
 		Call: func(ctx context.Context, args map[string]any) (string, error) {
@@ -277,8 +277,8 @@ func explainPath(api *API) Tool {
 					break
 				}
 			}
-			return "", fmt.Errorf("no route %q is in the ranking now: its id goes when the route is closed or the "+
-				"graph under it changes, and an alternate route from routes_to_target was never in it (that tool "+
+			return "", fmt.Errorf("no route %q is in the ranking now: a route leaves it when it is closed or when a "+
+				"likelier one opens between the same two assets, and an alternate route from routes_to_target was never in it (that tool "+
 				"returns the hops itself) - list_attack_paths returns the ids this tool takes", id)
 		},
 	}

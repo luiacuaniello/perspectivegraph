@@ -154,7 +154,7 @@
 								"metrics"
 							]
 						},
-						"description": "Prometheus exposition: ingest/normalize/analyzer-pass/dead-letter counters + Go runtime. perspectivegraph_ingest_requests_total{source,result} counts the reports sent to the ingest endpoint: accepted, refused (for their signature, size or content), limited (over the rate limit) or failed. Scale metrics: perspectivegraph_analyzer_graph_{nodes,edges} (graph size), _analyzer_pathfind_seconds (parallel per-seed Dijkstra latency), _analyzer_snapshot_seconds + _analyzer_snapshots_total{mode=\"full|delta\"} (incremental snapshotting). With replicas: _analyzer_tenants (the tenants a replica analyses) and _analyzer_checks_total{tenant} (a pass, or the graph found unchanged); the per-tenant gauges come from the replica analysing the tenant. Always open, unthrottled."
+						"description": "Prometheus exposition: ingest/normalize/analyzer-pass/dead-letter counters + Go runtime. perspectivegraph_ingest_requests_total{source,result} counts the reports sent to the ingest endpoint: accepted, refused (for their signature, size or content), limited (over the rate limit) or failed. Scale metrics: perspectivegraph_analyzer_graph_{nodes,edges} (graph size), _analyzer_pathfind_seconds (parallel per-seed Dijkstra latency), _analyzer_snapshot_seconds + _analyzer_snapshots_total (reading the graph). With replicas: _analyzer_tenants (the tenants a replica analyses) and _analyzer_checks_total{tenant} (a pass, or the graph found unchanged); the per-tenant gauges come from the replica analysing the tenant. Always open, unthrottled."
 					},
 					"response": []
 				},
@@ -172,7 +172,7 @@
 								"connectors"
 							]
 						},
-						"description": "Status of the agentless PULL connectors (e.g. aws, azure): last run, events emitted, errors. A connector that cannot start is listed too, with its error. Empty when CONNECTORS_ENABLED is unset."
+						"description": "Status of the agentless PULL connectors (e.g. aws, azure): last run, events emitted, errors. A connector that cannot start is listed too, with its error. With several replicas, one runs the connectors: the others answer \"readBy\": \"another replica\". Empty when CONNECTORS_ENABLED is unset."
 					}
 				},
 				{
@@ -298,7 +298,7 @@
 								}
 							}
 						},
-						"description": "Trivy JSON report. The slug/pr/sha query params attach PR context so the action layer can comment on the originating pull request."
+						"description": "Trivy JSON report. The slug/pr/sha query params attach PR context so the action layer can comment on the originating pull request. For a scan of files (trivy fs .) add repo=payments-api: the report knows only the folder, so without repo or slug the scans of all projects are one asset."
 					}
 				},
 				{
@@ -380,7 +380,7 @@
 								}
 							}
 						},
-						"description": "Semgrep JSON output: code weaknesses and exposed secrets, linked to the repository."
+						"description": "Semgrep JSON output (--json; another format, such as SARIF, is refused): code weaknesses and exposed secrets, linked to the repository. repo names it; without repo, slug does. With neither, the findings are on one repository, unknown-repo, and warnings in the answer says so."
 					}
 				},
 				{
@@ -405,14 +405,14 @@
 						},
 						"body": {
 							"mode": "raw",
-							"raw": "{\n  \"provider\": \"aws\",\n  \"account_id\": \"123456789012\",\n  \"policies\": [\n    {\n      \"policy\": \"elb-internet-facing\",\n      \"resource\": \"aws.app-elb\",\n      \"resources\": [\n        { \"LoadBalancerName\": \"public-alb\", \"Scheme\": \"internet-facing\", \"Targets\": [\"i-0web1\"] }\n      ]\n    },\n    {\n      \"policy\": \"ec2-with-instance-profile\",\n      \"resource\": \"aws.ec2\",\n      \"resources\": [\n        {\n          \"InstanceId\": \"i-0web1\",\n          \"PublicIpAddress\": \"203.0.113.10\",\n          \"IamInstanceProfile\": { \"Arn\": \"arn:aws:iam::123456789012:instance-profile/web-admin\" },\n          \"Tags\": [{ \"Key\": \"Name\", \"Value\": \"web-frontend\" }]\n        }\n      ]\n    },\n    {\n      \"policy\": \"iam-instance-profiles\",\n      \"resource\": \"aws.iam-profile\",\n      \"resources\": [\n        {\n          \"InstanceProfileName\": \"web-admin\",\n          \"Arn\": \"arn:aws:iam::123456789012:instance-profile/web-admin\",\n          \"Roles\": [{ \"RoleName\": \"web-admin\", \"Arn\": \"arn:aws:iam::123456789012:role/web-admin\" }]\n        }\n      ]\n    },\n    {\n      \"policy\": \"iam-admin-roles\",\n      \"resource\": \"aws.iam-role\",\n      \"resources\": [\n        {\n          \"RoleName\": \"web-admin\",\n          \"Arn\": \"arn:aws:iam::123456789012:role/web-admin\",\n          \"AdminAccess\": true,\n          \"CanAccess\": [{ \"type\": \"bucket\", \"name\": \"customer-exports\" }]\n        }\n      ]\n    },\n    {\n      \"policy\": \"s3-sensitive-data\",\n      \"resource\": \"aws.s3\",\n      \"resources\": [\n        { \"Name\": \"customer-exports\", \"Public\": false, \"Sensitive\": true }\n      ]\n    },\n    {\n      \"policy\": \"account-public-access-block\",\n      \"resource\": \"aws.account\",\n      \"resources\": [\n        {\n          \"account_id\": \"123456789012\",\n          \"c7n:s3-public-block\": { \"BlockPublicAcls\": true, \"IgnorePublicAcls\": true, \"BlockPublicPolicy\": true, \"RestrictPublicBuckets\": true }\n        }\n      ]\n    }\n  ]\n}",
+							"raw": "{\n  \"provider\": \"aws\",\n  \"account_id\": \"123456789012\",\n  \"policies\": [\n    {\n      \"policy\": \"elb-internet-facing\",\n      \"resource\": \"aws.app-elb\",\n      \"resources\": [\n        { \"LoadBalancerName\": \"public-alb\", \"Scheme\": \"internet-facing\", \"Tags\": [{ \"Key\": \"app\", \"Value\": \"web\" }] }\n      ]\n    },\n    {\n      \"policy\": \"ec2-with-instance-profile\",\n      \"resource\": \"aws.ec2\",\n      \"resources\": [\n        {\n          \"InstanceId\": \"i-0web1\",\n          \"PublicIpAddress\": \"203.0.113.10\",\n          \"IamInstanceProfile\": { \"Arn\": \"arn:aws:iam::123456789012:instance-profile/web-admin\" },\n          \"Tags\": [{ \"Key\": \"Name\", \"Value\": \"web-frontend\" }, { \"Key\": \"app\", \"Value\": \"web\" }]\n        }\n      ]\n    },\n    {\n      \"policy\": \"iam-instance-profiles\",\n      \"resource\": \"aws.iam-profile\",\n      \"resources\": [\n        {\n          \"InstanceProfileName\": \"web-admin\",\n          \"Arn\": \"arn:aws:iam::123456789012:instance-profile/web-admin\",\n          \"Roles\": [{ \"RoleName\": \"web-admin\", \"Arn\": \"arn:aws:iam::123456789012:role/web-admin\" }]\n        }\n      ]\n    },\n    {\n      \"policy\": \"iam-admin-roles\",\n      \"resource\": \"aws.iam-role\",\n      \"resources\": [\n        {\n          \"RoleName\": \"web-admin\",\n          \"Arn\": \"arn:aws:iam::123456789012:role/web-admin\",\n          \"c7n:AttachedPolicies\": [{ \"PolicyName\": \"AdministratorAccess\", \"PolicyArn\": \"arn:aws:iam::aws:policy/AdministratorAccess\" }]\n        }\n      ]\n    },\n    {\n      \"policy\": \"s3-sensitive-data\",\n      \"resource\": \"aws.s3\",\n      \"resources\": [\n        { \"Name\": \"customer-exports\", \"Tags\": [{ \"Key\": \"classification\", \"Value\": \"pii\" }] }\n      ]\n    },\n    {\n      \"policy\": \"account-public-access-block\",\n      \"resource\": \"aws.account\",\n      \"resources\": [\n        {\n          \"account_id\": \"123456789012\",\n          \"c7n:s3-public-block\": { \"BlockPublicAcls\": true, \"IgnorePublicAcls\": true, \"BlockPublicPolicy\": true, \"RestrictPublicBuckets\": true }\n        }\n      ]\n    }\n  ]\n}",
 							"options": {
 								"raw": {
 									"language": "json"
 								}
 							}
 						},
-						"description": "Cloud inventory/identity export: ALB, EC2, the instance profile that names the EC2 role (aws.iam-profile), IAM role, S3 - adds the cloud attack surface. Without the profile, the instance-to-role join is guessed from the profile name and marked as inferred. The account's S3 Block Public Access (aws.account, Custodian's s3-public-block filter) applies to every bucket in it, the stricter of the bucket's and the account's settings winning."
+						"description": "Cloud inventory/identity export: ALB, EC2, the instance profile that names the EC2 role (aws.iam-profile), IAM role, S3 - adds the cloud attack surface. Without the profile, the instance-to-role join is guessed from the profile name and marked as inferred. The account's S3 Block Public Access (aws.account, Custodian's s3-public-block filter) applies to every bucket in it, the stricter of the bucket's and the account's settings winning. The account is the bundle's account_id, or ?account=; two that differ are refused. Resources of a type the collector does not read are counted in the answer (ignored)."
 					}
 				},
 				{
@@ -437,14 +437,14 @@
 						},
 						"body": {
 							"mode": "raw",
-							"raw": "[\n  {\n    \"rule\": \"Terminal shell in container\",\n    \"priority\": \"Critical\",\n    \"time\": \"2026-06-08T12:05:00Z\",\n    \"output\": \"A shell was spawned in a container (user=root container=payments image=payments-api:1.4.2 proc=bash)\",\n    \"output_fields\": {\n      \"container.id\": \"a1b2c3d4e5f6\",\n      \"container.name\": \"payments\",\n      \"container.image.repository\": \"payments-api\",\n      \"container.image.tag\": \"1.4.2\",\n      \"k8s.pod.name\": \"payments-7d9c8f\",\n      \"k8s.ns.name\": \"prod\",\n      \"proc.cmdline\": \"bash -i\"\n    },\n    \"source\": \"syscall\",\n    \"tags\": [\"container\", \"shell\", \"mitre_execution\"]\n  },\n  {\n    \"rule\": \"Unexpected outbound connection\",\n    \"priority\": \"Warning\",\n    \"time\": \"2026-06-08T12:05:02Z\",\n    \"output\": \"Outbound connection to suspicious endpoint (container=payments dest=198.51.100.7:443)\",\n    \"output_fields\": {\n      \"container.name\": \"payments\",\n      \"k8s.pod.name\": \"payments-7d9c8f\",\n      \"k8s.ns.name\": \"prod\",\n      \"fd.name\": \"198.51.100.7:443\"\n    },\n    \"source\": \"syscall\",\n    \"tags\": [\"network\", \"mitre_exfiltration\"]\n  }\n]",
+							"raw": "[\n  {\n    \"rule\": \"Terminal shell in container\",\n    \"priority\": \"Critical\",\n    \"output\": \"A shell was spawned in a container (user=root container=payments image=payments-api:1.4.2 proc=bash)\",\n    \"output_fields\": {\n      \"container.id\": \"a1b2c3d4e5f6\",\n      \"container.name\": \"payments\",\n      \"container.image.repository\": \"payments-api\",\n      \"container.image.tag\": \"1.4.2\",\n      \"k8s.pod.name\": \"payments-7d9c8f\",\n      \"k8s.ns.name\": \"prod\",\n      \"proc.cmdline\": \"bash -i\"\n    },\n    \"source\": \"syscall\",\n    \"tags\": [\"container\", \"shell\", \"mitre_execution\"]\n  },\n  {\n    \"rule\": \"Unexpected outbound connection\",\n    \"priority\": \"Warning\",\n    \"output\": \"Outbound connection to suspicious endpoint (container=payments dest=198.51.100.7:443)\",\n    \"output_fields\": {\n      \"container.name\": \"payments\",\n      \"k8s.pod.name\": \"payments-7d9c8f\",\n      \"k8s.ns.name\": \"prod\",\n      \"fd.name\": \"198.51.100.7:443\"\n    },\n    \"source\": \"syscall\",\n    \"tags\": [\"network\", \"mitre_exfiltration\"]\n  }\n]",
 							"options": {
 								"raw": {
 									"language": "json"
 								}
 							}
 						},
-						"description": "Runtime alerts. Marks the affected container, flipping every path through it to runtime-confirmed (ranked first)."
+						"description": "Runtime alerts. Marks the affected container, flipping every path through it to runtime-confirmed (ranked first) for FALCO_ALERT_WINDOW (default 24h) from the alert's `time`; an alert without one counts from when it arrives. Alerts below Notice mark nothing. An alert about a process outside every container (container.id is host) belongs to the machine that its hostname field names."
 					}
 				},
 				{
@@ -476,7 +476,7 @@
 								}
 							}
 						},
-						"description": "Minimal template for hand-crafted events: any nodes/edges with the ontology labels. Edges whose endpoints are not in the graph yet are retried with backoff until the nodes arrive."
+						"description": "Minimal template for hand-crafted events: any nodes/edges with the ontology labels. Edges whose endpoints are not in the graph yet are retried with backoff until the nodes arrive. What can never be right is refused with the place of the element (.nodes[1]): a node without an id, an edge without from or to, a flag that is not true or false, an exploit_probability outside 0-1. What may be a slip is taken and named in warnings: a field nothing reads, an edge without a probability, which counts as 0.01."
 					}
 				},
 				{
@@ -512,7 +512,7 @@
 								{
 									"key": "snapshot",
 									"value": "cluster:prod",
-									"description": "Optional, and never with slug/sha. Declares this dump the COMPLETE state of the named scope: once it lands, whatever an earlier complete dump of the same scope listed and this one does not - a deleted pod, a removed binding - leaves the graph (GRAPH_SWEEP). Name only what you really sent in full; a partial dump under a cluster-wide scope removes everything it left out.",
+									"description": "Optional, and never with slug/sha. Declares this dump the COMPLETE state of the named scope: once it lands, whatever an earlier complete dump of the same scope listed and this one does not - a deleted pod, a removed binding - leaves the graph (GRAPH_SWEEP). Name only what you really sent in full: what the dump left out is removed. A dump under cluster:<name> that lacks a kind every cluster has (pods, services, service accounts, roles, bindings) is taken for a part, as this sample is: it removes nothing, and the answer says so (incomplete). An empty one is refused.",
 									"disabled": true
 								},
 								{
@@ -704,7 +704,7 @@
 								"dataclass"
 							]
 						},
-						"description": "A real classifier finding marks the asset a crown jewel (basis classified:<source>:<kind>). label defaults to Bucket; use Database for an RDS/SQL store."
+						"description": "A real classifier finding marks the asset a crown jewel (basis classified:<source>:<kind>). label is Bucket (the default; S3 is the same) or Database (or RDS), which needs region and account; another word is refused. kind is pii, phi, pci, financial, cardholder, personal, secret, credential, sensitive, confidential or restricted, the plural of one, or the type of a Macie finding (SensitiveData:S3Object/Personal). public and internal say that the asset is not sensitive. Another word marks nothing, and warnings in the answer names it."
 					},
 					"response": []
 				},
@@ -1100,7 +1100,7 @@
 								"variables": ""
 							}
 						},
-						"description": "The temporal layer: exposure trend over time, MTTR (mean time-to-remediate of resolved paths), how long each path has been open (openForSeconds), and regression flags (reopens). Set HISTORY_PATH to persist across restarts."
+						"description": "The temporal layer: exposure trend over time, MTTR (mean time-to-remediate over every time a path was resolved, which resolvedPaths counts: one that came back and was resolved again counts twice), how long each path has been open (openForSeconds), and regression flags (reopens). Set HISTORY_PATH to persist across restarts."
 					}
 				},
 				{
@@ -1407,7 +1407,7 @@
 								"variables": ""
 							}
 						},
-						"description": "CVE nodes enriched with CISA KEV (kev) and FIRST EPSS (epss), plus posture.kevOnPaths (distinct KEV CVEs on a critical path). Requires the backend running with THREATINTEL=on."
+						"description": "CVE nodes enriched with CISA KEV (kev) and FIRST EPSS (epss), plus posture.kevOnPaths (distinct KEV CVEs on a critical path). Requires the backend running with THREATINTEL=on. The feeds are read again about every 6 hours, also for the CVEs already in the graph."
 					}
 				},
 				{
@@ -1490,11 +1490,11 @@
 						"body": {
 							"mode": "graphql",
 							"graphql": {
-								"query": "{ ingestCoverage { source events nodes edges firstSeen lastSeen stale silentFor } }",
+								"query": "{ ingestCoverage { source events nodes edges firstSeen lastSeen stale silentFor failing lastError } }",
 								"variables": ""
 							}
 						},
-						"description": "Which collectors have actually reported, how recently, and how much - the one thing that separates \"no attack path\" from \"nothing was ever ingested about that part of the estate\". A false negative is invisible by definition: nobody opens a ticket for a route they were never shown, so a green board over a region no collector reached is not good news. `stale: true` with `silentFor` means that source has stopped reporting and the verdict is answering from old data. Coverage is per-process and in memory by design: a restart genuinely has not been told anything yet, and claiming otherwise from a file would be the exact false assurance this exists to prevent."
+						"description": "Which collectors and connectors have actually reported, how recently, and how much - the one thing that separates \"no attack path\" from \"nothing was ever ingested about that part of the estate\". A false negative is invisible by definition: nobody opens a ticket for a route they were never shown, so a green board over a region no collector reached is not good news. `stale: true` with `silentFor` means that source has stopped reporting and the verdict is answering from old data; falco is never stale, because it is silent while nothing happens. `failing: true` is a connector whose last run failed or read only a part, and `lastError` says why. Coverage is per-process and in memory by design: a restart genuinely has not been told anything yet, and claiming otherwise from a file would be the exact false assurance this exists to prevent."
 					}
 				},
 				{
@@ -1578,11 +1578,11 @@
 						"body": {
 							"mode": "graphql",
 							"graphql": {
-								"query": "{ graph { nodes { id label name internetExposed exposedPorts exposedManagementPorts crownJewel runtimeAlert severity cvss } edges { type from to probability attack { id tactic } } total } }",
+								"query": "{ graph { nodes { id label name internetExposed exposedPorts exposedManagementPorts crownJewel runtimeAlert runtimeAlertAt runtimeRule runtimePriority severity cvss } edges { type from to probability attack { id tactic } } total } }",
 								"variables": ""
 							}
 						},
-						"description": "The node/edge view the graph canvas renders. It is paged: at most 10,000 nodes come back, by id, unless `limit` asks for fewer, and `offset` reads the next page; `total` says how many nodes the scope holds, so a client can tell a whole graph from a first page. The edges are the ones between the nodes returned."
+						"description": "The node/edge view the graph canvas renders. It is paged: at most 10,000 nodes come back, by id, unless `limit` asks for fewer, and `offset` reads the next page; `total` says how many nodes the scope holds, so a client can tell a whole graph from a first page. The edges are the ones between the nodes returned. `runtimeAlert` is true while the last Falco alert on an asset counts as live; when it fired, its rule and its priority stay after that."
 					}
 				},
 				{

@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/luiacuaniello/perspectivegraph/internal/graph"
 	"github.com/luiacuaniello/perspectivegraph/internal/metrics"
 )
 
@@ -18,8 +19,17 @@ func (n *Normalizer) Sweep(ctx context.Context, tenant, source, scope string, ta
 	if err != nil {
 		return err
 	}
+	former := formerImageScope(scope)
 	scope = CanonicalScope(scope) // as Handle recorded it
 	stats, err := store.Sweep(ctx, source, scope, taken)
+	if err == nil && former != "" {
+		// Nothing is recorded under this name any more. What was goes with the first scan
+		// after the upgrade: by default nothing else would ever take it away.
+		var old graph.SweepStats
+		old, err = store.Sweep(ctx, source, former, taken)
+		stats.Nodes, stats.Edges, stats.Parked = stats.Nodes+old.Nodes, stats.Edges+old.Edges, stats.Parked+old.Parked
+		stats.Claims += old.Claims
+	}
 	if err != nil {
 		metrics.GraphSweeps.WithLabelValues(source, "error").Inc()
 		return err
@@ -28,10 +38,11 @@ func (n *Normalizer) Sweep(ctx context.Context, tenant, source, scope string, ta
 	metrics.GraphSwept.WithLabelValues("node").Add(float64(stats.Nodes))
 	metrics.GraphSwept.WithLabelValues("edge").Add(float64(stats.Edges))
 	metrics.GraphSwept.WithLabelValues("parked").Add(float64(stats.Parked))
+	metrics.GraphSwept.WithLabelValues("claim").Add(float64(stats.Claims))
 	if stats.Removed() {
 		slog.Info("complete snapshot applied: retracted what the source no longer lists",
 			"tenant", tenant, "source", source, "scope", scope,
-			"nodes", stats.Nodes, "edges", stats.Edges, "parked", stats.Parked)
+			"nodes", stats.Nodes, "edges", stats.Edges, "parked", stats.Parked, "claims", stats.Claims)
 	}
 	return nil
 }

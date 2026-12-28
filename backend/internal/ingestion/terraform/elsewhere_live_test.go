@@ -827,7 +827,7 @@ func TestALiveReadSaysWhichRoleTasksHold(t *testing.T) {
 		{name: "the same, where the tasks held that role before", prior: back, planned: updated(back, "aws_ecs_service.s", vals{"task_definition": appTask + ":7"}), live: runs("boss")},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			r := readBoth(t, planOf(t, c.prior, c.planned), c.live, map[string]any{}, graph.Snapshot{})
+			r := readBoth(t, planOf(t, c.prior, c.planned), c.live, map[string]any{"RoleDetailList": []any{}}, graph.Snapshot{})
 			if c.route == "" && len(r.Blocking) != 0 || c.route != "" && !has(routes(r), c.route) {
 				t.Errorf("routes %v: want %q", routes(r), c.route)
 			}

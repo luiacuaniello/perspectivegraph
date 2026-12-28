@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/luiacuaniello/perspectivegraph/internal/normalization"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
 
@@ -95,7 +96,7 @@ func runIngestReal(args []string) error {
 	}
 
 	// 2. Minimal modeled topology so the CVE sits on an internet → sensitive-asset path.
-	imageID := ontology.NewID(ontology.LabelImage, rep.ArtifactName)
+	imageID := ontology.NewID(ontology.LabelImage, normalization.NormalizeImageRef(rep.ArtifactName))
 	cveID := ontology.NewID(ontology.LabelCVE, target)
 	lbID := ontology.NewID(ontology.LabelLoadBalancer, *entry)
 	jewelID := ontology.NewID(ontology.LabelSecret, *jewel)

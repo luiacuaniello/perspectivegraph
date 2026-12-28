@@ -280,31 +280,36 @@ func Plan(paths []analyzer.AttackPath) []Fix {
 }
 
 // HintRule renders a one-line, human-readable fix hint for a finding node on
-// the path (used by the PR commenter alongside the generated artifacts).
+// the path (used by the PR commenter alongside the generated artifacts), given the
+// node before it too: the asset that has the finding.
 type HintRule struct {
 	Label  ontology.Label
-	Render func(n ontology.Node) string
+	Render func(n, before ontology.Node) string
 }
 
 // HintRegistry maps finding labels to hint renderers.
 var HintRegistry = []HintRule{
-	{ontology.LabelCVE, func(n ontology.Node) string {
-		if fv := propStr(n, "fixed_version"); fv != "" {
-			return fmt.Sprintf("Upgrade the affected dependency to %s to remediate %s.", CodeSpan(fv), CodeSpan(n.Name))
+	{ontology.LabelCVE, func(n, before ontology.Node) string {
+		what := "the affected dependency"
+		if before.Label == ontology.LabelLibrary {
+			what = CodeSpan(before.Name)
 		}
-		return fmt.Sprintf("Patch or remove the dependency affected by %s.", CodeSpan(n.Name))
+		if fv := propStr(n, ontology.PropFixedVersion); fv != "" {
+			return fmt.Sprintf("Upgrade %s to %s to remediate %s.", what, CodeSpan(fv), CodeSpan(n.Name))
+		}
+		return fmt.Sprintf("Patch or remove %s to remediate %s.", what, CodeSpan(n.Name))
 	}},
-	{ontology.LabelWeakness, func(n ontology.Node) string {
+	{ontology.LabelWeakness, func(n, _ ontology.Node) string {
 		msg := propStr(n, "message")
 		if msg == "" {
 			msg = "Fix the flagged code weakness"
 		}
 		return OneLine(msg) + location(n)
 	}},
-	{ontology.LabelSecret, func(n ontology.Node) string {
+	{ontology.LabelSecret, func(n, _ ontology.Node) string {
 		return fmt.Sprintf("Rotate the exposed credential and remove it%s; load it from a secret manager instead.", location(n))
 	}},
-	{ontology.LabelIAMRole, func(n ontology.Node) string {
+	{ontology.LabelIAMRole, func(n, _ ontology.Node) string {
 		if !n.Bool(ontology.PropPublicAccess) {
 			return ""
 		}
@@ -318,14 +323,16 @@ var HintRegistry = []HintRule{
 // returning "" has nothing to say about that node.
 func Hints(p analyzer.AttackPath) []string {
 	var out []string
+	var before ontology.Node
 	for _, n := range p.Nodes {
 		for _, h := range HintRegistry {
 			if n.Label == h.Label {
-				if hint := h.Render(n); hint != "" {
+				if hint := h.Render(n, before); hint != "" {
 					out = append(out, hint)
 				}
 			}
 		}
+		before = n
 	}
 	return out
 }

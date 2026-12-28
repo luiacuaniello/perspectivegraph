@@ -94,10 +94,8 @@ type Config struct {
 	// searches each pass. 0 (default) means auto = GOMAXPROCS. Raise/lower it to
 	// trade analyzer CPU against pass latency on large graphs with many entry points.
 	AnalyzerWorkers int
-	// AnalyzerIncremental, when true, patches a resident snapshot with per-pass
-	// deltas instead of re-reading the whole graph each pass (the fetch cost on a
-	// large AGE graph). Off by default - it keeps the graph resident, trading memory
-	// for fetch cost, and falls back to full reads when the store can't do deltas.
+	// AnalyzerIncremental is ignored, and a true one is warned about at start. It made a
+	// pass read only what was observed since the last one, and miss what arrived late.
 	AnalyzerIncremental bool
 	// AttackerProfilePriors overrides the threat-model priors for the attacker-profile
 	// mixture score, e.g. "commodity:0.5,criminal:0.35,apt:0.15". Empty keeps the
@@ -293,6 +291,11 @@ type Config struct {
 	// window are removed, so assets that left the source feeds stop generating
 	// phantom attack paths. 0 (default) disables pruning.
 	GraphTTL time.Duration
+
+	// AlertWindow is how long a Falco alert counts as live, from the time it fired
+	// (FALCO_ALERT_WINDOW, default 24h). Past it the asset keeps the rule, the priority and
+	// the time, and its routes go back to their own priority.
+	AlertWindow time.Duration
 
 	// GraphSweep applies complete snapshots: when a source that described a scope in full
 	// (one scanned image, one AWS account and region, a cluster posted with
@@ -546,6 +549,7 @@ func Load() Config {
 		AIRatePerMin:  getfloat("AI_RATE_PER_MIN", 10),
 		GraphStrict:   getbool("GRAPH_STRICT", false),
 		GraphTTL:      getdur("GRAPH_TTL", 0),
+		AlertWindow:   getdur("FALCO_ALERT_WINDOW", 24*time.Hour),
 		GraphSweep:    getbool("GRAPH_SWEEP", true),
 		ScrubIngest:   getbool("SCRUB_INGEST", true),
 

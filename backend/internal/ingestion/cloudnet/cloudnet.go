@@ -38,7 +38,7 @@ package cloudnet
 
 import (
 	"cmp"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/netip"
@@ -241,6 +241,20 @@ type Collector struct {
 func New() *Collector             { return &Collector{} }
 func (*Collector) Source() string { return "cloudnet" }
 
+// autoScalingGroup names the group that replaces an instance, inside its account as the
+// instance's id is, and inside its VPC where that is known: a group's name is unique in one
+// Region alone, and the same stack in two Regions has two groups of one name.
+func autoScalingGroup(account, vpc, name string) string {
+	key := "AutoScalingGroup/" + name
+	if vpc != "" {
+		key = vpc + "/" + key
+	}
+	if account != "" {
+		key = "account=" + account + "/" + key
+	}
+	return key
+}
+
 // ClusterNode says, by the tags a cluster needs on it, that an instance is a node of a
 // Kubernetes cluster. Its private addresses but the first are then its pods': a load
 // balancer that names one leads to a pod, not to the node.
@@ -317,7 +331,8 @@ func (h *Hosts) At(vpc, ip string) []string {
 
 func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event, error) {
 	var b bundle
-	if err := json.NewDecoder(r).Decode(&b); err != nil {
+	if err := ingestion.Decode(r, ingestion.Document(&b, "security_groups", "instances", "vpc_peerings", "subnets",
+		"route_tables", "network_acls", "ecs_services", "load_balancers", "instance_profiles")); err != nil {
 		return nil, fmt.Errorf("decode cloudnet bundle: %w", err)
 	}
 
@@ -453,7 +468,8 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 
 	for _, inst := range b.Instances {
 		if inst.InstanceID == "" {
-			continue
+			return nil, errors.New("cloudnet bundle: one of its instances has no InstanceId. describe-instances lists " +
+				"instances inside reservations: take them out (.Reservations[].Instances[])")
 		}
 		// Account-scoped: two accounts can hand out the same instance id, and merging
 		// them would invent a machine that spans both - and the paths through it.
@@ -533,6 +549,9 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 		}
 		if note != "" {
 			props["net_reachability"] = note
+		}
+		if group := tags["aws:autoscaling:groupName"]; group != "" {
+			props[ontology.PropWorkload] = autoScalingGroup(opts.Account, inst.VpcID, group)
 		}
 		ingestion.MarkCrownJewelFromTags(props, tags)
 		name := tags["Name"]

@@ -74,7 +74,7 @@ func postureOutput() map[string]any {
 			"criticalPaths":    count("Routes found by the latest analysis, suppressed ones included: the number list_attack_paths pages through."),
 			"activePaths":      count("Routes still on the board, that is not suppressed."),
 			"suppressedPaths":  count("Routes an analyst has triaged off the board (accepted risk, false positive)."),
-			"runtimeConfirmed": count("Open routes with a runtime alert on them: an attack may be in progress."),
+			"runtimeConfirmed": count("Open routes with a recent runtime alert on them: an attack may be in progress."),
 			"kevOnPaths":       count("Distinct known-exploited vulnerabilities (CISA KEV) sitting on a route."),
 			"policyViolations": count("Violations of the policy invariants: rules the environment is never meant to break."),
 			"nodes":            count("Assets in the graph."),
@@ -99,7 +99,7 @@ func listPathsOutput() map[string]any {
 	route["priorityReason"] = text("One sentence saying why the route is in its band, when a fact put it there (a runtime alert, a known-exploited weakness); null when the blended number did.")
 	route["priorityFactors"] = list("The reasons behind the priority, human-readable.", text(""))
 	route["confidenceLabel"] = text("How far the score can be trusted given where its hop probabilities came from: high, medium or low.")
-	route["runtimeConfirmed"] = flag("True when a runtime alert sits on the route.")
+	route["runtimeConfirmed"] = flag("True when a recent runtime alert sits on the route; priorityReason says when it fired.")
 	route["suppressed"] = flag(suppressedNote)
 	route["scoreUpperBound"] = number("The score if the hops fail or succeed together rather than independently: the weakest hop's probability. The truth lies between score and this.")
 	route["correlatedHops"] = flag("True when two or more hops rest on the same kind of evidence, a concrete reason they may not be independent.")
@@ -119,7 +119,7 @@ func explainPathOutput() map[string]any {
 	route["id"] = text("The route's id, as asked for.")
 	route["priorityReason"] = text("One sentence saying why the route is in its band, when a fact put it there; null when the blended number did.")
 	route["priorityFactors"] = list("The reasons behind the priority, human-readable.", text(""))
-	route["runtimeConfirmed"] = flag("True when a runtime alert sits on the route.")
+	route["runtimeConfirmed"] = flag("True when a recent runtime alert sits on the route; priorityReason says when it fired.")
 	route["suppressed"] = flag(suppressedNote)
 	route["scoreUpperBound"] = number("The score if the hops fail or succeed together rather than independently: the weakest hop's probability.")
 	route["correlatedHops"] = flag("True when two or more hops rest on the same kind of evidence.")

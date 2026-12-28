@@ -3,11 +3,13 @@ package connector
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sort"
 	"sync"
 	"time"
 
+	"github.com/luiacuaniello/perspectivegraph/internal/coverage"
 	"github.com/luiacuaniello/perspectivegraph/internal/graph"
 	"github.com/luiacuaniello/perspectivegraph/internal/metrics"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
@@ -38,8 +40,11 @@ func (alwaysLeader) IsLeader(context.Context) bool { return true }
 
 // Status is a connector's last-run health, surfaced for ops (GET /connectors).
 type Status struct {
-	Source        string    `json:"source"`
-	LastRunAt     time.Time `json:"lastRunAt,omitempty"`
+	Source string `json:"source"`
+	// ReadBy is "another replica" on one that does not run the connectors: what it says of
+	// their runs is no news of them.
+	ReadBy        string    `json:"readBy,omitempty"`
+	LastRunAt     time.Time `json:"lastRunAt,omitzero"`
 	LastOK        bool      `json:"lastOk"`
 	LastError     string    `json:"lastError,omitempty"`
 	EventsLastRun int       `json:"eventsLastRun"`
@@ -57,9 +62,11 @@ type Scheduler struct {
 	timeout    time.Duration
 	leader     Leader
 	tenant     string
+	coverage   *coverage.Store
 
 	mu     sync.Mutex
 	status map[string]*Status
+	readBy string // see Status.ReadBy
 }
 
 // NewScheduler builds a scheduler over the given connectors. A non-positive
@@ -112,12 +119,24 @@ func (s *Scheduler) WithTimeout(d time.Duration) *Scheduler {
 	return s
 }
 
+// WithCoverage records every run as the ingest endpoint records what it is sent, so the
+// connectors are among the feeds the graph is said to be built from, and one that fails
+// shows. Returns the scheduler; a nil store is a no-op.
+func (s *Scheduler) WithCoverage(c *coverage.Store) *Scheduler {
+	s.coverage = c
+	return s
+}
+
 // Enabled reports whether any connector is registered.
 func (s *Scheduler) Enabled() bool { return len(s.connectors) > 0 }
 
+// leaderCheck is how soon a replica that is not the leader looks again.
+const leaderCheck = 10 * time.Second
+
 // Run blocks, collecting once immediately (so the first pull doesn't wait a full
-// interval) and then on every tick, until ctx is cancelled. A no-op (returns
-// nil) when no connector is registered.
+// interval) and then on every tick, until ctx is cancelled. A replica that takes
+// over from another, as the new pod of a rolling update does, collects at once too.
+// A no-op (returns nil) when no connector is registered.
 func (s *Scheduler) Run(ctx context.Context) error {
 	if !s.Enabled() {
 		return nil
@@ -125,25 +144,43 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	slog.Info("connector scheduler started", "connectors", s.sources(), "interval", s.interval, "tenant", s.tenant)
 	t := time.NewTicker(s.interval)
 	defer t.Stop()
-	s.collectAll(ctx)
-	for {
+	for led := true; ; {
+		if leads := s.collectAll(ctx); leads != led {
+			led = leads
+			if leads {
+				t.Reset(s.interval)
+			} else {
+				slog.Info("connectors: another replica runs them", "looks_again_after", leaderCheck)
+				t.Reset(min(s.interval, leaderCheck))
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-t.C:
-			s.collectAll(ctx)
 		}
 	}
 }
 
-// collectAll runs every connector once, leader-gated.
-func (s *Scheduler) collectAll(ctx context.Context) {
-	if !s.leader.IsLeader(ctx) {
-		return
+// collectAll runs every connector once, leader-gated, and reports whether it did.
+func (s *Scheduler) collectAll(ctx context.Context) bool {
+	leads := s.leader.IsLeader(ctx)
+	s.mu.Lock()
+	s.readBy = ""
+	if !leads {
+		s.readBy = "another replica"
+	}
+	s.mu.Unlock()
+	if !leads {
+		for _, c := range s.connectors {
+			s.coverage.Forget(s.tenant, c.Source())
+		}
+		return false
 	}
 	for _, c := range s.connectors {
 		s.collectOne(ctx, c)
 	}
+	return true
 }
 
 // collectOne pulls and publishes one connector's events, isolating its failures
@@ -159,6 +196,9 @@ func (s *Scheduler) collectOne(ctx context.Context, c Connector) {
 		defer cancel()
 	}
 	events, cerr := c.Collect(cctx)
+	if cerr != nil && errors.Is(cctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+		cerr = fmt.Errorf("out of time after %s (raise CONNECTOR_TIMEOUT): %w", s.timeout, cerr)
+	}
 	now := time.Now()
 
 	// A feed the connector read in full is a complete snapshot (ontology.Snapshot), taken
@@ -175,12 +215,12 @@ func (s *Scheduler) collectOne(ctx context.Context, c Connector) {
 			}
 		}
 	}
+	var published, nodes, edges int
 	fail := func(perr error, published int) {
 		metrics.ConnectorRuns.WithLabelValues(src, "error").Inc()
-		s.record(src, now, false, "publish: "+perr.Error(), published)
+		s.record(src, now, false, "publish: "+perr.Error(), published, nodes, edges)
 		slog.Error("connector publish failed", "source", src, "err", perr)
 	}
-	var published, nodes int
 	if batched && len(events) > 0 {
 		if _, _, perr := bp.PublishBatch(ctx, events); perr != nil {
 			if !errors.Is(perr, context.Canceled) {
@@ -191,6 +231,7 @@ func (s *Scheduler) collectOne(ctx context.Context, c Connector) {
 		for _, ev := range events {
 			published++
 			nodes += len(ev.Nodes)
+			edges += len(ev.Edges)
 			metrics.ConnectorEvents.WithLabelValues(src).Inc()
 		}
 	} else {
@@ -203,22 +244,24 @@ func (s *Scheduler) collectOne(ctx context.Context, c Connector) {
 			}
 			published++
 			nodes += len(ev.Nodes)
+			edges += len(ev.Edges)
 			metrics.ConnectorEvents.WithLabelValues(src).Inc()
 		}
 	}
 
 	if cerr != nil {
 		metrics.ConnectorRuns.WithLabelValues(src, "error").Inc()
-		s.record(src, now, false, cerr.Error(), published)
+		s.record(src, now, false, cerr.Error(), published, nodes, edges)
 		slog.Warn("connector collect degraded (published partial)", "source", src, "events", published, "err", cerr)
 		return
 	}
 	metrics.ConnectorRuns.WithLabelValues(src, "ok").Inc()
-	s.record(src, now, true, "", published)
+	s.record(src, now, true, "", published, nodes, edges)
 	slog.Info("connector collected", "source", src, "events", published, "nodes", nodes)
 }
 
-func (s *Scheduler) record(src string, at time.Time, ok bool, errMsg string, events int) {
+func (s *Scheduler) record(src string, at time.Time, ok bool, errMsg string, events, nodes, edges int) {
+	s.coverage.RecordRun(s.tenant, src, events, nodes, edges, errMsg)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := s.status[src]
@@ -240,7 +283,9 @@ func (s *Scheduler) Status() []Status {
 	defer s.mu.Unlock()
 	out := make([]Status, 0, len(s.status))
 	for _, st := range s.status {
-		out = append(out, *st)
+		now := *st
+		now.ReadBy = s.readBy
+		out = append(out, now)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Source < out[j].Source })
 	return out

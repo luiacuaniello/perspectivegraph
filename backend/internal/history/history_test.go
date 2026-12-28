@@ -1,6 +1,7 @@
 package history
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -127,7 +128,7 @@ func TestPersistenceRoundtrip(t *testing.T) {
 	start := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 	path := filepath.Join(t.TempDir(), "nested", "history.json")
 	s, _ := newAt(t, path, start)
-	s.ObservePass("globex", obs("p9"), 42)
+	s.ObservePass("globex", []Observation{{ID: "p9", Route: "a → p9", Score: 0.5, Legs: "1f 2e"}}, 42)
 
 	s2, err := New(path)
 	if err != nil {
@@ -137,9 +138,40 @@ func TestPersistenceRoundtrip(t *testing.T) {
 	if !ok || !rec.Open || !rec.FirstSeen.Equal(start) {
 		t.Fatalf("p9 should survive reload with its first_seen, got %+v ok=%v", rec, ok)
 	}
+	if open, err := s2.Open("globex"); err != nil || len(open) != 1 || open[0].Legs != "1f 2e" {
+		t.Errorf("open after the reload: %+v (%v): a restart must not lose what tells p9 from a closed path", open, err)
+	}
 	if got := len(s2.Trend("globex", 0)); got != 1 {
 		t.Errorf("posture series should survive reload, got %d points", got)
 	}
+}
+
+// The repairs survive a restart. A file that an earlier release wrote does not count them, so
+// they are what its closed paths tell; one that the clock closed before it opened took no time.
+func TestTheRepairsSurviveARestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.json")
+	if err := os.WriteFile(path, []byte(`{"paths": [
+		{"id": "p1", "tenant": "acme", "open": false, "first_seen": "2026-06-01T00:00:00Z", "last_seen": "2026-06-01T01:00:00Z", "resolved_at": "2026-06-01T02:00:00Z"},
+		{"id": "p2", "tenant": "acme", "open": false, "first_seen": "2026-06-01T12:00:00Z", "last_seen": "2026-06-01T11:00:00Z", "resolved_at": "2026-06-01T11:26:00Z"},
+		{"id": "p3", "tenant": "acme", "open": true, "first_seen": "2026-06-01T00:00:00Z", "last_seen": "2026-06-01T11:00:00Z"},
+		{"id": "p1", "tenant": "globex", "open": true, "first_seen": "2026-06-01T00:00:00Z", "last_seen": "2026-06-01T11:00:00Z"}
+	], "posture": []}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stats := func(when string, repairs int, hours float64) *Store {
+		t.Helper()
+		s, _ := newAt(t, path, time.Date(2026, 6, 1, 13, 0, 0, 0, time.UTC))
+		if st := s.Stats("acme"); st.ResolvedPaths != repairs || st.MTTRCount != repairs || st.MTTRSeconds != hours*3600 {
+			t.Errorf("%s: %+v, want an MTTR of %v h over %d repairs", when, st, hours, repairs)
+		}
+		if st := s.Stats("globex"); st.ResolvedPaths != 0 || st.OpenPaths != 1 {
+			t.Errorf("%s, the other tenant: %+v, want its open path and no repair", when, st)
+		}
+		return s
+	}
+	s := stats("a file of an earlier release", 2, 1)
+	s.ObservePass("acme", obs("p1"), 10) // back, and p3 is resolved after 13 hours
+	stats("after a restart", 3, 5)
 }
 
 func TestNilStoreIsNoop(t *testing.T) {

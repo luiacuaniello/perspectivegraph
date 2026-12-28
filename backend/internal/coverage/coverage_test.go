@@ -83,7 +83,7 @@ func TestCountsSeparatesReportedFromFresh(t *testing.T) {
 	now := time.Date(2026, 8, 3, 12, 0, 0, 0, time.UTC)
 	s := storeAt(&now).WithStaleAfter(time.Hour)
 	s.Record("acme", "trivy", 1, 1)
-	s.Record("acme", "falco", 1, 1)
+	s.Record("acme", "iam", 1, 1)
 
 	if r, f := s.Counts("acme"); r != 2 || f != 2 {
 		t.Fatalf("reported=%d fresh=%d, want 2/2", r, f)
@@ -92,6 +92,76 @@ func TestCountsSeparatesReportedFromFresh(t *testing.T) {
 	if r, f := s.Counts("acme"); r != 2 || f != 0 {
 		t.Fatalf("reported=%d fresh=%d after both went silent, want 2/0", r, f)
 	}
+}
+
+// Falco speaks when something happens. A quiet day is not a feed that stopped, and calling
+// it one teaches the reader to skip the line that says so of the others.
+func TestAQuietDayOfFalcoIsNotSilence(t *testing.T) {
+	now := time.Date(2026, 8, 3, 12, 0, 0, 0, time.UTC)
+	s := storeAt(&now)
+	s.Record("acme", "falco", 1, 1)
+	s.Record("acme", "trivy", 1, 1)
+	now = now.Add(72 * time.Hour)
+	for _, c := range s.Snapshot("acme") {
+		if quiet := c.Source == "falco"; c.Stale == quiet || (c.Silent == "") != quiet {
+			t.Errorf("%s after three days: stale %v, silent for %q", c.Source, c.Stale, c.Silent)
+		}
+	}
+}
+
+// A connector is a feed: what its runs read counts, and a run that failed or read only a
+// part shows until one reads everything.
+func TestAConnectorsRunsAreAFeed(t *testing.T) {
+	start := time.Date(2026, 8, 3, 12, 0, 0, 0, time.UTC)
+	now := start
+	s := storeAt(&now)
+	row := func() Source {
+		t.Helper()
+		got := s.Snapshot("acme")
+		if len(got) != 1 {
+			t.Fatalf("%d rows, want the connector's: %+v", len(got), got)
+		}
+		got[0].since, got[0].sent = time.Time{}, false
+		return got[0]
+	}
+	check := func(what string, want Source) {
+		t.Helper()
+		want.Source = "aws"
+		if got := row(); got != want {
+			t.Errorf("%s:\n got %+v\nwant %+v", what, got, want)
+		}
+	}
+
+	s.RecordRun("acme", "aws", 0, 0, 0, "no credentials")
+	check("never read", Source{Failing: true, Error: "no credentials"})
+	now = start.Add(25 * time.Hour)
+	s.RecordRun("acme", "aws", 0, 0, 0, "no credentials")
+	check("never read, for a day", Source{Failing: true, Error: "no credentials", Stale: true, Silent: "25h"})
+
+	first := now
+	s.RecordRun("acme", "aws", 1, 5, 4, "iam: access denied")
+	check("read in part", Source{First: first, Last: now, Events: 1, Nodes: 5, Edges: 4, Failing: true, Error: "iam: access denied"})
+	now = now.Add(time.Hour)
+	s.RecordRun("acme", "aws", 2, 10, 8, "")
+	check("read in full", Source{First: first, Last: now, Events: 3, Nodes: 15, Edges: 12})
+	now = now.Add(time.Hour)
+	s.RecordRun("acme", "aws", 0, 0, 0, "")
+	check("nothing in it", Source{First: first, Last: now, Events: 3, Nodes: 15, Edges: 12})
+	last := now
+	now = now.Add(time.Hour)
+	s.RecordRun("acme", "aws", 0, 0, 0, "throttled")
+	check("failed", Source{First: first, Last: last, Events: 3, Nodes: 15, Edges: 12, Failing: true, Error: "throttled"})
+
+	s.Forget("acme", "aws")
+	if got := s.Snapshot("acme"); len(got) != 0 {
+		t.Errorf("forgotten, and still there: %+v", got)
+	}
+
+	// Reports sent under the connector's name came to this replica, whoever runs it.
+	s.Record("acme", "aws", 2, 1)
+	s.RecordRun("acme", "aws", 0, 0, 0, "throttled")
+	s.Forget("acme", "aws")
+	check("sent as well, and forgotten", Source{First: now, Last: now, Events: 1, Nodes: 2, Edges: 1})
 }
 
 // Tenants share the store; one tenant's coverage must never answer for another, or the
@@ -130,6 +200,8 @@ func TestUnknownTenantHasNoCoverage(t *testing.T) {
 func TestNilStoreIsSafe(t *testing.T) {
 	var s *Store
 	s.Record("acme", "trivy", 1, 1)
+	s.RecordRun("acme", "aws", 1, 1, 1, "")
+	s.Forget("acme", "aws")
 	if got := s.Snapshot("acme"); got != nil {
 		t.Errorf("nil store returned %v", got)
 	}

@@ -33,6 +33,7 @@ start, and who can reach it:
 - [A database password with a backslash, a quote or a space](#a-database-password-with-a-backslash-a-quote-or-a-space)
 - [`AUDIT_RETENTION` also prunes on an instance that restarts often](#audit_retention-also-prunes-on-an-instance-that-restarts-often)
 - [On EKS, the AWS connector reads the Region and the roles you set](#on-eks-the-aws-connector-reads-the-region-and-the-roles-you-set)
+- [Attack paths keep their id through a rollout](#attack-paths-keep-their-id-through-a-rollout)
 
 **What works differently after it.** These stop something you may rely on, or change what you see:
 
@@ -51,6 +52,42 @@ start, and who can reach it:
 - [The labs: your shell's AWS profile, and an answer on what is left](#the-labs-your-shells-aws-profile-and-an-answer-on-what-is-left)
 - [The calibration self-test leaves the engine's verdicts alone](#the-calibration-self-test-leaves-the-engines-verdicts-alone)
 - [`awscollect` and `genload` sign what they send](#awscollect-and-genload-sign-what-they-send)
+
+**What you send, and what the board makes of it.** Expect routes to come and go with the first reports
+after the upgrade:
+
+- [A dump sent as a whole cluster is checked](#a-dump-sent-as-a-whole-cluster-is-checked)
+- [A file that a source cannot read is refused](#a-file-that-a-source-cannot-read-is-refused)
+- [What was closed leaves the board at the next report](#what-was-closed-leaves-the-board-at-the-next-report)
+- [A read that failed in part no longer leaves assets behind](#a-read-that-failed-in-part-no-longer-leaves-assets-behind)
+- [Every container of a pod counts](#every-container-of-a-pod-counts)
+- [Images: no tag means `latest`, and a digest meets a tag](#images-no-tag-means-latest-and-a-digest-meets-a-tag)
+- [Large scans: send them once again](#large-scans-send-them-once-again)
+- [KEV and EPSS now reach the CVEs already in the graph](#kev-and-epss-now-reach-the-cves-already-in-the-graph)
+- [A Falco alert counts for 24 hours](#a-falco-alert-counts-for-24-hours)
+- [Semgrep: CRITICAL, HIGH, MEDIUM and LOW count](#semgrep-critical-high-medium-and-low-count)
+- [Cloud Custodian: the account, administrator roles, and what is left out](#cloud-custodian-the-account-administrator-roles-and-what-is-left-out)
+- [A tag can say that a store is not sensitive](#a-tag-can-say-that-a-store-is-not-sensitive)
+- [The path behind a suppressed or refuted one is listed](#the-path-behind-a-suppressed-or-refuted-one-is-listed)
+- [A path that is still open is not called resolved](#a-path-that-is-still-open-is-not-called-resolved)
+- [`ANALYZER_INCREMENTAL` is ignored](#analyzer_incremental-is-ignored)
+- [A report outlasts an hour without the database](#a-report-outlasts-an-hour-without-the-database)
+- [A full disk under the embedded bus](#a-full-disk-under-the-embedded-bus)
+- [`ingestCoverage` lists the connectors](#ingestcoverage-lists-the-connectors)
+- [The AWS connector without the permissions for EKS Pod Identity](#the-aws-connector-without-the-permissions-for-eks-pod-identity)
+- [The AWS connector reads several accounts and functions at a time](#the-aws-connector-reads-several-accounts-and-functions-at-a-time)
+- [The KEV hold-out grades by the day CISA added the CVE](#the-kev-hold-out-grades-by-the-day-cisa-added-the-cve)
+- [`/ingest/events` refuses a value that can never be right](#ingestevents-refuses-a-value-that-can-never-be-right)
+- [Two reports in one file are refused](#two-reports-in-one-file-are-refused)
+- [Data classification: more words count, and an unknown label is refused](#data-classification-more-words-count-and-an-unknown-label-is-refused)
+- [Scans of files, Semgrep reports and alerts of machines have their own names](#scans-of-files-semgrep-reports-and-alerts-of-machines-have-their-own-names)
+- [Each package has its own fix for a CVE](#each-package-has-its-own-fix-for-a-cve)
+- [A Python package is one, in a scan and in an SBOM](#a-python-package-is-one-in-a-scan-and-in-an-sbom)
+- [Connectors: a replica that takes over reads at once](#connectors-a-replica-that-takes-over-reads-at-once)
+- [The MTTR counts every repair](#the-mttr-counts-every-repair)
+- [The history keeps the last 10,000 closed paths of a tenant](#the-history-keeps-the-last-10000-closed-paths-of-a-tenant)
+- [A restart with the graph in memory resolves no path](#a-restart-with-the-graph-in-memory-resolves-no-path)
+- [`ANALYZER_MAX_HOPS` limits the search in the database only](#analyzer_max_hops-limits-the-search-in-the-database-only)
 
 **Where the manual was wrong.** The engine is as it was:
 
@@ -334,6 +371,31 @@ What to do:
   of your own, allow `sts:TagSession` in them, or turn the tags off in the association:
   `--disable-session-tags` of `aws eks update-pod-identity-association`.
 
+### Attack paths keep their id through a rollout
+
+**Affects you if** you send Kubernetes data, or AWS network data with Auto Scaling groups.
+
+A rollout, a restart or a node drain gave the paths through a pod a new id: their suppression, ticket
+and test results no longer applied, and their age began again. An id now names the workload that runs
+the pod (its Deployment, StatefulSet, DaemonSet or CronJob) and, for an EC2 instance, its Auto Scaling
+group. Paths that differ only in the replica are one path, so there can be fewer critical paths.
+
+These ids change one last time, when the first dump or connector run after the upgrade arrives. One
+alert can name the paths as resolved and as new, their age begins again, and the MTTR counts the old
+ids as resolved. All other paths keep their ids. Where two paths between the same two assets are
+equally likely, the one listed can be the other one after the upgrade.
+
+What to do: before the upgrade, save which path each id stands for, as a suppression keeps the id
+only (`$API` is the address of the backend; add your `Authorization` header if it needs a token):
+
+```bash
+curl -s "$API/graphql" -H 'Content-Type: application/json' \
+  -d '{"query":"{ attackPaths { id nodes { name } } }"}' > paths.json
+```
+
+`GET /suppressions`, `/tickets` and `/validations` still list what was decided on the old ids. Record
+on the new ids what still holds.
+
 ### The chart: how an upgrade replaces the backend's pods
 
 **Affects you if** you install with the Helm chart.
@@ -532,9 +594,8 @@ Four could not fire when they should have:
 - `PerspectiveGraphConnectorFailing` looked back 15 minutes and waited 15, which is how often a connector
   runs by default. Between two failed runs the count went back to zero for a moment, so it never fired for
   a connector that failed at every run. Both times are 30 minutes now.
-- `PerspectiveGraphDeadLettering` had the same fault for a source that comes at intervals, such as a
-  cluster's dump every 30 minutes, and it watched each replica by itself. Both its times are an hour now,
-  and it adds the replicas up.
+- `PerspectiveGraphDeadLettering` waited for a second report to be lost within minutes of the first, and
+  watched each replica by itself. It adds the replicas up now, and fires at the first one.
 - `PerspectiveGraphAnalyzerPassSlow` asks for more than 60 seconds, and the backend measured up to 10. It
   now measures up to ten minutes. The rule is as it was.
 - `PerspectiveGraphAnalyzerStalled` now sees a tenant whose every pass failed since the start. The rule is
@@ -546,9 +607,7 @@ What to do:
   panel on connector runs looks back 30 minutes now too. Leave `PerspectiveGraphRunsInMemory` out for a demo
   that has no database on purpose.
 - If your `CONNECTOR_INTERVAL` is longer than 15 minutes, set `[30m]` and `for: 30m` in the rule for failing
-  connectors to twice your interval, and `[30m]` in the panel. If a source comes less often than every 30
-  minutes - one you send, or a connector with a longer interval - set `[1h]` and `for: 1h` in the rule for
-  dead letters to twice its interval.
+  connectors to twice your interval, and `[30m]` in the panel.
 - If `PerspectiveGraphDown` fires and the backend runs, Prometheus does not scrape it: set that up.
 - If `PerspectiveGraphIngestRefused` fires, the backend's log has a line for each report,
   `ingest: report not accepted`, with its source, the sender's address and the reason. A sender that still
@@ -715,6 +774,528 @@ nothing.
 What to do: have the engine's ingest secret in the environment of the command. `genload`,
 `make seed-load` and `make scale-test` fill the graph with made-up assets, and signed ingest no longer
 keeps them out: do not run them where the environment has the secret of an engine you rely on.
+
+### A dump sent as a whole cluster is checked
+
+**Affects you if** you send a cluster with `-snapshot cluster:<name>` (or `?snapshot=`), as the
+manual's cron line does.
+
+When kubectl may not read a kind, or gets no answer, it writes what it has, or an empty list, and
+ends with an error. The pipe in the manual's line hid that error, and the engine took the rest for
+the whole cluster: what was missing left the graph, and its routes with it. An empty dump is now
+refused with a 400. A dump without any pod, service, service account, role or binding adds what it
+holds and removes nothing: the answer says so in `incomplete`, and `perspectivegraph ingest` ends
+with an error that names what is missing.
+
+What to do:
+
+- Change the job to [the new line](manual/connect-your-own.md#on-one-machine): kubectl writes a
+  file, and the file is sent only if kubectl succeeded. Do not leave this to the engine: it knows
+  only the kinds that every cluster has, so it does not notice that the Ingresses are missing.
+- If your command does not name one of those kinds, add it. Until then your dumps remove nothing
+  from the graph, not even a pod that was deleted.
+- See that somebody gets to know when the job ends with an error.
+
+### A file that a source cannot read is refused
+
+**Affects you if** you send files to `apigateway`, `cloudnet`, `custodian`, `eks`, `falco`, `iam`,
+`k8s`, `lambda` or `semgrep`, or give one of them to the merge gate.
+
+These sources took any JSON object, also one with none of the fields they read: a SARIF file as a
+Semgrep report, `aws iam list-roles`, a proxy's error. The answer was 202, nothing of the file was
+stored, and if it counted as a complete snapshot, it removed what the source had said before. Such a
+file now gets a 400 that names the fields the source reads. So do an empty file sent to `k8s`, and a
+network bundle that holds the reservations of `aws ec2 describe-instances` in place of its instances.
+
+A Trivy scan that did not look for vulnerabilities (`--scanners secret`) and a Semgrep report that
+scanned no file are taken as before, but no longer remove what an earlier scan found.
+
+What to do: if a job starts to end with this error, send what
+[the source's section](manual/onboarding.md#2-per-source-snippets) asks for. For Semgrep that is the
+output of `--json`. A single Kubernetes object, such as the `aws-auth` map, goes into the `items` of
+the cluster's dump.
+
+### What was closed leaves the board at the next report
+
+**Affects you if** you send dumps of a cluster or of IAM, Cloud Custodian exports, SSO, supply-chain
+or data-classification reports, or run the AWS or the Kubernetes connector.
+
+These sources said only what was true: open to the internet, an administrator, a sensitive class.
+When it no longer was, they said nothing, so the asset kept the mark and its routes stayed open
+after the fix. They now say yes or no each time, and a source takes back only what it said itself:
+with a no, or with a complete snapshot that names the asset and says nothing of it. The mark of a
+sensitivity tag still stays when the tag is removed.
+
+What to do:
+
+- Expect routes to close when each source reports again: they were closed already, and still shown.
+  After a rolling update, let each source report once more when the last old replica has stopped.
+- With `SEED_IAM_USERS` off again, IAM users stop being starting points at the next IAM report.
+- If you take marks back by hand, with `false` on `/ingest/events`, send the `source` that set them.
+  A `false` from another source changes nothing now.
+- Who set the marks that are there before the upgrade is not known, so the first no of any source
+  ends them. Send those you set by hand once more after the upgrade, with your own `source`.
+- If a source sends an asset in several reports, let each one repeat all it says of the asset
+  ([the manual](manual/running.md#operating-it-freshness-backup--dr)).
+- Send the number of the pull request with the commit (`&pr=` on a report, `pr_number` on an event).
+  What a pull request opens is kept by that number now, and holds until its own next report says
+  otherwise. Pull requests without a number share one answer, and the last one counts, as before.
+- The merge gate's default rule judges a change as if it were merged: a route that it closes no longer
+  counts against it.
+
+### A read that failed in part no longer leaves assets behind
+
+**Affects you if** you run the AWS or the Kubernetes connector, or send Semgrep scans.
+
+A connector's read in which one call failed, or a Semgrep scan with errors, adds what it found and
+retracts nothing. What it found was then kept for good: later complete reads did not take it away
+when it was gone. They do now. The same goes for the last function, API or EKS cluster of a Region:
+once it was deleted, the connector sent nothing, and it stayed.
+
+What to do:
+
+- Nothing for what is read from now on. Functions, APIs and clusters that are gone leave the graph at
+  the first complete read.
+- What such a read put in the graph before the upgrade stays there: `GRAPH_TTL` (off by default)
+  prunes it. Or start from an empty graph.
+
+### Every container of a pod counts
+
+**Affects you if** you send dumps of a cluster, or use the Kubernetes connector, and some pods have
+more than one container.
+
+Only the image of a pod's first container was read, and a service mesh often puts its proxy there. A
+pod is now joined to the image of every container that keeps running: sidecars and debug containers
+too, but not an init container that ends before the others start.
+
+What to do:
+
+- Expect new routes at the next dump, through the CVEs of those images. A merge gate can block on
+  them.
+- Scan the images of your sidecars too: only a scanned image has CVEs on the board.
+
+### Images: no tag means `latest`, and a digest meets a tag
+
+**Affects you if** a workload or a scan names an image without a tag or by its digest, or two of your
+registries hold different builds under one name and tag.
+
+`nginx` and `nginx:latest` were two images on the board, and so were `web:1.4@sha256:…`, `web:1.4`
+and `web@sha256:…`: the CVEs of a scan by one name did not reach a workload that ran the other. They
+meet now, where the workload's reference, the pod's status or the scan says that they are one. And
+the scan of `web:latest` in one registry no longer removes what the scan of another registry's
+`web:latest` found.
+
+What to do:
+
+- Send the last scan again of every image that a workload names without a tag, or with both a tag and
+  a digest. Its name in the graph changes at the next dump, and what older scans found stays with the
+  old name: until the image is scanned again, the routes through its CVEs are not on the board.
+- These routes have new ids afterwards. Suppressions, tickets and verdicts recorded on them do not
+  carry over: triage them again.
+- With two such registries, the first scan of one still removes what the other's scans found before
+  the upgrade. Send the last scan of both.
+- Expect new routes where a scan meets a workload for the first time. A merge gate can block on them.
+- If you start to scan an image under another registry's name, what was found under the first one now
+  stays until `GRAPH_TTL` (off by default) prunes it.
+
+### Large scans: send them once again
+
+**Affects you if** you send reports larger than one message of the event bus - 1 MiB on a default
+NATS, about 3,000 rows of a Trivy report - and either the image's name has a registry host
+(`registry.example.com/acme/web`), or `THREATINTEL` is on.
+
+Such a report is split into several messages, and some held only edges, without the image and the
+CVEs they belong to. The image was then in the graph, but not joined to its libraries and their
+CVEs, and a known-exploited CVE kept the weight of its severity. Each message now carries the images
+and the CVEs its edges need.
+
+What to do:
+
+- Send the latest report of those images again. The routes through their CVEs appear at the next
+  pass. They are not new: the engine could not see them before.
+- `perspectivegraph_graph_pending_edges` goes down within 7 days, as the old edges are dropped.
+
+### KEV and EPSS now reach the CVEs already in the graph
+
+**Affects you if** `THREATINTEL` (`threatIntel.enabled`) is on.
+
+The feeds were asked only when a scan arrived. A CVE that CISA listed later stayed "not exploited"
+until its image was scanned again. And a scan that came while a feed could not be read wrote "not in
+KEV" over what the graph knew, so a P1 route could become P3. The backend now looks up the graph's
+CVEs again about every 6 hours: one request to CISA, and one to FIRST for every 100 CVEs. A feed that
+cannot be read changes nothing.
+
+What to do:
+
+- Nothing. Expect scores and priorities to move without a new scan: a route can become P1 on the day
+  its CVE enters KEV.
+- For a CVE that is in KEV and that EPSS does not score, `epss` in the API is now null. It was 0,
+  which reads as a measured probability. If a script reads the field, let it accept null.
+
+### A Falco alert counts for 24 hours
+
+**Affects you if** you send Falco alerts to the engine.
+
+One alert, of any priority, put every route through its container at P1 for as long as the container
+existed, and `GRAPH_TTL` did not end that. An alert now counts for 24 hours from the time it carries,
+and only from priority Notice on. After that the routes go back to their own priority. GraphQL still
+says of the container when its last alert fired, and which rule: `runtimeAlertAt`, `runtimeRule`.
+
+What to do:
+
+- Expect routes to leave P1 at the upgrade. An alert stored by an earlier version has no time, so
+  nobody can tell how old it is, and it does not count.
+- To count alerts for longer, or for less, set `FALCO_ALERT_WINDOW` (Helm: `graph.alertWindow`), for
+  example `72h`.
+- An instance that shows the sample data loses its runtime-confirmed routes. Run `make seed` again,
+  and set `FALCO_ALERT_WINDOW=8760h` to keep them for a year.
+
+### Semgrep: CRITICAL, HIGH, MEDIUM and LOW count
+
+**Affects you if** you send Semgrep reports.
+
+Semgrep's rules have had these severities since 1.72, beside ERROR, WARNING and INFO. The engine did
+not know them: a CRITICAL finding was stored as `UNKNOWN`, with less weight than an INFO. Each now
+counts as what it says. And a report was refused as a whole when one rule wrote its `cwe` or `owasp`
+as a text and not as a list; both are read now.
+
+What to do:
+
+- Expect higher scores at the next scan. Routes through such findings can become P1 or P2, and a
+  merge gate can stop a change that it let pass.
+- If a report was refused with `cannot unmarshal string`, send it again.
+
+### Cloud Custodian: the account, administrator roles, and what is left out
+
+**Affects you if** you send Cloud Custodian's exports.
+
+- `?account=` (`-account`) was ignored, so the databases or load balancers of two accounts became one
+  asset when they had the same name. It now counts when the bundle has no `account_id`. If the two
+  name different accounts, the bundle is refused.
+- A role with `AdministratorAccess` was recognised only by a field that Custodian does not write. The
+  engine now reads the ones it writes, `c7n:AttachedPolicies` and `c7n:MatchedPolicies`.
+- Resources of a type the engine does not read were left out, and nothing said so. The answer now
+  counts them by type, in `ignored`, and `perspectivegraph ingest` prints them.
+
+What to do:
+
+- If you send `?account=` and no `account_id`, the ids of databases, load balancers and instances
+  change at the next export: triage the routes through them again. The old copies stay until
+  `GRAPH_TTL` (off by default) prunes them, unless you send the exports with `?snapshot=`.
+- Expect new routes to administrator roles. Custodian writes a role's policies only if you ask for
+  them: [the manual](manual/onboarding.md#cloud-custodian-cloud-inventory--iam) has the policy.
+- Look at `ignored` once: a data store that is counted there is not on the board.
+
+### A tag can say that a store is not sensitive
+
+**Affects you if** a bucket or a database is marked as sensitive because of its name, and has the tag
+`crown-jewel=false`, or `classification`, `data-classification`, `data` or `sensitivity` set to
+`public`.
+
+An untagged store with a telling name, such as `customer-exports`, is marked as a guess: the
+dashboard shows "sensitive asset (inferred)". A tag that said no was ignored. It now takes the guess
+back for as long as it is there. It takes back nothing else: not what a classifier found, and not
+what another tag says.
+
+What to do: nothing, if your tags are right. The routes to such a store leave the board at the next
+export, and a merge gate that stopped a plan because of one lets it pass. Whoever may write the tags
+of a store can do this, so check that the right people can.
+
+### The path behind a suppressed or refuted one is listed
+
+**Affects you if** you have suppressed paths, or recorded the test result `refuted` on one.
+
+The list has the likeliest path from an entry to a sensitive asset. When somebody suppressed it, or
+a test refuted it, another open path between the same two was not listed at all. The list now has
+the next likeliest too, up to the first that nobody has decided on. These paths are not new: they
+were open before the upgrade, and no alert announces them.
+
+`criticalPaths`, `activePaths`, the exports and the remediation plan count them, so these numbers
+can go up. The trend does not count them, nor do the merge gate, the commit statuses and the
+comments on pull requests: a suppression has no effect there.
+
+What to do: look at the paths that the list shows after the upgrade, and decide on each of them.
+
+### A path that is still open is not called resolved
+
+**Affects you if** you follow the drift alerts or the MTTR, or `GOVERNANCE_BACKEND=postgres`.
+
+When a likelier path opened between the same entry and sensitive asset, the older one left the list,
+and the engine took it for fixed. The alert named it as resolved, and the MTTR counted it. When the
+likelier path was closed, the older one came back as a new path, with a new age. The engine now
+looks in the graph whether such a path is still open. If it is, it keeps its age, and no alert names
+it. What the history recorded before the upgrade stays as it is.
+
+What to do: nothing. With `GOVERNANCE_BACKEND=postgres`, the first start adds a column to
+`history_paths`. That makes the database newer than earlier releases understand, so they refuse to
+start against it: to roll back, restore the backup taken before the upgrade.
+
+### `ANALYZER_INCREMENTAL` is ignored
+
+**Affects you if** you set `ANALYZER_INCREMENTAL=true` (`backend.analyzerIncremental`).
+
+With it, a pass read only what a source had observed since the pass before. What was observed earlier
+and reached the graph late - the last part of a large report, a scan of an earlier date - was left
+out, and its paths were missing until the next full read, up to 20 passes later. Every pass now reads
+the whole graph, and a start with the setting on logs a warning.
+
+What to do: remove the setting. With a large graph in Apache AGE, a pass takes longer without it:
+`perspectivegraph_analyzer_snapshot_seconds` has the time that the read takes. Copy the graph into
+[plain tables](#the-graph-in-plain-tables), which are read 13 to 27 times faster.
+
+### A report outlasts an hour without the database
+
+**Affects you if** the graph's database is sometimes away for more than four minutes, or you watch
+`perspectivegraph_broker_dead_lettered_total`.
+
+A report that could not be written was tried 8 times in about 4 minutes, and then moved to the
+dead-letter stream. So a longer outage lost the reports that arrived in it, although their senders
+got a 202. A report is now tried for an hour, about once a minute.
+
+What to do:
+
+- Nothing for the bus: the backend changes its two consumers when it connects, on the embedded bus
+  and on a NATS server of your own.
+- If the database was away that long before the upgrade, and a source has not sent its report since,
+  send it again. Connectors have read again by themselves.
+- A report that can never be written reaches the dead-letter stream, and the alert on it, after an
+  hour. Until then the log has a warning at each try.
+- If you go back to an older release, a report that has failed 8 times by then is dropped without a
+  dead letter: send it again.
+
+### A full disk under the embedded bus
+
+**Affects you if** the bus runs inside the backend (`NATS_EMBEDDED_DIR`), as it does in
+`docker-compose.yml`, or you watch `perspectivegraph_broker_connected`.
+
+Once the disk had been full, the backend answered 502 to every report until somebody restarted it,
+also after there was room again. Now a line of the log names the directory, and
+`perspectivegraph_broker_connected` is 0 while the disk is full. When there is room again, the
+process ends, to be started again. With no space at all at the start, it ends at once and names the
+disk.
+
+What to do:
+
+- If you run the backend without Compose or Kubernetes, see that something starts it again when it
+  ends, such as systemd with `Restart=on-failure`.
+- `perspectivegraph_ingest_requests_total{result="failed"}` counts the reports that the bus did not
+  take.
+
+### `ingestCoverage` lists the connectors
+
+**Affects you if** you use connectors, or read `ingestCoverage` from the API.
+
+The list held only what was sent to the ingest port. It was empty where connectors alone feed the
+graph, and with a scanner beside them the dashboard said "all reporting" while a connector failed.
+The connectors are now in the list, with two new fields: `failing`, for a connector whose last run
+failed or read only a part, and `lastError`, which says why. `falco` is never `stale` any more: it is
+silent while nothing happens.
+
+What to do:
+
+- If a script reads `firstSeen` or `lastSeen`, let it accept null: a connector that has never read
+  anything has neither.
+- If a script counts the sources, expect one more for each connector. With several replicas the list
+  is that of the replica that answers, and only the one that runs the connectors has them.
+
+### The AWS connector without the permissions for EKS Pod Identity
+
+**Affects you if** the AWS connector runs in `sdk` mode, the Region has EKS clusters, and the
+connector's role lacks `eks:ListPodIdentityAssociations` or `eks:DescribePodIdentityAssociation`.
+
+The connector logged a warning and took the read for complete. So it retracted the links from service
+accounts to IAM roles that it had found before, and their routes left the board as if they were
+fixed. It still logs the warning, and retracts nothing of EKS while a permission is missing.
+
+What to do: give the role the two permissions. `deploy/aws` has them, and so has the AWS-managed
+`SecurityAudit` policy since November 2026. Until then a cluster or an access entry that you delete
+stays in the graph, unless `GRAPH_TTL` prunes it.
+
+### The AWS connector reads several accounts and functions at a time
+
+**Affects you if** the AWS connector runs in `sdk` mode and a read ends in `context deadline exceeded`,
+in `lastError` of `GET /connectors`.
+
+Accounts were read one after the other, and so were the functions of each. Where the time was not
+enough, the accounts at the end of the list were never read. Up to four accounts, and four functions
+in each, are now read at a time, and with more than four accounts each read begins with others.
+
+What to do: if the error is still there after the upgrade, raise the setting it now names,
+`CONNECTOR_TIMEOUT` (Helm: `connectors.timeout`, two minutes unless set). For `awscollect` it is
+`-timeout`, 90 seconds unless set.
+
+### The KEV hold-out grades by the day CISA added the CVE
+
+**Affects you if** `KEV_HOLDOUT` (`kevHoldout.enabled`) is on.
+
+A forecast that came due while the KEV list could not be read was graded `refuted`, for good. One
+that was graded late also counted a CVE that had entered KEV after the window. Now nothing is sealed
+or graded without the KEV list, and the day CISA added the CVE decides.
+
+What to do: nothing. The verdicts filed before the upgrade stay as they are. If the backend's log
+says `KEV fetch failed` for a day on which forecasts were graded, read the hold-out's figures of
+that time with care.
+
+### `/ingest/events` refuses a value that can never be right
+
+**Affects you if** you send events of your own to `/ingest/events`.
+
+A node without an `id`, an edge without an end, a flag such as `internet_exposed` written as the
+text `"true"`, and an `exploit_probability` of `50` for 50% were taken with `202`. They did nothing,
+or the wrong thing: `50` counted as certain. Such a body is refused now with `400`, nothing of it is
+taken, and the answer names the element, as in `.nodes[1]`. So is an event with a misspelt list,
+`node` for `nodes`, when it has no other.
+
+What may be a slip is still taken, and the answer names it in `warnings`: a field that nothing reads,
+and an edge without a probability, which counts as 0.01, as before.
+
+What to do: let your job fail when the answer is not a `202` (`curl --fail-with-body`), and read
+`warnings` once. [The manual](manual/onboarding.md#5-network-topology---now-auto-discovered) has the
+rules.
+
+### Two reports in one file are refused
+
+**Affects you if** you put several JSON documents into one file, such as one export for each account,
+and send that, or give the merge gate a file with two Terraform plans.
+
+Only the first document was read, and nothing said so. The file is refused now, for every source but
+Falco, whose alerts may follow one another.
+
+What to do: send each report by itself. What was in the second one is not in the graph until you do.
+
+### Data classification: more words count, and an unknown label is refused
+
+**Affects you if** you send reports to `/ingest/dataclass`.
+
+`secrets`, `credentials`, `personal` and the types of Macie's findings
+(`SensitiveData:S3Object/Personal`) marked nothing, and nothing said so. They mark the store as
+sensitive now, and `warnings` in the answer names a word that is still not known. A `label` other than
+`Bucket` or `Database` made a bucket of that name. `RDS` now means a database and `S3` a bucket, and
+with any other word the report is refused. Of several records for one store only the last one
+counted. What the classifier found counts now, in whatever order the records come.
+
+What to do:
+
+- Send the last report again, and read `warnings`. The manual has
+  [the words](manual/onboarding.md#data-classification-macie-or-a-dlp-tool).
+- Expect new routes, to the stores that are marked for the first time. A merge gate can block on them.
+- A bucket that such a label made stays until `GRAPH_TTL` (off by default) prunes it.
+
+### Scans of files, Semgrep reports and alerts of machines have their own names
+
+**Affects you if** you send reports of `trivy fs` or `trivy repo`, Semgrep reports with `slug` and
+without `repo`, or Falco alerts about processes outside containers.
+
+The scans of `.` of all projects were one image, `.`. Semgrep reports without `repo` were all on the
+repository `unknown-repo`, and the alerts of all machines on the container `host`. Now a scan of
+files is named after `repo` or `slug`, and its folder: `./payments-api`, `./payments-api/backend`. A
+Semgrep report takes the name in `slug`, and an alert belongs to the machine in its `hostname`.
+
+What to do:
+
+- Send the last reports again, with `?repo=`. Where nothing names a report, `warnings` in the answer
+  says so.
+- What came before stays under the old names (`.`, `backend`, `unknown-repo`) until `GRAPH_TTL` (off
+  by default) prunes it.
+
+### Each package has its own fix for a CVE
+
+**Affects you if** you scan images with Trivy.
+
+A CVE that two packages have, each with its own fix, showed the severity and the fixed version of one
+of them everywhere: the comment on a pull request could tell you to upgrade a Go module to the version
+of a Debian package. A route now shows those of the package on it, and the advice names the package.
+
+A CVE without a CVSS score was given the score 0, and the step to it counted as weighted by CVSS. It
+counts as weighted by severity now, so the confidence of its routes is a little lower, and `cvss` in
+the API is `null`. A score by CVSS 4 is read where there is no other.
+
+What to do: send the last scan of your images again. A script that reads `cvss` has to expect `null`.
+
+### A Python package is one, in a scan and in an SBOM
+
+**Affects you if** you scan images with Python packages that have a `_` or a `.` in their name, or
+send an SBOM beside the scan.
+
+Trivy writes `typing_extensions` where an SBOM has `typing-extensions`, and `v1.21.0` for Go's
+standard library where Syft has `go1.21.0`. Each pair was two packages on the board, and the one from
+the SBOM showed no CVE. They are one now.
+
+What to do:
+
+- The routes through such a Python package have a new id after the next scan, and so have those
+  through Go's standard library if your Trivy is an older one that writes `1.21.0`. Suppressions,
+  tickets and verdicts recorded on them do not carry over: triage them again.
+- Send the last SBOM again after the scan, with the `purl` of each component. Without it, a package
+  that a list names `typing_extensions` does not meet the one in the scan any more.
+
+### Connectors: a replica that takes over reads at once
+
+**Affects you if** you use a connector and run the engine on PostgreSQL in Kubernetes, or read
+`GET /connectors` in a script.
+
+After a rolling update, or when the replica that runs the connectors stopped, the next read came up
+to a whole `CONNECTOR_INTERVAL` later. The replica that takes over reads at once now. The other
+replicas said in `GET /connectors` that no connector had ever run. They now say
+`"readBy":"another replica"`.
+
+What to do: nothing, unless a script reads `lastRunAt`. It is left out until the first run, where it
+was the year 1.
+
+### The MTTR counts every repair
+
+**Affects you if** you follow `mttrSeconds` or `resolvedPaths` (`history` in GraphQL), or
+`GOVERNANCE_BACKEND=postgres`.
+
+The MTTR was the mean over the closed paths, each with its last opening only. When a path came
+back, the time that its repair had taken left the mean, and `resolvedPaths` went down. So the MTTR
+got better when slow repairs were undone. Every repair now counts and stays counted: `mttrSeconds` is
+the mean over all of them, and `resolvedPaths` is their number.
+
+The first start counts the repairs that the closed paths still show. Those lost before the upgrade
+stay lost. From then on both figures can be higher than an earlier release would have said.
+
+What to do: nothing. With `GOVERNANCE_BACKEND=postgres`, the first start adds the table
+`history_repairs`: to roll back, restore the backup taken before the upgrade.
+
+### The history keeps the last 10,000 closed paths of a tenant
+
+**Affects you if** you read the file in `HISTORY_PATH`, or the table `history_paths`, yourself.
+
+The history kept every closed path for ever. A release of an image gives the paths through it new
+ids, so the file or the table grew with each release, and every save writes the whole file. The
+history now keeps the 10,000 paths of each tenant that were resolved last. The first passes after
+the upgrade delete the older ones. The MTTR keeps their repairs. If such a path comes back, it
+counts as new and not as a regression.
+
+What to do: nothing, unless you want to keep the older ones: then copy the file or the table before
+the upgrade.
+
+### A restart with the graph in memory resolves no path
+
+**Affects you if** the engine runs without its database, so with the graph in memory, and
+`HISTORY_PATH` is set.
+
+After a restart that graph is empty until each source reports again. The first pass recorded every
+open path as resolved, and each came back as a regression: its age began again, `reopens` went up,
+and the MTTR counted a repair that nobody made. Such a path now stays open and keeps its age. It is
+resolved if it is not back a day after the start, or if it was last listed more than a week ago.
+
+What to do: nothing. The false repairs of earlier restarts stay in the MTTR. To be rid of them, stop
+the engine and move the file in `HISTORY_PATH` away: the ages and the trend then begin again too.
+
+### `ANALYZER_MAX_HOPS` limits the search in the database only
+
+**Affects you if** you set `ANALYZER_MAX_HOPS` (`backend.analyzerMaxHops`) without
+`ANALYZER_DB_PATHS=true`.
+
+The manual called it the longest path searched for, and advised to lower it when a pass is slow.
+But only the search in the database, which Apache AGE offers, reads it. The search in process,
+which is the default, finds paths of any length. The engine behaves as before; the manual now says
+what the setting does.
+
+What to do: remove the setting, as it has no effect. Suppress the paths that are too long for you to
+act on.
 
 ### Without `AUDIT_LOG_PATH` there is no audit log
 

@@ -15,6 +15,8 @@ import (
 	"github.com/luiacuaniello/perspectivegraph/internal/analyzer"
 	"github.com/luiacuaniello/perspectivegraph/internal/graph"
 	"github.com/luiacuaniello/perspectivegraph/internal/graph/memory"
+	"github.com/luiacuaniello/perspectivegraph/internal/ingestion"
+	"github.com/luiacuaniello/perspectivegraph/internal/ingestion/k8s"
 	"github.com/luiacuaniello/perspectivegraph/internal/normalization"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
@@ -123,6 +125,38 @@ func TestLocalModeFindsThePathThroughTheCommit(t *testing.T) {
 	}
 	if v.AnalysedAt == "" {
 		t.Error("no analysedAt, so the verdict is not comparable with the server's")
+	}
+}
+
+// Whatever the rule, the change is judged as if it were merged: a route it closes does not
+// count, though the change is on it.
+func TestLocalModeDoesNotCountARouteTheChangeCloses(t *testing.T) {
+	manifests := func(service string) string {
+		return `{"items": [
+		  {"kind": "Service", "metadata": {"name": "web", "namespace": "prod"}, "spec": {"type": "` + service + `", "selector": {"app": "web"}}},
+		  {"kind": "Pod", "metadata": {"name": "web-1", "namespace": "prod", "labels": {"app": "web"}}, "spec": {"serviceAccountName": "web", "containers": [{"name": "web", "image": "web:1"}]}},
+		  {"kind": "ClusterRole", "metadata": {"name": "ops"}, "rules": [{"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}]},
+		  {"kind": "ClusterRoleBinding", "metadata": {"name": "web-ops"}, "subjects": [{"kind": "ServiceAccount", "name": "web", "namespace": "prod"}], "roleRef": {"kind": "ClusterRole", "name": "ops"}}]}`
+	}
+	estate, err := k8s.New().Parse(strings.NewReader(manifests("LoadBalancer")), ingestion.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "rendered.json")
+	for _, attribution := range []string{"diff", "commit"} {
+		for service, want := range map[string]int{"NodePort": 1, "ClusterIP": 0} {
+			if err := os.WriteFile(path, []byte(manifests(service)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			v, err := localVerdict(context.Background(), localOpts{slug: localSlug, sha: localSHA, repository: localSlug,
+				attribution: attribution, estate: writeEstate(t, estate), reports: []reportSpec{{source: "k8s", path: path}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := v.CriticalPaths + v.Preexisting; !v.Analysed || got != want {
+				t.Errorf("%s, a Service of type %s: analysed %v, %d route(s), want %d", attribution, service, v.Analysed, got, want)
+			}
+		}
 	}
 }
 

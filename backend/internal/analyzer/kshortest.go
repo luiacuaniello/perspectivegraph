@@ -17,9 +17,13 @@ package analyzer
 import (
 	"context"
 	"fmt"
-	"math"
+	"iter"
+	"log/slog"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/graph"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
@@ -29,168 +33,175 @@ import (
 // same ordered pair collapse to the highest-probability one, so a node sequence
 // names exactly one path (the strongest route through those nodes).
 type wgraph struct {
-	adj   map[string]map[string]outEdge
-	nodes map[string]ontology.Node
+	adj      map[string]map[string]outEdge
+	nodes    map[string]ontology.Node
+	keys     routeKeys
+	reported reported
 }
 
 func newWGraph(snap graph.Snapshot) *wgraph {
-	g := &wgraph{adj: map[string]map[string]outEdge{}, nodes: snap.NodeByID()}
-	for _, e := range snap.Edges {
-		p := graph.ClampProbability(e.ExploitProbability)
-		method, conf := resolutionOf(e.Properties)
-		basis, basisConf, evid := weightBasisOf(e, g.nodes[e.From], g.nodes[e.To])
-		oe := outEdge{to: e.To, typ: e.Type, weight: -math.Log(p), prob: p, resMethod: method, resConf: conf,
-			basis: basis, basisConf: basisConf, evid: evid, cause: weightCauseOf(e, g.nodes[e.To])}
-		m := g.adj[e.From]
-		if m == nil {
-			m = map[string]outEdge{}
-			g.adj[e.From] = m
+	s := searched(snap)
+	g := &wgraph{adj: make(map[string]map[string]outEdge, len(s.adj)), nodes: s.nodes, keys: s.keys, reported: s.reported}
+	for from, edges := range s.adj {
+		m := make(map[string]outEdge, len(edges))
+		for _, e := range edges {
+			if cur, ok := m[e.to]; !ok || e.weight < cur.weight || e.weight == cur.weight && e.typ < cur.typ {
+				m[e.to] = e
+			}
 		}
-		if cur, ok := m[e.To]; !ok || oe.weight < cur.weight {
-			m[e.To] = oe
-		}
+		g.adj[from] = m
 	}
 	return g
 }
 
-// neighbors returns cur's out-edges in a deterministic order (weight, then id)
-// so path enumeration and tie-breaking are reproducible.
-func (g *wgraph) neighbors(cur string) []outEdge {
-	m := g.adj[cur]
-	out := make([]outEdge, 0, len(m))
-	for _, e := range m {
-		out = append(out, e)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].weight != out[j].weight {
-			return out[i].weight < out[j].weight
-		}
-		return out[i].to < out[j].to
-	})
-	return out
-}
-
-// shortest runs Dijkstra from src to dst over the graph minus removedNodes and
-// removedEdges, returning the node sequence and its total cost.
-func (g *wgraph) shortest(src, dst string, removedNodes map[string]bool, removedEdges map[[2]string]bool) ([]string, float64, bool) {
-	if removedNodes[src] || removedNodes[dst] {
-		return nil, 0, false
-	}
-	dist := map[string]float64{src: 0}
+// shortest returns the route from src to dst that dijkstra finds, over the graph without
+// the assets named in closed and without the first hops into those named in taken: of
+// several as likely it takes the same one, so the first route enumerated is the one listed.
+func (g *wgraph) shortest(src, dst string, closed, taken map[string]bool, names routeKeys) ([]string, bool) {
+	dist := map[string]reach{src: {}}
 	prev := map[string]string{}
-	pq := &minHeap{{node: src, d: 0}}
+	pq := &minHeap{{node: src}}
 
 	for pq.Len() > 0 {
 		cur := pq.pop()
-		if cur.d > dist[cur.node] {
-			continue
+		if cur.node == dst {
+			break // every way there that is as good has been seen
 		}
-		for _, e := range g.neighbors(cur.node) {
-			if removedNodes[e.to] || removedEdges[[2]string{cur.node, e.to}] {
+		if cur.at != dist[cur.node] {
+			continue // stale entry
+		}
+		for to, e := range g.adj[cur.node] {
+			if name := names.of(to); closed[name] || cur.node == src && taken[name] {
 				continue
 			}
-			nd := cur.d + e.weight
-			if old, ok := dist[e.to]; !ok || nd < old {
-				dist[e.to] = nd
-				prev[e.to] = cur.node
-				pq.push(heapItem{node: e.to, d: nd})
+			next := cur.at.over(e)
+			old, seen := dist[to]
+			better := !seen || next.before(old)
+			if !better && (next != old || g.keys.compare(cur.node, prev[to]) >= 0) {
+				continue
+			}
+			prev[to] = cur.node
+			if better {
+				dist[to] = next
+				pq.push(heapItem{node: to, at: next})
 			}
 		}
 	}
 
-	d, ok := dist[dst]
-	if !ok || math.IsInf(d, 1) {
-		return nil, 0, false
+	if _, ok := dist[dst]; !ok {
+		return nil, false
 	}
 	seq := []string{dst}
 	for at := dst; at != src; {
-		p, ok := prev[at]
-		if !ok {
-			return nil, 0, false
-		}
-		seq = append(seq, p)
-		at = p
+		at = prev[at]
+		seq = append(seq, at)
 	}
-	for i, j := 0, len(seq)-1; i < j; i, j = i+1, j-1 {
-		seq[i], seq[j] = seq[j], seq[i]
-	}
-	return seq, d, true
+	slices.Reverse(seq)
+	return seq, true
 }
 
+// twins names the replicas a route may go through one for the other: those of one workload
+// whose hops lead to the same assets, or to replicas that are twins in their turn, as likely
+// and over the same types of relationship. Every route through one of them is there through
+// each. dst is a twin of none: a route has to end at it, not at its sibling.
+func (g *wgraph) twins(dst string) routeKeys {
+	names := maps.Clone(g.keys)
+	delete(names, dst)
+	for groups := 0; ; {
+		next, seen := make(routeKeys, len(names)), map[string]bool{}
+		for id := range names {
+			hops := make([]string, 0, len(g.adj[id])+1)
+			for to, e := range g.adj[id] {
+				hops = append(hops, fmt.Sprintf("%s %v %s", e.typ, e.prob, names.of(to)))
+			}
+			slices.Sort(hops)
+			name := fmt.Sprintf("%s %016x", g.keys[id], fnv64(hops...))
+			next[id], seen[name] = name, true
+		}
+		if len(seen) == groups {
+			return names // telling them apart by where their hops lead told no more apart
+		}
+		names, groups = next, len(seen)
+	}
+}
+
+// candPath is a route found on the way to the next one.
 type candPath struct {
 	nodes []string
-	cost  float64
+	cost  reach
 }
 
-// kShortest implements Yen's algorithm: up to k loopless src→dst paths, ascending
-// in cost (descending in probability).
-func (g *wgraph) kShortest(src, dst string, k int) []candPath {
-	if k <= 0 {
-		k = 1
-	}
-	first, c0, ok := g.shortest(src, dst, nil, nil)
-	if !ok {
-		return nil
-	}
-	a := []candPath{{first, c0}}
-	var b []candPath
+// routes gives the loopless routes from src to dst, the likeliest first, until there are no
+// more, the caller stops or ctx ends (Yen's algorithm). The order is one for a given graph,
+// and begins with the route the critical-path search lists. Of replicas that are twins it
+// goes through one, so that the next route is another route and not the same one through the
+// next pod. Replicas that differ are all gone through, so two routes can have one id. names are
+// the twins there are for dst.
+func (g *wgraph) routes(ctx context.Context, src, dst string, names routeKeys) iter.Seq[[]string] {
+	return func(yield func([]string) bool) {
+		var given [][]string
+		var cands []candPath
+		known := map[string]bool{}
 
-	for len(a) < k {
-		prev := a[len(a)-1].nodes
-		for i := 0; i < len(prev)-1; i++ {
-			spur := prev[i]
-			root := prev[:i+1]
-
-			removedEdges := map[[2]string]bool{}
-			for _, p := range a {
-				if len(p.nodes) > i && equalPrefix(p.nodes, root) {
-					removedEdges[[2]string{p.nodes[i], p.nodes[i+1]}] = true
+		next, ok := g.shortest(src, dst, nil, nil, names)
+		for ok && yield(next) {
+			given = append(given, next)
+			for i := range len(next) - 1 {
+				if ctx.Err() != nil {
+					return
+				}
+				root := next[:i+1]
+				closed, taken := map[string]bool{}, map[string]bool{}
+				for _, id := range root {
+					closed[names.of(id)] = true
+				}
+				for _, p := range given {
+					if equalPrefix(p, root) {
+						taken[names.of(p[i+1])] = true
+					}
+				}
+				rest, found := g.shortest(next[i], dst, closed, taken, names)
+				if !found {
+					continue
+				}
+				route := slices.Concat(root[:i], rest)
+				if key := pathKey(route); !known[key] {
+					known[key] = true
+					cands = append(cands, candPath{route, g.cost(route)})
 				}
 			}
-			removedNodes := map[string]bool{}
-			for _, n := range root[:len(root)-1] { // keep the spur node itself
-				removedNodes[n] = true
-			}
-
-			spurNodes, _, ok := g.shortest(spur, dst, removedNodes, removedEdges)
-			if !ok {
-				continue
-			}
-			total := append(append([]string(nil), root[:len(root)-1]...), spurNodes...)
-			cost, ok := g.pathCost(total)
-			if !ok {
-				continue
-			}
-			cp := candPath{total, cost}
-			if !containsPath(a, cp) && !containsPath(b, cp) {
-				b = append(b, cp)
+			if ok = len(cands) > 0; ok {
+				best := 0
+				for i := range cands {
+					if g.goesFirst(cands[i], cands[best]) {
+						best = i
+					}
+				}
+				next = cands[best].nodes
+				cands = slices.Delete(cands, best, best+1)
 			}
 		}
-		if len(b) == 0 {
-			break
-		}
-		sort.Slice(b, func(i, j int) bool {
-			if b[i].cost != b[j].cost {
-				return b[i].cost < b[j].cost
-			}
-			return pathKey(b[i].nodes) < pathKey(b[j].nodes)
-		})
-		a = append(a, b[0])
-		b = b[1:]
 	}
-	return a
 }
 
-func (g *wgraph) pathCost(seq []string) (float64, bool) {
-	cost := 0.0
-	for i := 0; i+1 < len(seq); i++ {
-		e, ok := g.adj[seq[i]][seq[i+1]]
-		if !ok {
-			return 0, false
-		}
-		cost += e.weight
+func (g *wgraph) cost(seq []string) (r reach) {
+	for i := range len(seq) - 1 {
+		r = r.over(g.adj[seq[i]][seq[i+1]])
 	}
-	return cost, true
+	return r
+}
+
+// goesFirst is dijkstra's choice between two routes that join the same two assets.
+func (g *wgraph) goesFirst(a, b candPath) bool {
+	if a.cost != b.cost {
+		return a.cost.before(b.cost)
+	}
+	for i := len(a.nodes) - 1; i >= 0; i-- { // the same rank, so the same number of hops
+		if c := g.keys.compare(a.nodes[i], b.nodes[i]); c != 0 {
+			return c < 0
+		}
+	}
+	return false
 }
 
 // toAttackPath materializes a node sequence into a scored AttackPath - through
@@ -199,10 +210,8 @@ func (g *wgraph) pathCost(seq []string) (float64, bool) {
 // provenance of its joins: the same route read differently depending on which list
 // showed it.
 func (g *wgraph) toAttackPath(seq []string) AttackPath {
-	pathNodes := make([]ontology.Node, 0, len(seq))
 	var steps []Step
 	for i, id := range seq {
-		pathNodes = append(pathNodes, g.nodes[id])
 		if i+1 < len(seq) {
 			e := g.adj[id][seq[i+1]]
 			steps = append(steps, Step{EdgeType: e.typ, From: id, To: seq[i+1], Probability: e.prob,
@@ -210,8 +219,10 @@ func (g *wgraph) toAttackPath(seq []string) AttackPath {
 				WeightConfidence: e.basisConf, EvidenceCount: e.evid, WeightCause: e.cause})
 		}
 	}
-	return assembleAttackPath(pathNodes, steps)
+	return assembleAttackPath(g.nodesOf(seq), steps)
 }
+
+func (g *wgraph) nodesOf(seq []string) []ontology.Node { return g.reported.along(seq, g.nodes) }
 
 // KShortestPaths returns up to k highest-probability loopless paths from src to
 // dst (node IDs), best first.
@@ -224,30 +235,52 @@ func KShortestPaths(ctx context.Context, snap graph.Snapshot, src, dst string, k
 		return nil, err
 	}
 	g := newWGraph(snap)
-	cands := g.kShortest(src, dst, k)
-	out := make([]AttackPath, 0, len(cands))
-	for _, c := range cands {
-		out = append(out, g.toAttackPath(c.nodes))
+	return g.best(ctx, src, dst, k, g.twins(dst))
+}
+
+// maxRepeats bounds how many routes an enumeration goes through that say nothing new - the
+// same route through a replica that differs from the one before - looking for one that does.
+// It is a bound on the work, far above the replicas of a real workload.
+const maxRepeats = 512
+
+// best returns up to k routes from src to dst, the likeliest first, no two of one id.
+func (g *wgraph) best(ctx context.Context, src, dst string, k int, names routeKeys) ([]AttackPath, error) {
+	k = max(k, 1)
+	out := make([]AttackPath, 0, k)
+	had, repeats := map[string]bool{}, 0
+	for seq := range g.routes(ctx, src, dst, names) {
+		if id := pathID(g.nodesOf(seq)); !had[id] {
+			had[id] = true
+			out = append(out, g.toAttackPath(seq))
+		} else {
+			repeats++
+		}
+		if len(out) == k || repeats == maxRepeats {
+			break
+		}
 	}
-	return out, nil
+	return out, ctx.Err()
 }
 
 // KShortestToTarget enumerates the top-k routes to dst from every seed - the same seeds
 // the path list and the risk simulation start from (ontology.Node.IsSeed) - or from
 // `from` when non-empty, merged and ranked best-first.
 func KShortestToTarget(ctx context.Context, snap graph.Snapshot, from, dst string, k int) ([]AttackPath, error) {
-	var seeds []string
-	if from != "" {
-		seeds = []string{from}
-	} else {
-		listed := map[string]bool{}
-		for _, n := range snap.Nodes {
-			if !listed[n.ID] && n.IsSeed() {
-				seeds = append(seeds, n.ID)
-			}
-			listed[n.ID] = true
-		}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
+	g := newWGraph(snap)
+	seeds := []string{from}
+	if from == "" {
+		seeds = seeds[:0]
+		for id, n := range g.nodes {
+			if n.IsSeed() {
+				seeds = append(seeds, id)
+			}
+		}
+		slices.Sort(seeds)
+	}
+	names := g.twins(dst)
 	var all []AttackPath
 	for _, s := range seeds {
 		if s == dst {
@@ -255,23 +288,142 @@ func KShortestToTarget(ctx context.Context, snap graph.Snapshot, from, dst strin
 		}
 		// One Yen run per seed: the loop multiplies k by the number of seeds,
 		// so the check belongs here rather than only at the top.
-		found, err := KShortestPaths(ctx, snap, s, dst, k)
+		found, err := g.best(ctx, s, dst, k, names)
 		if err != nil {
 			return nil, err
 		}
 		all = append(all, found...)
 	}
-	sort.SliceStable(all, func(i, j int) bool { return all[i].Score > all[j].Score })
+	sort.SliceStable(all, func(i, j int) bool {
+		if all[i].Score != all[j].Score {
+			return all[i].Score > all[j].Score
+		}
+		return all[i].ID < all[j].ID
+	})
+	all = oncePerID(all)
 	if k > 0 && len(all) > k {
 		all = all[:k]
 	}
 	return all, nil
 }
 
+// ── what a decision would hide ──────────────────────────────────────
+
+// maxBeside bounds how many decided routes between two assets are gone through, looking for
+// one that nobody decided on. The same route through another replica is not one more
+// (maxRepeats).
+const maxBeside = 32
+
+// besideDecided gives the routes a decision would hide. The search finds one route between an
+// entry and a sensitive asset, the likeliest; once somebody has suppressed or refuted it, what
+// is open between the two is the next one. So for each route found that is decided it gives the
+// routes that come after, up to the first that is not. Those on the way are decided too, and
+// are given as the first one is: a decision marks a route, it does not take it off the list.
+// Each says which route it stands behind (AttackPath.Beside).
+//
+// found are the routes as the search gives them, one for each replica of a workload: replicas
+// that differ have different ways on.
+func besideDecided(ctx context.Context, snap graph.Snapshot, found []AttackPath, decided map[string]bool) []AttackPath {
+	listed := make(map[string]bool, len(found))
+	var hiding []AttackPath
+	for _, p := range found {
+		listed[p.ID] = true
+		if decided[p.ID] && len(p.Steps) > 0 {
+			hiding = append(hiding, p)
+		}
+	}
+	if len(hiding) == 0 {
+		return nil
+	}
+
+	g := newWGraph(snap)
+	twins := map[string]routeKeys{}
+	twinsFor := func(dst string) routeKeys {
+		if _, replica := g.keys[dst]; !replica {
+			dst = "" // they are the same for every asset that is no replica
+		}
+		if twins[dst] == nil {
+			twins[dst] = g.twins(dst)
+		}
+		return twins[dst]
+	}
+	type walk struct {
+		from  AttackPath
+		names routeKeys
+	}
+	var walks []walk
+	had := map[[2]string]bool{}
+	for _, p := range hiding {
+		names := twinsFor(p.Target().ID)
+		if ends := [2]string{names.of(p.Source().ID), p.Target().ID}; !had[ends] { // twins have the same routes
+			had[ends] = true
+			walks = append(walks, walk{p, names})
+		}
+	}
+
+	beside := make([][]AttackPath, len(walks))
+	var unfinished atomic.Int64
+	eachOf(len(walks), func(i int, _ *scratch) {
+		w := walks[i]
+		last, passed, repeats := w.from.ID, map[string]bool{}, 0
+		for seq := range g.routes(ctx, w.from.Source().ID, w.from.Target().ID, w.names) {
+			id := pathID(g.nodesOf(seq))
+			if passed[id] {
+				if repeats++; repeats == maxRepeats {
+					unfinished.Add(1)
+					return
+				}
+				continue
+			}
+			if !listed[id] {
+				p := g.toAttackPath(seq)
+				p.Beside = last
+				beside[i] = append(beside[i], p)
+			}
+			if !decided[id] {
+				return
+			}
+			last, passed[id] = id, true
+			if len(passed) == maxBeside {
+				unfinished.Add(1)
+				return
+			}
+		}
+	})
+	if n := unfinished.Load(); n > 0 {
+		slog.Warn("analyzer: a route that nobody suppressed or refuted may be missing from the list: between some assets the search for one stopped at its bound",
+			"pairs", n, "decided_routes", maxBeside, "replicas", maxRepeats)
+	}
+	return slices.Concat(beside...)
+}
+
+// withBeside is the list with the routes a decision would hide in their place in the ranking.
+func withBeside(found, beside []AttackPath) []AttackPath {
+	if len(beside) == 0 {
+		return found
+	}
+	all := slices.Concat(found, beside)
+	Prioritize(all)
+	return oncePerID(all)
+}
+
+// besideOf returns the paths that are listed only because a likelier one is decided on.
+func besideOf(paths []AttackPath) []AttackPath {
+	var beside []AttackPath
+	for _, p := range paths {
+		if p.Beside != "" {
+			beside = append(beside, p)
+		}
+	}
+	return beside
+}
+
 // ── what-if ─────────────────────────────────────────────────────────
 
 // EdgeCut identifies edges to remove. An empty Type matches any edge between
-// From and To.
+// From and To. A cut holds for every replica of the two assets (ontology.RouteKey): what
+// closes a route - a policy, a security group, a role's permissions - acts on the workload,
+// and a cut of one pod's edge alone would leave the same route open through the next pod.
 type EdgeCut struct {
 	From string
 	To   string
@@ -340,17 +492,18 @@ func WhatIfFromWith(ctx context.Context, snap graph.Snapshot, before RiskSimulat
 	}
 	return WhatIfResult{
 		RemovedEdges: len(snap.Edges) - len(reduced.Edges),
-		Before:       FindCriticalPaths(snap),
-		After:        FindCriticalPaths(reduced),
+		Before:       oncePerID(FindCriticalPaths(snap)),
+		After:        oncePerID(FindCriticalPaths(reduced)),
 		BeforeRisk:   before,
 		AfterRisk:    after,
 	}, nil
 }
 
 func cutEdges(snap graph.Snapshot, cuts []EdgeCut) graph.Snapshot {
+	keys := routeKeysOf(snap.NodeByID())
 	matches := func(e ontology.Edge) bool {
 		for _, c := range cuts {
-			if c.From == e.From && c.To == e.To && (c.Type == "" || c.Type == e.Type) {
+			if keys.of(c.From) == keys.of(e.From) && keys.of(c.To) == keys.of(e.To) && (c.Type == "" || c.Type == e.Type) {
 				return true
 			}
 		}
@@ -377,16 +530,6 @@ func equalPrefix(path, prefix []string) bool {
 		}
 	}
 	return true
-}
-
-func containsPath(set []candPath, c candPath) bool {
-	key := pathKey(c.nodes)
-	for _, p := range set {
-		if pathKey(p.nodes) == key {
-			return true
-		}
-	}
-	return false
 }
 
 func pathKey(seq []string) string { return strings.Join(seq, ">") }

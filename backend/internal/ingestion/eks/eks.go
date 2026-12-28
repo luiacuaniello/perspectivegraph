@@ -23,7 +23,6 @@ package eks
 
 import (
 	"cmp"
-	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
@@ -76,7 +75,7 @@ func (*Collector) Source() string { return "eks" }
 
 func (c *Collector) Parse(r io.Reader, _ ingestion.Options) ([]ontology.Event, error) {
 	var b bundle
-	if err := json.NewDecoder(r).Decode(&b); err != nil {
+	if err := ingestion.Decode(r, ingestion.Document(&b, "clusters")); err != nil {
 		return nil, fmt.Errorf("decode eks bundle: %w", err)
 	}
 	g := &graph{nodes: map[string]ontology.Node{}}

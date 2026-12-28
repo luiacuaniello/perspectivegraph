@@ -1,6 +1,7 @@
 package analyzer
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
@@ -61,16 +62,21 @@ func TestPrioritizeRanksAndLabels(t *testing.T) {
 	}
 }
 
-// TestPriorityBlastRadius: an entry that opens several paths is weighted up.
+// TestPriorityBlastRadius: an entry that opens several paths is weighted up, by the assets
+// they lead to: another way to one of them, or to another replica of it, is no wider reach.
 func TestPriorityBlastRadius(t *testing.T) {
 	jewel := map[string]any{ontology.PropCrownJewel: true, ontology.PropCrownJewelBasis: "tagged"}
-	// three paths share entry "shared", one path is alone.
-	shared1 := pathTo("shared", 0.5, 0.5, false, false, "medium", jewel)
-	shared2 := pathTo("shared", 0.5, 0.5, false, false, "medium", jewel)
-	shared3 := pathTo("shared", 0.5, 0.5, false, false, "medium", jewel)
+	to := func(asset string, workload any) AttackPath {
+		p := pathTo("shared", 0.5, 0.5, false, false, "medium", map[string]any{ontology.PropCrownJewel: true,
+			ontology.PropCrownJewelBasis: "tagged", ontology.PropWorkload: workload})
+		p.Nodes[1].ID = asset
+		return p
+	}
+	// three assets reached from entry "shared" by six paths, one path is alone.
 	lone := pathTo("lone", 0.5, 0.5, false, false, "medium", jewel)
 
-	paths := []AttackPath{lone, shared1, shared2, shared3}
+	paths := []AttackPath{lone, to("a", nil), to("b", nil), to("b", nil), to("b", nil),
+		to("db-0", "prod/StatefulSet/db"), to("db-1", "prod/StatefulSet/db")}
 	Prioritize(paths)
 
 	if find(paths, "shared").Priority <= find(paths, "lone").Priority {
@@ -140,6 +146,7 @@ func TestVerdictsReBandWhereShown(t *testing.T) {
 	for i := range paths {
 		paths[i].ID = paths[i].Source().ID
 	}
+	paths[3].Nodes[0].Properties = map[string]any{ontology.PropRuntimeAlert: true, ontology.PropRuntimeAlertAt: "2026-12-28T14:05:09Z"}
 	Prioritize(paths)
 	before := map[string]float64{}
 	for _, p := range paths {
@@ -162,6 +169,8 @@ func TestVerdictsReBandWhereShown(t *testing.T) {
 	}
 	if p := byID["live"]; p.PriorityLabel != "P1" || !hasFactor(p.PriorityFactors, "evidence conflict: refuted by caldera") {
 		t.Errorf("refuted but live: %s %v - a failed test does not undo a runtime alert", p.PriorityLabel, p.PriorityFactors)
+	} else if !strings.Contains(p.PriorityReason, "a runtime alert fired on this route (2026-12-28 14:05 UTC), but caldera") {
+		t.Errorf("refuted but live: %q - want when the alert fired, which may be the test itself", p.PriorityReason)
 	}
 	for i := 1; i < len(shown); i++ {
 		if shown[i].Priority > shown[i-1].Priority {

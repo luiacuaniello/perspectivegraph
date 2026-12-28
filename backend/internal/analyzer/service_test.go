@@ -28,11 +28,13 @@ func (r *recordingSink) OnCriticalPaths(_ context.Context, tenant string, paths 
 type recordingObserver struct {
 	passes int
 	nodes  []int
+	paths  []AttackPath // of the last pass
 }
 
-func (r *recordingObserver) ObservePass(_ string, snap graph.Snapshot, _ []AttackPath) {
+func (r *recordingObserver) ObservePass(_ string, snap graph.Snapshot, paths []AttackPath) {
 	r.passes++
 	r.nodes = append(r.nodes, len(snap.Nodes))
+	r.paths = paths
 }
 
 type fakeLeader struct{ leader bool }

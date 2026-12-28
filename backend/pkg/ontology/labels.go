@@ -1,6 +1,10 @@
 package ontology
 
-import "fmt"
+import (
+	"cmp"
+	"fmt"
+	"strings"
+)
 
 // Label is the type of a graph vertex (V). The set of labels is the shared
 // vocabulary that every collector must map its findings onto.
@@ -127,6 +131,46 @@ func ValidateVocabulary(ev Event) error {
 	return nil
 }
 
+// flags are the node properties that are read as true or false.
+var flags = []string{
+	PropInternetExposed, PropNetworkExposed, PropCredentialExposed, PropPublicAccess, PropCrownJewel,
+	PropTaggedNotSensitive, PropPoliciesRead, PropRuntimeAlert, PropKEV, PropSigned, PropSecretsScrubbed,
+}
+
+// ValidateValues reports the first value in ev that can never be right, by its place in the
+// event: an element without an id or an end, a flag that is neither true nor false, a
+// probability that is none. Nobody reads the string "true" as a flag, and 50 for 50% counts
+// as a certainty. A flag that is null is one not given, and so is a probability of 0.
+func ValidateValues(ev Event) error {
+	for i, n := range ev.Nodes {
+		if strings.TrimSpace(n.ID) == "" {
+			return fmt.Errorf(".nodes[%d] (%q): it has no id", i, Truncate(n.Name))
+		}
+		for _, flag := range flags {
+			v := n.Properties[flag]
+			if _, ok := v.(bool); !ok && v != nil {
+				return fmt.Errorf(".nodes[%d] (%q): %s is %s, and must be true or false, without quotes",
+					i, Truncate(cmp.Or(n.Name, n.ID)), flag, Truncate(fmt.Sprintf("%#v", v)))
+			}
+		}
+	}
+	for i, e := range ev.Edges {
+		wrong := ""
+		switch p := e.ExploitProbability; {
+		case strings.TrimSpace(e.From) == "":
+			wrong = "it has no from"
+		case strings.TrimSpace(e.To) == "":
+			wrong = "it has no to"
+		case p < 0 || p > 1:
+			wrong = fmt.Sprintf("exploit_probability is %v, and must be between 0 and 1 (50%% is 0.5)", p)
+		default:
+			continue
+		}
+		return fmt.Errorf(".edges[%d] (%s %q -> %q): %s", i, Truncate(string(e.Type)), Truncate(e.From), Truncate(e.To), wrong)
+	}
+	return nil
+}
+
 // Truncate bounds a rejected value before it reaches an error message or a log line:
 // the value is attacker-supplied, and an unbounded one turns a rejection into a way to
 // write a page of text into the operator's logs.
@@ -186,6 +230,12 @@ const (
 	// forge, and therefore the one the analyzer must be able to rank below an
 	// authoritative classification.
 	CrownJewelBasisTagged = "tagged"
+	// CrownJewelBasisInferred begins the basis of a mark that is only a guess from the name.
+	CrownJewelBasisInferred = "inferred:"
+	// PropTaggedNotSensitive (bool) is an owner's no: the tags of a data store say that it
+	// holds nothing sensitive. It cancels a guess from the name and nothing else (Node.Bool).
+	// Written false where the tags do not say it, so the guess counts again once they stop.
+	PropTaggedNotSensitive = "tagged_not_sensitive"
 	// PropClassification (string) is an asset's data classification from a real
 	// classifier (Macie/DLP/tag policy): pii | phi | pci | financial | secret | … -
 	// authoritative evidence that the asset holds something worth stealing.
@@ -199,6 +249,11 @@ const (
 	PropSeverity = "severity"
 	// PropCVSS (float64) - base CVSS score when known.
 	PropCVSS = "cvss"
+	// PropFixedVersion (string) - the version of the package that no longer has the
+	// vulnerability; "" when there is none yet. Each package has its own, so the edge from a
+	// package to a CVE carries it, with that package's severity. On the CVE itself stand those
+	// of one of the packages that have it.
+	PropFixedVersion = "fixed_version"
 
 	// Threat-intel enrichment on CVE nodes (see internal/threatintel).
 	// PropKEV (bool) - the CVE is in CISA's Known Exploited Vulnerabilities
@@ -217,8 +272,10 @@ const (
 
 	// Runtime context, attached by the Falco collector. A node with an active
 	// runtime alert means an attack path through it is being *actively*
-	// exercised, not merely theoretical.
+	// exercised, not merely theoretical. A store hands out PropRuntimeAlert only while the
+	// node's latest alert is recent (graph.SetAlertWindow); the rest stays.
 	PropRuntimeAlert    = "runtime_alert"    // bool
+	PropRuntimeAlertAt  = "runtime_alert_at" // string - when it fired, RFC 3339 in UTC
 	PropRuntimeRule     = "runtime_rule"     // string - the Falco rule that fired
 	PropRuntimePriority = "runtime_priority" // string - Critical/Warning/…
 
@@ -226,6 +283,11 @@ const (
 	// link a runtime/cloud container to the image a scanner reported on.
 	PropImageRef = "image_ref" // "repo:tag"
 	PropARN      = "arn"       // cloud resource ARN
+
+	// PropImageRefs (string, comma-separated) is the image of every container of a pod, where
+	// PropImageRef is the first one's: "repo:tag", or "repo:tag@sha256:…" where the digest that
+	// runs is known. The resolver follows it in place of PropImageRef.
+	PropImageRefs = "image_refs"
 
 	// PropAccount is the cloud account an asset belongs to (an AWS account id, a
 	// subscription, a project). A real estate is several accounts, and the native
@@ -239,6 +301,11 @@ const (
 	// same image everywhere, and keeping it one node is what lets a single finding
 	// light up every account that runs it.
 	PropAccount = "account" // string - e.g. "123456789012"
+
+	// PropWorkload names what replaces an asset by another of its kind when it goes away: the
+	// controller of a pod, the autoscaling group of an instance, qualified by all that makes
+	// it unique in the estate. A route through the asset is named by it (see RouteKey).
+	PropWorkload = "workload" // string - e.g. "cluster=prod/payments/Deployment/api"
 
 	// PropPoliciesRead (bool) says that every policy of an identity was read, so what the
 	// graph draws from it is all that it may do of what the graph follows, and nothing drawn

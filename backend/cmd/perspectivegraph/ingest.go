@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -25,7 +26,7 @@ import (
 //
 //	perspectivegraph ingest trivy trivy.json
 //	perspectivegraph ingest -slug acme/app -sha "$GITHUB_SHA" -pr 42 semgrep semgrep.json
-//	kubectl get … -A -o json | perspectivegraph ingest -cluster prod-eu k8s -
+//	kubectl get … -A -o json > cluster.json && perspectivegraph ingest -cluster prod-eu k8s cluster.json
 //
 // The endpoint is INGEST_URL (-url); the secret is INGEST_HMAC_SECRET, or the file
 // INGEST_HMAC_SECRET_FILE names (-hmac-secret). Only the v2 signature is sent: it covers the
@@ -102,29 +103,52 @@ func runIngest(args []string, stdin io.Reader, stdout io.Writer) error {
 	if accepted.Batch != "" {
 		fmt.Fprintf(stdout, " (batch %s)", accepted.Batch)
 	}
-	fmt.Fprintln(stdout)
+	fmt.Fprintf(stdout, ", %d node(s), %d edge(s)\n", accepted.Nodes, accepted.Edges)
+	if len(accepted.Ignored) > 0 {
+		var types []string
+		for _, t := range slices.Sorted(maps.Keys(accepted.Ignored)) {
+			types = append(types, fmt.Sprintf("%s (%d)", t, accepted.Ignored[t]))
+		}
+		fmt.Fprintf(stdout, "left out, of types this source does not read: %s\n", strings.Join(types, ", "))
+	} else if accepted.Nodes == 0 && accepted.Edges == 0 {
+		fmt.Fprintf(stdout, "warning: the report put nothing on the graph: it is empty, or not one that %s reads\n", source)
+	}
+	for _, w := range accepted.Warnings {
+		fmt.Fprintf(stdout, "warning: %s\n", w)
+	}
+	// The report was taken, but it is not what it was sent as. That ends in an error, for the
+	// cron job nobody watches.
+	var incomplete error
+	if accepted.Incomplete != "" {
+		incomplete = errors.New(accepted.Incomplete)
+	}
 
 	if !*wait {
-		return nil
+		return incomplete
 	}
 	if accepted.Batch == "" {
-		return errors.New("-wait: this engine does not report batches, so there is nothing to wait for")
+		return errors.Join(incomplete, errors.New("-wait: this engine does not report batches, so there is nothing to wait for"))
 	}
 	applied, done, err := waitForBatch(client, *api, *token, accepted.Batch, deadlineFrom(*timeout), 2*time.Second)
 	if err != nil {
-		return fmt.Errorf("-wait: %w", err)
+		return errors.Join(incomplete, fmt.Errorf("-wait: %w", err))
 	}
 	if !done {
-		return fmt.Errorf("-wait: batch %s not applied within %s", accepted.Batch, *timeout)
+		return errors.Join(incomplete, fmt.Errorf("-wait: batch %s not applied within %s", accepted.Batch, *timeout))
 	}
 	fmt.Fprintf(stdout, "applied to the graph at %s\n", applied.UTC().Format(time.RFC3339))
-	return nil
+	return incomplete
 }
 
 type ingestReply struct {
-	Events int    `json:"accepted_events"`
-	Batch  string `json:"batch"`
-	Status string `json:"-"` // the HTTP status, e.g. "202 Accepted"
+	Events     int            `json:"accepted_events"`
+	Nodes      int            `json:"nodes"`
+	Edges      int            `json:"edges"`
+	Batch      string         `json:"batch"`
+	Incomplete string         `json:"incomplete"`
+	Ignored    map[string]int `json:"ignored"`
+	Warnings   []string       `json:"warnings"`
+	Status     string         `json:"-"` // the HTTP status, e.g. "202 Accepted"
 }
 
 // ingestSecret is the flag, else INGEST_HMAC_SECRET, else the file INGEST_HMAC_SECRET_FILE
@@ -233,10 +257,10 @@ func sendReport(client *http.Client, base, source, tenant, secret string, q url.
 		return ingestReply{}, tryAgain, fmt.Errorf("POST /ingest/%s: %w", source, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	rb, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+	rb, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode >= 300 {
 		then := giveUp
-		msg := strings.TrimSpace(string(rb))
+		msg := strings.TrimSpace(string(rb[:min(len(rb), 4<<10)]))
 		switch {
 		case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
 			then = tryAgain

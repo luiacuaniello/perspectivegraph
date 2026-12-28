@@ -3,6 +3,7 @@ package trivy
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"strings"
 	"testing"
@@ -124,6 +125,93 @@ func TestParse(t *testing.T) {
 	}
 	if log4shell.Properties[ontology.PropCVSS] != 10.0 {
 		t.Errorf("cvss = %v, want 10.0 (max across sources)", log4shell.Properties[ontology.PropCVSS])
+	}
+}
+
+// One CVE is in packages of different makers, and each has a fix and a severity of its own.
+// They are on the way from each package to the CVE; the CVE is one asset and keeps the first.
+func TestEachPackageHasItsOwnFix(t *testing.T) {
+	events, err := New().Parse(strings.NewReader(`{"ArtifactName": "acme/edge:1", "ArtifactType": "container_image", "Results": [
+		{"Class": "os-pkgs", "Type": "debian", "Vulnerabilities": [{"VulnerabilityID": "CVE-2023-44487",
+			"PkgName": "libnghttp2-14", "InstalledVersion": "1.52.0-1", "FixedVersion": "1.52.0-1+deb12u1", "Severity": "high"}]},
+		{"Class": "lang-pkgs", "Type": "gobinary", "Vulnerabilities": [
+			{"VulnerabilityID": "CVE-2023-44487", "PkgName": "golang.org/x/net", "InstalledVersion": "v0.7.0", "FixedVersion": "0.17.0", "Severity": "MEDIUM"},
+			{"VulnerabilityID": "CVE-2023-44487", "PkgName": "acme.dev/h2", "InstalledVersion": "v0.1.0", "Severity": "HIGH"}]}]}`), ingestion.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := map[string]string{}
+	for _, n := range events[0].Nodes {
+		names[n.ID] = n.Name
+	}
+	got := map[string]string{}
+	for _, e := range events[0].Edges {
+		if e.Type == ontology.EdgeAffects {
+			got[names[e.From]] = fmt.Sprintf("%v %v %v", e.Properties[ontology.PropSeverity], e.ExploitProbability, e.Properties[ontology.PropFixedVersion])
+		}
+	}
+	if want := map[string]string{"libnghttp2-14@1.52.0-1": "HIGH 0.7 1.52.0-1+deb12u1",
+		"golang.org/x/net@v0.7.0": "MEDIUM 0.4 0.17.0", "acme.dev/h2@v0.1.0": "HIGH 0.7 "}; !maps.Equal(got, want) {
+		t.Errorf("the packages report %v, want %v", got, want)
+	}
+}
+
+// A score nobody gave is not a score of 0, which would read as harmless and be shown as one.
+// An advisory scored with CVSS 4 alone has a score.
+func TestCVSSIsLeftOutWhenNoneIsKnown(t *testing.T) {
+	for scores, want := range map[string]any{
+		`{"nvd": {"V3Score": 7.5, "V40Score": 9.3}, "ghsa": {"V3Score": 5.3}}`: 7.5,
+		`{"ghsa": {"V40Score": 8.7}, "nvd": {"V2Score": 5}}`:                   8.7,
+		`{"nvd": {"V2Score": 5}}`:                                              nil,
+		`{}`:                                                                   nil,
+	} {
+		events, err := New().Parse(strings.NewReader(`{"ArtifactName": "a:1", "Results": [{"Vulnerabilities": [
+			{"VulnerabilityID": "CVE-2024-1", "PkgName": "p", "InstalledVersion": "1", "Severity": "HIGH", "CVSS": `+scores+`}]}]}`), ingestion.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cve := events[0].Nodes[len(events[0].Nodes)-1]
+		if got, has := cve.Properties[ontology.PropCVSS]; got != want || has != (want != nil) {
+			t.Errorf("with the scores %s, cvss = %v (written: %v), want %v", scores, got, has, want)
+		}
+	}
+}
+
+// For a scan of files Trivy has only the path it was given, "." for most. Two projects were
+// one asset, with the libraries and the CVEs of both.
+func TestAScanOfFilesIsNamedAfterItsProject(t *testing.T) {
+	for _, tc := range []struct {
+		kind, path string
+		opts       ingestion.Options
+		want       string
+		remark     bool
+	}{
+		{"filesystem", ".", ingestion.Options{Repository: "payments-api", RepoSlug: "acme/payments-api"}, "./payments-api", false},
+		{"filesystem", ".", ingestion.Options{RepoSlug: "acme/payments-api"}, "./acme/payments-api", false},
+		{"filesystem", "./backend/", ingestion.Options{Repository: "shop"}, "./shop/backend", false},
+		{"filesystem", "/github/workspace", ingestion.Options{Repository: "shop"}, "./shop", false},
+		{"filesystem", "..", ingestion.Options{Repository: "shop"}, "./shop", false},
+		{"filesystem", "./payments-api", ingestion.Options{}, "./payments-api", false},
+		{"filesystem", "payments-api", ingestion.Options{}, "./payments-api", false},
+		{"filesystem", ".", ingestion.Options{}, ".", true},
+		{"filesystem", "/src", ingestion.Options{}, "/src", true},
+		{"repository", ".", ingestion.Options{Repository: "shop"}, "./shop", false},
+		{"repository", "https://github.com/acme/shop", ingestion.Options{Repository: "shop"}, "https://github.com/acme/shop", false},
+		{"container_image", "acme/shop:1", ingestion.Options{Repository: "shop", RepoSlug: "acme/shop"}, "acme/shop:1", false},
+	} {
+		var notes ingestion.Notes
+		tc.opts.Notes = &notes
+		events, err := New().Parse(strings.NewReader(`{"ArtifactName": "`+tc.path+`", "ArtifactType": "`+tc.kind+`"}`), tc.opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := events[0].Nodes[0]
+		if n.Name != tc.want || n.ID != ontology.NewID(ontology.LabelImage, tc.want) {
+			t.Errorf("%s %s of %+v is %q, want %q", tc.kind, tc.path, tc.opts, n.Name, tc.want)
+		}
+		if remarked := len(notes.Warnings) == 1 && strings.Contains(notes.Warnings[0], `"`+tc.path+`"`); remarked != tc.remark || !remarked && notes.Warnings != nil {
+			t.Errorf("%s %s: remarks %q, want one on the path: %v", tc.kind, tc.path, notes.Warnings, tc.remark)
+		}
 	}
 }
 
@@ -256,6 +344,38 @@ func TestImageNameForArchiveScans(t *testing.T) {
 	}
 }
 
+// A scan by tag names the image by its digest as well, so that a workload pinned to the
+// digest meets what it found. One by digest has nothing to add, and files have no digest.
+func TestAScanByTagIsMetByTheDigest(t *testing.T) {
+	const digests = `["registry.io/app@sha256:ab","mirror.io/app@sha256:ab"]`
+	for _, tc := range []struct{ artifact, typ, want string }{
+		{"registry.io/app:1.0", "container_image", "registry.io/app@sha256:ab->registry.io/app:1.0 mirror.io/app@sha256:ab->registry.io/app:1.0"},
+		{"registry.io/app@sha256:ab", "container_image", ""},
+		{"registry.io/app:1.0@sha256:ab", "container_image", ""},
+		{"app", "filesystem", ""},
+	} {
+		evs, err := New().Parse(strings.NewReader(fmt.Sprintf(`{"ArtifactName":"%s","ArtifactType":"%s","Metadata":{"RepoDigests":%s},"Results":[{"Class":"os-pkgs"}]}`,
+			tc.artifact, tc.typ, digests)), ingestion.Options{RepoSlug: "acme/app", CommitSHA: "abc"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		name := map[string]string{}
+		for _, n := range evs[0].Nodes {
+			name[n.ID] = n.Name
+			if n.Properties[ontology.PropCommitSHA] != "abc" {
+				t.Errorf("%s: %s does not carry the commit it was scanned for", tc.artifact, n.Name)
+			}
+		}
+		var got []string
+		for _, e := range evs[0].Edges {
+			got = append(got, name[e.From]+"->"+name[e.To])
+		}
+		if strings.Join(got, " ") != tc.want {
+			t.Errorf("%s: %q, want %q", tc.artifact, got, tc.want)
+		}
+	}
+}
+
 // A scan retracts the CVEs it no longer lists only when it describes its image in full:
 // an image scanned by reference, with something scanned, outside a pull request.
 func TestWhenATrivyScanIsComplete(t *testing.T) {
@@ -271,6 +391,12 @@ func TestWhenATrivyScanIsComplete(t *testing.T) {
 		{"an untagged archive", "image.tar", "container_image", `[{"Target":"app"}]`, ingestion.Options{}, ""},
 		{"a report that scanned nothing", "app:1.0", "container_image", `null`, ingestion.Options{}, ""},
 		{"a pull request's scan", "app:1.0", "container_image", `[{"Target":"app"}]`, ingestion.Options{RepoSlug: "acme/app", CommitSHA: "abc"}, ""},
+		{"packages without a CVE", "app:1.0", "container_image", `[{"Target":"app (alpine 3.20)","Class":"os-pkgs","Type":"alpine"}]`, ingestion.Options{}, "image:app:1.0"},
+		{"packages of a language, and secrets", "app:1.0", "container_image", `[{"Target":"/app/.env","Class":"secret"},{"Target":"app","Class":"lang-pkgs"}]`, ingestion.Options{}, "image:app:1.0"},
+		{"a scan for secrets alone", "app:1.0", "container_image", `[{"Target":"/app/.env","Class":"secret","Secrets":[{"RuleID":"aws-access-key-id"}]}]`, ingestion.Options{}, ""},
+		{"a scan for licenses alone", "app:1.0", "container_image", `[{"Target":"OS Packages","Class":"license","Licenses":[{"PkgName":"bash"}]},{"Target":"Loose File License(s)","Class":"license-file"}]`, ingestion.Options{}, ""},
+		{"a scan for misconfigurations alone", "app:1.0", "container_image", `[{"Target":"Dockerfile","Class":"config","Type":"dockerfile"}]`, ingestion.Options{}, ""},
+		{"vulnerabilities of a class not known here", "app:1.0", "container_image", `[{"Target":"app","Class":"new-pkgs","Vulnerabilities":[]}]`, ingestion.Options{}, "image:app:1.0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			evs, err := New().Parse(strings.NewReader(fmt.Sprintf(image, tc.artifact, tc.typ, tc.results)), tc.opts)

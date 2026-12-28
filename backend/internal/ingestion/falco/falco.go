@@ -6,7 +6,7 @@
 // runtime annotation on the affected Container node (runtime_alert=true). The
 // analyzer then flags any attack path that traverses such a node as *actively
 // confirmed* rather than merely theoretical, which is what should jump the
-// queue for a responder.
+// queue for a responder - for as long as the alert is recent (graph.SetAlertWindow).
 //
 // Input may be a single Falco JSON alert, a JSON array, or newline-delimited
 // JSON (as emitted by `falco -o json_output=true` or falcosidekick).
@@ -15,8 +15,10 @@ package falco
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
@@ -25,6 +27,7 @@ import (
 )
 
 type alert struct {
+	Hostname     string         `json:"hostname"` // the machine Falco runs on
 	Rule         string         `json:"rule"`
 	Priority     string         `json:"priority"`
 	Output       string         `json:"output"`
@@ -42,9 +45,14 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 	if err != nil {
 		return nil, err
 	}
+	if len(alerts) > 0 && !slices.ContainsFunc(alerts, func(a alert) bool { return a.Rule != "" || a.Output != "" || a.OutputFields != nil }) {
+		return nil, errors.New("decode falco alert: it has no rule, output or output_fields, so it is another document; nothing of it was taken")
+	}
 
-	// One node per affected container; keep the highest-priority alert.
+	// One node per affected container; keep its latest alert.
 	containers := map[string]ontology.Node{}
+	kept := map[string]alert{}
+	nameless := 0
 	for _, a := range alerts {
 		name := fieldStr(a.OutputFields, "container.name")
 		if name == "" {
@@ -60,32 +68,49 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 		// container's own name, which the dump never uses: the alert sat on a node of its
 		// own and no route through the pod was ever runtime-confirmed. Outside Kubernetes
 		// the container's name is all there is.
-		id, nodeName := ontology.NewID(ontology.LabelContainer, name), name
+		label, containerID := ontology.LabelContainer, fieldStr(a.OutputFields, "container.id")
+		id, nodeName := ontology.NewID(label, name), name
 		if pod != "" && ns != "" {
-			id, nodeName = ingestion.KubeID(ontology.LabelContainer, opts.Cluster, ns+"/"+pod), pod
+			id, nodeName = ingestion.KubeID(label, opts.Cluster, ns+"/"+pod), pod
+		} else if containerID == "host" || containerID == "" && name == "host" {
+			// So Falco calls what runs in no container. It is an alert of the machine, and
+			// "host" is the word for it on every machine.
+			if a.Hostname != "" {
+				label, nodeName = ontology.LabelVirtualMachine, a.Hostname
+				id = ingestion.KubeID(label, opts.Cluster, a.Hostname)
+			} else {
+				nameless++
+			}
 		}
 
 		incoming := ontology.Node{
 			ID:    id,
-			Label: ontology.LabelContainer,
+			Label: label,
 			Name:  nodeName,
 			Properties: map[string]any{
-				"container_name":             name,
-				ontology.PropRuntimeAlert:    true,
-				ontology.PropRuntimeRule:     a.Rule,
-				ontology.PropRuntimePriority: a.Priority,
-				"runtime_output":             a.Output,
-				"k8s_pod":                    fieldStr(a.OutputFields, "k8s.pod.name"),
-				"k8s_ns":                     fieldStr(a.OutputFields, "k8s.ns.name"),
-				"proc_cmdline":               fieldStr(a.OutputFields, "proc.cmdline"),
+				"container_name": name,
+				"k8s_pod":        fieldStr(a.OutputFields, "k8s.pod.name"),
+				"k8s_ns":         fieldStr(a.OutputFields, "k8s.ns.name"),
 			},
+		}
+		if a.counts() {
+			incoming.Properties[ontology.PropRuntimeAlert] = true
+			incoming.Properties[ontology.PropRuntimeAlertAt] = a.Time // read, and checked, where it is stored
+			incoming.Properties[ontology.PropRuntimeRule] = a.Rule
+			incoming.Properties[ontology.PropRuntimePriority] = a.Priority
+			incoming.Properties["runtime_output"] = a.Output
+			incoming.Properties["proc_cmdline"] = fieldStr(a.OutputFields, "proc.cmdline")
 		}
 		if ref := imageRef(a.OutputFields); ref != "" {
 			incoming.Properties[ontology.PropImageRef] = ref // lets the resolver link to the scanned image
 		}
-		if cur, ok := containers[id]; !ok || severityRank(a.Priority) > severityRank(cur.Properties[ontology.PropRuntimePriority]) {
-			containers[id] = incoming
+		if cur, ok := kept[id]; !ok || a.instead(cur) {
+			containers[id], kept[id] = incoming, a
 		}
+	}
+
+	if nameless > 0 {
+		opts.Notes.Warn(`%d alert(s) of a machine do not say which, as Falco's "hostname" does: they are on "host", with those of every other machine`, nameless)
 	}
 
 	nodes := make([]ontology.Node, 0, len(containers))
@@ -99,6 +124,40 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 		ObservedAt: time.Now().UTC(),
 		Nodes:      nodes,
 	}}, nil
+}
+
+// counts reports whether the alert marks its container. Informational and Debug are Falco's
+// levels for a log; its rules for what an attacker does, a shell in a container among them,
+// start at Notice.
+func (a alert) counts() bool {
+	switch strings.ToLower(a.Priority) {
+	case "informational", "info", "debug":
+		return false
+	}
+	return true
+}
+
+// instead reports whether a is kept in place of b, another alert on the same container: one
+// that counts before one that does not, then the later - without a time it fired just now -
+// and of two that fired together the more severe.
+func (a alert) instead(b alert) bool {
+	if a.counts() != b.counts() {
+		return a.counts()
+	}
+	at, dated := a.firedAt()
+	bt, bDated := b.firedAt()
+	if dated != bDated {
+		return !dated
+	}
+	if !at.Equal(bt) {
+		return at.After(bt)
+	}
+	return severityRank(a.Priority) > severityRank(b.Priority)
+}
+
+func (a alert) firedAt() (time.Time, bool) {
+	t, err := time.Parse(time.RFC3339, a.Time)
+	return t, err == nil
 }
 
 // decode accepts a single alert (compact or pretty-printed), a JSON array, or
@@ -161,9 +220,9 @@ func fieldStr(m map[string]any, key string) string {
 	return s
 }
 
-// severityRank orders Falco priorities so we keep the most urgent alert.
-func severityRank(p any) int {
-	switch strings.ToLower(fmt.Sprint(p)) {
+// severityRank orders Falco priorities, the most urgent highest.
+func severityRank(p string) int {
+	switch strings.ToLower(p) {
 	case "emergency":
 		return 7
 	case "alert":

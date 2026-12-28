@@ -12,9 +12,11 @@ package threatintel
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"math"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,11 +32,24 @@ const (
 	epssBatchSize  = 100
 )
 
-// Intel is the per-CVE enrichment.
+// TTL is how long what a feed answered is used before it is asked again.
+const TTL = 6 * time.Hour
+
+// retryAfter is how long a feed that failed is left alone. Without it an unreachable feed
+// would be tried, and its timeout waited for, at every event that names a CVE.
+const retryAfter = 10 * time.Minute
+
+// Intel is what the feeds say about one CVE. That a feed does not list it is an answer;
+// that the feed could not be read is none, and must not replace what is known already.
+// KEVRead and EPSSRead tell the two apart, and the zero Intel is "neither was read".
 type Intel struct {
-	EPSS       float64 // P(exploitation within 30 days), [0,1]
+	EPSS       float64 // P(exploitation within 30 days), [0,1]; 0 when EPSS does not score it
 	Percentile float64 // EPSS percentile rank, [0,1]
-	KEV        bool    // present in CISA's Known Exploited Vulnerabilities catalog
+	EPSSRead   bool
+
+	KEV      bool      // present in CISA's Known Exploited Vulnerabilities catalog
+	KEVAdded time.Time // the day it entered the catalog; zero when the catalog does not say
+	KEVRead  bool
 }
 
 // EdgeProbability upgrades a severity-derived fallback with observed intel:
@@ -122,8 +137,8 @@ func (i Intel) Basis() string {
 // Source returns intel for a set of CVE ids.
 type Source interface {
 	Enabled() bool
-	// Scores returns intel for the requested CVEs; CVEs with neither KEV nor
-	// EPSS data are omitted. Network failures degrade gracefully to cache.
+	// Scores returns what the feeds say about the requested CVEs. A feed that cannot be
+	// read is no error: the CVEs come back without its answer (see Intel).
 	Scores(ctx context.Context, cves []string) map[string]Intel
 }
 
@@ -149,109 +164,128 @@ func New(enabled bool, kevURL, epssURL string) Source {
 		kevURL:  kevURL,
 		epssURL: epssURL,
 		client:  &http.Client{Timeout: 12 * time.Second},
-		ttl:     6 * time.Hour,
-		kev:     map[string]bool{},
-		epss:    map[string]Intel{},
-		epssAt:  map[string]time.Time{},
+		now:     time.Now,
+		epss:    map[string]epssAnswer{},
 	}
 }
 
-// Live fetches from CISA KEV and FIRST EPSS, caching results with a TTL.
+// Live fetches from CISA KEV and FIRST EPSS, caching what they answer for TTL.
 type Live struct {
 	kevURL, epssURL string
 	client          *http.Client
-	ttl             time.Duration
+	now             func() time.Time
 
-	mu     sync.Mutex
-	kev    map[string]bool
-	kevAt  time.Time
-	epss   map[string]Intel
-	epssAt map[string]time.Time // last fetch attempt per CVE (incl. misses)
+	mu        sync.Mutex
+	kev       map[string]time.Time // the catalog: each CVE, and the day it was added
+	kevAt     time.Time            // when it was read
+	kevRetry  time.Time            // after a failure, when to try again
+	epss      map[string]epssAnswer
+	epssRetry time.Time
+}
+
+// epssAnswer is what EPSS answered for one CVE, a score of 0 included, and when.
+type epssAnswer struct {
+	Intel
+	at time.Time
 }
 
 func (l *Live) Enabled() bool { return true }
+
+// cveID is the only kind of id the feeds list. A scanner also reports GHSA, DLA or TEMP
+// ids; what the feeds say of those is known without asking.
+var cveID = regexp.MustCompile(`^CVE-\d{4}-\d{4,}$`)
 
 func (l *Live) Scores(ctx context.Context, cves []string) map[string]Intel {
 	if len(cves) == 0 {
 		return nil
 	}
-	l.ensureKEV(ctx)
-	l.ensureEPSS(ctx, cves)
+	now := l.now()
+	l.ensureKEV(ctx, now)
+	l.ensureEPSS(ctx, now, cves)
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	out := map[string]Intel{}
+	out := make(map[string]Intel, len(cves))
 	for _, cve := range cves {
-		in := Intel{KEV: l.kev[cve]}
-		if e, ok := l.epss[cve]; ok {
-			in.EPSS, in.Percentile = e.EPSS, e.Percentile
+		// A catalog that could not be read again still tells which CVEs it named. One that it
+		// did not name may have been added since.
+		added, listed := l.kev[cve]
+		in := Intel{KEV: listed, KEVAdded: added, KEVRead: listed || now.Sub(l.kevAt) < TTL}
+		if e, ok := l.epss[cve]; ok && now.Sub(e.at) < TTL {
+			in.EPSS, in.Percentile, in.EPSSRead = e.EPSS, e.Percentile, true
 		}
-		if in.KEV || in.EPSS > 0 {
-			out[cve] = in
+		if !cveID.MatchString(cve) {
+			in.KEVRead, in.EPSSRead = true, true
 		}
+		out[cve] = in
 	}
 	return out
 }
 
-func (l *Live) ensureKEV(ctx context.Context) {
+func (l *Live) ensureKEV(ctx context.Context, now time.Time) {
 	l.mu.Lock()
-	fresh := len(l.kev) > 0 && time.Since(l.kevAt) < l.ttl
+	skip := now.Sub(l.kevAt) < TTL || now.Before(l.kevRetry)
 	l.mu.Unlock()
-	if fresh {
+	if skip {
 		return
 	}
-	var resp struct {
-		Vulnerabilities []struct {
-			CveID string `json:"cveID"`
-		} `json:"vulnerabilities"`
-	}
-	if err := httpx.Do(ctx, l.client, http.MethodGet, l.kevURL, nil, "", nil, &resp); err != nil {
-		slog.Warn("threatintel: KEV fetch failed (using cache)", "err", err)
+	set, err := fetchKEV(ctx, l.client, l.kevURL)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err != nil {
+		slog.Warn("threatintel: KEV could not be read; the graph keeps what it knows", "err", err, "retry_after", retryAfter)
+		l.kevRetry = now.Add(retryAfter)
 		return
 	}
-	set := make(map[string]bool, len(resp.Vulnerabilities))
-	for _, v := range resp.Vulnerabilities {
-		set[v.CveID] = true
-	}
-	l.mu.Lock()
-	l.kev, l.kevAt = set, time.Now()
-	l.mu.Unlock()
+	l.kev, l.kevAt = set, now
 }
 
-func (l *Live) ensureEPSS(ctx context.Context, cves []string) {
+func fetchKEV(ctx context.Context, client *http.Client, url string) (map[string]time.Time, error) {
+	var resp struct {
+		Vulnerabilities []struct {
+			CveID     string `json:"cveID"`
+			DateAdded string `json:"dateAdded"`
+		} `json:"vulnerabilities"`
+	}
+	if err := httpx.Do(ctx, client, http.MethodGet, url, nil, "", nil, &resp); err != nil {
+		return nil, err
+	}
+	if len(resp.Vulnerabilities) == 0 {
+		return nil, errors.New("the answer lists no vulnerability")
+	}
+	set := make(map[string]time.Time, len(resp.Vulnerabilities))
+	for _, v := range resp.Vulnerabilities {
+		set[v.CveID], _ = time.Parse(time.DateOnly, v.DateAdded)
+	}
+	return set, nil
+}
+
+func (l *Live) ensureEPSS(ctx context.Context, now time.Time, cves []string) {
 	l.mu.Lock()
 	var need []string
-	for _, c := range cves {
-		if at, ok := l.epssAt[c]; !ok || time.Since(at) >= l.ttl {
-			need = append(need, c)
+	if !now.Before(l.epssRetry) {
+		for _, c := range cves {
+			if at := l.epss[c].at; now.Sub(at) >= TTL && cveID.MatchString(c) {
+				need = append(need, c)
+			}
 		}
 	}
 	l.mu.Unlock()
-	if len(need) == 0 {
-		return
-	}
 
-	got := map[string]Intel{}
 	for _, chunk := range chunk(need, epssBatchSize) {
-		m, err := fetchEPSS(ctx, l.client, l.epssURL, chunk)
+		got, err := fetchEPSS(ctx, l.client, l.epssURL, chunk)
+		l.mu.Lock()
 		if err != nil {
-			slog.Warn("threatintel: EPSS fetch failed", "err", err)
-			continue
+			slog.Warn("threatintel: EPSS could not be read; the graph keeps what it knows", "err", err, "retry_after", retryAfter)
+			l.epssRetry = now.Add(retryAfter)
+			l.mu.Unlock()
+			return
 		}
-		for k, v := range m {
-			got[k] = v
+		for _, c := range chunk {
+			l.epss[c] = epssAnswer{got[c], now} // a miss too, so that it is not asked again at every event
 		}
+		l.mu.Unlock()
 	}
-
-	now := time.Now()
-	l.mu.Lock()
-	for _, c := range need {
-		if v, ok := got[c]; ok {
-			l.epss[c] = v
-		}
-		l.epssAt[c] = now // mark attempted so we don't refetch misses every event
-	}
-	l.mu.Unlock()
 }
 
 func fetchEPSS(ctx context.Context, client *http.Client, base string, cves []string) (map[string]Intel, error) {
@@ -265,6 +299,9 @@ func fetchEPSS(ctx context.Context, client *http.Client, base string, cves []str
 	}
 	if err := httpx.Do(ctx, client, http.MethodGet, url, nil, "", nil, &resp); err != nil {
 		return nil, err
+	}
+	if resp.Data == nil {
+		return nil, errors.New("the answer holds no data")
 	}
 	out := make(map[string]Intel, len(resp.Data))
 	for _, d := range resp.Data {

@@ -134,9 +134,6 @@ func (t *sdkTransport) fetchAPIGateway(ctx context.Context) ([]byte, error) {
 		}
 		b.HTTPAPIs = apis
 	}
-	if len(b.RestAPIs) == 0 && len(b.HTTPAPIs) == 0 {
-		return nil, nil
-	}
 	var missing error
 	named := map[string]bool{} // Cloud Map services
 	for _, api := range b.HTTPAPIs {

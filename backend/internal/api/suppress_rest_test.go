@@ -3,10 +3,12 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/analyzer"
@@ -14,6 +16,7 @@ import (
 	"github.com/luiacuaniello/perspectivegraph/internal/graph"
 	"github.com/luiacuaniello/perspectivegraph/internal/graph/memory"
 	"github.com/luiacuaniello/perspectivegraph/internal/suppress"
+	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
 
 // authOn is an Authenticator that reports itself enabled without doing any real
@@ -191,4 +194,71 @@ func TestSuppressionListReportsPersistence(t *testing.T) {
 	if got.Persistent {
 		t.Error("an in-memory store reported itself persistent, which would hide that decisions are lost on restart")
 	}
+}
+
+// Suppressing a route takes that route off the board and no other: the next one between the
+// same two assets, which nobody decided on, is shown in its place. The merge gate takes no
+// notice of triage: a commit on that next route has opened nothing.
+func TestSuppressingARouteShowsTheNextOne(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(context.Background())
+		a, st := newAPI(t)
+		store, err := a.manager.For(ctx, graph.DefaultTenant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := graph.ApplyEvent(ctx, store, ontology.Event{Source: "cloudnet", ObservedAt: time.Now(),
+			Nodes: []ontology.Node{
+				{ID: "lb", Label: ontology.LabelLoadBalancer, Name: "edge", Properties: map[string]any{ontology.PropInternetExposed: true}},
+				{ID: "web", Label: ontology.LabelContainer, Name: "web"},
+				{ID: "vpn", Label: ontology.LabelContainer, Name: "vpn", Properties: map[string]any{
+					ontology.PropRepoSlug: testSlug, ontology.PropCommitSHA: testSHA}},
+				{ID: "role", Label: ontology.LabelIAMRole, Name: "admin", Properties: map[string]any{ontology.PropCrownJewel: true}}},
+			Edges: []ontology.Edge{
+				{Type: ontology.EdgeExposes, From: "lb", To: "web", ExploitProbability: 0.9},
+				{Type: ontology.EdgeExposes, From: "lb", To: "vpn", ExploitProbability: 0.5},
+				{Type: ontology.EdgeAssumes, From: "web", To: "role", ExploitProbability: 0.9},
+				{Type: ontology.EdgeAssumes, From: "vpn", To: "role", ExploitProbability: 0.9}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		a.analyzer.WithDecisions(func(ctx context.Context, tenant string) (map[string]bool, error) {
+			decided := map[string]bool{}
+			active, err := st.ActiveSet(ctx, tenant)
+			for id := range active {
+				decided[id] = true
+			}
+			return decided, err
+		})
+		done := make(chan struct{})
+		go func() { defer close(done); _ = a.analyzer.Run(ctx) }()
+		defer func() { stop(); <-done }()
+
+		board := func() (id, shown string) {
+			t.Helper()
+			time.Sleep(2 * time.Second) // a pass runs every second
+			synctest.Wait()
+			got := query(t, a, `{ attackPaths { id suppressed nodes { name } } posture { criticalPaths activePaths suppressedPaths }
+				status { paths } prVerdict(slug: "`+testSlug+`", sha: "`+testSHA+`") { analysed criticalPaths } }`)
+			for _, p := range got["attackPaths"].([]any) {
+				p := p.(map[string]any)
+				if id == "" {
+					id = p["id"].(string)
+				}
+				shown += fmt.Sprintf("%v suppressed %v, ", p["nodes"].([]any)[1].(map[string]any)["name"], p["suppressed"])
+			}
+			return id, shown + fmt.Sprint(got["posture"], got["status"], got["prVerdict"])
+		}
+		id, shown := board()
+		if want := "web suppressed false, map[activePaths:1 criticalPaths:1 suppressedPaths:0] map[paths:1] map[analysed:true criticalPaths:0]"; shown != want {
+			t.Fatalf("before: %s\nwant    %s", shown, want)
+		}
+		if _, err := st.Put(ctx, suppress.Record{PathID: id, Tenant: graph.DefaultTenant, Reason: suppress.ReasonMitigatingControl, Owner: "ana"}); err != nil {
+			t.Fatal(err)
+		}
+		_, shown = board()
+		if want := "web suppressed true, vpn suppressed false, map[activePaths:1 criticalPaths:2 suppressedPaths:1] map[paths:2] map[analysed:true criticalPaths:0]"; shown != want {
+			t.Errorf("with the first suppressed: %s\nwant %s", shown, want)
+		}
+	})
 }

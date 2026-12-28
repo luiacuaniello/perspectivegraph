@@ -33,7 +33,7 @@ func pgStore(t *testing.T) *PGStore {
 	if _, err := pgmigrate.Apply(context.Background(), db); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	for _, tbl := range []string{"history_paths", "history_posture", "history_calibration"} {
+	for _, tbl := range []string{"history_paths", "history_repairs", "history_posture", "history_calibration"} {
 		if _, err := db.Exec("DELETE FROM " + tbl); err != nil {
 			t.Fatalf("reset %s: %v", tbl, err)
 		}

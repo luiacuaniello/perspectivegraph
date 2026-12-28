@@ -3,6 +3,7 @@ package kevholdout
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 type fakeIntel struct {
 	table   map[string]threatintel.Intel
 	enabled bool
+	kevDown bool // KEV cannot be read
 	calls   int
 }
 
@@ -23,9 +25,12 @@ func (f *fakeIntel) Scores(_ context.Context, cves []string) map[string]threatin
 	f.calls++
 	out := map[string]threatintel.Intel{}
 	for _, c := range cves {
-		if in, ok := f.table[c]; ok {
-			out[c] = in
+		in := f.table[c]
+		in.KEVRead, in.EPSSRead = true, true
+		if f.kevDown {
+			in.KEV, in.KEVAdded, in.KEVRead = false, time.Time{}, false
 		}
+		out[c] = in
 	}
 	return out
 }
@@ -147,6 +152,75 @@ func TestGradesAgainstWhatHappenedAfterSealing(t *testing.T) {
 	// at grading time (which for the confirmed CVE would now be 0.95 - the circularity).
 	if p := byCVE["CVE-2024-0001"].PredictedScore; p > 0.9 {
 		t.Errorf("filed prediction %.2f looks recomputed at grading time; the sealed forecast was ~0.60", p)
+	}
+}
+
+// KEV that cannot be read says nothing. A pass without it used to file every due forecast
+// as a miss, and to seal forecasts for CVEs that were in KEV already.
+func TestAPassThatCannotReadKEVNeitherGradesNorSeals(t *testing.T) {
+	seal := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	intel := &fakeIntel{enabled: true, table: map[string]threatintel.Intel{
+		"CVE-2024-0001": {EPSS: 0.4}, "CVE-2021-44228": {EPSS: 0.97, KEV: true},
+	}}
+	sink := &memSink{}
+	r, st := newRunner(t, intel, sink, seal)
+	pass := func(at time.Time, cves ...string) Result {
+		t.Helper()
+		r.now = func() time.Time { return at }
+		res, err := r.Run(context.Background(), "default", cves)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	if res := pass(seal, "CVE-2024-0001"); res.Sealed != 1 {
+		t.Fatalf("sealed %d forecasts, want 1", res.Sealed)
+	}
+
+	intel.kevDown = true
+	due := seal.Add(DefaultWindow + time.Hour)
+	if res := pass(due, "CVE-2024-0001", "CVE-2021-44228"); res != (Result{}) || len(sink.recs) != 0 || len(st.Pending()) != 1 {
+		t.Fatalf("a pass without KEV did %+v, filed %+v, and left %d forecasts; want the one still waiting", res, sink.recs, len(st.Pending()))
+	}
+
+	intel.kevDown = false
+	if res := pass(due.Add(24*time.Hour), "CVE-2024-0001", "CVE-2021-44228"); res.Graded != 1 {
+		t.Fatalf("with KEV back: %+v, want the forecast graded", res)
+	}
+}
+
+// The forecast is about the window. A pass that comes late - the engine was off, KEV was
+// out of reach - grades it by the day the CVE entered KEV, not by what is there now.
+func TestALatePassGradesTheWindowAndNotToday(t *testing.T) {
+	seal := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC) // the window closes on 31 March at noon
+	for name, c := range map[string]struct {
+		added    time.Time
+		outcome  validation.Outcome
+		evidence string
+	}{
+		"within the window":       {time.Date(2026, 3, 20, 0, 0, 0, 0, time.UTC), validation.Confirmed, "in KEV since 2026-03-20"},
+		"on its last day":         {time.Date(2026, 3, 31, 0, 0, 0, 0, time.UTC), validation.Confirmed, "in KEV since 2026-03-31"},
+		"after it":                {time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC), validation.Refuted, "in KEV since 2026-04-01, after the window"},
+		"on a day KEV leaves out": {time.Time{}, validation.Confirmed, "in KEV"},
+	} {
+		intel := &fakeIntel{enabled: true, table: map[string]threatintel.Intel{"CVE-2024-0001": {EPSS: 0.4}}}
+		sink := &memSink{}
+		r, _ := newRunner(t, intel, sink, seal)
+		if _, err := r.Run(context.Background(), "default", []string{"CVE-2024-0001"}); err != nil {
+			t.Fatal(err)
+		}
+		intel.table["CVE-2024-0001"] = threatintel.Intel{EPSS: 0.4, KEV: true, KEVAdded: c.added}
+		r.now = func() time.Time { return seal.Add(DefaultWindow + 14*24*time.Hour) }
+		res, err := r.Run(context.Background(), "default", []string{"CVE-2024-0001"})
+		if err != nil || len(sink.recs) != 1 {
+			t.Fatalf("%s: %d verdicts, err %v", name, len(sink.recs), err)
+		}
+		if got := sink.recs[0]; got.Outcome != c.outcome || !strings.HasSuffix(got.Evidence, ": "+c.evidence) {
+			t.Errorf("%s: %s, %q; want %s, %q", name, got.Outcome, got.Evidence, c.outcome, c.evidence)
+		}
+		if want := map[validation.Outcome]int{validation.Confirmed: 1}[c.outcome]; res.Exploited != want {
+			t.Errorf("%s: %d counted as exploited, want %d", name, res.Exploited, want)
+		}
 	}
 }
 

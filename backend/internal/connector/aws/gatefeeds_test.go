@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	apigw "github.com/aws/aws-sdk-go-v2/service/apigateway"
@@ -25,6 +26,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 
+	"github.com/luiacuaniello/perspectivegraph/internal/graph"
+	"github.com/luiacuaniello/perspectivegraph/internal/graph/memory"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
 
@@ -176,11 +179,14 @@ func (noPods) ListPodIdentityAssociations(context.Context, *eks.ListPodIdentityA
 }
 
 // A read the role does not allow costs what it would have said, and the pull says so: what
-// it did read is used, and none of it is a whole snapshot, to retract the rest by.
+// it did read is used, and none of it is a whole snapshot, to retract the rest by. It names
+// the scope it is a part of, for the next one read in full to take its place.
 func TestAFeedReadInPartSaysSoAndRetractsNothing(t *testing.T) {
 	whole := func() *sdkTransport {
 		return &sdkTransport{ec2: fakeEC2{}, iam: fakeIAM{}, ecs: fakeECS{}, elb: fakeELB{}, lambda: fakeLambda{}, eks: fakeEKS{}, sts: fakeSTS{account: "123456789012"}, region: "eu-west-1"}
 	}
+	scopes := map[string]string{"cloudnet": "aws:123456789012/eu-west-1", "iam": "aws:123456789012",
+		"eks": "aws:123456789012/eu-west-1/eks", "lambda": "aws:123456789012/eu-west-1/lambda"}
 	for _, c := range []struct {
 		name, source, says string
 		refuse             func(*sdkTransport)
@@ -194,8 +200,8 @@ func TestAFeedReadInPartSaysSoAndRetractsNothing(t *testing.T) {
 		{"Pod Identity associations", "eks", "pod identity associations of eks cluster prod-eu", func(s *sdkTransport) { s.eks = noPods{} }},
 		{"Pod Identity associations the service fails to give", "eks", "pod identity associations of eks cluster prod-eu", func(s *sdkTransport) { s.eks = failingPods{code: "ServerException"} }},
 		{"Pod Identity associations STS gives no session to read", "eks", "pod identity associations of eks cluster prod-eu", func(s *sdkTransport) { s.eks = failingPods{code: "AccessDenied"} }},
-		// SecurityAudit has these only since November 2026: the log says it.
-		{"Pod Identity associations the role may not read", "", "", func(s *sdkTransport) { s.eks = fakeEKS{denyPodIdentity: true} }},
+		// SecurityAudit has these only since November 2026: the log says it, and the pull goes on.
+		{"Pod Identity associations the role may not read", "eks", "", func(s *sdkTransport) { s.eks = fakeEKS{denyPodIdentity: true} }},
 	} {
 		tr := whole()
 		c.refuse(tr)
@@ -207,6 +213,9 @@ func TestAFeedReadInPartSaysSoAndRetractsNothing(t *testing.T) {
 		var instance bool
 		for _, ev := range events {
 			read[ev.Source] = ev.Snapshot != nil
+			if ev.Snapshot != nil && (ev.Snapshot.Scope != scopes[ev.Source] || ev.PartialOf != "") || ev.Snapshot == nil && ev.PartialOf != scopes[ev.Source] {
+				t.Errorf("%s: the %s feed is %+v and a part of %q, want one of them for %q", c.name, ev.Source, ev.Snapshot, ev.PartialOf, scopes[ev.Source])
+			}
 			for _, n := range ev.Nodes {
 				instance = instance || n.Label == ontology.LabelVirtualMachine && n.Name == "web-tier"
 			}
@@ -222,6 +231,80 @@ func TestAFeedReadInPartSaysSoAndRetractsNothing(t *testing.T) {
 		if _, ok := read[c.source]; c.source != "" && !ok {
 			t.Errorf("%s: no events of the %s feed among %v", c.name, c.source, read)
 		}
+	}
+}
+
+// These have nothing in the Region.
+type (
+	noFunctions   struct{ fakeLambda }
+	noEKSClusters struct{ fakeEKS }
+	noRestAPIs    struct{ fakeAPIGW }
+	noHTTPAPIs    struct{ fakeAPIGWv2 }
+)
+
+func (noFunctions) ListFunctions(context.Context, *lambda.ListFunctionsInput, ...func(*lambda.Options)) (*lambda.ListFunctionsOutput, error) {
+	return &lambda.ListFunctionsOutput{}, nil
+}
+
+func (noEKSClusters) ListClusters(context.Context, *eks.ListClustersInput, ...func(*eks.Options)) (*eks.ListClustersOutput, error) {
+	return &eks.ListClustersOutput{}, nil
+}
+
+func (noRestAPIs) GetRestApis(context.Context, *apigw.GetRestApisInput, ...func(*apigw.Options)) (*apigw.GetRestApisOutput, error) {
+	return &apigw.GetRestApisOutput{}, nil
+}
+
+func (noHTTPAPIs) GetApis(context.Context, *apigwv2.GetApisInput, ...func(*apigwv2.Options)) (*apigwv2.GetApisOutput, error) {
+	return &apigwv2.GetApisOutput{}, nil
+}
+
+// A list that was read and holds nothing is a complete answer. The last function, cluster or
+// API of a Region leaves the graph with the pass that finds it gone, as any other does.
+func TestTheLastOfAKindIsRetracted(t *testing.T) {
+	ctx, store := context.Background(), memory.New()
+	taken := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	pass := func(at time.Time, tr *sdkTransport) (left []string) {
+		t.Helper()
+		tr.sts, tr.region = fakeSTS{account: "123456789012"}, "eu-west-1"
+		events, err := New(tr).Collect(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ev := range events {
+			if ev.Snapshot == nil {
+				t.Fatalf("the %s feed is no complete snapshot", ev.Source)
+			}
+			ev.Snapshot.Taken = at
+			if err := graph.ApplyEvent(ctx, store, ev); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, ev := range events {
+			if _, err := store.Sweep(ctx, ev.Source, ev.Snapshot.Scope, at); err != nil {
+				t.Fatal(err)
+			}
+		}
+		snap, err := store.Snapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range snap.Nodes {
+			left = append(left, n.Name)
+		}
+		return left
+	}
+	if had := pass(taken, &sdkTransport{ec2: fakeEC2{}, iam: fakeIAM{}, lambda: fakeLambda{}, eks: fakeEKS{}, apigw: fakeAPIGW{}, apigwV2: fakeAPIGWv2{}}); !slices.Contains(had, "open") ||
+		!slices.Contains(had, "prod/payments") || !slices.Contains(had, "shop") {
+		t.Fatalf("the first pass left %q, want a function, a service account and an API among them", had)
+	}
+	left := pass(taken.Add(15*time.Minute), &sdkTransport{ec2: fakeEC2{}, iam: fakeIAM{}, lambda: noFunctions{}, eks: noEKSClusters{}, apigw: noRestAPIs{}, apigwV2: noHTTPAPIs{}})
+	for _, name := range []string{"open", "iam-only", "prod/payments", "orders", "shop"} {
+		if slices.Contains(left, name) {
+			t.Errorf("%s is still in the graph after a pass that found no such thing in the account", name)
+		}
+	}
+	if !slices.Contains(left, "web-tier") {
+		t.Errorf("the pass left %q, want the instance still there", left)
 	}
 }
 

@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/lib/pq"
@@ -21,6 +23,10 @@ func (s *Store) Prune(ctx context.Context, before time.Time) (graph.PruneStats, 
 	var stats graph.PruneStats
 	err := s.write(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		// An assertion nobody repeated within the TTL is as stale as the element it named.
+		claims, err := s.unclaimed(ctx, tx, `p.seen_at < $1`, `o.seen_at < $1`, before)
+		if err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, s.sql(`DELETE FROM {g}.origins WHERE seen_at < $1`), before); err != nil {
 			return fmt.Errorf("prune origins: %w", err)
 		}
@@ -47,10 +53,10 @@ func (s *Store) Prune(ctx context.Context, before time.Time) (graph.PruneStats, 
 			return err
 		}
 		stats.Nodes = len(nodes)
-		if stats.Nodes+stats.Edges == 0 {
-			return nil
-		}
 		if err := s.forgetOrigins(ctx, tx, append(gone, nodes...)); err != nil {
+			return err
+		}
+		if stats.Claims, err = s.withdraw(ctx, tx, claims); err != nil || !stats.Removed() {
 			return err
 		}
 		return s.bump(ctx, tx, true)
@@ -89,14 +95,21 @@ func (s *Store) Sweep(ctx context.Context, source, scope string, taken time.Time
 		return graph.SweepStats{}, graph.ErrEmptyScope
 	}
 	var stats graph.SweepStats
+	scopes := pq.Array(graph.SweptScopes(scope))
 	err := s.write(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		claims, err := s.unclaimed(ctx, tx, `p.source = $1 AND p.scope = ANY($2) AND p.seen_at < $3`,
+			`o.source = $1 AND o.scope = ANY($2) AND o.seen_at < $3`, source, scopes, taken)
+		if err != nil {
+			return err
+		}
 		// The elements this origin alone asserted, and asserted before the snapshot was
-		// taken: the snapshot left them out.
+		// taken: the snapshot left them out. One the scope's partial reads asserted too is
+		// listed twice, which the removals below do not mind.
 		rows, err := tx.QueryContext(ctx, s.sql(`DELETE FROM {g}.origins p
-			WHERE p.source = $1 AND p.scope = $2 AND p.seen_at < $3
+			WHERE p.source = $1 AND p.scope = ANY($2) AND p.seen_at < $3 AND p.kind IN ('n', 'e')
 			AND NOT EXISTS (SELECT 1 FROM {g}.origins o WHERE o.kind = p.kind AND o.a = p.a AND o.b = p.b AND o.c = p.c
-				AND NOT (o.source = $1 AND o.scope = $2))
-			RETURNING p.kind, p.a, p.b, p.c`), source, scope, taken)
+				AND NOT (o.source = $1 AND o.scope = ANY($2) AND o.seen_at < $3))
+			RETURNING p.kind, p.a, p.b, p.c`), source, scopes, taken)
 		if err != nil {
 			return fmt.Errorf("sweep: %w", err)
 		}
@@ -118,8 +131,13 @@ func (s *Store) Sweep(ctx context.Context, source, scope string, taken time.Time
 			return err
 		}
 		// The elements someone else still asserts lose this origin's claim, and stay.
-		if _, err := tx.ExecContext(ctx, s.sql(`DELETE FROM {g}.origins WHERE source = $1 AND scope = $2 AND seen_at < $3`),
-			source, scope, taken); err != nil {
+		if _, err := tx.ExecContext(ctx, s.sql(`DELETE FROM {g}.origins WHERE source = $1 AND scope = ANY($2) AND seen_at < $3`),
+			source, scopes, taken); err != nil {
+			return fmt.Errorf("sweep: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, s.sql(`INSERT INTO {g}.origins (kind, a, source, scope, seen_at) VALUES ($1, '', $2, $3, $4)
+			ON CONFLICT (kind, a, b, c, source, scope) DO UPDATE SET seen_at = GREATEST({g}.origins.seen_at, EXCLUDED.seen_at)`),
+			sweptKind, source, scope, taken); err != nil {
 			return fmt.Errorf("sweep: %w", err)
 		}
 
@@ -131,8 +149,8 @@ func (s *Store) Sweep(ctx context.Context, source, scope string, taken time.Time
 		if err := s.removeNodes(ctx, tx, nodes, &stats); err != nil {
 			return err
 		}
-		if !stats.Removed() {
-			return nil
+		if stats.Claims, err = s.withdraw(ctx, tx, claims); err != nil || !stats.Removed() {
+			return err
 		}
 		return s.bump(ctx, tx, true)
 	})
@@ -140,6 +158,47 @@ func (s *Store) Sweep(ctx context.Context, source, scope string, taken time.Time
 		return graph.SweepStats{}, err
 	}
 	return stats, nil
+}
+
+// unclaimed lists the claims (graph.ClaimKeys) that no origin upholds any more once the ones
+// that match are gone, by node id: p are the origins that go, o the same condition on any other.
+func (s *Store) unclaimed(ctx context.Context, tx *sql.Tx, p, o string, args ...any) (map[string][]string, error) {
+	rows, err := tx.QueryContext(ctx, s.sql(`SELECT DISTINCT p.a, p.b FROM {g}.origins p WHERE p.kind = 'c' AND `+p+`
+		AND NOT EXISTS (SELECT 1 FROM {g}.origins o WHERE o.kind = 'c' AND o.a = p.a AND o.b = p.b AND NOT (`+o+`))`), args...)
+	if err != nil {
+		return nil, fmt.Errorf("read claims: %w", err)
+	}
+	defer rows.Close()
+	claims := map[string][]string{}
+	for rows.Next() {
+		var id, key string
+		if err := rows.Scan(&id, &key); err != nil {
+			return nil, err
+		}
+		claims[id] = append(claims[id], key)
+	}
+	return claims, rows.Err()
+}
+
+// withdraw takes claims off the nodes that are still there, by node id, and returns how many it
+// took. Their origins are gone already.
+func (s *Store) withdraw(ctx context.Context, tx *sql.Tx, claims map[string][]string) (int, error) {
+	if len(claims) == 0 {
+		return 0, nil
+	}
+	nodes, err := s.nodes(ctx, tx, `SELECT id, label, name, props, last_seen FROM {g}.nodes WHERE id = ANY($1)`,
+		pq.Array(slices.Collect(maps.Keys(claims))))
+	if err != nil {
+		return 0, err
+	}
+	taken := 0
+	for i, n := range nodes {
+		changes, of := graph.Withdraw(n.Properties, claims[n.ID])
+		nodes[i].Properties = changes
+		taken += of
+	}
+	_, err = s.amend(ctx, tx, nodes, nil)
+	return taken, err
 }
 
 // removeEdges removes these edges - flattened (type, src, dst) triples - from the graph and

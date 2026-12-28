@@ -13,6 +13,7 @@
 package semgrep
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -34,21 +35,43 @@ type report struct {
 		} `json:"start"`
 		Extra struct {
 			Message  string `json:"message"`
-			Severity string `json:"severity"` // ERROR | WARNING | INFO
+			Severity string `json:"severity"` // see normalizeSeverity
 			Metadata struct {
-				CWE        []string `json:"cwe"`
-				OWASP      []string `json:"owasp"`
-				Category   string   `json:"category"`   // e.g. "security", "secrets"
-				Confidence string   `json:"confidence"` // HIGH | MEDIUM | LOW
+				CWE        written `json:"cwe"`
+				OWASP      written `json:"owasp"`
+				Category   written `json:"category"`   // e.g. "security", "secrets"
+				Confidence written `json:"confidence"` // HIGH | MEDIUM | LOW
 			} `json:"metadata"`
 		} `json:"extra"`
 	} `json:"results"`
 	// Errors are the files semgrep could not analyse; their findings are missing.
 	Errors []json.RawMessage `json:"errors"`
+	Paths  struct {
+		Scanned []json.RawMessage `json:"scanned"` // nil when the report does not say
+	} `json:"paths"`
+}
+
+// written is a value of a rule's metadata, which Semgrep passes on as the rule's author
+// wrote it: a string in one rule, a list - of which the first counts - in another. Any other
+// shape says nothing here, and is no reason to refuse the findings.
+type written string
+
+func (w *written) UnmarshalJSON(raw []byte) error {
+	var list []string
+	if json.Unmarshal(raw, &list) != nil {
+		list = []string{""}
+		if json.Unmarshal(raw, &list[0]) != nil {
+			return nil
+		}
+	}
+	if len(list) > 0 {
+		*w = written(list[0])
+	}
+	return nil
 }
 
 type Collector struct {
-	// defaultRepo is used when the webhook doesn't supply ?repo=.
+	// defaultRepo is used when the webhook doesn't supply ?repo= or ?slug=.
 	defaultRepo string
 }
 
@@ -57,13 +80,14 @@ func (*Collector) Source() string { return "semgrep" }
 
 func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event, error) {
 	var rep report
-	if err := json.NewDecoder(r).Decode(&rep); err != nil {
+	if err := ingestion.Decode(r, ingestion.Document(&rep, "results")); err != nil {
 		return nil, fmt.Errorf("decode semgrep report: %w", err)
 	}
 
-	repoName := opts.Repository
+	repoName := cmp.Or(opts.Repository, opts.RepoSlug)
 	if repoName == "" {
 		repoName = c.defaultRepo
+		opts.Notes.Warn("nothing names the repository: its findings are on %q, with those of every other report without a name; name it with ?repo= (ingest -repo)", repoName)
 	}
 	repoID := ontology.NewID(ontology.LabelRepository, repoName)
 
@@ -82,7 +106,8 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 		}
 
 		label := ontology.LabelWeakness
-		if isSecret(res.CheckID, res.Extra.Metadata.Category) {
+		meta := res.Extra.Metadata
+		if isSecret(res.CheckID, string(meta.Category)) {
 			label = ontology.LabelSecret
 		}
 
@@ -99,10 +124,10 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 					"path":                res.Path,
 					"line":                res.Start.Line,
 					"message":             truncate(res.Extra.Message, 240),
-					"cwe":                 first(res.Extra.Metadata.CWE),
-					"owasp":               first(res.Extra.Metadata.OWASP),
-					"confidence":          res.Extra.Metadata.Confidence,
-					"category":            res.Extra.Metadata.Category,
+					"cwe":                 string(meta.CWE),
+					"owasp":               string(meta.OWASP),
+					"confidence":          string(meta.Confidence),
+					"category":            string(meta.Category),
 				},
 			})
 		}
@@ -111,7 +136,7 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 			Type:               ontology.EdgeAffects,
 			From:               repoID,
 			To:                 findingID,
-			ExploitProbability: exploitProbability(res.Extra.Severity, res.Extra.Metadata.Confidence),
+			ExploitProbability: exploitProbability(res.Extra.Severity, string(meta.Confidence)),
 		})
 	}
 
@@ -124,9 +149,13 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 	}
 	// The report describes the repository's findings in full - so one missing from it
 	// was fixed - only when the repository is named (every unnamed report shares one
-	// default name), semgrep analysed every file, and it is not a pull request's scan.
-	if opts.Repository != "" && len(rep.Errors) == 0 && opts.PRProps() == nil {
+	// default name), semgrep scanned some files and failed on none, and it is not a pull
+	// request's scan.
+	scannedNothing := rep.Paths.Scanned != nil && len(rep.Paths.Scanned) == 0
+	if opts.Repository != "" && len(rep.Errors) == 0 && !scannedNothing && opts.PRProps() == nil {
 		ev.Snapshot = &ontology.Snapshot{Scope: ontology.RepositoryScopePrefix + repoName}
+	} else if opts.Repository != "" && opts.PRProps() == nil {
+		ev.PartialOf = ontology.RepositoryScopePrefix + repoName // the next scan in full takes its place
 	}
 	return []ontology.Event{ev}, nil
 }
@@ -153,10 +182,13 @@ func exploitProbability(severity, confidence string) float64 {
 	return base * factor
 }
 
-// normalizeSeverity maps Semgrep's ERROR/WARNING/INFO onto the shared
-// HIGH/MEDIUM/LOW scale used across collectors and the dashboard.
+// normalizeSeverity maps what a Semgrep rule says onto the shared scale used across
+// collectors and the dashboard. Rules have said CRITICAL, HIGH, MEDIUM or LOW since Semgrep
+// 1.72; ERROR, WARNING and INFO are the older words for the last three, and still in use.
 func normalizeSeverity(s string) string {
-	switch strings.ToUpper(s) {
+	switch s = strings.ToUpper(s); s {
+	case "CRITICAL", "HIGH", "MEDIUM", "LOW":
+		return s
 	case "ERROR":
 		return "HIGH"
 	case "WARNING":
@@ -174,13 +206,6 @@ func shortRule(checkID string) string {
 		return checkID[i+1:]
 	}
 	return checkID
-}
-
-func first(s []string) string {
-	if len(s) > 0 {
-		return s[0]
-	}
-	return ""
 }
 
 func truncate(s string, n int) string {

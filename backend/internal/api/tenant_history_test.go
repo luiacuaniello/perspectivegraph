@@ -2,7 +2,11 @@ package api
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/graphql-go/graphql"
 
@@ -37,5 +41,34 @@ func TestATenantReadsTheHistoryTheAnalyzerWroteForIt(t *testing.T) {
 	trend, _ := res.Data.(map[string]any)["history"].(map[string]any)["trend"].([]any)
 	if len(trend) == 0 {
 		t.Fatalf("Acme-Corp sees no trend, though the analyzer recorded a pass for it: %v", res.Data)
+	}
+}
+
+// A path opened while the clock was an hour ahead, before the engine restarted, has been open
+// for no time until the clock is past that - and not for less than none.
+func TestAPathOpenedByAClockThatWasAheadHasNoNegativeAge(t *testing.T) {
+	a := seededAPI(t)
+	path := func(q string) map[string]any {
+		t.Helper()
+		paths, _ := query(t, a, q)["attackPaths"].([]any)
+		if len(paths) == 0 {
+			t.Fatal("no attack path")
+		}
+		return paths[0].(map[string]any)
+	}
+	file := filepath.Join(t.TempDir(), "history.json")
+	ahead := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	if err := os.WriteFile(file, fmt.Appendf(nil,
+		`{"paths": [{"id": %q, "tenant": "default", "open": true, "first_seen": %q, "last_seen": %q}]}`,
+		path("{ attackPaths { id } }")["id"], ahead, ahead), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h, err := history.New(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.WithHistory(h)
+	if got := path("{ attackPaths { firstSeen openForSeconds } }"); got["firstSeen"] != ahead || got["openForSeconds"] != 0 {
+		t.Errorf("the path is open since %v for %v seconds, want since %v for 0", got["firstSeen"], got["openForSeconds"], ahead)
 	}
 }

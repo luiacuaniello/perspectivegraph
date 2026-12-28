@@ -2,8 +2,10 @@ package normalization
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/graph"
 	"github.com/luiacuaniello/perspectivegraph/internal/graph/memory"
@@ -30,6 +32,19 @@ func TestNormalizeImageRef(t *testing.T) {
 		"localhost/app:dev":                                      "app:dev",
 		"registry:5000/app:dev":                                  "app:dev",
 		"payments-api:1.4.2":                                     "payments-api:1.4.2",
+		"nginx":                                                  "nginx:latest",
+		"docker.io/library/nginx":                                "nginx:latest",
+		"registry:5000/acme/app":                                 "acme/app:latest",
+		"proxy.corp/registry:5000/app":                           "registry:5000/app:latest",
+		"ghcr.io/acme/app@sha256:ab":                             "acme/app@sha256:ab",
+		"ghcr.io/acme/app:1.4@sha256:ab":                         "acme/app@sha256:ab",
+		// What a scan of files goes by is a path, and no tag belongs on it.
+		".":                           ".",
+		"./services/api":              "services/api",
+		"/tmp/image":                  "/tmp/image",
+		"services/api/":               "services/api/",
+		"https://github.com/acme/web": "/github.com/acme/web",
+		"":                            "",
 	}
 	for in, want := range cases {
 		if got := NormalizeImageRef(in); got != want {
@@ -91,6 +106,31 @@ func TestInferHostsEdgeFromImageRef(t *testing.T) {
 	}
 	if !hosts {
 		t.Fatalf("expected inferred HOSTS edge %s -> %s; edges=%v", containerID, wantImg, snap.Edges)
+	}
+}
+
+// A reference with a tag and a digest gives its image two names, and a scan may go by either.
+// They are one image all the same: in the risk simulation the two edges hold or fail together,
+// not as two chances to reach it.
+func TestTwoNamesOfAnImageAreOneCause(t *testing.T) {
+	const digest = "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+	ev := inferImageHosts(ontology.Event{Nodes: []ontology.Node{{ID: "Container:web", Label: ontology.LabelContainer,
+		Properties: map[string]any{ontology.PropImageRef: "proxy:1", ontology.PropImageRefs: "proxy:1,ghcr.io/acme/web:1.4@" + digest}}}})
+	got := map[string]string{}
+	for _, e := range ev.Edges {
+		cause, _ := e.Properties[ontology.PropWeightCause].(string)
+		got[e.To] = fmt.Sprintf("%v %.4f %s", e.Properties[ontology.PropResolutionMethod], e.ExploitProbability, cause)
+	}
+	cause := "Container:web runs ghcr.io/acme/web@" + digest
+	for name, want := range map[string]string{
+		"proxy:1": "tag 0.8975 ", "acme/web:1.4": "tag 0.8975 " + cause, "acme/web@" + digest: "digest 0.9500 " + cause,
+	} {
+		if id := ontology.NewID(ontology.LabelImage, name); got[id] != want {
+			t.Errorf("the edge to %s is %q, want %q", name, got[id], want)
+		}
+	}
+	if len(got) != 3 {
+		t.Errorf("%d edges, want 3: %v", len(got), got)
 	}
 }
 
@@ -262,5 +302,79 @@ func TestScrubSensitive(t *testing.T) {
 	}
 	if _, stamped := img[ontology.PropSecretsScrubbed]; stamped {
 		t.Error("a node with no secret should not be stamped")
+	}
+	// Nor one behind an image named like a secret.
+	pod := scrubSensitive(inferImageHosts(ontology.Event{Nodes: []ontology.Node{{ID: "pod", Label: ontology.LabelContainer,
+		Properties: map[string]any{ontology.PropImageRefs: "acme/rotate-secret:1.4@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}}}}))
+	for _, n := range pod.Nodes {
+		if _, stamped := n.Properties[ontology.PropSecretsScrubbed]; stamped {
+			t.Errorf("the reference of an image was taken for a secret: %s %v", n.Label, n.Properties)
+		}
+	}
+}
+
+// Pods share images, a pod may name one image twice, and an export may hold the join already.
+func TestEachImageAndEachJoinIsThereOnce(t *testing.T) {
+	pod := func(id, refs string) ontology.Node {
+		return ontology.Node{ID: id, Label: ontology.LabelContainer, Name: id, Properties: map[string]any{ontology.PropImageRefs: refs}}
+	}
+	ev := ontology.Event{Nodes: []ontology.Node{pod("a", "acme/web:1"), pod("b", "acme/web:1,acme/web:1")}}
+	for _, pass := range []string{"first", "second"} {
+		ev = inferImageHosts(ev)
+		if len(ev.Nodes) != 3 || len(ev.Edges) != 2 {
+			t.Errorf("%s pass: %d nodes and %d edges, want the two pods, one image and an edge from each pod:\n%+v", pass, len(ev.Nodes), len(ev.Edges), ev)
+		}
+	}
+}
+
+// A classifier takes back what it said itself, of what runs: a pull request's report does not,
+// and neither does a word that says nothing, or a source that speaks for another one.
+func TestWhoTakesAClassificationBack(t *testing.T) {
+	const by = "claim:crown_jewel:classified:macie"
+	bucket := func(props map[string]any) ontology.Node {
+		return ontology.Node{ID: "bucket:x", Label: ontology.LabelBucket, Name: "x", Properties: props}
+	}
+	class := func(kind string) map[string]any {
+		return map[string]any{ontology.PropClassification: kind, ontology.PropCrownJewelBasis: "classified:macie:" + kind}
+	}
+	for _, tc := range []struct {
+		name  string
+		then  map[string]any
+		jewel bool
+	}{
+		{"it says that the data is public", class("public"), false},
+		{"it says that the data is internal", class("Internal"), false},
+		{"a word that nobody knows", class("policy"), true},
+		{"a pull request says so", graph.MergeProps(class("public"), map[string]any{ontology.PropCommitSHA: "c0ffee"}), true},
+		{"somebody answers in its place", map[string]any{by: false}, true},
+	} {
+		ctx, store := context.Background(), memory.New()
+		m, err := graph.NewManager(ctx, func(context.Context, string) (graph.Store, error) { return store, nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := New(m)
+		for i, props := range []map[string]any{class("pii"), tc.then} {
+			if err := n.Handle(ctx, ontology.Event{Source: "dataclass", Received: time.Now().Add(time.Duration(i-5) * time.Minute),
+				Nodes: []ontology.Node{bucket(props)}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		snap, err := store.Snapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := snap.Nodes[0].Bool(ontology.PropCrownJewel); got != tc.jewel {
+			t.Errorf("%s: a crown jewel = %v, want %v", tc.name, got, tc.jewel)
+		}
+	}
+	if ev := classifyCrownJewels(ontology.Event{Nodes: []ontology.Node{bucket(class("policy"))}}); ev.Nodes[0].Bool(ontology.PropCrownJewel) {
+		t.Error("a word that nobody knows makes a crown jewel")
+	}
+	// What the graph keeps for itself comes from nobody else.
+	ev := dropInternal(ontology.Event{Nodes: []ontology.Node{bucket(map[string]any{
+		by: false, "proposed:internet_exposed:k8s#1": nil, "proposed_internet_exposed": false, "proposed_by": "me", "claimed": true})}})
+	if left := ev.Nodes[0].Properties; len(left) != 2 || left["proposed_by"] != "me" || left["claimed"] != true {
+		t.Errorf("left of what was sent: %v", left)
 	}
 }

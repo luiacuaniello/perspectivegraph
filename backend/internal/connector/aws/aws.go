@@ -49,8 +49,9 @@ type transport interface {
 	Mode() string
 	// Fetch returns the raw JSON for one feed, or (nil, nil) when that feed is
 	// not configured for this transport (so an account with no IAM access can
-	// still pull the network feed). JSON and an error together are a feed read in
-	// part: used, and never taken for all there is.
+	// still pull the network feed). A feed read in full that holds nothing is JSON too: the
+	// last function of an account is retracted by the list it is missing from. JSON and an
+	// error together are a feed read in part: used, and never taken for all there is.
 	Fetch(ctx context.Context, feed Feed) ([]byte, error)
 	// Account is the cloud account this transport reads, or "" when it cannot say.
 	// It qualifies the ids of assets whose native identifiers (i-…, sg-…) are unique
@@ -116,7 +117,7 @@ func (c *Connector) Collect(ctx context.Context) ([]ontology.Event, error) {
 	read := false
 	for _, b := range c.feeds {
 		raw, ferr := c.t.Fetch(ctx, b.feed)
-		if ferr != nil {
+		if ferr != nil && !errors.Is(ferr, errNotGranted) {
 			errs = append(errs, fmt.Errorf("fetch %s: %w", b.feed, ferr))
 		}
 		if len(raw) == 0 {
@@ -135,10 +136,15 @@ func (c *Connector) Collect(ctx context.Context) ([]ontology.Event, error) {
 		if c.tap != nil {
 			c.tap(b.feed, account, raw)
 		}
-		// Read in part, it is no complete snapshot: what is not in it may still be there.
-		if scope := c.snapshotScope(b.feed, account); scope != "" && ferr == nil {
+		// Read in part, it is no complete snapshot: what is not in it may still be there. The
+		// next one of the scope that is read in full takes its place.
+		if scope := c.snapshotScope(b.feed, account); scope != "" {
 			for i := range evs {
-				evs[i].Snapshot = &ontology.Snapshot{Scope: scope}
+				if ferr == nil {
+					evs[i].Snapshot = &ontology.Snapshot{Scope: scope}
+				} else {
+					evs[i].PartialOf = scope
+				}
 			}
 		}
 		out = append(out, evs...)
@@ -158,10 +164,9 @@ func (c *Connector) Collect(ctx context.Context) ([]ontology.Event, error) {
 // snapshotScope is what a feed pulled in full describes completely, so that an asset it
 // no longer lists - an instance terminated, a role deleted, a security group rule
 // revoked - can be retracted: IAM is one account, the network feed one account in one
-// region. Only a feed that was fetched and parsed without error gets here, and only when
-// it is known which account it read: two accounts that cannot be told apart would
-// retract each other's assets, so an unknown account (fixtures, a failed STS call) pulls
-// as a partial observation.
+// region. There is one only when it is known which account was read: two accounts that
+// cannot be told apart would retract each other's assets, so an unknown account (fixtures,
+// a failed STS call) pulls as a partial observation.
 func (c *Connector) snapshotScope(feed Feed, account string) string {
 	if account == "" {
 		return ""

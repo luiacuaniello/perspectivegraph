@@ -11,7 +11,18 @@ import (
 // vulnerability scanner reports, and its version. Trivy and an SBOM both describe what an
 // image contains, so they must key a component the same way or the vulnerable library
 // Trivy found and the one the SBOM listed are two nodes that never meet.
-func ComponentID(label ontology.Label, name, version string) string {
+//
+// Two kinds of package they write in two ways. A Python name has the "_" and "." of the
+// package's own metadata for Trivy, and "-" in an SBOM; to Python they are one, and the PURL
+// tells that a package is Python's ("" when the tool gives none). Go's standard library is
+// version v1.21.0 for Trivy, whose ids stay, and go1.21.0 for syft.
+func ComponentID(label ontology.Label, name, version, purl string) string {
+	if strings.HasPrefix(purl, "pkg:pypi/") {
+		name = strings.Join(strings.FieldsFunc(name, func(r rune) bool { return r == '-' || r == '_' || r == '.' }), "-")
+	}
+	if name == "stdlib" {
+		version = "v" + strings.TrimPrefix(strings.TrimPrefix(version, "go"), "v")
+	}
 	return ontology.NewID(label, name, version)
 }
 

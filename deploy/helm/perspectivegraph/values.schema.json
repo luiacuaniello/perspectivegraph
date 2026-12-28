@@ -905,6 +905,10 @@
         "sweep": {
           "type": "boolean"
         },
+        "alertWindow": {
+          "type": "string",
+          "pattern": "^(\\+?(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+))?$"
+        },
         "store": {
           "type": "string",
           "enum": [

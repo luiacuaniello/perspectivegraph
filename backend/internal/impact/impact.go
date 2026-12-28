@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"sort"
 	"strings"
@@ -171,14 +172,15 @@ func Evaluate(ctx context.Context, in Input) (Result, error) {
 	res.Outside = in.Outside
 	links := mostOf(missing, in.named())
 	outside := slices.Clone(in.Outside)
+	key := keysIn(plain.after)
 	for _, open := range apart(append(in.unsettled(supposed), links...)) {
 		before := beside(plain.before, open, func(s ingestion.Supposition) ingestion.Part { return s.Before })
 		after := beside(plain.after, open, func(s ingestion.Supposition) ingestion.Part { return s.After })
-		routes, err := analyzer.NewRoutes(ctx, before, after, in.was(plain.before), scoreTolerance)
+		routes, err := analyzer.NewRoutes(ctx, before, after, in.was(plain.before, key), scoreTolerance)
 		if err != nil {
 			return Result{}, err
 		}
-		for _, why := range throughSupposed(res, routes, open) {
+		for _, why := range throughSupposed(res, routes, open, key) {
 			if slices.ContainsFunc(links, func(s ingestion.Supposition) bool { return s.Why == why }) {
 				res.Undescribed = append(res.Undescribed, why)
 			} else {
@@ -433,6 +435,7 @@ func (in Input) apply(ctx context.Context) (applied, error) {
 	// that is not there, are settled the same way on both.
 	state := func(events []ontology.Event) (graph.Snapshot, []ontology.Edge, error) {
 		for _, ev := range events {
+			ev.Merged = true
 			// An edge to an asset the estate does not describe waits, as it would in the live
 			// graph; it cannot be part of a route, and what it hides is supposed (undescribed).
 			if err := norm.Handle(ctx, ev); err != nil && !errors.Is(err, graph.ErrEndpointsMissing) {
@@ -510,23 +513,39 @@ func beside(snap graph.Snapshot, supposed []ingestion.Supposition, part func(ing
 }
 
 // was gives the ids by which the estate, with what is supposed beside it, may know an asset of
-// the state after the change: its own, or that of the one it takes the place of; and, of an
+// the state after the change: its own, or that of the one it takes the place of; those of the
+// other replicas of its workload (key), of a replica the estate has not; and, of an
 // asset taken for one thing supposed of it, the asset itself. An attacker who already got to
 // the account gets nothing more by a policy nobody describes, and one who already got in by
 // an API nothing more by another of its routes, but where that one was open for a fact.
-func (in Input) was(estate graph.Snapshot) func(id string) []string {
+func (in Input) was(estate graph.Snapshot, key func(id string) string) func(id string) []string {
 	known := estate.NodeByID()
+	replicas := map[string][]string{} // a workload -> its replicas in the estate
+	for id := range known {
+		if k := key(id); k != id {
+			replicas[k] = append(replicas[k], id)
+		}
+	}
 	return func(id string) []string {
 		asset, what := ingestion.Whole(id)
 		if old, ok := in.Replaced[asset]; ok {
 			asset = old
 		}
-		if what == "" {
-			return []string{asset}
+		assets := []string{asset}
+		if _, held := known[asset]; !held {
+			if others := replicas[key(asset)]; len(others) > 0 {
+				assets = others
+			}
 		}
-		ids := []string{ingestion.Apart(asset, what)}
-		if n := known[asset]; n.IsSeed() || n.Bool(ontology.PropCrownJewel) {
-			ids = append(ids, asset)
+		if what == "" {
+			return assets
+		}
+		var ids []string
+		for _, asset := range assets {
+			ids = append(ids, ingestion.Apart(asset, what))
+			if n := known[asset]; n.IsSeed() || n.Bool(ontology.PropCrownJewel) {
+				ids = append(ids, asset)
+			}
 		}
 		return ids
 	}
@@ -563,7 +582,7 @@ func (in *Input) unsettled(supposed []ingestion.Supposition) []ingestion.Supposi
 // unless one likelier took its place; one that only says more of an asset - that the internet
 // reaches it, that it holds what matters - on a route that starts or ends there. The route
 // itself is not named: it can cross assets that whoever asks may not see.
-func throughSupposed(res Result, routes []analyzer.Route, supposed []ingestion.Supposition) []string {
+func throughSupposed(res Result, routes []analyzer.Route, supposed []ingestion.Supposition, key func(id string) string) []string {
 	counted := map[string]bool{}
 	for _, p := range res.Blocking {
 		counted[pairKey(p.AttackPath)] = true
@@ -593,9 +612,7 @@ func throughSupposed(res Result, routes []analyzer.Route, supposed []ingestion.S
 		}
 	}
 	for _, r := range routes {
-		from, _ := ingestion.Whole(r.Source)
-		to, _ := ingestion.Whole(r.Target)
-		if counted[from+"\x00"+to] {
+		if counted[pairOf(key(r.Source), key(r.Target))] {
 			continue
 		}
 		say(ends[r.Source])
@@ -664,14 +681,24 @@ func compare(before, after graph.Snapshot, slug, sha string) Result {
 	res.Reachable = anyReachable(after, mine)
 
 	// The best route per (entry, sensitive asset) - one per pair is what the path search
-	// returns - before and after.
-	was := map[string]analyzer.AttackPath{}
+	// returns - before and after. Both are told by what the state after the change says of
+	// the two: it may be the change that says which workload an asset is a replica of.
+	key, was := keysIn(after), map[string]float64{}
 	for _, p := range analyzer.FindCriticalPaths(before) {
-		was[pairKey(p)] = p
+		k := pairOf(key(p.Source().ID), key(p.Target().ID))
+		was[k] = math.Max(was[k], p.Score)
 	}
 	now := analyzer.FindCriticalPaths(after)
 	analyzer.Prioritize(now)
 
+	// A route seen through two replicas of a workload has one id, and counts once.
+	counted, there := map[string]bool{}, map[string]bool{}
+	count := func(p Path) {
+		if !counted[p.ID] {
+			counted[p.ID] = true
+			res.Blocking = append(res.Blocking, p)
+		}
+	}
 	for _, p := range now {
 		touches := false
 		for _, n := range p.Nodes {
@@ -683,12 +710,17 @@ func compare(before, after graph.Snapshot, slug, sha string) Result {
 		prev, existed := was[pairKey(p)]
 		switch {
 		case !existed:
-			res.Blocking = append(res.Blocking, Path{AttackPath: p, Change: Introduced})
-		case p.Score > prev.Score+scoreTolerance:
-			res.Blocking = append(res.Blocking, Path{AttackPath: p, Change: Worsened, PreviousScore: prev.Score})
+			count(Path{AttackPath: p, Change: Introduced})
+		case p.Score > prev+scoreTolerance:
+			count(Path{AttackPath: p, Change: Worsened, PreviousScore: prev})
 		case touches && res.Recorded:
-			res.Blocking = append(res.Blocking, Path{AttackPath: p, Change: Recorded})
+			count(Path{AttackPath: p, Change: Recorded})
 		case touches:
+			there[p.ID] = true
+		}
+	}
+	for id := range there {
+		if !counted[id] {
 			res.Preexisting++
 		}
 	}
@@ -716,9 +748,24 @@ const scoreTolerance = 1e-9
 
 // pairKey names the question a route answers - can this entry reach this asset - so a
 // route that took a different way to the same place is the same question, better or
-// worse answered.
+// worse answered, and so is one that starts or ends at another replica of the workload.
 func pairKey(p analyzer.AttackPath) string {
-	return p.Source().ID + "\x00" + p.Target().ID
+	return pairOf(ontology.RouteKey(p.Source()), ontology.RouteKey(p.Target()))
+}
+
+func pairOf(entry, asset string) string { return entry + "\x00" + asset }
+
+// keysIn gives the key by which a state of the graph tells an asset (ontology.RouteKey), and
+// one taken for a thing supposed of it.
+func keysIn(snap graph.Snapshot) func(id string) string {
+	nodes := snap.NodeByID()
+	return func(id string) string {
+		id, _ = ingestion.Whole(id)
+		if n, ok := nodes[id]; ok {
+			return ontology.RouteKey(n)
+		}
+		return id
+	}
 }
 
 // anyReachable reports whether any of the given nodes is reachable from an attack seed,

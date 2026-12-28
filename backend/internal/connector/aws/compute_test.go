@@ -2,9 +2,16 @@ package aws
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
 	ecstypes "github.com/aws/aws-sdk-go-v2/service/ecs/types"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
@@ -119,5 +126,102 @@ func TestSDKReadsLambdaAndECS(t *testing.T) {
 		if roleOf[workload] != role {
 			t.Errorf("%s assumes %q, want %s", workload, roleOf[workload], role)
 		}
+	}
+}
+
+// busyLambda has forty functions, over two pages, and gives no URL before answer is closed.
+type busyLambda struct {
+	fakeLambda
+	asked  atomic.Int32
+	answer chan struct{}
+	refuse string // the function whose policy is refused
+}
+
+func (*busyLambda) ListFunctions(_ context.Context, in *lambda.ListFunctionsInput, _ ...func(*lambda.Options)) (*lambda.ListFunctionsOutput, error) {
+	out, from := &lambda.ListFunctionsOutput{NextMarker: aws.String("2")}, 0
+	if in.Marker != nil {
+		out.NextMarker, from = nil, 20
+	}
+	for i := range 20 {
+		name := fmt.Sprintf("f%02d", from+i)
+		out.Functions = append(out.Functions, lambdatypes.FunctionConfiguration{FunctionName: aws.String(name), FunctionArn: aws.String(fnArn + name)})
+	}
+	return out, nil
+}
+
+func (b *busyLambda) GetFunctionUrlConfig(_ context.Context, in *lambda.GetFunctionUrlConfigInput, _ ...func(*lambda.Options)) (*lambda.GetFunctionUrlConfigOutput, error) {
+	b.asked.Add(1)
+	<-b.answer
+	return &lambda.GetFunctionUrlConfigOutput{AuthType: lambdatypes.FunctionUrlAuthTypeNone, FunctionUrl: aws.String("https://" + aws.ToString(in.FunctionName))}, nil
+}
+
+func (b *busyLambda) GetPolicy(_ context.Context, in *lambda.GetPolicyInput, _ ...func(*lambda.Options)) (*lambda.GetPolicyOutput, error) {
+	if b.refuse != "" && aws.ToString(in.FunctionName) == fnArn+b.refuse {
+		return nil, errRefused
+	}
+	return nil, &lambdatypes.ResourceNotFoundException{}
+}
+
+// Functions are read a few at a time, each with what is its own, and one that cannot be read
+// ends the read.
+func TestFunctionsAreReadAFewAtATime(t *testing.T) {
+	read := func(b *busyLambda) (raw []byte, err error) {
+		synctest.Test(t, func(t *testing.T) {
+			b.answer = make(chan struct{})
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				raw, err = (&sdkTransport{lambda: b}).Fetch(t.Context(), FeedLambda)
+			}()
+			synctest.Wait() // for the calls that are made at once
+			if n := b.asked.Load(); n != functionsAtOnce {
+				t.Errorf("%d functions are read at the same time, want %d", n, functionsAtOnce)
+			}
+			close(b.answer)
+			<-done
+		})
+		return raw, err
+	}
+	raw, err := read(&busyLambda{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got lambdaBundle
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Functions) != 40 {
+		t.Fatalf("%d functions, want 40", len(got.Functions))
+	}
+	for i, f := range got.Functions {
+		if name := fmt.Sprintf("f%02d", i); f.FunctionName != name || f.URL == nil || f.URL.FunctionURL != "https://"+fnArn+name {
+			t.Errorf("function %d is %+v, want %s with its own URL", i, f, name)
+		}
+	}
+
+	b := &busyLambda{refuse: "f05"}
+	raw, err = read(b)
+	if !errors.Is(err, errRefused) || !strings.Contains(err.Error(), "policy of f05") || raw != nil {
+		t.Errorf("a function whose policy is refused: %d bytes, err = %v", len(raw), err)
+	}
+	if asked := b.asked.Load(); asked == 40 {
+		t.Error("the other functions were all read after the one that failed")
+	}
+}
+
+// Lambda refuses the calls above its rate. The client that reads several functions at once
+// slows down when it does, and tries again more often than the others.
+func TestTheLambdaClientKeepsToTheRate(t *testing.T) {
+	signInWith(t, map[string]string{"AWS_ACCESS_KEY_ID": "key", "AWS_SECRET_ACCESS_KEY": "secret"})
+	tr, err := newSDK(context.Background(), Config{Region: "eu-west-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fn, vm := tr.(*sdkTransport).lambda.(*lambda.Client).Options(), tr.(*sdkTransport).ec2.(*ec2.Client).Options()
+	if fn.RetryMode != aws.RetryModeAdaptive || fn.Retryer.MaxAttempts() < 10 {
+		t.Errorf("the Lambda client retries in mode %q, %d times", fn.RetryMode, fn.Retryer.MaxAttempts())
+	}
+	if vm.RetryMode == aws.RetryModeAdaptive || vm.Retryer.MaxAttempts() == fn.Retryer.MaxAttempts() {
+		t.Errorf("the EC2 client retries in mode %q, %d times: only Lambda's was to change", vm.RetryMode, vm.Retryer.MaxAttempts())
 	}
 }

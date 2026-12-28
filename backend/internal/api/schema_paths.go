@@ -168,9 +168,9 @@ func (a *API) pathTypes(t *schemaTypes) {
 	pathType := graphql.NewObject(graphql.ObjectConfig{
 		Name: "AttackPath",
 		Fields: graphql.Fields{
-			"id":               &graphql.Field{Type: graphql.String, Resolve: field[analyzer.AttackPath](func(p analyzer.AttackPath) any { return p.ID })},
+			"id":               &graphql.Field{Type: graphql.String, Description: "Made of the assets the path goes through, and the same as long as they are. A pod counts as the workload that runs it, and an instance of an Auto Scaling group as the group, so a rollout does not change it.", Resolve: field[analyzer.AttackPath](func(p analyzer.AttackPath) any { return p.ID })},
 			"score":            &graphql.Field{Type: graphql.Float, Resolve: field[analyzer.AttackPath](func(p analyzer.AttackPath) any { return p.Score })},
-			"runtimeConfirmed": &graphql.Field{Type: graphql.Boolean, Resolve: field[analyzer.AttackPath](func(p analyzer.AttackPath) any { return p.RuntimeConfirmed })},
+			"runtimeConfirmed": &graphql.Field{Type: graphql.Boolean, Description: "True while a runtime alert on one of the route's assets counts as live (see Node.runtimeAlert). The assets say when it fired.", Resolve: field[analyzer.AttackPath](func(p analyzer.AttackPath) any { return p.RuntimeConfirmed })},
 			"directAccess":     &graphql.Field{Type: graphql.Boolean, Description: "True for a crown jewel the attacker holds without crossing an edge - a bucket anyone may read, a role any principal may assume. Its path is the jewel alone: no steps, score 1. Reachable is not held: an internet-facing database that still wants a password has no such path.", Resolve: field[analyzer.AttackPath](func(p analyzer.AttackPath) any { return p.DirectAccess })},
 			"confidence":       &graphql.Field{Type: graphql.Float, Description: "How much to trust this path's score given how its edge weights were derived (mean hop weight-confidence, [0,1]).", Resolve: field[analyzer.AttackPath](func(p analyzer.AttackPath) any { return p.Confidence })},
 			"confidenceLabel":  &graphql.Field{Type: graphql.String, Description: "Qualitative band for the score's trustworthiness: high|medium|low - an honest answer to \"why this %?\" instead of false precision.", Resolve: field[analyzer.AttackPath](func(p analyzer.AttackPath) any { return p.ConfidenceLabel })},
@@ -234,7 +234,7 @@ func (a *API) pathTypes(t *schemaTypes) {
 				Description: "How long this path has been continuously open, in seconds (since first_seen of the current occurrence).",
 				Resolve: func(p graphql.ResolveParams) (any, error) {
 					if rec, ok := a.view(p.Context).pathHistory(p.Source.(analyzer.AttackPath).ID); ok {
-						return int(time.Since(rec.FirstSeen).Seconds()), nil
+						return int(max(0, time.Since(rec.FirstSeen)).Seconds()), nil // the clock can be set back
 					}
 					return nil, nil
 				},
@@ -292,7 +292,7 @@ func (a *API) pathTypes(t *schemaTypes) {
 
 	edgeCutInput := graphql.NewInputObject(graphql.InputObjectConfig{
 		Name:        "EdgeCutInput",
-		Description: "An edge to remove in a what-if. `from`/`to` accept a node id or name; `type` is optional (empty matches any edge between the pair).",
+		Description: "An edge to remove in a what-if. `from`/`to` accept a node id or name; `type` is optional (empty matches any edge between the pair). It is removed for every replica of the two.",
 		Fields: graphql.InputObjectConfigFieldMap{
 			"from": &graphql.InputObjectFieldConfig{Type: graphql.NewNonNull(graphql.String)},
 			"to":   &graphql.InputObjectFieldConfig{Type: graphql.NewNonNull(graphql.String)},
@@ -313,7 +313,7 @@ func (a *API) pathQueries(t *schemaTypes) graphql.Fields {
 	return graphql.Fields{
 		"attackPaths": &graphql.Field{
 			Type:        graphql.NewList(pathType),
-			Description: "Critical attack paths from the latest analysis pass, ranked by composite triage priority (P1 first), so limit:N is the actionable Top-N. Optionally scoped to one application and capped.",
+			Description: "Critical attack paths from the latest analysis pass, ranked by composite triage priority (P1 first), so limit:N is the actionable Top-N. Lists the likeliest path from each entry to each crown jewel and, after one that is suppressed or refuted, the next likeliest between the two. Optionally scoped to one application and capped.",
 			Args: graphql.FieldConfigArgument{
 				"app":    &graphql.ArgumentConfig{Type: graphql.String, Description: "Only paths touching this application (repo_slug or app tag)."},
 				"limit":  &graphql.ArgumentConfig{Type: graphql.Int, DefaultValue: 0, Description: "Return at most this many paths; 0 (the default) returns them all."},

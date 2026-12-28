@@ -37,6 +37,7 @@ type fakeCollector struct {
 	gotOpts  Options
 	gotBody  string
 	produces []ontology.Event
+	notes    Notes
 }
 
 func (c *fakeCollector) Source() string { return c.source }
@@ -46,6 +47,7 @@ func (c *fakeCollector) Parse(r io.Reader, opts Options) ([]ontology.Event, erro
 	if c.err != nil {
 		return nil, c.err
 	}
+	*opts.Notes = c.notes
 	return c.produces, nil
 }
 

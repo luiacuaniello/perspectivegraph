@@ -32,6 +32,8 @@ type ParkedEdge struct {
 
 // OriginRecord is one row of a graph's provenance: an element - a node (Kind "n", A its
 // id) or an edge (Kind "e", A its type, B and C its ends) - and one origin that asserted it.
+// Kind "c" is a claim: A the id of the node, B the key of the property (ClaimKeys). Kind "s"
+// is no element: Seen is when the last snapshot applied to Scope was taken.
 type OriginRecord struct {
 	Kind, A, B, C string
 	Source, Scope string
