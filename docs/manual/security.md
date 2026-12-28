@@ -63,17 +63,44 @@ curl -s localhost:8080/auth/config
 A user pastes a token or clicks **Sign in with SSO**, which runs the full **OIDC
 Authorization-Code + PKCE** flow (S256 challenge, `state` CSRF check, code→token
 exchange at `OIDC_TOKEN_URL` - no client secret in the browser; the RFC 7636
-derivation is unit-tested). The credential lives only in the tab's `sessionStorage`
-and rides as a Bearer - never written to disk or the bundle. Token validation
-stays on the JWKS / issuer / audience the backend already enforces (fail-closed:
-it refuses to start with a JWKS URL but no `iss`/`aud`).
+derivation is unit-tested) and comes back to the page it started from. The credential
+lives only in the tab's `sessionStorage` and rides as a Bearer - never written to disk or
+the bundle. Token validation stays on the JWKS / issuer / audience the backend already
+enforces (fail-closed: it refuses to start with a JWKS URL but no `iss`/`aud`).
+
+The last step, code for token, is a request from the page straight to the identity
+provider. Browsers let a page do its part only at an `https://` address or on localhost. The
+rest is up to three settings, and when one does not fit the sign-in screen says where to look:
+
+- **The dashboard's own Content-Security-Policy** lets the page call its own server and
+  nothing else. The dashboard's container adds `OIDC_TOKEN_URL` to it, that one address, so
+  it needs the variable as the backend does; the compose file and the chart
+  (`auth.oidc.tokenUrl`) give it to both. A config of your own, mounted in that container or
+  on another web server that serves the dashboard, is yours to change: add the address to its
+  `connect-src`.
+- **The identity provider** must accept requests from the dashboard's origin: *Web origins*
+  on the client in Keycloak, a redirect URI registered as *Single-page application* in
+  Entra, CORS or trusted origins elsewhere.
+- **The access token** must be a JWT issued for `OIDC_AUDIENCE`, and most providers issue one
+  only when they are asked for it. In Entra, expose an API on the app registration, add its
+  scope to `OIDC_SCOPES`, and set `requestedAccessTokenVersion` to 2 in its manifest: Entra's
+  default, version 1, names another issuer than the v2.0 addresses you copy from it. In
+  Keycloak, give the client an audience mapper. In Auth0, add `?audience=<your API>` to
+  `OIDC_AUTHORIZE_URL`. In Okta, use a custom authorization server.
+
+A session lasts as long as its access token, and the provider sets how long that is: the
+dashboard asks for no refresh token. When it ends, the sign-in screen comes back and says
+so; signing in again returns to the same page, usually without a password, since the
+provider's own session outlives it. If that comes too often, give this client's tokens a
+longer life. Keycloak's last five minutes unless you say otherwise (*Access Token Lifespan*,
+in the client's advanced settings); an hour is common elsewhere.
 
 Once past the gate, the dashboard asks **`GET /auth/me`** what the credential resolved to,
 so it offers only what the server will accept. A viewer or operator sees Suppress, Validate,
 Create ticket and Open fix PR disabled with the reason, instead of pressing one and meeting
-a 403; a mistyped, expired or revoked token sends the tab back to the sign-in screen instead
-of opening a dashboard that fails every request. The endpoint sits behind the same
-authentication as the data (401 without a valid credential) and describes only the caller:
+a 403; a mistyped, expired or revoked token sends the tab back to the sign-in screen, there
+or on any later request, instead of leaving a dashboard that fails every one. The endpoint
+sits behind the same authentication as the data and describes only the caller:
 
 ```bash
 curl -s -H "Authorization: Bearer $TOKEN" localhost:8080/auth/me
@@ -86,6 +113,29 @@ verdicts and fix PRs need `admin`. `apps` appears when reads are scoped to appli
 `anonymous` is true for a caller with no credential - on an open instance, or a visitor to
 a published one.
 
+A request whose credential is turned away says why, in the shape of a GraphQL error on every
+path:
+
+```bash
+curl -s -H "Authorization: Bearer $OLD_TOKEN" localhost:8080/auth/me
+# {"errors":[{"message":"unauthorized: this credential has expired","extensions":{"code":"expired_credential"}}]}
+```
+
+| `code` | Status | What it means |
+|---|---|---|
+| `missing_credential` | 401 | No bearer token was sent. |
+| `invalid_credential` | 401 | Not one this instance accepts. For an OIDC token, the engine's log says what does not fit: its audience, its issuer, its signature. If the log says nothing, the token was not a JWT, or another was refused within the same minute. |
+| `expired_credential` | 401 | It was good, and its time is over. Right after signing in, it means that the engine's clock is ahead of the provider's. |
+| `early_credential` | 401 | It is genuine, and its time has not come: the engine's clock is behind the provider's. |
+| `insufficient_role` | 403 | The account is known, and nothing gives it a role: see [who gets which role](#choosing-between-sso-and-static-tokens). |
+| `no_tenant` | 403 | The token names no tenant, and this instance serves several. |
+| `unverified_credential` | 503 | The identity provider's signing keys cannot be fetched now. Keys fetched in the last 24 hours stay good meanwhile, unless the backend restarts. |
+| `locked` | 429 | This address sent too many different wrong credentials (`AUTH_LOCKOUT_THRESHOLD`). |
+
+A 403 without a `code` turns no credential away. Either your role does not allow the action,
+or you sent no credential to a published instance, and that call needs one: the gate, say, or
+an AI answer. A 429 without one is the rate limit.
+
 ### Trying SSO end-to-end on a laptop (the bundled Keycloak)
 
 An opt-in compose profile stands up a demo IdP, so the login gate can be exercised
@@ -95,7 +145,8 @@ without a cloud tenant:
 docker compose --profile app --profile sso up -d   # realm "demo", user demo/demo
 ```
 
-Then point the backend at it and open <http://localhost:3000> → **Sign in with SSO**:
+Then put these in `.env`, run the same command again so that the backend and the dashboard
+pick them up, and open <http://localhost:3000> → **Sign in with SSO**:
 
 ```bash
 # Server-side validation - fetched by the BACKEND, over the compose network.
@@ -116,12 +167,12 @@ the address the browser used (`localhost:8088`) - so it has to match that one. T
 independent settings and they are meant to disagree. The Helm equivalent is
 `values-sso-demo.yaml`, which splits them the same way.
 
-**Where the role comes from.** RBAC is read off the token's `role` claim; a token without
-one is `RoleNone` and sees nothing. The demo realm supplies it with a hardcoded claim
-mapper (`role: admin`) - and that is the piece a real IdP has to provide too, mapping the
-group or app role your directory already has onto a `role` claim of `viewer`, `operator`
-or `admin`. There is no group-to-role mapping inside the engine, by design: the IdP is
-where that decision belongs.
+**Where the role comes from.** The demo realm puts it in the token, with a hardcoded claim
+mapper (`role: admin`). A real provider seldom has a `role` claim, but can send the groups your
+directory already has, and `OIDC_GROUP_ROLES` maps those to `viewer`, `operator` or `admin`. An
+account that neither gives a role to is signed in and sees nothing.
+[Choosing between SSO and static tokens](#choosing-between-sso-and-static-tokens) has the
+details.
 
 Demo only: Keycloak runs `start-dev` with an in-memory database and an imported realm.
 
@@ -143,7 +194,7 @@ Every door is open by default for zero-config local dev - and the backend
   role+tenant, or an **OIDC/JWT** (RS256/384/512 or ES256/384/512, verified against the
   JWKS - each algorithm only with a key of its own kind and curve; `role` and
   `tenant` claims). RBAC roles are `viewer` / `operator` / `admin`; GraphiQL is
-  disabled when auth is on, and the dashboard is built with `VITE_API_TOKEN`.
+  disabled when auth is on, and the dashboard asks its users to sign in.
   A query is read one way: a POST with a JSON body sent as `application/json`, or a GET
   with it in the URL; any other content type is refused with 415, before the body is read.
   While the API is open, the GraphiQL page loads its files from jsDelivr at pinned
@@ -238,6 +289,12 @@ have:
 OIDC_GROUP_ROLES=pg-viewers=viewer,pg-secops=operator,pg-admins=admin
 ```
 
+- **The provider has to be told to send the groups**, on its side. In Entra: *Token
+  configuration*, *Add groups claim*; it sends object ids, not names, so map those. In Okta: a
+  groups claim on a custom authorization server. In Keycloak: a *Group Membership* mapper on
+  the client. It sends a group's whole path unless you turn *Full group path* off, so map the
+  path: `OIDC_GROUP_ROLES=/pg-admins=admin`. With it off, any subgroup called `pg-admins`,
+  wherever it sits, gives the same role.
 - A subject in **several** mapped groups gets the **highest** role among them, which is
   what adding someone to the admins group already means to whoever granted it.
 - A `role` claim, if your IdP does mint one, still works and is taken together with the
@@ -262,7 +319,7 @@ expiry, and store the hash rather than the value:
 
 ```bash
 # token : role : tenant : expiry : apps      (sha256$… stores only the digest)
-API_TOKENS='sha256$9f2b…:operator:acme:2026-12-31,sha256$41ac…:viewer:acme'
+API_TOKENS='sha256$9f2b…:operator:acme:2027-12-31,sha256$41ac…:viewer:acme'
 ```
 
 A token is any string that is hard to guess and contains no `:` or `,`; nothing is
@@ -273,7 +330,7 @@ token itself to the client:
 TOKEN=$(openssl rand -hex 32)                  # what the client sends: Authorization: Bearer $TOKEN
 printf '%s' "$TOKEN" | sha256sum                # printf, not echo: a trailing newline changes the digest
                                                 # (older macOS without sha256sum: shasum -a 256)
-API_TOKENS='sha256$<that digest>:viewer:acme:2026-12-31'
+API_TOKENS='sha256$<that digest>:viewer:acme:2027-12-31'
 ```
 
 **In a Compose `.env` file, keep the single quotes** (or write `sha256$$…`). Compose expands
@@ -283,16 +340,18 @@ each token resolves to before handing it over:
 
 ```bash
 curl -s -H "Authorization: Bearer $TOKEN" https://pg.example.com/auth/me
-# 401                 → a wrong token, or its entry was dropped at startup (the log says why)
-# "anonymous": true   → the API is not checking credentials at all
-# anything else       → the role, tenant and apps this token grants
+# "invalid_credential"  → a wrong token, or its entry was dropped at startup (the log says why)
+# "expired_credential"  → past the expiry in its entry
+# "anonymous": true     → the API is not checking credentials at all
+# anything else         → the role, tenant and apps this token grants
 ```
 
 The honest limit: `API_TOKENS` is read **once at startup**. Withdrawing a static
 token before its expiry means restarting the process (a rolling restart on
 Kubernetes). That is acceptable for machine credentials on a scheduled rotation, and
-it is the reason people should be on OIDC - where revocation is immediate and does
-not involve this service at all.
+it is the reason people should be on OIDC, where disabling the account is enough: the
+token already issued ends at its own time, no other follows, and this service is not
+involved at all.
 
 ## Container & compose hardening
 
@@ -365,8 +424,10 @@ Beyond the container surface, the backend itself is built defensively:
 - **Signed exports.** With `EXPORT_SIGNING_KEY` (Ed25519) the OSCAL/SIEM exports
   carry a detached signature (`X-PerspectiveGraph-Signature`); a consumer fetches
   the public key at **`GET /export/pubkey`** and verifies integrity + origin.
-- **Abuse detection on its own data.** Repeated failed auth from one IP triggers a
-  temporary **lockout** (`AUTH_LOCKOUT_THRESHOLD`, HTTP 429); an unusual volume of
+- **Abuse detection on its own data.** Many different wrong credentials from one IP
+  trigger a temporary **lockout** (`AUTH_LOCKOUT_THRESHOLD`, HTTP 429). The same one sent
+  again counts once, and an expired one not at all: that is a tab left open, not somebody
+  guessing, and everybody behind the same proxy would be shut out with it. An unusual volume of
   attack-path reads/exports by one principal raises an **exfiltration alert**
   (`EXFIL_ALERT_THRESHOLD`) - both logged and written to the audit log.
 - **Token lifecycle & object-level RBAC.** API tokens take an optional **expiry**

@@ -1,16 +1,16 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   fetchAuthConfig,
   fetchMe,
   authToken,
+  onTurnedAway,
   setAuthToken,
-  clearAuthToken,
-  hasRuntimeToken,
-  CredentialRejected,
+  signOut,
+  type ApiError,
   type AuthConfig,
   type Me,
 } from "../api/client";
-import { beginPkceLogin, completePkceLogin, randomString } from "../auth/pkce";
+import { beginSignIn, finishSignIn } from "../auth/signIn";
 import { AlertTriangleIcon, InfoIcon } from "./icons";
 import { ReadOnlyContext, writeRestriction } from "../auth/readOnly";
 
@@ -63,16 +63,21 @@ function ReadOnlyNotice() {
   );
 }
 
+// How long a question the backend could not answer waits before it is asked again.
+const RETRY_MS = 5000;
+
 // LoginGate fronts the dashboard with a runtime login when the API requires auth.
 // It reads GET /auth/config (public) to learn the mode, so the same build works
 // whether the backend is open, token-secured, or SSO-secured - no rebuild, no
 // token baked into the bundle.
 //
 //   - open API            → renders straight through.
-//   - token / both / oidc → asks for a credential. "Sign in with SSO" runs the
-//     full OIDC Authorization-Code + PKCE flow when a token endpoint is advertised
-//     (code → token exchange, no secret in the browser), else an implicit
-//     #access_token return. Either way the token lands in sessionStorage.
+//   - token / both / oidc → asks for a credential: a pasted token, or "Sign in with
+//     SSO" (auth/signIn.ts). Either way the token lands in sessionStorage.
+//
+// The gate comes back when the API turns the credential away - a token expires under an
+// open dashboard - and says why, because what to do next differs: sign in again, ask for
+// a role, or have the configuration looked at.
 export default function LoginGate({ children }: { children: ReactNode }) {
   const [ready, setReady] = useState(false);
   const [authed, setAuthed] = useState(false);
@@ -83,6 +88,12 @@ export default function LoginGate({ children }: { children: ReactNode }) {
   const [configKnown, setConfigKnown] = useState(false);
   const [token, setToken] = useState("");
   const [error, setError] = useState<string | null>(null);
+  // The refusal was about the account, not the credential: the same sign-in ends the same way.
+  const [wrongAccount, setWrongAccount] = useState(false);
+  // One answer from the provider, read once: React runs an effect twice in development, and
+  // a code can be exchanged only once.
+  const returned = useRef<Promise<string | null> | null>(null);
+  const viaSso = useRef(false);
   // Who the credential resolved to (GET /auth/me). Null until it answers, and for good on a
   // backend that predates it - the read-only decision then falls back to what
   // /auth/config alone can tell.
@@ -92,38 +103,22 @@ export default function LoginGate({ children }: { children: ReactNode }) {
     let alive = true;
 
     async function init() {
+      returned.current ??= finishSignIn();
       try {
-        const url = new URL(window.location.href);
-        const code = url.searchParams.get("code");
-        const state = url.searchParams.get("state");
-        const implicit = new URLSearchParams(window.location.hash.replace(/^#/, "")).get("access_token");
-
-        if (code && state) {
-          // Authorization-Code + PKCE return: exchange the code for a token.
-          try {
-            setAuthToken(await completePkceLogin(code, state));
-          } catch (e) {
-            if (alive) setError(`SSO sign-in failed: ${(e as Error).message}`);
-          }
-          cleanUrl();
-        } else if (implicit) {
-          // Implicit return (#access_token=…) for IdPs without a CORS token endpoint.
-          setAuthToken(implicit);
-          cleanUrl();
+        const issued = await returned.current;
+        if (issued) {
+          setAuthToken(issued);
+          viaSso.current = true;
         }
-      } catch {
-        /* malformed return URL - ignore and fall through to the gate */
+      } catch (e) {
+        if (alive) setError(`SSO sign-in failed: ${(e as Error).message}.`);
       }
 
-      let known = true;
-      const c = await fetchAuthConfig().catch(() => {
-        known = false;
-        return { authRequired: false, mode: "none" } as AuthConfig;
-      });
+      const c = await fetchAuthConfig().catch(() => null);
       if (!alive) return;
-      setConfig(c);
-      setConfigKnown(known);
-      setAuthed(!c.authRequired || !!authToken());
+      setConfig(c ?? { authRequired: false, mode: "none" });
+      setConfigKnown(!!c);
+      setAuthed(!c?.authRequired || !!authToken());
       setReady(true);
     }
 
@@ -133,34 +128,60 @@ export default function LoginGate({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  // A page opened while the backend restarts does not know whether to ask for a sign-in, so
+  // it keeps asking. It used to stay on its guess: a dashboard refused every request.
+  useEffect(() => {
+    if (!ready || configKnown) return;
+    const t = setInterval(() => {
+      fetchAuthConfig().then(
+        (c) => {
+          setConfig(c);
+          setConfigKnown(true);
+          setAuthed(!c.authRequired || !!authToken());
+        },
+        () => {},
+      );
+    }, RETRY_MS);
+    return () => clearInterval(t);
+  }, [ready, configKnown]);
+
   // Ask who we are once the dashboard is let through. A token used to be taken on trust:
-  // anything pasted opened the dashboard, which then failed every request with a 401 and
-  // counted each poll toward the brute-force lockout. Now a rejected credential is dropped
-  // and the gate comes back saying so.
+  // anything pasted opened the dashboard, which then failed every request. Asked until there
+  // is an answer: without one a viewer is offered changes the API refuses.
   useEffect(() => {
     if (!ready || !authed) return;
     let alive = true;
-    fetchMe()
-      .then((m) => {
-        if (alive) setMe(m);
-      })
-      .catch((e) => {
-        // Only a credential this tab supplied can be withdrawn here; a build-time token
-        // would come straight back, and asking again would loop.
-        if (!alive || !(e instanceof CredentialRejected) || !hasRuntimeToken()) return;
-        clearAuthToken();
-        if (config?.authRequired) {
-          setError("That credential was not accepted. It may be mistyped, expired or revoked.");
-          setAuthed(false);
-        } else {
-          // A published instance: without the token this tab is an ordinary visitor.
-          window.location.reload();
-        }
-      });
+    let again: ReturnType<typeof setTimeout>;
+    const ask = () =>
+      fetchMe().then(
+        (m) => alive && setMe(m),
+        () => {
+          if (alive) again = setTimeout(ask, RETRY_MS);
+        },
+      );
+    void ask();
     return () => {
       alive = false;
+      clearTimeout(again);
     };
-  }, [ready, authed, config]);
+  }, [ready, authed]);
+
+  // The API refused this tab's credential, on that question or on any later one.
+  useEffect(
+    () =>
+      onTurnedAway((why) => {
+        if (config && !config.authRequired) {
+          // A published instance: without the token this tab is an ordinary visitor.
+          window.location.reload();
+          return;
+        }
+        setMe(null);
+        setError(whyTurnedAway(why, viaSso.current));
+        setWrongAccount(why.status === 403);
+        setAuthed(false);
+      }),
+    [config],
+  );
 
   if (!ready) return null;
   if (authed || !config) {
@@ -191,29 +212,17 @@ export default function LoginGate({ children }: { children: ReactNode }) {
       return;
     }
     setAuthToken(t);
+    viaSso.current = false;
     setMe(null);
     setError(null);
+    setWrongAccount(false);
     setAuthed(true);
   };
 
   const ssoLogin = () => {
     if (!oidc) return;
     setError(null);
-    if (oidc.tokenUrl) {
-      // Full Authorization-Code + PKCE.
-      beginPkceLogin(oidc).catch((e) => setError(`Could not start SSO: ${(e as Error).message}`));
-      return;
-    }
-    // Implicit fallback when no token endpoint is configured.
-    const params = new URLSearchParams({
-      response_type: "token",
-      client_id: oidc.clientId || "",
-      redirect_uri: window.location.origin + window.location.pathname,
-      scope: oidc.scopes || "openid",
-      state: randomString(32),
-      nonce: randomString(32),
-    });
-    window.location.href = `${oidc.authorizeUrl}?${params.toString()}`;
+    beginSignIn(oidc).catch((e) => setError(`Could not start SSO: ${(e as Error).message}.`));
   };
 
   return (
@@ -224,6 +233,12 @@ export default function LoginGate({ children }: { children: ReactNode }) {
           This instance requires authentication
           {config.mode === "oidc" ? " (SSO)" : config.mode === "both" ? " (SSO or token)" : ""}.
         </p>
+        {/* Above both ways in: what it says is about either of them. */}
+        {error && (
+          <p role="alert" className="mt-3 text-[13px] text-flag">
+            {error}
+          </p>
+        )}
 
         {ssoAvailable && (
           <button
@@ -231,6 +246,16 @@ export default function LoginGate({ children }: { children: ReactNode }) {
             className="mt-4 w-full rounded-lg bg-accent px-3 py-2 text-sm font-medium text-panel transition hover:opacity-90"
           >
             Sign in with SSO
+          </button>
+        )}
+
+        {wrongAccount && oidc?.logoutUrl && (
+          // The provider still knows this account, so signing in again would pick it by itself.
+          <button
+            onClick={() => void signOut()}
+            className="mt-2 w-full rounded-lg border border-edge bg-ink px-3 py-2 text-sm font-medium text-slate-700 transition hover:border-accent/50"
+          >
+            Use another account
           </button>
         )}
 
@@ -255,7 +280,6 @@ export default function LoginGate({ children }: { children: ReactNode }) {
           className="mt-1 w-full rounded-lg border border-edge bg-ink px-3 py-2 text-sm text-slate-800 outline-hidden focus:border-accent"
           autoFocus={!ssoAvailable}
         />
-        {error && <p className="mt-2 text-[12px] text-flag">{error}</p>}
         <button
           onClick={submitToken}
           className="mt-3 w-full rounded-lg border border-edge bg-ink px-3 py-2 text-sm font-medium text-slate-700 transition hover:border-accent/50"
@@ -272,13 +296,18 @@ export default function LoginGate({ children }: { children: ReactNode }) {
   );
 }
 
-// cleanUrl strips OAuth return params (?code&state, #access_token) so a reload
-// doesn't replay the exchange and the address bar stays tidy.
-function cleanUrl() {
-  const url = new URL(window.location.href);
-  ["code", "state", "session_state", "iss", "access_token", "token_type", "expires_in"].forEach((p) =>
-    url.searchParams.delete(p),
-  );
-  url.hash = "";
-  window.history.replaceState(null, "", url.pathname + url.search);
+// whyTurnedAway puts the engine's reason into the reader's next step. An engine older than
+// the reasons (1.44.2) gives none, and gets the sentence that covers them all.
+function whyTurnedAway(why: ApiError, viaSso: boolean): string {
+  switch (why.code) {
+    case "expired_credential":
+      return "This sign-in has expired. Sign in again to carry on where you were. A pasted token that has expired has to be replaced by a new one.";
+    case "insufficient_role":
+      return "You are signed in, but your account has no role on this instance. Ask whoever runs it to give you one.";
+    case "no_tenant":
+      return "You are signed in, but your account belongs to no tenant of this instance. Ask whoever runs it to put you in one.";
+  }
+  return viaSso
+    ? "The identity provider signed you in, but this instance did not accept the token it issued. Whoever runs it finds the reason in the engine's log."
+    : "That credential was not accepted. It may be mistyped, expired or revoked.";
 }

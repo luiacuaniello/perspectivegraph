@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/auth"
+	"github.com/luiacuaniello/perspectivegraph/internal/metrics"
 )
 
 // GET /auth/me is how the dashboard decides which actions to offer, so the contract that
@@ -142,9 +143,14 @@ func TestAuthMeCanWriteMatchesTheServersAnswer(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := tc.api(t)
+			before := refusedWrites()
 			_, me, rec := meOf(t, a, tc.bearer)
 			if me == nil {
 				t.Fatalf("/auth/me failed: %d %s", rec.Code, rec.Body.String())
+			}
+			// Asking is not trying: whoever opens the page has been refused nothing.
+			if after := refusedWrites(); after != before {
+				t.Errorf("the question counts as a refused write: %q, then %q", before, after)
 			}
 			w := httptest.NewRequest(http.MethodPost, "/suppressions", strings.NewReader(`{"pathId":"p1","reason":"accept-risk","owner":"x@y.z"}`))
 			w.Header.Set("Content-Type", "application/json")
@@ -156,6 +162,18 @@ func TestAuthMeCanWriteMatchesTheServersAnswer(t *testing.T) {
 			if me["canWrite"] == refused {
 				t.Errorf("/auth/me says canWrite=%v, but the write answered %d: %s", me["canWrite"], got.Code, got.Body.String())
 			}
+			if counted := refusedWrites() != before; counted != refused {
+				t.Errorf("the write answered %d, and is counted as refused: %v", got.Code, counted)
+			}
 		})
 	}
+}
+
+// refusedWrites is what perspectivegraph_auth_denied_total says of them, as scraped.
+func refusedWrites() string {
+	w := httptest.NewRecorder()
+	metrics.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	_, after, _ := strings.Cut(w.Body.String(), `perspectivegraph_auth_denied_total{reason="write_forbidden",surface="api"} `)
+	count, _, _ := strings.Cut(after, "\n")
+	return count
 }

@@ -304,6 +304,9 @@ services:
       context: ./frontend
     image: perspectivegraph-dashboard:local
     container_name: perspective-frontend
+    environment:
+      # The page calls it at the end of an SSO sign-in, so the page's policy must allow it.
+      OIDC_TOKEN_URL: ${OIDC_TOKEN_URL:-}
     depends_on:
       backend:
         condition: service_healthy

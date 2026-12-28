@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { exportUrl } from "../api/client";
+import { downloadExport, trouble } from "../api/client";
 import Button from "./ui/Button";
 
 // Exports behind one control. They were two buttons on every page, "↓ OSCAL" and "↓ SIEM",
@@ -11,6 +11,8 @@ import Button from "./ui/Button";
 // the dashboard, and it lost its place when the sidebar went.
 export default function ExportMenu({ canExport, showPlayground }: { canExport: boolean; showPlayground: boolean }) {
   const [open, setOpen] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [failed, setFailed] = useState<string | null>(null);
   const ref = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -32,14 +34,30 @@ export default function ExportMenu({ canExport, showPlayground }: { canExport: b
   if (!canExport && !showPlayground) return null;
 
   const close = () => setOpen(false);
-  const item = "flex flex-col gap-0.5 rounded-md px-3 py-2 text-left transition hover:bg-panel-2 focus:bg-panel-2 focus:outline-hidden";
+  // The browser shows nothing until the file has arrived, so the menu does: one export at a
+  // time, and one that failed says so even if the menu was closed meanwhile.
+  const save = (kind: Parameters<typeof downloadExport>[0]) => {
+    setFailed(null);
+    setSaving(true);
+    downloadExport(kind)
+      .then(close, (e) => {
+        setFailed(trouble(e));
+        setOpen(true);
+      })
+      .finally(() => setSaving(false));
+  };
+  const item =
+    "flex w-full flex-col gap-0.5 rounded-md px-3 py-2 text-left transition hover:bg-panel-2 focus:bg-panel-2 focus:outline-hidden disabled:opacity-50";
 
   return (
     <div ref={ref} className="relative shrink-0">
       <Button
         variant="secondary"
         size="md"
-        onClick={() => setOpen((o) => !o)}
+        onClick={() => {
+          setFailed(null);
+          setOpen((o) => !o);
+        }}
         aria-haspopup="menu"
         aria-expanded={open}
         aria-label="Export"
@@ -55,14 +73,24 @@ export default function ExportMenu({ canExport, showPlayground }: { canExport: b
         <div role="menu" className="absolute right-0 top-full z-40 mt-1.5 w-72 rounded-lg border border-edge bg-panel p-1 shadow-lift">
           {canExport && (
             <>
-              <a role="menuitem" href={exportUrl("oscal")} download="perspectivegraph-oscal.json" onClick={close} className={item}>
+              <button role="menuitem" type="button" disabled={saving} onClick={() => save("oscal")} className={item}>
                 <span className="text-[13px] font-medium text-slate-800">OSCAL assessment results</span>
                 <span className="text-[12px] text-muted">For GRC and auditors · JSON</span>
-              </a>
-              <a role="menuitem" href={exportUrl("ndjson")} download="perspectivegraph-enrichment.ndjson" onClick={close} className={item}>
+              </button>
+              <button role="menuitem" type="button" disabled={saving} onClick={() => save("ndjson")} className={item}>
                 <span className="text-[13px] font-medium text-slate-800">SIEM enrichment</span>
                 <span className="text-[12px] text-muted">Per-asset risk for Splunk, Elastic, Sentinel · NDJSON</span>
-              </a>
+              </button>
+              {saving && (
+                <p role="status" className="px-3 py-2 text-[12px] text-muted">
+                  Preparing the file…
+                </p>
+              )}
+              {failed && (
+                <p role="alert" className="px-3 py-2 text-[12px] text-flag">
+                  Not saved: {failed}
+                </p>
+              )}
             </>
           )}
           {showPlayground && (

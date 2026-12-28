@@ -365,7 +365,10 @@ code is actually reachable in the running stack:
 - **SSO login** - `auth.oidc.clientId` / `authorizeUrl` / `tokenUrl` / `scopes` are
   the SPA-facing coordinates the dashboard login gate reads from `GET /auth/config`
   to run the Authorization-Code + PKCE flow (the `issuer`/`audience`/`jwksUrl` trio
-  above does the server-side token verification).
+  above does the server-side token verification). The page calls `tokenUrl` itself, so the
+  chart also adds it to the dashboard's Content-Security-Policy, and refuses to render an
+  address a policy cannot name. The IdP has to accept requests from the dashboard's origin
+  ([SSO login](security.md#multi-tenant-isolation--sso-login)).
 - **Dev workflow** - `github.token` turns the PR comment / merge-gate status and
   remediation-as-PR from dry-run into live; `github.dashboardUrl` is the dashboard's
   address, where a merge-gate status links to that commit's page.

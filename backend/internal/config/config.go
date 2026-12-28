@@ -361,7 +361,7 @@ type Config struct {
 	// the account lockout, and let it name a victim's address to lock that victim out.
 	//
 	// Set it when a proxy really is in front, or every request will look like it came
-	// from the proxy and one attacker's failures will lock out everybody at once.
+	// from the proxy and one attacker's guesses will lock out everybody at once.
 	TrustedProxyCIDRs []string
 
 	// GraphQLIntrospection controls whether __schema/__type may be queried:
@@ -388,7 +388,7 @@ type Config struct {
 	// OSCAL/SIEM exports so a consumer can verify integrity + origin. Empty → unsigned.
 	ExportSigningKey string
 
-	// AuthLockoutThreshold: failed API auth attempts from one IP within a 5-minute
+	// AuthLockoutThreshold: different wrong API credentials from one IP within a 5-minute
 	// window before that IP is locked out (HTTP 429) for 15 minutes and an alert is
 	// logged + audited. 0 disables. ExfilAlertThreshold: attack-path views/exports
 	// by one principal within 5 minutes before an exfiltration alert fires. 0 disables.

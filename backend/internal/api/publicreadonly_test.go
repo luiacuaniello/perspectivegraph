@@ -1,6 +1,7 @@
 package api
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -134,9 +135,9 @@ func TestAPublishedInstanceKeepsVisitorsApartBehindItsProxy(t *testing.T) {
 		}
 		guard := secwatch.New(3, time.Minute, time.Minute, nil)
 		a := publicReadOnly(t).WithAbuseWatchers(nil, guard).WithClientIP(ips)
-		for range 3 {
+		for i := range 3 {
 			guess := through(httptest.NewRequest(http.MethodGet, "/suppressions", nil), visitor+", "+attacker+", "+hostHop)
-			guess.Header.Set("Authorization", "Bearer guess")
+			guess.Header.Set("Authorization", fmt.Sprintf("Bearer guess-%d", i))
 			serve(t, a, guess)
 		}
 		return serve(t, a, read(attacker)).Code, serve(t, a, read(visitor)).Code

@@ -103,6 +103,22 @@ nats://{{ include "perspectivegraph.natsHost" . }}:4222
 {{- end -}}
 {{- define "perspectivegraph.backendHost" -}}{{ include "perspectivegraph.fullname" . }}-backend{{- end -}}
 
+{{/* What the dashboard's page may call: its own server and, with SSO, the identity
+     provider's token endpoint, where the browser ends the sign-in. As in the image's
+     frontend/sign-in-csp.sh: a policy names an address without its query, one that could
+     end the nginx directive it lands in is refused, and a path is on this server already. */}}
+{{- define "perspectivegraph.connectSrc" -}}
+'self'
+{{- with .Values.auth.oidc.tokenUrl }}
+{{- if not (regexMatch `\A/([^/]|\z)` .) }}
+{{- $url := regexReplaceAll "(?s)[?#].*" . "" }}
+{{- if not (regexMatch `\Ahttps?://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9.:/_~%+@=-]*)?\z` $url) }}
+{{- fail (printf "auth.oidc.tokenUrl=%s: the dashboard's Content-Security-Policy cannot name this address, so every SSO sign-in would stop at its last step. It has to be http(s)://host[:port]/path, with a host name or an IPv4 address." .) }}
+{{- end }} {{ $url }}
+{{- end }}
+{{- end }}
+{{- end -}}
+
 {{/* Name of the Secret the backend reads credentials from: an operator-supplied
      existing Secret (e.g. managed by External Secrets / Sealed Secrets / Vault)
      when secrets.existingSecret is set, otherwise the one this chart creates. */}}

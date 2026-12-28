@@ -1,6 +1,6 @@
 // Package secwatch is a small sliding-window threshold detector shared by the
 // two abuse signals the tool watches about ITSELF: bulk read/export of the
-// attack map (exfiltration) and repeated authentication failures (brute force).
+// attack map (exfiltration) and credential guessing (brute force).
 //
 // A Watcher counts weighted events per key within a window and fires a single
 // alert when the count crosses a threshold, then stays quiet for a cooldown so a
@@ -18,6 +18,7 @@ import (
 type event struct {
 	at time.Time
 	n  int
+	id uint64 // what ObserveDistinct saw; zero for Observe
 }
 
 // DefaultMaxKeys bounds how many distinct keys one Watcher tracks.
@@ -166,11 +167,19 @@ func (w *Watcher) Enabled() bool { return w != nil && w.threshold > 0 }
 // Observe adds n (min 1) to key's windowed count and returns true if this call
 // crossed the threshold and fired an alert.
 func (w *Watcher) Observe(key string, n int) bool {
+	return w.observe(key, max(n, 1), 0)
+}
+
+// ObserveDistinct counts id once for key, however often it comes back within the window.
+// Wrong credentials are counted this way: guessing means trying different ones, while the
+// same one over and over is a script or an open tab holding a token that was revoked.
+func (w *Watcher) ObserveDistinct(key string, id uint64) bool {
+	return w.observe(key, 1, id)
+}
+
+func (w *Watcher) observe(key string, n int, id uint64) bool {
 	if !w.Enabled() {
 		return false
-	}
-	if n <= 0 {
-		n = 1
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -180,12 +189,12 @@ func (w *Watcher) Observe(key string, n int) bool {
 	kept := w.events[key][:0]
 	sum := 0
 	for _, e := range w.events[key] {
-		if e.at.After(cutoff) {
+		if e.at.After(cutoff) && (id == 0 || e.id != id) {
 			kept = append(kept, e)
 			sum += e.n
 		}
 	}
-	kept = append(kept, event{at: now, n: n})
+	kept = append(kept, event{at: now, n: n, id: id})
 	sum += n
 	w.events[key] = kept
 

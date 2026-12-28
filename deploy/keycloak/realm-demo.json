@@ -3,6 +3,7 @@
   "enabled": true,
   "sslRequired": "none",
   "registrationAllowed": false,
+  "accessTokenLifespan": 3600,
   "clients": [
     {
       "clientId": "perspectivegraph",

@@ -181,9 +181,9 @@ What each line does:
   which the chart's schema refuses.
 - `connectors.aws` reads the account with the role from step 2, with no keys anywhere.
 - The ingress publishes the dashboard, the API and `/ingest` - the chart refuses to publish
-  them without credentials. `backend.trustedProxyCidrs` is where the ingress controller
-  connects from (on EKS, pod addresses come from the VPC), so rate limits and lockouts count
-  each client rather than the controller.
+  them without credentials. `backend.trustedProxyCidrs` is where the ingress controller and
+  the dashboard connect from (on EKS, pod addresses come from the VPC), so rate limits and
+  lockouts count each client rather than the proxies.
 
 **4. Check it reads**:
 
