@@ -58,8 +58,9 @@ it a risk tool rather than a number generator (see [Honest probabilities](scorin
   (`Σ_c P(c)·R_c`, `mixtureCompromiseProbability` + `profileCompromise`), so the environment number and
   the per-path scores share one correlation model instead of the Monte Carlo silently assuming
   independent edges.
-- **Calibration** - red-team/BAS verdicts grade the scores against reality (Brier/ECE + a diagnosis),
-  so "55%" is a *defensible probability*, not a label - the line between a demo and production.
+- **Calibration** - red-team/BAS verdicts grade the scores against reality (Brier/ECE + a diagnosis).
+  No score has been checked against field data yet: until you record outcomes of your own, read
+  "55%" as an estimate.
 
 ## Architecture
 
@@ -140,8 +141,8 @@ contract collectors must satisfy - everything downstream consumes it:
 
 | Layer | Package | Responsibility |
 | --- | --- | --- |
-| Ingestion (push) | `internal/ingestion` | HTTP webhook + collectors: scanners (`trivy`, `semgrep`, `custodian`, `falco`, `build`), discovery (`k8s` incl. deep RBAC escalation, `cloudnet`, `eks`, `lambda`, `apigateway`, `iam` privesc), identity federation (`sso`: IdP→User→IAM_Role), data classification (`dataclass`) and supply-chain (`supplychain`: cosign/SLSA trust + SBOM) |
-| Connectors (pull) | `internal/connector` | Agentless, scheduled PULL sources that feed the **same** bus, so the whole downstream pipeline is reused. A leader-only `Scheduler` (mirrors `analyzer.Service`) polls each `Connector`, isolates per-source failures, and exposes health at `GET /connectors` + `connector_*` metrics. Connector `aws` reuses the `cloudnet`, `iam`, `eks`, `lambda` and `apigateway` collectors verbatim (transport-abstracted: `fixtures` for demo/test, `aws-sdk-go-v2` for live); `kubernetes` reads the cluster the engine runs in and passes it to the `k8s` collector; `azure` maps normalized `az` network state (NSG CIDR rules + ASG sources, VMs, VNet peerings) onto the `cloudnet` shape - ASG micro-segmentation becomes SG-to-SG so the east-west path forms - then reuses that collector (from `fixtures` only: it has no live transport yet) |
+| Ingestion (push) | `internal/ingestion` | HTTP webhook + collectors: scanners (`trivy`, `semgrep`, `custodian`, `falco`, `build`), discovery (`k8s` incl. deep RBAC escalation, `cloudnet`, `eks`, `lambda`, `apigateway`, `iam` privesc), identity federation (`sso`: IdP→User→IAM_Role), data classification (`dataclass`) and supply-chain (`supplychain`: cosign/SLSA trust + SBOM). `terraform` reads a plan as a change to the estate, for the merge gate |
+| Connectors (pull) | `internal/connector` | Agentless, scheduled PULL sources that feed the **same** bus, so the whole downstream pipeline is reused. A leader-only `Scheduler` (mirrors `analyzer.Service`) polls each `Connector`, isolates per-source failures, and exposes health at `GET /connectors` + `connector_*` metrics. Connector `aws` reuses the `cloudnet`, `iam`, `eks`, `lambda` and `apigateway` collectors verbatim (transport-abstracted: `fixtures` for demo/test, `aws-sdk-go-v2` for live); `kubernetes` reads the cluster the engine runs in and passes it to the `k8s` collector; `azure` maps the project's own sample of Azure network state (NSG CIDR rules + ASG sources, VMs, VNet peerings) onto the `cloudnet` shape and reuses that collector; it reads no Azure account yet |
 | Bus | `internal/broker` | NATS JetStream publish/subscribe, on two lanes: an ingest that names a commit (`?sha=`), which a merge gate may be waiting on, has its own durable consumer, so it never queues behind a connector's resync. A NATS server of its own, or, for one process, one inside it (`NATS_EMBEDDED_DIR`), with no port open |
 | Normalization | `internal/normalization` | identity resolution (image dedup, container→image) with **join confidence + provenance** (`resolution_method` / `resolution_confidence` / `resolution_alias`), event → graph |
 | Graph | `internal/graph` | `Store` interface + in-memory, plain PostgreSQL tables (`relational`, the default) and Apache AGE (deprecated: 2.0.0 removes it) implementations (optional `Pruner` capability - `last_seen` staleness TTL so departed assets don't become phantom paths; on AGE, native agtype node/edge properties and an optional DB-side `CriticalPaths` via Cypher, safe-railed). The plain tables find every row by its primary key; AGE is written with set-based SQL on its label tables, every row found through an index and an unchanged row not written at all. Both keep a graph version in the database that every replica reads, which moves only when something an analysis reads changed |
@@ -152,21 +153,43 @@ contract collectors must satisfy - everything downstream consumes it:
 | Request correlation | `internal/reqid` | stamps every request with an id, echoed in `X-Request-Id`, attached to context-aware log lines and written into the audit record's `fields.request_id` - so one call joins the audit log, the application log and what a user reports. An inbound id is honoured only when short and alphanumeric, since that value is echoed and logged |
 | Rate limiting | `internal/ratelimit` | per-client-IP token-bucket middleware for the ingest and API servers, with a capped client table (a flood of spoofed IPv6 sources cannot grow it without bound) and a shared overflow bucket past the cap |
 | Leases and leader election | `internal/leader` | Postgres advisory locks: a lease per tenant shares the analysis out among the replicas - the holder analyses the tenant, publishes its passes for the others to serve, and alone fires its side effects - and one leader runs the connectors and the audit log's retention and anchors |
+| Merge gate | `internal/impact` | what a change adds to the estate's attack paths: it applies the change to a copy of the estate in memory and compares the two. The estate is only read |
 | Policy | `internal/policy` | architectural invariants (forbidden graph shapes) |
-| Action | `internal/action` | GitHub/GitLab PR/MR commenters (shared base) |
+| ATT&CK | `internal/attck` | the MITRE ATT&CK technique and tactic of each hop |
+| Threat intelligence | `internal/threatintel` | CISA KEV and FIRST EPSS on the CVE nodes; off until `THREATINTEL=on` |
+| Coverage | `internal/coverage` | which sources have reported, how recently and how much, so that "no route found" is not taken for "nothing was read" |
+| Action | `internal/action` | what goes out to the forges: comments on a pull request (GitHub) or merge request (GitLab) and, on GitHub, the merge gate's commit status and pull requests that carry a generated fix. It writes only to the repositories in `REPO_ALLOWLIST` |
+| Alerts | `internal/notify` | tells a chat or SOAR webhook that a new attack path appeared |
 | Remediation | `internal/remediation` | generate K8s NetworkPolicy / Terraform to cut an edge; each fix records the structured edge it cuts so the API can *verify* it via what-if |
-| Ticketing | `internal/ticket` | owned, tracked remediation tickets per path (one open per path; file-backed `TICKETS_PATH` + optional `TICKET_WEBHOOK_URL` external dispatch) |
-| Validation | `internal/validation` | red-team/BAS verdicts per path (confirmed/refuted/partial/missed) + precision/recall over the tested subset; **probability calibration** (Brier/log-loss/ECE + reliability diagram) pairing each verdict with the path's predicted score; file-backed `VALIDATIONS_PATH` |
+| Detection | `internal/detection` | Falco and Sigma rules generated for a route, to notice somebody who uses it |
+| Ticketing | `internal/ticket` | owned, tracked remediation tickets per path (one open per path), in a file (`TICKETS_PATH`) or in PostgreSQL, + optional `TICKET_WEBHOOK_URL` external dispatch |
+| Validation | `internal/validation` | red-team/BAS verdicts per path (confirmed/refuted/partial/missed) + precision/recall over the tested subset; **probability calibration** (Brier/log-loss/ECE + reliability diagram) pairing each verdict with the path's predicted score; in a file (`VALIDATIONS_PATH`) or in PostgreSQL |
+| Checks from outside | `internal/redteam`, `internal/benchmark`, `internal/labrecord`, `internal/kevholdout` | what the engine is compared with: AWS's own policy simulator, scenarios whose routes are known, the recorded results of the labs, and CVE forecasts that are graded later |
 | Search | `internal/search` | optional OpenSearch full-text index |
-| Suppression | `internal/suppress` | triage/suppression store (per-tenant, keyed by attack-path id; reason + owner + optional expiry; file-backed, atomic writes) |
-| History | `internal/history` | temporal store: per-path lifecycle (first/last seen, open/resolved → MTTR, reopens) + posture trend series, fed each analyzer pass; file-backed (`HISTORY_PATH`) so path age survives restarts |
-| API | `internal/api` | GraphQL BFF + REST triage board (`/suppressions`) for the dashboard |
+| Suppression | `internal/suppress` | triage/suppression store (per-tenant, keyed by attack-path id; reason + owner + optional expiry), in a file (`SUPPRESSIONS_PATH`) or in PostgreSQL |
+| History | `internal/history` | temporal store: per-path lifecycle (first/last seen, open/resolved → MTTR, reopens) + posture trend series, fed each analyzer pass; in a file (`HISTORY_PATH`) or in PostgreSQL, so path age survives restarts |
+| API | `internal/api` | GraphQL for the dashboard, and REST for triage (`/suppressions`), tickets, verdicts (`/validations`), exports, fix pull requests (`/remediation/pr`), the merge gate (`/gate/impact`) and the AI assistant |
+| AI assistant | `internal/ai` | questions, a summary and explanations in plain language, through Claude or an OpenAI-compatible model; off without a credential |
+| AI agents | `internal/mcp` | the engine as read-only tools that an AI agent calls (`perspectivegraph mcp`) |
+| Sign-in and roles | `internal/auth` | the HMAC signature on what is ingested; bearer tokens and OIDC/JWT on the API, with roles |
+| Tenants | `internal/tenant` | how a tenant is named past sign-in: one spelling, everywhere |
+| Audit log | `internal/audit` | append-only, each record with the hash of the one before it: a record changed or deleted breaks the chain |
+| Encryption at rest | `internal/cryptostore` | AES-256-GCM for the suppressions, tickets, verdicts and history kept in files, and for the audit log; off until `STORE_ENCRYPTION_KEY` is set |
+| Secret masking | `internal/scrub` | masks what looks like a credential in a scanner's report before it is stored |
+| Signed exports | `internal/exportsign` | Ed25519 signatures over the OSCAL and SIEM exports |
+| Abuse detection | `internal/secwatch` | watches the engine itself: bulk reads of the attack map, and guessing of credentials (lockout) |
+| Client address | `internal/clientip` | the address that rate limits and the lockout go by: the connecting peer, or the one in `X-Forwarded-For` when `TRUSTED_PROXY_CIDRS` names the proxy |
+
+These are the packages a reader looks for, not all of them. Each opens with a comment that says
+what it is for: `go doc ./internal/impact`, run in `backend/`, prints the one of the merge gate.
 
 The full, dated feature history is in [CHANGELOG.md](../../CHANGELOG.md).
 
 ## Tech stack
 
-100% open source, no vendor lock-in, no "freemium" walls (Apache 2.0 / MIT / CNCF only):
+100% open source, no vendor lock-in, no "freemium" walls. The libraries in the binary and in the
+dashboard carry permissive licences only (Apache-2.0, MIT, BSD, ISC), and CI refuses any other.
+PostgreSQL has a licence of its own, permissive too.
 
 - **Core:** Go (concurrency, tiny static binaries, cloud-native)
 - **Graph DB:** PostgreSQL, in plain tables; [Apache AGE](https://age.apache.org/) (openCypher) is deprecated, and 2.0.0 removes it
@@ -178,7 +201,7 @@ The full, dated feature history is in [CHANGELOG.md](../../CHANGELOG.md).
 - **Sensors:** Trivy, Semgrep, Cloud Custodian, Falco, CI build-provenance (`/ingest/build`), supply-chain cosign/SLSA/SBOM (`/ingest/supplychain`)
 - **Discovery:** Kubernetes (`/ingest/k8s`, incl. **container-escape** detection → ATT&CK T1611), cloud-network (`/ingest/cloudnet`), IAM privilege-escalation graph (`/ingest/iam`), and SSO/IdP federation (`/ingest/sso`)
 - **Data classification:** Macie/DLP findings (`/ingest/dataclass`) mark assets as sensitive assets with an authoritative `classified:<source>:<kind>` basis
-- **Agentless connectors:** scheduled, leader-only **PULL** sources that reach out to a cloud account or a cluster instead of waiting for an upload (`CONNECTORS_ENABLED`, health at `GET /connectors`). Connectors: **AWS** (`aws`), live through the AWS SDK with read-only credentials; **Kubernetes** (`kubernetes`), live on the cluster the engine runs in; and **Azure** (`azure`), which maps normalized `az` state but runs from fixtures only: its live SDK transport is not wired yet, so with `AZURE_CONNECTOR_MODE=sdk` the connector stays off
+- **Agentless connectors:** scheduled, leader-only **PULL** sources that reach out to a cloud account or a cluster instead of waiting for an upload (`CONNECTORS_ENABLED`, health at `GET /connectors`). Connectors: **AWS** (`aws`), live through the AWS SDK with read-only credentials; **Kubernetes** (`kubernetes`), live on the cluster the engine runs in; and **Azure** (`azure`), which so far reads only the project's own sample file: with `AZURE_CONNECTOR_MODE=sdk` the connector stays off
 - **Multi-tenant + SSO:** per-tenant isolated graphs (proven by test), bearer/OIDC auth with per-tenant/per-app/role RBAC, and a runtime login gate (`GET /auth/config` → token or "Sign in with SSO")
 - **Dev workflow:** GitHub PR comment + a **PR merge-gate status** (red when the change opens an internet→sensitive-asset path; the CI gate compares the change with the estate; its Details link opens the commit's page in the dashboard), and **remediation-as-PR** (`POST /remediation/pr` opens a branch+commit+PR with the fix)
 - **AI-native (Claude *or* HuggingFace):** natural-language Q&A over the graph, a board-level executive summary, and plain-English path explanations - grounded in the live attack paths (`ANTHROPIC_API_KEY`, or a free `HF_TOKEN`)

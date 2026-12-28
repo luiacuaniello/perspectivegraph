@@ -91,9 +91,10 @@ type Calibration struct {
 	// provenance class - the diagnostic behind per-basis recalibration (P1).
 	BasisSegments []CalibrationSegment `json:"basis_segments,omitempty"`
 	// BrierRecalibratedByBasis is the Brier a *per-basis* Platt recalibration reaches
-	// (cross-validated). When it beats BrierRecalibrated (the global monotone floor) by
-	// a material margin, the miscalibration is provenance-structured and a single global
-	// rescale is not enough - apply RecalibrationByBasis instead.
+	// (cross-validated from cvMinSamples on, in-sample below). When it beats
+	// BrierRecalibrated (the global monotone floor) by a material margin, the
+	// miscalibration is provenance-structured and a single global rescale is not enough -
+	// apply RecalibrationByBasis instead.
 	BrierRecalibratedByBasis float64 `json:"brier_recalibrated_by_basis,omitempty"`
 	// RecalibrationByBasis is the learned per-basis correction (apply
 	// sigmoid(intercept + slope·logit(score)) for a path whose weakest hop basis is

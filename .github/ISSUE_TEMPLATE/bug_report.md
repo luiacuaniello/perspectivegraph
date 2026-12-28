@@ -34,7 +34,8 @@ If it involves ingestion, the source + a minimal sample payload helps a lot.
 ## Logs / output
 
 <!-- Relevant backend logs, the failing request/response, or the dashboard error.
-     Scrub any secrets (tokens, HMAC secrets, connection strings). -->
+     Scrub any secrets (tokens, HMAC secrets, connection strings). The log also names the
+     assets on your critical attack paths, and an asset can be a person: replace those names. -->
 
 ```
 paste here

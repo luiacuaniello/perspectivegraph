@@ -1,6 +1,7 @@
 // Package graph defines the Store abstraction over the graph core and the
-// data structures the rest of the system reasons about. Two implementations
-// exist: an in-memory store (dev/tests) and an Apache AGE store (production).
+// data structures the rest of the system reasons about. Three implementations
+// exist: plain PostgreSQL tables (the default), Apache AGE (deprecated) and an
+// in-memory store (dev/tests, or a demo without a database).
 package graph
 
 import (

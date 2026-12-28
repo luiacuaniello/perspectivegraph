@@ -110,10 +110,12 @@ func sealerFrom(opts []Option) cryptostore.Sealer {
 }
 
 // Open opens (or creates) the audit log at path, resuming the chain from the
-// last record so appends continue the existing chain.
+// last record so appends continue the existing chain. A log whose last record was cut
+// short, as a machine that loses power leaves it, is cut back to the record before, and
+// the chain goes on with one that names the gap.
 func Open(path string, opts ...Option) (*Log, error) {
 	sealer := sealerFrom(opts)
-	seq, prev, err := tail(path, sealer)
+	seq, prev, end, err := tail(path, sealer)
 	if err != nil {
 		return nil, err
 	}
@@ -126,7 +128,25 @@ func Open(path string, opts ...Option) (*Log, error) {
 		_ = f.Close()
 		return nil, fmt.Errorf("open audit log: %w", err)
 	}
-	return &Log{f: f, seq: seq, prevHash: prev, sealer: sealer, size: st.Size()}, nil
+	l := &Log{f: f, seq: seq, prevHash: prev, sealer: sealer, size: st.Size()}
+	if end > l.size { // the last record is whole, and only its newline is missing
+		if _, err := f.Write([]byte("\n")); err != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("open audit log: %w", err)
+		}
+		l.size = end
+	}
+	if end < l.size {
+		slog.Warn("audit: the log ended in part of a record, as after a power loss - it is cut back to the last whole record",
+			"path", path, "bytes_cut", l.size-end)
+		l.size, l.torn = end, true
+		l.lost, l.lostSince = 1, st.ModTime().UTC()
+		if err := l.nameGap(time.Now().UTC()); err != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("open audit log: %w", err)
+		}
+	}
+	return l, nil
 }
 
 // encodeLine renders a record line for the file: plaintext JSON when the sealer
@@ -187,17 +207,10 @@ func (l *Log) Record(ctx context.Context, action, subject, role, tenant string, 
 	// restart, while the chain, never advanced past what was written, verified whole.
 	if l.lost > 0 {
 		// The log writes again: first, what it could not write meanwhile.
-		gap := l.chained(now, "audit.gap", "", "", "", map[string]any{
-			"records_lost":  l.lost,
-			"first_lost_at": l.lostSince.Format(time.RFC3339Nano),
-		})
-		if err := l.append(gap); err != nil {
+		if err := l.nameGap(now); err != nil {
 			l.drop(now, action, subject, tenant, err)
 			return
 		}
-		slog.Warn("audit: the log writes again; a record in the chain names the records it lost",
-			"records_lost", l.lost, "first_lost_at", l.lostSince)
-		l.lost = 0
 	}
 	err := l.append(l.chained(now, action, subject, role, tenant, fields))
 	if errors.Is(err, errUnencodable) {
@@ -217,6 +230,21 @@ func (l *Log) Record(ctx context.Context, action, subject, role, tenant string, 
 	if err != nil {
 		l.drop(now, action, subject, tenant, err)
 	}
+}
+
+// nameGap chains the record that says how many records were lost, and since when.
+func (l *Log) nameGap(now time.Time) error {
+	gap := l.chained(now, "audit.gap", "", "", "", map[string]any{
+		"records_lost":  l.lost,
+		"first_lost_at": l.lostSince.Format(time.RFC3339Nano),
+	})
+	if err := l.append(gap); err != nil {
+		return err
+	}
+	slog.Warn("audit: the log writes again; a record in the chain names the records it lost",
+		"records_lost", l.lost, "first_lost_at", l.lostSince)
+	l.lost = 0
+	return nil
 }
 
 // chained is rec as the next link of the chain: the sequence and back-link after the last
@@ -369,37 +397,61 @@ func hashRecord(r Record) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// tail returns the last seq + hash in an existing log (0, "" if absent).
-func tail(path string, sealer cryptostore.Sealer) (int64, string, error) {
+// tail returns the last seq + hash in an existing log (0, "" if absent), and where in the
+// file the next record goes: after the last whole one and its newline. That is short of the
+// file's end when a record cut short follows, and one past it when only the newline is missing.
+func tail(path string, sealer cryptostore.Sealer) (seq int64, hash string, end int64, err error) {
 	f, err := os.Open(path) // #nosec G304 -- operator-configured audit-log path, not attacker-controlled
 	if os.IsNotExist(err) {
-		return 0, "", nil
+		return 0, "", 0, nil
 	}
 	if err != nil {
-		return 0, "", err
+		return 0, "", 0, err
 	}
 	defer f.Close()
 
-	var last Record
+	var (
+		last    Record
+		read    int64 // the file up to the end of the line at hand
+		newline bool  // whether that line has one
+	)
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	sc.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		n, line, err := bufio.ScanLines(data, atEOF)
+		read += int64(n)
+		newline = n > 0 && data[n-1] == '\n'
+		return n, line, err
+	})
 	for sc.Scan() {
-		line := sc.Bytes()
-		if len(line) == 0 {
-			continue
+		if line := sc.Bytes(); len(line) > 0 {
+			var rec Record
+			dec, err := decodeLine(line, sealer)
+			if err == nil {
+				if err = json.Unmarshal(dec, &rec); err != nil {
+					err = fmt.Errorf("corrupt audit log line: %w", err)
+				}
+			}
+			if err != nil {
+				// A record is synced with its newline before the next is written, so only a
+				// line with no newline behind it can be one cut short. A line the key did not
+				// seal is not that, wherever it sits, and nor is a sealed one without the key.
+				if !newline && !errors.Is(err, cryptostore.ErrPlaintext) && !errors.Is(err, cryptostore.ErrSealed) {
+					return last.Seq, last.Hash, end, nil
+				}
+				return 0, "", 0, err
+			}
+			last = rec
 		}
-		dec, err := decodeLine(line, sealer)
-		if err != nil {
-			return 0, "", err
-		}
-		if err := json.Unmarshal(dec, &last); err != nil {
-			return 0, "", fmt.Errorf("corrupt audit log line: %w", err)
+		end = read
+		if !newline {
+			end++
 		}
 	}
 	if err := sc.Err(); err != nil {
-		return 0, "", err
+		return 0, "", 0, err
 	}
-	return last.Seq, last.Hash, nil
+	return last.Seq, last.Hash, end, nil
 }
 
 // Verify re-walks the chain in path and returns an error at the first record
@@ -417,7 +469,7 @@ func verifyFile(path string, decode func([]byte) ([]byte, error)) (records int, 
 		return 0, nil
 	}
 	if err != nil {
-		return 0, err
+		return 0, &NotRead{Err: err}
 	}
 	defer f.Close()
 
@@ -451,5 +503,11 @@ func verifyFile(path string, decode func([]byte) ([]byte, error)) (records int, 
 		seq = rec.Seq
 		records++
 	}
-	return records, sc.Err()
+	if err := sc.Err(); errors.Is(err, bufio.ErrTooLong) {
+		// Something in the file that no record is, and not a file that could not be read.
+		return records, fmt.Errorf("record %d: %w", records+1, err)
+	} else if err != nil {
+		return records, &NotRead{Err: err}
+	}
+	return records, nil
 }

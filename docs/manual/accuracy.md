@@ -37,19 +37,34 @@ independently-checkable claim and asks AWS's own policy evaluator, `iam:Simulate
 it. That call is a **dry run**: it answers "would this be allowed" without performing anything, costs
 nothing, and needs no vulnerable infrastructure to point at. And it applies what the engine's own
 policy reader deliberately skips - **service control policies and condition keys**. So a principal the
-engine reports as able to escalate, but that reality stops, comes back **denied**: a real false positive,
-found without exploiting anything.
+engine reports as able to escalate, but that a service control policy stops, comes back **denied**: a real
+false positive, found without exploiting anything. Where a condition key decides, it comes back
+**unsettled**, with the name of the key.
+
+These ask about the account's roles, the first 200 of them; about all of them; about one principal;
+and, last, whether the engine agrees with AWS:
 
 ```bash
-make redteam-aws                                                   # every role in the account
-make redteam-aws PRINCIPAL=arn:aws:iam::123456789012:role/app      # one principal
-make redteam-aws COMPARE=1                                         # engine vs AWS; non-zero exit on disagreement
+make redteam-aws
+make redteam-aws LIMIT=0
+make redteam-aws PRINCIPAL=arn:aws:iam::123456789012:role/app
+make redteam-aws COMPARE=1
 ```
+
+They use the AWS credentials of your shell, or those of `PROFILE=<name>`. The region is `REGION=<region>`,
+or your shell's `AWS_REGION`, or `eu-north-1`. The labs below that build something on a real account take
+`PROFILE` and `REGION` too. They need a profile by name, `PROFILE` or the `AWS_PROFILE` of your shell; with
+neither, they look for one called `pg-admin`. They build in `eu-north-1` unless `REGION` names another
+region. Check which account the profile is for: a lab creates things in it, and deletes them at the end.
 
 `COMPARE=1` is the closed loop: it also runs the **engine** over the same account and prints the two
 verdicts side by side, failing on any disagreement. A disagreement is a finding in either direction - the
 engine over-reporting (a false positive) or missing a real escalation - so it is a check something can
 fail, not a number to read.
+
+A run that could not check fails as well: AWS refused a question or did not answer it, the engine could
+not read the account's IAM, no answer settled anything, or, with `COMPARE=1`, the account has more roles
+than were asked about. Below its totals the command lists what the answers leave out.
 
 Verified live on a real account: an administrator user comes back holding **all 20** escalation primitives
 (each named), and a `SecurityAudit` read-only role comes back holding **none**. Both answers, for free,
@@ -101,8 +116,9 @@ Two behaviours are worth stating because they are the honest, non-obvious half:
 
 The lab is now the **regression test**. It runs the engine over the account for real (`redteam -compare`
 drives the live connector) alongside `SimulatePrincipalPolicy`, prints the two verdicts side by side, and
-exits non-zero on any disagreement - in either direction, since a miss is as much a finding as an
-over-report. The unit test in
+passes only when both say that the control escalates and the bounded role does not. A disagreement fails
+it in either direction, since a miss is as much a finding as an over-report, and so does an answer that is
+missing. The unit test in
 [`boundary_test.go`](../../backend/internal/ingestion/iam/boundary_test.go) pins the same fixture under
 `make test`, so the regression is caught without an AWS account at all.
 
@@ -118,22 +134,25 @@ primitive, not three. An outside check covers only the question asked of it.
 
 All of it at zero cost, with nothing exploitable standing up anywhere. The lab creates only IAM entities -
 free on every account, not merely free-tier - and an `EXIT` trap tears it down even if the script dies.
+Then it asks AWS whether they are gone. When they are not, or AWS does not say, the last lines name them
+with the command that tears the lab down again, and the exit code is 1. The other labs that build
+something on an account do the same.
 
 **What this can and cannot calibrate** - the distinction matters more than the feature:
 
-- **It cannot rescale `S(P)`.** Every internet-origin path contains a hop no API can settle: whether an
+- **It cannot rescale `S(P)`.** Most internet-origin paths contain a hop no API can settle: whether an
   attacker obtains code execution on the exposed host. Such a path can be *refuted* but never *confirmed*,
   so a calibration set built from these verdicts is **censored** - it can only ever contain the outcome 0,
   the observed rate collapses toward zero, and rescaling on it would drive every score to the floor. That
   is an artefact of what the instrument can see, not a measurement. Worse, the verdict store scores a
   `partial` as the label **0.5**, so admitting the unsettleable paths would enter *the oracle's inability
   to ask* as a half-true observation and manufacture an "overconfident" reading out of ignorance.
-  `redteam.CalibrationGrade` is the guard: only `confirmed` and `refuted` are admissible, and callers must
-  gate `store.Put` on it. A test measures what admitting them would have cost.
-- **It can measure escalation precision.** "This principal holds a privilege-escalation primitive" is a
-  claim AWS answers *both* ways, on demand, for free. The sample is uncensored, so
-  `redteam.AuditEscalations` yields a real number - reported with its **coverage**, since a precision of
-  1.00 over 5% coverage says almost nothing.
+  So no command records the oracle's answers as verdicts. A test measures what admitting them would have
+  cost.
+- **It can check the escalations the engine claims.** "This principal holds a privilege-escalation
+  primitive" is a claim AWS answers *both* ways, on demand, for free, so the sample is uncensored.
+  `redteam -compare` prints how many principals agree, disagree and stay unsettled. Read the three
+  together: agreement over 5% of the principals says almost nothing.
 
 One implementation note worth knowing, because getting it wrong silently corrupts the dataset: the oracle
 never asks AWS about `iam:*`. AWS reads that as "may perform *every* IAM action", so a principal holding
@@ -202,8 +221,16 @@ referees twice: `GetBucketPolicyStatus` calls both policies public, and an anony
 gets `403 AccessDenied`. The engine agreed on both. Told nothing of the account's setting - what every
 version before 1.32.0 saw, since none read it - it calls the second bucket open: a false positive on
 every account that blocks public access account-wide. No stranger gets in at any point: each policy is
-put only once a setting already closes it, and the lab refuses to run where the account already has a
-setting of its own, so it never loosens one.
+put only once a setting already closes it, and the lab runs only where AWS says that the account has
+no setting of its own, so it never loosens one. The setting it makes closes every other public bucket of
+the account too, for the few minutes until the lab deletes it.
+
+`make reachability-lab-aws` asks one question of the network. It starts two small instances behind one
+security group open to the internet, both with a public address, in two subnets that differ only in
+their route table: one has a route to the internet gateway, the other has none. The engine reads the
+account, and must call the first exposed and the second not, for want of that route. The referee here is
+AWS's documented routing, not an answer from AWS, so the lab writes no record. Nothing listens on the
+open port, the instances live for a few minutes, and the lab tears itself down.
 
 ### Terraform plans, refereed after apply
 
@@ -248,9 +275,11 @@ namespace cannot reach each other in the graph (two of KubeHound's cases).
 
 ### The labs' record, on the Accuracy page
 
-Each of these labs ends by writing what it found - every question it put to its referee, where the
-answer came from, what the referee said, what the engine said, and whether they agree - with the
-date, the place it ran and the engine version (`git describe`) of the run. The records live in
+Five of these labs - boundary, entry points, public access, Terraform and KubeHound - end by writing
+what they found: every question put to the referee, where the answer came from, what the referee
+said, what the engine said, and whether they agree - with the date, the place it ran and the engine
+version (`git describe`) of the run. `make redteam-aws` and the reachability lab print their answers
+and keep no record. The records live in
 `backend/internal/labrecord/records/`, one per lab, written by `scripts/lab-record.py`, and are built
 into the binary: the dashboard's Accuracy page shows them under *Checked against AWS*, or under the
 benchmark that settled them (*Checked against KubeHound*), and the GraphQL field `labRuns` returns
@@ -291,8 +320,7 @@ Read the decision alone and that is a refutation. It is not: AWS is saying *"a C
 gave me no value for it"*. Whether the claim is actually refuted depends on the attacker - an
 `aws:SourceIp` restriction the attacker matches from inside the VPC leaves the escalation entirely real,
 while MFA on a machine identity never holds. The oracle cannot know which, so it reports these
-**unsettled**, names the keys, and [`CalibrationGrade`](../../backend/internal/redteam) keeps them out of the
-dataset.
+**unsettled** and names the keys, and they stay out of the dataset.
 
 Two further details, both established by probing the live API rather than assumed:
 
@@ -321,13 +349,13 @@ it as "this principal cannot escalate" would fail the engine for a narrower ques
 
 Three things follow, all of them in the code:
 
-- A denial says so: *"no escalation primitive is permitted account-wide … a grant scoped to specific
-  resources would not appear here"*.
+- The output says so below its totals: *"AWS's "no privesc" is about permissions held account-wide. One
+  granted on named resources only … does not show"*. The command that asks about one follows.
 - `perspectivegraph redteam -principal <arn> -resource <resource-arn>` settles a scoped claim by naming
   the resource the grant covers.
 - `-compare` reports a principal whose engine claim is `resource_scoped` as **unsettled** rather than a
-  disagreement, since the two sides are not answering the same question. Settling it means re-running
-  with `-resource`.
+  disagreement, since the two sides are not answering the same question. To settle it, run again
+  with `-resource` and without `-compare`, which takes none.
 
 The engine's policy reader records only *whether* a grant was account-wide, not which resources it names,
 so the oracle cannot discover the scoped resource on its own - you supply it. That is a deliberate line:
@@ -349,11 +377,14 @@ precision = confirmed / (confirmed + refuted)   # of surfaced+tested paths, how 
 recall    = confirmed / (confirmed + missed)     # of real paths, how many we surfaced
 ```
 
+A BAS run, or a person, posts the result (as an `admin`, when auth is on). The metrics over the tested
+subset are at the same address:
+
 ```bash
-# A BAS run (or a human) posts the result; admin when auth is on.
-curl -s -X POST "$API/validations" -H 'Content-Type: application/json' -d '{
+export API_URL=http://localhost:8080
+curl -s -X POST "$API_URL/validations" -H 'Content-Type: application/json' -d '{
   "pathId":"ap-1a2b-3c4d","outcome":"confirmed","source":"caldera","evidence":"atomic T1190"}'
-curl -s "$API/validations" | jq .metrics      # precision / recall over the tested subset
+curl -s "$API_URL/validations" | jq .metrics
 ```
 
 It's deliberately **not** a global precision/recall claim (that needs exhaustive
@@ -411,13 +442,19 @@ pooled population; a miscalibration that differs by evidence basis can still hid
 well-calibrated pool, which is what the per-basis diagnosis is for.
 
 ```bash
-curl -s "$API/validations" | jq .calibration   # brier, ece, verdict, reliability bins
-# GraphQL: { calibration { samples brier ece verdict bins { low meanPredicted observedRate } } }
+curl -s "$API_URL/validations" | jq .calibration
+```
+
+The same in GraphQL:
+
+```graphql
+{ calibration { samples brier ece verdict bins { low meanPredicted observedRate } } }
 ```
 
 This is the artifact that lets an operator stand behind "55%" as a *probability*,
 not a vibe - the line between a demo and a risk tool you can put in front of an
-auditor. The dashboard renders it as a **Calibration** panel on the Overview.
+auditor. The dashboard shows it on the **Accuracy** page, the figures under *Calibration
+details*.
 
 #### Discrimination: does the *order* mean anything?
 
@@ -448,9 +485,9 @@ and simply does not count toward the triage-order grade.
   sensitivity and blast radius, so a refuted path to a crown jewel ranking high is the
   order doing its job.
 
-```bash
-# GraphQL: { calibration { discrimination { auc aucLow aucHigh verdict positives negatives }
-#                          priorityDiscrimination { auc aucLow aucHigh verdict } } }
+```graphql
+{ calibration { discrimination { auc aucLow aucHigh verdict positives negatives }
+                priorityDiscrimination { auc aucLow aucHigh verdict } } }
 ```
 
 `make calibration-selftest` shows the two claims coming apart on synthetic verdicts: its
@@ -521,36 +558,55 @@ which is itself the answer: no #6 needed.)
 
 Run as a **program, not a snapshot**: set `VALIDATIONS_PATH` so verdicts survive
 restarts (the report flags an `in-memory` dataset otherwise), and watch the
-`calibrationTrend` (Brier/ECE/sample-count sampled each pass) on the Overview to see
-the evidence accumulate and the scores improve over time.
+`calibrationTrend` (Brier/ECE/sample-count sampled each pass) to see the evidence
+accumulate and the scores improve over time: the Accuracy page draws its Brier score
+under *Calibration details*.
 
 ```bash
-curl -s "$API/validations" | jq '.calibration | {verdict, brier_recalibrated, diagnosis, segments, detection}'
-# Record whether a confirmed attempt was caught, for the detection axis:
-curl -s -X POST "$API/validations" -H 'Content-Type: application/json' -d '{
+curl -s "$API_URL/validations" | jq '.calibration | {verdict, brier_recalibrated, diagnosis, segments, detection}'
+```
+
+For the detection axis, record whether a confirmed attempt was caught:
+
+```bash
+curl -s -X POST "$API_URL/validations" -H 'Content-Type: application/json' -d '{
   "pathId":"ap-1a2b-3c4d","outcome":"confirmed","source":"caldera","detected":true}'
 ```
 
 #### Self-test without real infrastructure
 
 You don't need a deliberately-vulnerable environment to *exercise and test the
-instrument itself*. `make calibration-selftest SCENARIO=...` (the `genverdicts`
-subcommand) draws verdicts from a **known reality you control** and checks the
-diagnostics name the right cause - exactly how you'd integration-test a calibration
-system. It validates the *instrument*, never the engine's scores against the real
+instrument itself*. `make calibration-selftest SCENARIO=...` (the `genverdicts -local`
+subcommand) draws verdicts from a **known reality you control**, grades them with the
+engine's own code and prints the diagnosis, which has to name the right cause - exactly
+how you'd integration-test a calibration system. It needs no stack, and leaves a running
+one alone. It validates the *instrument*, never the engine's scores against the real
 world (that still needs real verdicts):
 
 ```bash
-make calibration-selftest SCENARIO=overconfident   # → "recalibrate-first"
-make calibration-selftest SCENARIO=correlated      # → "structural (#6)"
-make calibration-selftest SCENARIO=low-resolution  # → "low-resolution"
-make calibration-selftest SCENARIO=detection       # → "detection-axis (#7)"
-# scenarios: calibrated | overconfident | underconfident | correlated | low-resolution | detection
+make calibration-selftest SCENARIO=overconfident
 ```
 
+| `SCENARIO` | The diagnosis has to name |
+|---|---|
+| `overconfident`, `underconfident` | recalibrate-first |
+| `correlated` | structural (#6) |
+| `low-resolution` | low-resolution |
+| `detection` | detection-axis (#7) |
+| `per-basis` | per-basis recalibration (P1) |
+| `calibrated` | calibrated, with nothing to correct |
+
 Each scenario injects a specific flaw (reality harder than predicted, correlated
-hops, no resolution, heavy detection) and the gate must name it - so the tool both
-seeds the dashboard and proves the diagnostics actually distinguish #6 from #7.
+hops, no resolution, heavy detection) and the gate must name it, which proves that the
+diagnostics distinguish #6 from #7.
+
+To see a scenario on the dashboard, post it to an engine that is there for the purpose,
+such as the one `make demo` starts: `perspectivegraph genverdicts -scenario correlated`
+sends the verdicts to `-api` (`http://localhost:8080` unless you name another). Posted
+verdicts count in that engine's report, so the command stops, and changes nothing, when it
+finds verdicts there that came from anywhere else. `-reset` first deletes what earlier runs
+posted; with `-count 0` it deletes only that and posts none, also beside other verdicts.
+`-reset-all` first deletes every verdict of the tenant, a red team's included.
 (Synthetic verdicts post their own calibration features; for a *live* path the
 server-captured prediction always wins, so a real tester still can't fudge it.)
 
@@ -585,14 +641,22 @@ diagnosis - now on real data - decides whether #6/#7 are actually warranted.
 account - just a genuinely exploitable local target. `make ingest-real IMAGE=<img>`
 (the `ingestreal` subcommand) scans a vulnerable image with **Trivy** (real CVEs,
 real CVSS; real KEV/EPSS with `THREATINTEL=on`) and wires the minimal topology so the
-CVE sits *on* an internet → sensitive-asset path:
+CVE sits *on* an internet → sensitive-asset path. Here the target is vulhub's log4shell. It is made to
+be broken into, so start it only on a network you trust:
 
 ```bash
-# stand up a real, exploitable log4shell (free), then ingest its real CVEs:
-git clone https://github.com/vulhub/vulhub && cd vulhub/log4j/CVE-2021-44228 && docker compose up -d
-make ingest-real IMAGE=<the vulhub image>          # → internet-lb → image → log4j-core → CVE-2021-44228 → sensitive-asset
-# ...exploit the running target for real, then record the verdict:
-make import-verdicts FILE=my-report.json           # {"target":"secrets-vault","outcome":"confirmed"}
+git clone https://github.com/vulhub/vulhub
+LAB=vulhub/log4j/CVE-2021-44228/docker-compose.yml
+docker compose -f "$LAB" up -d
+make ingest-real IMAGE="$(docker compose -f "$LAB" config --images)"
+```
+
+The route is `internet-lb` → the image → `log4j-core` → `CVE-2021-44228` → `secrets-vault`. Exploit the
+running target for real, write what came of it in a report -
+`{"target":"secrets-vault","outcome":"confirmed"}` is one finding - and record the verdict:
+
+```bash
+make import-verdicts FILE=my-report.json
 ```
 
 The CVE, its severity and its KEV/EPSS are **real** (only the deployment topology is
@@ -607,8 +671,9 @@ vulnerable) ⇒ `refuted` - so the outcome is real, not something you asserted (
 why building your own vulnerable app is the wrong move: the verdict has to come from an
 exploit that succeeds or fails on its own, and calibration needs the honest `refuted`
 verdicts too). Repeatable; override `TARGET_IMAGE=…` to point at a patched build (to
-harvest `refuted`) or another target. `scripts/validate-harness.sh`; needs docker + the
-stack up.
+harvest `refuted`) or another target. The app runs the code of whoever reaches it, so the
+script publishes it on `127.0.0.1` only, and removes it at the end.
+`scripts/validate-harness.sh`; needs docker + the stack up.
 
 **Real topology, not modelled: `make validate-harness-k8s`.** The log4shell harness
 models the path (hardcoded edge probabilities); this one goes further. It stands up a
@@ -634,17 +699,25 @@ genuinely private" is the honest test of reachability precision on data you didn
 Credentials come from the standard AWS chain; `AWS_REGION=<region>` is required,
 `ROLE_ARN=<arn>` assumes a cross-account read-only role first (the "customer grants you a
 role" model), and `INGEST_URL=<url>` also pushes the discovered events into a running
-stack for full attack-path scoring. Read-only grant: the AWS-managed **SecurityAudit**
+stack for full attack-path scoring. A stack that checks signatures needs the push signed:
+have its `INGEST_HMAC_SECRET`, or `INGEST_HMAC_SECRET_FILE`, in the environment. Read-only
+grant: the AWS-managed **SecurityAudit**
 policy (covers `ec2:Describe*`, `iam:GetAccountAuthorizationDetails`, and the
 `iam:GetPolicy`/`iam:GetPolicyVersion` used to resolve permissions boundaries).
 `scripts/validate-aws-readonly.sh`; the same thing standalone is
-`perspectivegraph awscollect -region <r> [-role <arn>] [-json] [-ingest <url>]`.
+`perspectivegraph awscollect -region <r> [-role <arn>] [-json] [-ingest <url>]`. Where each
+tenant signs with a secret of its own, let the `ingest` command name the tenant, with that
+tenant's secret in the environment:
+
+```bash
+perspectivegraph awscollect -region eu-west-1 -json |
+  perspectivegraph ingest -tenant payments -url http://localhost:8081 events -
+```
 
 **Persistence is on by default in `docker compose`.** The stack mounts a
 `perspective-govdata` volume (its ownership fixed by a one-shot `gov-init` so the
 non-root, read-only-rootfs backend can write it) and defaults `VALIDATIONS_PATH` into it,
-so a calibration program's verdicts accumulate across restarts. Set `VALIDATIONS_PATH=`
-to go back to in-memory.
+so a calibration program's verdicts accumulate across restarts.
 
 ## KEV holdout: a calibration dataset that builds itself (optional)
 

@@ -8,8 +8,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/auth"
 	"github.com/luiacuaniello/perspectivegraph/internal/ingestion"
@@ -105,6 +108,120 @@ func TestIngestRetriesWithAFreshSignature(t *testing.T) {
 	}
 	if (*seen)[0].Header.Get(auth.SignatureV2Header) == (*seen)[1].Header.Get(auth.SignatureV2Header) {
 		t.Error("the retry reused the first signature")
+	}
+}
+
+// handlerTransport answers a client from a handler, without a network: a goroutine that waits
+// on a socket would keep the fake clock of a synctest bubble from moving.
+type handlerTransport struct{ http.Handler }
+
+func (h handlerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, r)
+	return rec.Result(), nil
+}
+
+// The same report signed twice within one second - by two jobs of a pipeline - is one
+// signature, which the engine accepts once. Nothing is wrong with the other job's credential:
+// it waits for the next second and signs again.
+func TestTheSameReportWithinOneSecondIsSignedAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var taken atomic.Int32
+		verifier := auth.NewHMACVerifier(map[string]string{auth.DefaultTenant: "s3cr3t"}, ingestion.MaxBody, nil)
+		client := &http.Client{Transport: handlerTransport{verifier.Require(nil, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			taken.Add(1)
+			w.WriteHeader(http.StatusAccepted)
+		}))}}
+		start := time.Now()
+		var jobs sync.WaitGroup
+		for range 4 {
+			jobs.Go(func() {
+				if _, err := deliver(client, "http://engine", "trivy", "", "s3cr3t", 0, nil, []byte(`{}`)); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		jobs.Wait()
+		if took := time.Since(start); taken.Load() != 4 || took != 3*time.Second {
+			t.Errorf("%d of 4 reports accepted in %s, want one a second", taken.Load(), took)
+		}
+
+		var asked int
+		client.Transport = handlerTransport{http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			asked++
+			http.Error(w, "unauthorized: this signature was already used", http.StatusUnauthorized)
+		})}
+		if _, err := deliver(client, "http://engine", "trivy", "", "s3cr3t", 0, nil, []byte(`{}`)); err == nil || asked != 11 {
+			t.Errorf("an engine that takes no signature was asked %d times: %v", asked, err)
+		}
+	})
+}
+
+// A mistyped source and the wrong port are answered with a 404 each. The first names the
+// sources there are, as the command's help does, and the second asks about the address.
+func TestIngestSaysWhatA404IsAbout(t *testing.T) {
+	ingest := httptest.NewServer(ingestion.NewServer(nil, ingestCollectors()...).Handler())
+	defer ingest.Close()
+	api := httptest.NewServer(http.NotFoundHandler())
+	defer api.Close()
+	const hint = "is this the ingestion address? It is port 8081 by default"
+
+	typo := runIngest([]string{"-url", ingest.URL, "trivvy", report(t, `{}`)}, nil, io.Discard)
+	if typo == nil || !strings.Contains(typo.Error(), "unknown collector: trivvy") || strings.Contains(typo.Error(), hint) {
+		t.Fatalf("a mistyped source: %v", typo)
+	}
+	_, _, help := runBinary(t, "ingest -h")
+	usage, _, _ := strings.Cut(help, "\n  -")
+	sources := []string{"events"}
+	for _, c := range ingestCollectors() {
+		sources = append(sources, c.Source())
+	}
+	for _, source := range sources {
+		if !strings.Contains(typo.Error(), source) || !strings.Contains(usage, source) {
+			t.Errorf("%s is missing from the 404 or from the help:\n%v\n%s", source, typo, usage)
+		}
+	}
+	if err := runIngest([]string{"-url", api.URL, "trivy", report(t, `{}`)}, nil, io.Discard); err == nil || !strings.Contains(err.Error(), hint) {
+		t.Errorf("another port's 404: %v", err)
+	}
+}
+
+// Every command that feeds the endpoint signs as this one does, with the same settings. A
+// token for the API is not sent there: nothing reads it.
+func TestTheOtherSendersSignToo(t *testing.T) {
+	awsAccount{roles: 1}.signIn(t)
+	t.Setenv("API_TOKEN", "the-api-token")
+	small := []string{"-seeds", "1", "-jewels", "1", "-layers", "2", "-width", "1", "-fanout", "1"}
+	for name, send := range map[string]func(url string) error{
+		"genload":                       func(url string) error { return runGenload(append(small, "-url", url+"/ingest/events")) },
+		"genload, to the base URL":      func(url string) error { return runGenload(append(small, "-url", url+"/")) },
+		"genload, with an old -token":   func(url string) error { return runGenload(append(small, "-token", "t", "-url", url+"/ingest/events")) },
+		"awscollect":                    func(url string) error { return runAwsCollect([]string{"-ingest", url}) },
+		"awscollect, with an old token": func(url string) error { return runAwsCollect([]string{"-token", "t", "-ingest", url + "/"}) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, seen, _ := engine(t, map[string]string{auth.DefaultTenant: "s3cr3t"}, http.StatusAccepted)
+			t.Setenv("INGEST_HMAC_SECRET", "s3cr3t")
+			if err := send(srv.URL); err != nil {
+				t.Fatalf("an engine that checks signatures refused it: %v", err)
+			}
+			if r := (*seen)[0]; r.URL.Path != "/ingest/events" || r.Header.Get("Authorization") != "" {
+				t.Errorf("sent to %s with Authorization %q", r.URL.Path, r.Header.Get("Authorization"))
+			}
+
+			t.Setenv("INGEST_HMAC_SECRET", "")
+			t.Setenv("INGEST_HMAC_SECRET_FILE", "")
+			if err := send(srv.URL); err == nil || !strings.Contains(err.Error(), "set INGEST_HMAC_SECRET") {
+				t.Errorf("unsigned: %v, want the setting that is missing", err)
+			}
+			t.Setenv("INGEST_HMAC_SECRET_FILE", filepath.Join(t.TempDir(), "missing"))
+			if err := send(srv.URL); err == nil || !strings.Contains(err.Error(), "INGEST_HMAC_SECRET_FILE") {
+				t.Errorf("a secret file that cannot be read: %v", err)
+			}
+			if len(*seen) != 1 {
+				t.Errorf("%d reports got through, want the signed one alone", len(*seen))
+			}
+		})
 	}
 }
 

@@ -33,7 +33,8 @@
 # Cost: a few cents at most - the t3.micro and its public IPv4 address for the ten or so
 # minutes the lab is up; everything else is free. The instance serves an empty directory
 # and nothing else. Terraform's state is kept in STATE_DIR, so --teardown can destroy a
-# lab left up; an EXIT trap destroys it otherwise.
+# lab left up; an EXIT trap destroys it otherwise, and asks AWS whether it is gone: when it is
+# not, or AWS does not say, the last lines tell and the exit code is 1.
 #
 #   PROFILE=pg-admin REGION=eu-north-1 ./scripts/terraform-lab-aws.sh
 #   KEEP=1 ... ./scripts/terraform-lab-aws.sh    # leave the lab up to inspect it
@@ -41,7 +42,7 @@
 
 set -euo pipefail
 
-PROFILE="${PROFILE:-pg-admin}"
+PROFILE="${PROFILE:-${AWS_PROFILE:-pg-admin}}"
 REGION="${REGION:-eu-north-1}"
 PREFIX="${PREFIX:-pg-tf-lab}"
 KEEP="${KEEP:-0}"
@@ -53,6 +54,8 @@ export TF_IN_AUTOMATION=1 TF_INPUT=0
 say() { printf '%s\n' "$*" >&2; }
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+. "$ROOT/scripts/lab-teardown.sh"
+AGAIN="PROFILE=$PROFILE REGION=$REGION PREFIX=$PREFIX STATE_DIR='$STATE_DIR' ./scripts/terraform-lab-aws.sh --teardown"
 STACK="$STATE_DIR/stack"
 OTHER="$STATE_DIR/other"
 WORK=""
@@ -264,44 +267,61 @@ tf() { # tf <dir> <args…>
   terraform -chdir="$dir" "$@"
 }
 
+lab_instances() {
+  aws ec2 describe-instances --filters Name=tag:pg-lab,Values=terraform \
+    Name=instance-state-name,Values=pending,running,stopping,stopped --query 'Reservations[].Instances[].InstanceId' --output text
+}
+lab_roles() {
+  aws iam list-roles --query "Roles[?starts_with(RoleName, '${PREFIX}-')].RoleName" --output text
+}
+
 # ── Teardown ────────────────────────────────────────────────────────────────
 # The second configuration first: its rule lives on the stack's group.
 teardown() {
   set +e
+  local left=0 tagged
   say ""
   say "── tearing down ──────────────────────────────────────────────"
   if [ -f "$OTHER/terraform.tfstate" ]; then
-    tf "$OTHER" destroy -auto-approve -var "shared_sg=$(tf "$STACK" output -raw shared_sg 2>/dev/null || echo sg-none)" >"$STATE_DIR/destroy-other.log" 2>&1 &&
-      say "  destroyed the second configuration's rule" || say "  could not destroy the second configuration: see $STATE_DIR/destroy-other.log"
+    if tf "$OTHER" destroy -auto-approve -var "shared_sg=$(tf "$STACK" output -raw shared_sg 2>/dev/null || echo sg-none)" >"$STATE_DIR/destroy-other.log" 2>&1; then
+      say "  destroyed the second configuration's rule"
+    else
+      say "  could not destroy the second configuration: see $STATE_DIR/destroy-other.log"
+      left=1
+    fi
   fi
   if [ -f "$STACK/terraform.tfstate" ]; then
     if tf "$STACK" destroy -auto-approve >"$STATE_DIR/destroy-stack.log" 2>&1; then
       say "  destroyed the stack"
     else
       say "  could not destroy the stack: see $STATE_DIR/destroy-stack.log"
+      left=1
     fi
   fi
-  left=$(aws resourcegroupstaggingapi get-resources --tag-filters Key=pg-lab,Values=terraform \
+  tagged=$(aws resourcegroupstaggingapi get-resources --tag-filters Key=pg-lab,Values=terraform \
     --query 'ResourceTagMappingList[].ResourceARN' --output text 2>/dev/null)
-  instances=$(aws ec2 describe-instances --filters Name=tag:pg-lab,Values=terraform \
-    Name=instance-state-name,Values=pending,running,stopping,stopped --query 'Reservations[].Instances[].InstanceId' --output text)
-  roles=$(aws iam list-roles --query "Roles[?starts_with(RoleName, '${PREFIX}-')].RoleName" --output text)
-  if [ -z "$instances" ] && [ -z "$roles" ]; then
-    say "  verified: no instance and no role of the lab is left"
-  else
-    say "  LEFT BEHIND: instances [$instances] roles [$roles] - destroy them by hand"
-  fi
-  [ -n "$left" ] && say "  still tagged pg-lab=terraform (the tagging API lags deletions by minutes): $left"
+  [ -n "$tagged" ] && say "  still tagged pg-lab=terraform (the tagging API lags deletions by minutes): $tagged"
+  gone "instances" lab_instances || left=1
+  gone "roles" lab_roles || left=1
   [ -n "$WORK" ] && rm -rf "$WORK"
   set -e
+  if [ "$left" = 1 ]; then
+    say "  NOT CLEANED UP: what is named above may still be in the account, and an instance goes"
+    say "  on costing. Run this again, with credentials that work:"
+    say "    $AGAIN"
+    say "  It destroys what Terraform's state lists there. Delete by hand what it still names after that."
+    return 1
+  fi
+  say "  verified: no instance of the lab is left in $REGION, and no role (profile $PROFILE)"
 }
 
 if [ "${1:-}" = "--teardown" ]; then
-  teardown
+  teardown || exit 1
   exit 0
 fi
 if [ -f "$STACK/terraform.tfstate" ] && [ -n "$(tf "$STACK" state list 2>/dev/null)" ]; then
-  say "A lab is already up (state in $STACK). Destroy it first: ./scripts/terraform-lab-aws.sh --teardown"
+  say "A lab is already up (state in $STACK). Destroy it first:"
+  say "  $AGAIN"
   exit 2
 fi
 aws iam get-role --role-name "$READONLY_ROLE" >/dev/null 2>&1 ||
@@ -309,7 +329,7 @@ aws iam get-role --role-name "$READONLY_ROLE" >/dev/null 2>&1 ||
 
 WORK=$(mktemp -d)
 if [ "$KEEP" != "1" ]; then
-  trap teardown EXIT
+  trap 'code=$?; teardown || code=1; exit "$code"' EXIT
 fi
 write_configs
 
@@ -467,6 +487,7 @@ else
   say "  FAIL: the gate and AWS disagree above, or a plan alone was not what it should be."
 fi
 if [ "$KEEP" = "1" ]; then
-  say "  KEEP=1: the lab is still up. Tear it down with: ./scripts/terraform-lab-aws.sh --teardown"
+  say "  KEEP=1: the lab is still up. Tear it down with:"
+  say "    $AGAIN"
 fi
 exit "$status"

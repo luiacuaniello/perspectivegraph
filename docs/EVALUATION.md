@@ -33,17 +33,24 @@ inside a large organisation, so start them on day one and run the stages while t
 ## Stage 0 - thirty seconds, no deployment
 
 Ask **AWS's own policy evaluator** which of your roles can reach administrator. One static
-binary, one read-only API call per check, nothing created:
+binary, one read-only API call per check, nothing created. This is the file for macOS on Apple
+silicon; for other systems put `linux_amd64`, `linux_arm64` or `darwin_amd64` in place of
+`darwin_arm64`:
 
 ```bash
 curl -sSL https://github.com/luiacuaniello/perspectivegraph/releases/latest/download/perspectivegraph_darwin_arm64.tar.gz | tar xz
 ./perspectivegraph redteam -roles -region eu-west-1
 ```
 
+It asks about the first 200 roles; `-limit 0` asks about all of them. The last lines say what
+the answers leave out: roles it did not ask about, and permissions granted on named resources
+only.
+
 **What it proves.** That the privilege-escalation half of the engine agrees with AWS about
 your real principals - and where it does not. Add `-compare` and it runs the engine over
 the same account and **exits non-zero on every disagreement**; each one is a false positive
-or a miss, in the engine or in your assumptions.
+or a miss, in the engine or in your assumptions. It also exits non-zero when it could not
+compare: AWS did not answer, or a role was left out.
 
 **Done when** you have looked at one disagreement and decided which side was right. If the
 engine was the one that was wrong, [report it](https://github.com/luiacuaniello/perspectivegraph/issues/new?template=engine-vs-aws.yml) - it is the most useful thing you can send
@@ -51,11 +58,13 @@ this project, and a clean run is worth reporting too.
 
 ## Stage 1 - an afternoon, still no deployment
 
-Point the collector at one account and read what it sees:
+Point the collector at one account and read what it sees, with the binary of stage 0 and the
+read-only role ([`deploy/aws`](manual/integrations.md#the-read-only-role) has it ready; without
+`-role` it reads as you):
 
 ```bash
-AWS_REGION=eu-west-1 ROLE_ARN=arn:aws:iam::<account>:role/perspectivegraph-readonly \
-  make validate-aws
+./perspectivegraph awscollect -region eu-west-1 \
+  -role arn:aws:iam::111111111111:role/PerspectiveGraphReadOnly
 ```
 
 It prints the internet-exposed seeds it found **and** the security-group-open instances it
@@ -74,21 +83,45 @@ unreachable, and one seed and confirmed it really is exposed.
 Now it needs somewhere to live (§ the three long poles) and something to correlate.
 [Connecting your own infrastructure](manual/connect-your-own.md) has a complete recipe for each
 place it can live - one machine, EKS, any other cluster - with the AWS account and the clusters
-connected. With a database of your own, the chart takes it like this; then feed it what your
-scanners already produce - it does not scan anything itself:
+connected. With a database of your own, the chart takes it like this. The database and its role
+have to exist ([what they need](OPERATIONS.md#what-the-engine-needs-of-it)), with the role's
+password in `POSTGRES_PASSWORD`:
 
 ```bash
-# The hardened profile ships inside the chart - pull it once, edit it, keep it under
-# your own change control.
 helm pull oci://ghcr.io/luiacuaniello/charts/perspectivegraph --untar
-helm install perspectivegraph oci://ghcr.io/luiacuaniello/charts/perspectivegraph \
+helm install perspective ./perspectivegraph \
   -f perspectivegraph/values-production.yaml \
+  --set secrets.existingSecret= --set secrets.generate=true \
+  --set-string postgres.auth.password="$POSTGRES_PASSWORD" \
   --set postgres.externalHost=db.internal --set ingress.host=pg.example.com
 ```
 
-The [onboarding runbook](manual/onboarding.md) has the per-source ingest calls. Feed
-**at least** one scanner report and the cloud/IAM topology, or there is nothing to correlate
-into a path.
+`helm pull` leaves the chart in the folder `perspectivegraph`, with the hardened profile inside:
+keep both under your own change control. The profile expects a Secret of yours with every
+credential; `secrets.generate` makes one instead, which is enough for a trial. Once the pods run,
+open the way to them from your machine, and leave this running:
+
+```bash
+kubectl port-forward svc/perspective-perspectivegraph-backend 8080:8080 8081:8081
+```
+
+In another terminal, read the admin token and the ingest secret that were generated:
+
+```bash
+SECRET=perspective-perspectivegraph-secrets
+export API_TOKEN="$(kubectl get secret $SECRET -o jsonpath='{.data.API_TOKENS}' | base64 -d | cut -d: -f1)"
+export INGEST_HMAC_SECRET="$(kubectl get secret $SECRET -o jsonpath='{.data.INGEST_HMAC_SECRET}' | base64 -d)"
+```
+
+Then feed it what your scanners already produce - it does not scan anything itself. The binary
+of stage 0 signs a report with that secret and sends it to port 8081:
+
+```bash
+./perspectivegraph ingest trivy trivy.json
+```
+
+The [onboarding runbook](manual/onboarding.md) has every source. Feed **at least** one scanner
+report and the cloud/IAM topology, or there is nothing to correlate into a path.
 
 **Before you believe an empty board, check that it was fed.** An empty result means either
 "no route exists" or "nothing arrived", and those deserve opposite reactions:

@@ -174,6 +174,9 @@ for _ in $(seq 1 40); do
 done
 [ "$restored" = "$before" ] || die "after the restore the graph has $restored nodes, want $before (the dump's)"
 ok "the restore brought back the graph as dumped: $after -> $restored nodes"
+newest=$(find backups -name 'pg-graph-*.dump' | sort | tail -1)
+[ "$newest" != "$dump" ] || die "the restore made no backup of what it restored"
+ok "and the newest dump, $newest, was made after it"
 
 # ── Idempotence, and the upgrade of an older install ────────────────────────────────────
 # Run again as an upgrade is, on what an older prod-init left: an .env whose COMPOSE_FILE

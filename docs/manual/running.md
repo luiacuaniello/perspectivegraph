@@ -16,6 +16,10 @@ forever. Three things keep the graph honest over time.
   asserts it any more. So a CVE fixed in an image disappears at the image's next scan,
   and an instance terminated at the next AWS pull, instead of lingering for a TTL.
 
+  A complete snapshot does not withdraw what the source sent earlier without a scope: a
+  first dump without `?snapshot=`, a pull request's scan, a report sent with
+  `?snapshot=none`. That stays until `GRAPH_TTL`, so name the scope from the first report on.
+
   Who declares a snapshot complete is whoever can vouch for it:
 
   | Source | Complete for | When |
@@ -38,7 +42,9 @@ forever. Three things keep the graph honest over time.
     source, so no snapshot takes them. `GRAPH_TTL` still can, as it can anything.
 
   A scan filtered by severity is complete only for its filter: if two pipelines feed
-  the same image differently, send the filtered one with `?snapshot=none`. Visibility:
+  the same image differently, send the filtered one with `?snapshot=none`. A repository
+  scanned in parts needs a scope for each part, `?repo=shop&snapshot=repository:shop/services/a`:
+  with `?repo=` alone, each part withdraws what the others found. Visibility:
   a log line per snapshot that removed something, and
   `perspectivegraph_graph_swept_total{kind="node|edge|parked"}` and
   `perspectivegraph_graph_sweeps_total{source,result}`. `GRAPH_SWEEP=false` (Helm
@@ -51,26 +57,31 @@ forever. Three things keep the graph honest over time.
   Pruning a node detaches its edges; elements that predate the stamp are
   *grandfathered* (never pruned) so turning the feature on can't wipe legacy
   data. It's off by default (the one-shot demo would prune itself); set it to a
-  few feed-cycles in production:
+  few feed-cycles in production. With seven days, what nothing has reported for a week goes:
 
   ```bash
-  GRAPH_TTL=168h make run-backend      # 7 days; assets unseen for a week are dropped
+  GRAPH_TTL=168h make run-backend
   ```
 
-  Visibility: the dashboard footer shows *“pruned N stale”*, the GraphQL
+  Visibility: the dashboard's status line, at the top, shows *“pruned N stale”*, the GraphQL
   `status { prunedNodes prunedEdges lastPrunedAt }` exposes the totals, and
   Prometheus has `perspectivegraph_graph_pruned_{nodes,edges}_total`.
 
-- **The graph is *derived* state - that's your DR story.** Everything in
-  the graph is reconstructible by re-ingesting the source feeds, so a lost
-  database is a *re-seed*, not a data-loss event. Back up Postgres for history
-  and convenience (`pg_dump` of the database, or a managed Postgres's
-  PITR/replica); restore, or just re-run the collectors, to recover.
-  For HA, run Postgres as a managed/replicated service (the chart can point at an
-  external one) - the backend keeps no state of its own and runs as several
-  replicas. Each tenant is analysed by one of them, which publishes its passes for
-  the others to serve and fires its side effects; with several tenants the replicas
-  share the analysis out ([SCALE.md](../SCALE.md#scaling-out-replicas)).
+- **The graph is *derived* state; what people decided is not.** Everything in the graph
+  can be rebuilt by ingesting the source feeds again. The suppressions, the tickets, the
+  red-team verdicts, the history behind MTTR and the audit log cannot: no feed holds them,
+  and they are what your backup is for. With `GOVERNANCE_BACKEND=postgres` they are in the
+  database, beside the graph. With `file`, the default, each is in the file its `*_PATH`
+  setting names. Without a path the audit log is off, and the others are lost at a restart.
+  [Backup and restore](../OPERATIONS.md#4-backup--restore-the-graph-is-sensitive-data) has
+  the steps.
+
+  For high availability, run PostgreSQL as a managed or replicated service (the chart can
+  point at an external one) and set `GOVERNANCE_BACKEND=postgres`: the backend then runs as
+  several replicas ([the runbook](../OPERATIONS.md#7-high-availability) has the rest). Each
+  tenant is analysed by one of them, which publishes its passes for the others to serve and
+  fires its side effects; with several tenants the replicas share the analysis out
+  ([SCALE.md](../SCALE.md#scaling-out-replicas)).
 
 ### Scaling the analyzer
 

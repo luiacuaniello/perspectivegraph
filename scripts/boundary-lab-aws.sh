@@ -32,7 +32,8 @@
 # are free on every AWS account, with no time limit and no metered dimension. Nothing
 # here launches compute, allocates an address or stores data. Every check is
 # `iam:SimulatePrincipalPolicy`, a dry run that evaluates policy without performing
-# anything. An EXIT trap tears the lab down even if this script dies.
+# anything. An EXIT trap tears the lab down even if this script dies, and asks AWS whether it
+# is gone: when it is not, or AWS does not say, the last lines tell and the exit code is 1.
 #
 #   PROFILE=pg-admin REGION=eu-north-1 ./scripts/boundary-lab-aws.sh
 #   KEEP=1 ... ./scripts/boundary-lab-aws.sh    # leave the lab up to inspect it
@@ -42,7 +43,7 @@
 
 set -euo pipefail
 
-PROFILE="${PROFILE:-pg-admin}"
+PROFILE="${PROFILE:-${AWS_PROFILE:-pg-admin}}"
 REGION="${REGION:-eu-north-1}"
 PREFIX="${PREFIX:-pg-boundary-lab}"
 KEEP="${KEEP:-0}"
@@ -53,6 +54,8 @@ BOUNDARY="${PREFIX}-boundary"
 
 aws_() { aws --profile "$PROFILE" --region "$REGION" "$@"; }
 say() { printf '%s\n' "$*" >&2; }
+. "$(dirname "$0")/lab-teardown.sh"
+AGAIN="PROFILE=$PROFILE PREFIX=$PREFIX ./scripts/boundary-lab-aws.sh --teardown"
 
 ACCOUNT="$(aws_ sts get-caller-identity --query Account --output text)"
 BOUNDARY_ARN="arn:aws:iam::${ACCOUNT}:policy/${BOUNDARY}"
@@ -96,6 +99,7 @@ TRUST_POLICY='{
 # then the boundary policy itself. Every step tolerates "already gone" so the trap is
 # safe to run twice.
 teardown() {
+  local role v left=0
   say ""
   say "── tearing down ──────────────────────────────────────────────"
   for role in "$BOUNDED" "$UNBOUNDED"; do
@@ -110,17 +114,26 @@ teardown() {
   done
   aws_ iam delete-policy --policy-arn "$BOUNDARY_ARN" >/dev/null 2>&1 \
     && say "  deleted policy $BOUNDARY" || true
-  say "  done - the account is back to where it started"
+  gone "role $BOUNDED" aws_ iam get-role --role-name "$BOUNDED" --query Role.Arn --output text || left=1
+  gone "role $UNBOUNDED" aws_ iam get-role --role-name "$UNBOUNDED" --query Role.Arn --output text || left=1
+  gone "policy $BOUNDARY" aws_ iam get-policy --policy-arn "$BOUNDARY_ARN" --query Policy.Arn --output text || left=1
+  if [ "$left" = 1 ]; then
+    say "  NOT CLEANED UP: what is named above may still be in the account, and $UNBOUNDED"
+    say "  can make access keys for any user. Run this again, with credentials that work:"
+    say "    $AGAIN"
+    return 1
+  fi
+  say "  verified: the lab's two roles and its policy are gone (profile $PROFILE)"
 }
 
 if [ "${1:-}" = "--teardown" ]; then
-  teardown
+  teardown || exit 1
   exit 0
 fi
 
 # Never leave IAM entities behind, even on failure or Ctrl-C.
 if [ "$KEEP" != "1" ]; then
-  trap teardown EXIT
+  trap 'code=$?; teardown || code=1; exit "$code"' EXIT
 fi
 
 # ── Build ───────────────────────────────────────────────────────────────────
@@ -173,14 +186,29 @@ say "  escalating and this comparison failed on the bounded one."
 say ""
 
 cd "$(dirname "$0")/../backend"
-status=0
 ROWS=$(mktemp)
 AWS_PROFILE="$PROFILE" CGO_ENABLED=0 go run ./cmd/perspectivegraph redteam \
   -region "$REGION" -compare -record "$ROWS" \
   -principal "arn:aws:iam::${ACCOUNT}:role/${UNBOUNDED},arn:aws:iam::${ACCOUNT}:role/${BOUNDED}" \
-  2>&1 | sed 's/^/  /' || status=$?
-# The record the dashboard's Accuracy page shows, disagreements included.
-if [ -s "$ROWS" ]; then
+  2>&1 | sed 's/^/  /' || true
+# The rows decide, not the comparison's exit code: two sides that both read nothing do not
+# disagree either.
+result=$(python3 - "$ROWS" "role/$UNBOUNDED" "role/$BOUNDED" <<'PY'
+import json, sys
+path, control, bounded = sys.argv[1:4]
+rows = {r["case"]: (r["engine"], r["aws"]) for r in map(json.loads, open(path))}
+said = [rows.get(control, ("", "")), rows.get(bounded, ("", ""))]
+if said == [("ESCALATES", "ESCALATES"), ("no privesc", "no privesc")]:
+    print("pass")
+elif all(answer in ("ESCALATES", "no privesc") for pair in said for answer in pair):
+    print("fail")
+else:
+    print("unsettled")
+PY
+)
+# The record the dashboard's Accuracy page shows, disagreements included. A run in which one
+# side gave no answer checked nothing, and leaves the last record as it is.
+if [ "$result" != "unsettled" ]; then
   python3 ../scripts/lab-record.py --lab boundary-lab-aws \
     --title "IAM permissions boundaries: an escalation the boundary blocks, and its control" \
     --command "make boundary-lab-aws" --region "$REGION" --cost "free" --rows "$ROWS"
@@ -189,18 +217,28 @@ rm -f "$ROWS"
 
 say ""
 say "─────────────────────────────────────────────────────────────"
-if [ "$status" -eq 0 ]; then
+status=1
+case "$result" in
+pass)
+  status=0
   say "  PASS: the engine and AWS agree on BOTH roles - the control escalates, the"
   say "  bounded one does not. The permission-boundary false positive is closed, and"
   say "  proven closed against real AWS with a dry run and no exploitation."
-else
-  say "  FAIL: the engine and AWS disagree. Each disagreement is a false positive (the"
-  say "  engine over-reporting) or a miss (the engine failing to report a real"
-  say "  escalation) - both are real findings. See the table above."
-fi
+  ;;
+fail)
+  say "  FAIL: the engine and AWS must both say ESCALATES for the control and no privesc"
+  say "  for the bounded role, and one of them did not. Where they disagree, it is a false"
+  say "  positive (the engine over-reporting) or a miss (the engine failing to report a"
+  say "  real escalation). See the table above."
+  ;;
+*)
+  say "  NOT SETTLED: the engine or AWS gave no yes or no for one of the roles, so this run"
+  say "  proves nothing. The output above says which, and why."
+  ;;
+esac
 say ""
 if [ "$KEEP" = "1" ]; then
   say "  KEEP=1: the lab is still up. Tear it down with:"
-  say "    ./scripts/boundary-lab-aws.sh --teardown"
+  say "    $AGAIN"
 fi
 exit "$status"

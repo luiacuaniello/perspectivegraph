@@ -17,7 +17,458 @@ digest, take the backup, stage it.
 
 ---
 
-## 1.44.2
+## 1.45.0
+
+**Read these before the upgrade.** They are about records that can be lost, a backend that does not
+start, and who can reach it:
+
+- [Decisions that went with an old AGE graph](#decisions-that-went-with-an-old-age-graph)
+- [Values that cannot work are refused by the chart, and named in the log](#values-that-cannot-work-are-refused-by-the-chart-and-named-in-the-log)
+- [The chart: a zero, a large number and an unquoted `off` reach the backend](#the-chart-a-zero-a-large-number-and-an-unquoted-off-reach-the-backend)
+- [Name the proxies in front of the backend](#name-the-proxies-in-front-of-the-backend)
+- [HTTPS in the backend itself works with the dashboard and the ingress](#https-in-the-backend-itself-works-with-the-dashboard-and-the-ingress)
+- [The production profile's metrics are on a port Prometheus can reach](#the-production-profiles-metrics-are-on-a-port-prometheus-can-reach)
+- [Argo CD: the bundled bus needs a password of your own](#argo-cd-the-bundled-bus-needs-a-password-of-your-own)
+- [Docker Compose: the backend no longer runs without its database](#docker-compose-the-backend-no-longer-runs-without-its-database)
+- [A database password with a backslash, a quote or a space](#a-database-password-with-a-backslash-a-quote-or-a-space)
+- [`AUDIT_RETENTION` also prunes on an instance that restarts often](#audit_retention-also-prunes-on-an-instance-that-restarts-often)
+- [On EKS, the AWS connector reads the Region and the roles you set](#on-eks-the-aws-connector-reads-the-region-and-the-roles-you-set)
+
+**What works differently after it.** These stop something you may rely on, or change what you see:
+
+- [The chart: how an upgrade replaces the backend's pods](#the-chart-how-an-upgrade-replaces-the-backends-pods)
+- [The chart: the records and the Secret stay when the release goes](#the-chart-the-records-and-the-secret-stay-when-the-release-goes)
+- [The API says why it refuses a credential, and locks out guesses only](#the-api-says-why-it-refuses-a-credential-and-locks-out-guesses-only)
+- [The dashboard: "Sign in with SSO" works again](#the-dashboard-sign-in-with-sso-works-again)
+- [Connectors that read nothing say so](#connectors-that-read-nothing-say-so)
+- [The AWS connector: it asks again which account it reads](#the-aws-connector-it-asks-again-which-account-it-reads)
+- [An IAM policy whose one statement is not in a list](#an-iam-policy-whose-one-statement-is-not-in-a-list)
+- [The alerts: four new ones, and four that can fire now](#the-alerts-four-new-ones-and-four-that-can-fire-now)
+- [`verify-audit` fails for a log that is missing or empty](#verify-audit-fails-for-a-log-that-is-missing-or-empty)
+- [The backend's JSON log has no drawings in it](#the-backends-json-log-has-no-drawings-in-it)
+- [The single-VM recipe: less log, no dump for a restart, and two things to add](#the-single-vm-recipe-less-log-no-dump-for-a-restart-and-two-things-to-add)
+- [`redteam` fails when it could not check, and says what it left out](#redteam-fails-when-it-could-not-check-and-says-what-it-left-out)
+- [The labs: your shell's AWS profile, and an answer on what is left](#the-labs-your-shells-aws-profile-and-an-answer-on-what-is-left)
+- [The calibration self-test leaves the engine's verdicts alone](#the-calibration-self-test-leaves-the-engines-verdicts-alone)
+- [`awscollect` and `genload` sign what they send](#awscollect-and-genload-sign-what-they-send)
+
+**Where the manual was wrong.** The engine is as it was:
+
+- [Without `AUDIT_LOG_PATH` there is no audit log](#without-audit_log_path-there-is-no-audit-log)
+- [`STORE_ENCRYPTION_KEY` does not encrypt the graph](#store_encryption_key-does-not-encrypt-the-graph)
+- [Personal data: the audit log holds IP addresses and owners' names](#personal-data-the-audit-log-holds-ip-addresses-and-owners-names)
+- [A team that triages needs the role `admin`, not `operator`](#a-team-that-triages-needs-the-role-admin-not-operator)
+- [The AWS connector needs `SecurityAudit`, and reads one Region](#the-aws-connector-needs-securityaudit-and-reads-one-region)
+- [Name the cluster, the account and the scope of the dumps you send](#name-the-cluster-the-account-and-the-scope-of-the-dumps-you-send)
+- [The guide's step for signed images reported every image as unsigned](#the-guides-step-for-signed-images-reported-every-image-as-unsigned)
+- [Restoring a database: neither recipe ended with a backend that works](#restoring-a-database-neither-recipe-ended-with-a-backend-that-works)
+- [`make down` keeps the data, `make down-data` deletes it](#make-down-keeps-the-data-make-down-data-deletes-it)
+- [A fix may change a default in a minor or a patch release](#a-fix-may-change-a-default-in-a-minor-or-a-patch-release)
+
+### Decisions that went with an old AGE graph
+
+**Affects you if** the decisions are in the database (`GOVERNANCE_BACKEND=postgres`, as in the
+single-VM recipe, `values-ha.yaml` and `.env.production.example`), and you have removed an AGE graph
+with `drop_graph`, as the notes for 1.43.0 and 1.19.0 on this page told you to until 1.44.1.
+
+Those notes did not say what else goes. `drop_graph` deletes the graph's schema with every table in
+it. By default the graph and the database user are both called `perspective`, and PostgreSQL then
+puts the backend's own tables into that schema: triage, tickets, verdicts, history and the audit
+log. The next start made them again, empty.
+[The runbook](OPERATIONS.md#emptying-a-graph-and-removing-an-age-graph) has the way that keeps them.
+
+To see it, ask the database when these tables were made, as the user the backend signs in with. On
+the single-VM recipe:
+
+```bash
+docker compose exec -T postgres psql -U perspective -d perspectivegraph \
+  -c 'SELECT min(applied_at) FROM schema_migrations'
+```
+
+If that is the day you removed the graph, or the first start after it, the older decisions are only
+in a backup. What to do:
+
+- Copy the last dump from before the removal to another place now. The single-VM recipe keeps the
+  newest 14 and deletes the rest.
+- Take the decisions out of it, and put them where the backend looks. The commands are those for the
+  single-VM recipe, with the name of your dump after the `<`:
+
+```bash
+pg() { docker compose exec -T postgres "$@"; }
+docker compose stop backend backup
+pg createdb -U perspective before_removal </dev/null &&
+  pg pg_restore -U perspective --no-owner --exit-on-error -d before_removal \
+    < backups/pg-graph-20261219T030000Z.dump &&
+  pg pg_dump -U perspective --table='perspective.[a-z]*' before_removal </dev/null > decisions.sql &&
+  pg psql -U perspective -d perspectivegraph -v ON_ERROR_STOP=1 --single-transaction \
+    -c 'CREATE SCHEMA perspective AUTHORIZATION perspective' -f - < decisions.sql &&
+  pg dropdb -U perspective before_removal </dev/null && rm decisions.sql
+docker compose start backend backup
+docker compose restart frontend
+```
+
+- Then `docker compose exec backend /perspectivegraph verify-audit -postgres` counts the audit
+  records. It needs the `STORE_ENCRYPTION_KEY` they were written with.
+- What was recorded since the removal is still in the schema `public`, where the backend no longer
+  looks: `SELECT * FROM public.suppressions`, and so for `tickets` and `validations`. Enter again
+  what you need.
+- If `psql` says that the schema `perspective` already exists, it has changed nothing: an AGE graph was
+  made there again, as after the recipe of 1.19.0. Stop the backend, and move the tables that
+  `\dt perspective.[a-z]*` lists out of the way, each with
+  `ALTER TABLE perspective.<table> SET SCHEMA public`. Then run the `psql` command again without
+  `-c 'CREATE SCHEMA …'`, start the backend, and remove what the recipe made:
+  `pg dropdb -U perspective before_removal && rm decisions.sql`.
+- On Kubernetes, `pg` is `kubectl exec -i` into the database's pod, and `kubectl scale` stops the
+  backend. Under CloudNativePG, recover a second cluster from the backup and take the tables out of
+  that one.
+- For a database elsewhere, run the same tools against it as an administrator, and leave `--no-owner`
+  out of the `pg_restore` line. With it the tables would belong to the administrator, and the backend
+  would be refused its own. On a managed service the administrator first needs
+  `GRANT perspective TO <administrator>`, with the backend's role in place of `perspective`.
+
+### Values that cannot work are refused by the chart, and named in the log
+
+**Affects you if** a setting has a value the backend cannot use. The usual one is a duration in days,
+such as `GRAPH_TTL=7d`: the units are `s`, `m` and `h`. Another is a word it does not know, such as
+`GOVERNANCE_BACKEND=postgresql`.
+
+The backend took the default instead, and nothing said so. With `GRAPH_TTL=7d` nothing was pruned,
+and with `AUDIT_RETENTION=90d` every audit record was kept. It still takes the default and starts,
+but an error line now names the setting, the value, what is used instead and what to write:
+
+```
+level=ERROR msg="setting ignored: its value cannot be used" setting=GRAPH_TTL value=7d using="0 (off)" want="168h: the longest unit is h"
+```
+
+A long value, or an address, is not written out: it may be a credential that belongs in another setting.
+
+The chart now refuses such a value: a duration without its unit, and a connector, a mode, a log level
+or a webhook format that does not exist. It also refuses `secrets.create: false` without
+`secrets.existingSecret`, `backend.tls.enabled` or `nats.tls.enabled` without a `secretName`, and, at
+a first install, a release name too long for the names Kubernetes accepts.
+
+What to do:
+
+- With the chart, try the upgrade first: `helm upgrade --dry-run=server --hide-secret`, with your
+  release and your values, changes nothing and stops at what the chart refuses. Where the chart is
+  rendered without the cluster, `helm template --is-upgrade` does. Connectors are written in small
+  letters there: `aws`, not `AWS`.
+- Without the chart, look for `setting ignored` in the backend's log after the upgrade.
+- Correct a value on purpose. A corrected `GRAPH_TTL` or `AUDIT_RETENTION` starts to delete what is
+  older. A corrected `GOVERNANCE_BACKEND` starts on an empty store:
+  [no command copies the records](manual/kubernetes.md#from-the-volume-to-the-database).
+- If you create the Secret by hand under the chart's own name, put that name in
+  `secrets.existingSecret`. Helm finds it in the cluster, Argo CD does not.
+
+### The chart: a zero, a large number and an unquoted `off` reach the backend
+
+**Affects you if** your values set `backend.authLockoutThreshold`, `backend.exfilAlertThreshold`,
+`backend.analyzerMaxHops` or `backend.graphqlIntrospection`.
+
+The chart dropped a zero: `authLockoutThreshold: 0`, which turns the lockout off, left it on at 50. A
+number of a million or more arrived as `1e+06`, which the backend cannot read. YAML reads an unquoted
+`off` as a boolean, and the chart dropped that too, as if nothing had been set. All of them now arrive
+as you wrote them.
+
+What to do: look at these four in your values. What had no effect until now has it from this upgrade on.
+
+### Name the proxies in front of the backend
+
+**Affects you if** you run the chart with an ingress, or a stack from `.env.production.example`.
+
+Unless it is told which proxies to believe, the backend takes the address of the dashboard or of the
+ingress controller for every visitor's. The lockout after wrong credentials and the rate limit go by
+address, so one person's wrong tokens lock out everybody. Neither production file mentioned the setting.
+Both do now, and the notes Helm prints say so when it is empty.
+
+The chart's dashboard also passes on the address each request came from now, in `X-Forwarded-For`, as
+the dashboard does under Compose. With an ingress in front, the backend finds two proxies there: the
+dashboard and the ingress controller.
+
+What to do:
+
+- In the chart, set `backend.trustedProxyCidrs` to a range that holds both, as the cluster's pod CIDR
+  usually does. One that holds only the ingress controller, as these pages used to say, counts everybody
+  who comes through the dashboard as one.
+- With Compose, take the line `TRUSTED_PROXY_CIDRS=172.16.0.0/12` from the new
+  `.env.production.example`, and compare the range with that of your network:
+  `docker network inspect <project>_default`.
+
+### HTTPS in the backend itself works with the dashboard and the ingress
+
+**Affects you if** you set `backend.tls.enabled` in the chart, or both `TLS_CERT_FILE` and
+`TLS_KEY_FILE` with the compose files.
+
+The dashboard and the chart's ingress went on calling the backend over plain HTTP, and it refused every
+call. They now call it over HTTPS, and the dashboard checks the certificate. In the chart the backend's
+paths have an Ingress of their own, `<release>-perspectivegraph-api`, because ingress-nginx takes the
+protocol for a whole Ingress.
+
+What to do:
+
+- In the chart, the Secret named in `backend.tls.secretName` needs the authority that issued the
+  certificate, under `ca.crt`. Without it the dashboard's new pod does not start. `backend.tls.caKey`
+  names another key, and `""` means a public authority. The certificate has to be for
+  `<release>-perspectivegraph-backend`, or for the name in `backend.tls.serverName`.
+- With the compose files, set `BACKEND_TLS_NAME` to the name the certificate is for, and
+  `BACKEND_CA_FILE` if no public authority issued it. An nginx configuration of your own, mounted into
+  the dashboard, is left as it is.
+- An ingress controller that is neither ingress-nginx nor F5 NGINX may need a setting of its own to
+  call the backend over HTTPS.
+- Before you turn `backend.tls.enabled` off again, or go back to an older chart, delete the second Ingress:
+  `kubectl delete ingress <release>-perspectivegraph-api`. Helm would delete it last, and ingress-nginx
+  refuses a path that another Ingress still has.
+- [Restart the backend](OPERATIONS.md#changing-a-credential) after each renewal of the certificate: the
+  dashboard refuses one that has expired.
+
+### The production profile's metrics are on a port Prometheus can reach
+
+**Affects you if** you install with the chart's `values-production.yaml`.
+
+It put `/metrics` on `127.0.0.1:9090`, the pod's own loopback, where Prometheus cannot reach it. It is
+now on `:9090`, a port of the pod called `metrics`. Neither the Service nor the ingress has that port,
+but every pod in the cluster can read it, and some of the series carry the names of your tenants.
+
+What to do:
+
+- To say who may read it, set `networkPolicy.backendFrom`: name the namespaces of your Prometheus and of
+  your ingress controller.
+- To have it scraped, create the `PodMonitor` from [`deploy/observability`](../deploy/observability).
+- To keep it as it was, set `backend.metricsAddr: "127.0.0.1:9090"`.
+
+### Argo CD: the bundled bus needs a password of your own
+
+**Affects you if** Argo CD renders the chart, the chart's own NATS is on, and you set neither
+`nats.auth.password` nor `nats.auth.existingSecret`. The example in the runbook set neither.
+
+The chart keeps the password it generated by reading it back from the cluster. Argo CD renders with
+`helm template`, which cannot, so every render draws a new one. The running bus keeps the password it
+started with. A backend pod that starts later, as in an upgrade, has the new one, is refused by the bus,
+and does not come up.
+
+What to do: create a Secret with one key, `NATS_PASSWORD`, and name it in `nats.auth.existingSecret`,
+as [the example](OPERATIONS.md#9-continuous-delivery-argo-cd-flux) does now. At the next sync NATS and
+the backend restart once, because the Secret they read has another name.
+
+### Docker Compose: the backend no longer runs without its database
+
+**Affects you if** you run the stack with Docker Compose and `PG_ENV` is not `production`, as with
+`make demo`, `make up-full` or `make up-aws`.
+
+A backend that started before its database kept an empty graph in memory until somebody restarted
+it, and with `PG_ENV=demo` it answered that it was healthy. Any reboot could bring that about,
+because Docker then starts both at once. `docker-compose.yml` now sets `GRAPH_STRICT=true`: the
+backend stops, with the reason in its log, and Docker starts it again until the database answers.
+
+What to do:
+
+- If your `.env` is a copy of `.env.example`, it says `GRAPH_STRICT=false`, and that wins. Empty the
+  line: `GRAPH_STRICT=`.
+- If the backend starts again and again after the upgrade, it cannot open its database, and until
+  now the graph was in memory. `docker compose logs backend` has the reason. One is a
+  `POSTGRES_PASSWORD` changed after the first start: the database keeps the first one.
+- To run without a database on purpose, set `GRAPH_STRICT=false`.
+
+### A database password with a backslash, a quote or a space
+
+**Affects you if** you name the database with the `POSTGRES_*` settings, and escaped a value by hand
+to make the connection work: `pa\\ss` for the password `pa\ss`, or `'two words'` with the quotes as
+part of the value.
+
+A backslash or a space in one of these values, or a quote at its start, broke the connection. Each
+value now reaches the database exactly as it is set, a blank at its start or its end included. Only a
+line end behind it is dropped, which a Secret made from a file often has.
+
+What to do: set the value itself, without your own escaping, or the database refuses it. Quotes that
+your shell or Docker Compose takes off are no part of the value: leave them. `POSTGRES_DSN` is used
+as you write it, as before.
+
+### `AUDIT_RETENTION` also prunes on an instance that restarts often
+
+**Affects you if** `AUDIT_RETENTION` (`auditRetention`) is set, with `GOVERNANCE_BACKEND=postgres`, and
+the backend seldom runs for a whole day without a restart.
+
+The first prune came only after a sixth of the window, at most a day, without a restart. An instance
+that is restarted every day never got there and kept everything. The first prune now comes a few
+minutes after the start.
+
+What to do: records older than the window go within minutes of the first start after the upgrade. If
+you still need them, take a backup of the database before it, or set a longer window.
+
+### On EKS, the AWS connector reads the Region and the roles you set
+
+**Affects you if** the AWS connector runs in `sdk` mode, and either the backend is on EKS with an
+IAM role bound to its service account, by EKS Pod Identity or by IRSA, or the roles you gave the
+connector include the one the engine itself runs with.
+
+EKS adds variables of its own to a pod whose service account has a role: `AWS_REGION`, the
+cluster's Region, and, with IRSA, `AWS_ROLE_ARN`, the pod's role. They took the place of the values
+the chart passes in its ConfigMap. So the connector read the cluster's Region, whatever
+`connectors.aws.region` said. With IRSA it also ignored `connectors.aws.roleArn` and tried to assume
+the pod's own role. AWS refuses that unless the role's trust policy names the role itself, so the
+connector read nothing. With EKS Pod Identity, on ECS and on EC2, the same happened to the engine's
+own account when its role was among those you gave.
+
+The connector now reads the Region you set, and a role that the engine runs with is used as it is.
+The chart passes `connectors.aws.roleArn` in a variable that only the engine reads,
+`AWS_CONNECTOR_ROLE_ARN`, which wins over `AWS_ROLE_ARN`.
+
+What to do:
+
+- If `connectors.aws.region` names a Region other than the cluster's, the connector reads that one
+  from now on. To keep reading the cluster's, remove the setting. What the connector read in the
+  cluster's Region stays in the graph: `GRAPH_TTL` (off by default) prunes it, or start from an
+  empty graph.
+- With IRSA, check `connectors.aws.roleArn`, which now takes effect. If it is empty, the connector
+  reads the pod's own account.
+- If you name roles, only their accounts are read. To have the engine's own account read too, add the
+  engine's own role, if it may read there. With EKS Pod Identity, on ECS and on EC2 this works from
+  now on.
+- If you write your own manifests, set `AWS_REGION` in the container's `env`, not in a ConfigMap
+  read with `envFrom`: EKS's value replaces the second, not the first. Put the roles in
+  `AWS_CONNECTOR_ROLE_ARN`, and leave `AWS_ROLE_ARN` out of `env`: with it there, IRSA gives the pod
+  no role.
+- With EKS Pod Identity and roles in other accounts, deploy `deploy/aws` again in every account: its
+  roles now allow `sts:TagSession` too. EKS Pod Identity tags the backend's session, AWS passes the
+  tags on to every role it assumes, and a role that does not allow them can refuse it. With roles
+  of your own, allow `sts:TagSession` in them, or turn the tags off in the association:
+  `--disable-session-tags` of `aws eks update-pod-identity-association`.
+
+### The chart: how an upgrade replaces the backend's pods
+
+**Affects you if** you install with the Helm chart.
+
+The backend reads its settings when it starts. `helm upgrade` with a changed value left the running pod
+alone, and nothing said so: a token taken out of `auth.apiTokens` went on working until the pod was
+replaced for another reason. The upgrade now replaces it.
+
+- With `persistence.enabled`, as in `values-production.yaml`, the old pod stops before the new one
+  starts, because the files on the volume take one writer. For that moment neither the dashboard nor
+  `/ingest` gets an answer.
+- With several replicas, as in `values-ha.yaml`, an upgrade takes a pod away first, so there is one fewer
+  while it runs. It used to add one first, which had no place where every node had its replica already,
+  and the upgrade never ended.
+
+What to do:
+
+- If you installed with Helm 4, and `persistence.enabled` or `crypto.sealExisting` is on, the first upgrade
+  may stop. It changes nothing and prints a command: run that, and upgrade again. Kubernetes had filled in
+  the settings of a rolling update by itself, Helm 4 cannot take them out, and with them there Kubernetes
+  does not let the old pod stop first. Argo CD with server-side apply does not print the command: it is in
+  [the manual](manual/kubernetes.md#changing-a-value-later).
+- After a change in a Secret of your own (`secrets.existingSecret`, `nats.auth.existingSecret`), restart
+  the pods yourself: the chart cannot see what is in it. Where the chart is rendered without the cluster,
+  as Argo CD does, that goes for every credential.
+  [The manual](manual/kubernetes.md#changing-a-value-later) has the command.
+- With `persistence.enabled`, send a report again that got no answer while an upgrade ran.
+- Before Kubernetes 1.25, take the line `nodeTaintsPolicy: Honor` out of `values-ha.yaml`.
+
+### The chart: the records and the Secret stay when the release goes
+
+**Affects you if** you install with the Helm chart, and you uninstall it, turn `persistence.enabled`
+off, move to `governanceBackend: postgres`, or move to a Secret of your own.
+
+Turning `persistence.enabled` off, as `values-ha.yaml` does, deleted the volume with the triage
+decisions, the tickets, the history and the audit log. `helm uninstall` deleted it too, and with it
+the chart's Secret. If the chart had generated what is in it, the key to the encrypted stores was gone,
+and so was the password of the bundled database, whose own volume stays. The chart now keeps the volume
+and the Secret, and an install under the same name takes them back.
+
+What to do:
+
+- Before you move to `governanceBackend: postgres`, read
+  [what does not come along](manual/kubernetes.md#from-the-volume-to-the-database): no command copies
+  the records from the files to the database.
+- The Secret holds live credentials: delete it when nothing reads it any more.
+  [The manual](manual/kubernetes.md#uninstalling) has the commands, for after an uninstall and for after
+  a move to `secrets.existingSecret`.
+- With Argo CD, or any tool that renders the chart without the cluster, sync this version once before
+  you turn `persistence.enabled` off or move to a Secret of your own. That sync puts the mark on the
+  claim and on the chart's Secret which keeps them.
+
+### The API says why it refuses a credential, and locks out guesses only
+
+**Affects you if** people sign in through an identity provider, you raised or lowered
+`AUTH_LOCKOUT_THRESHOLD`, or something of yours reads the API's 401.
+
+Every refusal was a 401, and every token the engine did not accept counted toward the lockout, which
+goes by address, even the same one sent again. So one dashboard left open with an expired token
+locked out everybody behind the same proxy: within about two minutes at the default threshold of 50,
+within half a minute at the single-VM recipe's 10. When the identity provider did not answer once its
+keys were an hour old, everybody was refused, and counted, until it did.
+
+- What counts now is the number of different wrong credentials from one address: the same one sent
+  again counts once. One that has expired does not count, nor one that cannot be checked, nor a genuine
+  one whose time has not come, because the engine's clock is behind.
+- An account that is signed in but has no role gets 403, and so does a token that names no tenant
+  where there are several. While the provider's signing keys cannot be fetched, a token gets 503 with
+  a `Retry-After`. The rest stays 401.
+- The answer carries the reason, in `errors[0].extensions.code`:
+  [the list](manual/security.md#multi-tenant-isolation--sso-login).
+- Keys the provider published stay good for 24 hours while it does not answer with a list of keys, as
+  long as the backend is not restarted; it was one hour. One it withdraws still goes within the hour,
+  as long as it answers.
+- A token's dates allow for 30 seconds between the provider's clock and the engine's.
+
+What to do:
+
+- If you raised the threshold because offices were locked out, set it back.
+- A script or a gateway of yours that knows a refused user by the 401 has to take a 403 that carries a
+  code too. A 403 without one is what it was: that role, or a visitor, may not do that.
+- `perspectivegraph_auth_denied_total` has four more reasons, `expired_credential`, `early_credential`,
+  `no_tenant` and `unverified_credential`; they were counted as `invalid_credential`. The shipped alert
+  on refused credentials leaves them out. The one on 5xx answers counts the 503s, so it can fire while
+  only the identity provider is down. `write_forbidden` counts refused changes only: every page a viewer
+  opened used to add one. In the audit log, `auth.deny` now has a `reason`.
+- To stop trusting a stolen signing key at once, withdraw it at the provider and restart the backend.
+  Everybody still signed in with that key then counts as one wrong credential, so where many share an
+  address, raise `AUTH_LOCKOUT_THRESHOLD` for that restart.
+
+### The dashboard: "Sign in with SSO" works again
+
+**Affects you if** the dashboard offers "Sign in with SSO".
+
+With `OIDC_TOKEN_URL` (`auth.oidc.tokenUrl`) set, such a sign-in ends with a request from the page to
+that address. Since 1.5.1 the dashboard's Content-Security-Policy has allowed the page to call its own
+server only, so the browser blocked the request, and every sign-in stopped at its last step. A pasted
+token worked. The policy now allows that one address as well.
+
+What to do:
+
+- With the compose files or the chart, nothing for the policy: the dashboard's container gets the
+  address too. It does not start, and the chart does not render, on one a policy cannot name, such as
+  an IPv6 address.
+- If you mounted an nginx config of your own to get SSO working, its policy is left as it is. Remove
+  the config, or check that its `connect-src` still allows the address: the container's log says so
+  when it does not name it.
+- If you run the dashboard's image another way, set `OIDC_TOKEN_URL` on it too. If another web server
+  of yours serves the page, add the address to the `connect-src` of its policy.
+- The identity provider must accept requests from the dashboard's origin, and issue an access token
+  the engine can check. The sign-in screen says so if it does not, and
+  [the manual](manual/security.md#multi-tenant-isolation--sso-login) has the settings for Entra,
+  Keycloak, Auth0 and Okta.
+- A sign-in has to start from the dashboard. An address that brings a token or a code this tab did not
+  ask for is refused; a token in the address used to be taken from anybody.
+
+A session still lasts as long as its token, but its end now shows: the sign-in screen comes back and
+says why, and signing in returns to the same page. The dashboard used to report "backend unreachable"
+and go on asking. The two exports work behind a sign-in too: they were plain links, which carry no
+credential.
+
+### Connectors that read nothing say so
+
+**Affects you if** `CONNECTORS_ENABLED` (`connectors.enabled`) is set.
+
+A connector that could not start, or a name that is no connector, was left out after one line in the
+log: `GET /connectors` did not list it, and no alert could fire. And the AWS and Azure connectors in
+their default mode, `fixtures`, reported a success at every run while they had no files to read. Both
+are errors now, in `GET /connectors`, in `perspectivegraph_connector_runs_total` and in the alert
+`PerspectiveGraphConnectorFailing`. Capitals in `CONNECTORS_ENABLED` no longer matter: `AWS` used to
+be unknown, and now that connector runs.
+
+What to do: look at `GET /connectors` after the upgrade. If the AWS connector says
+`nothing is read: AWS_CONNECTOR_MODE is fixtures`, set `AWS_CONNECTOR_MODE=sdk`
+(`connectors.aws.mode`) to have the account read, or take `aws` out of the list.
 
 ### The AWS connector: it asks again which account it reads
 
@@ -67,148 +518,340 @@ What to do: nothing for the connector and the gate. If you have seen that error,
 identities and the routes through them appear at the next run, and the gate gives those plans a
 verdict. A dump refused with it was not kept: send it again.
 
-### On EKS, the AWS connector reads the Region and the roles you set
-
-**Affects you if** the AWS connector runs in `sdk` mode, and either the backend is on EKS with an
-IAM role bound to its service account, by EKS Pod Identity or by IRSA, or the roles you gave the
-connector include the one the engine itself runs with.
-
-EKS adds variables of its own to a pod whose service account has a role: `AWS_REGION`, the
-cluster's Region, and, with IRSA, `AWS_ROLE_ARN`, the pod's role. They took the place of the values
-the chart passes in its ConfigMap. So the connector read the cluster's Region, whatever
-`connectors.aws.region` said. With IRSA it also ignored `connectors.aws.roleArn` and tried to assume
-the pod's own role. AWS refuses that unless the role's trust policy names the role itself, so the
-connector read nothing. With EKS Pod Identity, on ECS and on EC2, the same happened to the engine's
-own account when its role was among those you gave.
-
-The connector now reads the Region you set, and a role that the engine runs with is used as it is.
-The chart passes `connectors.aws.roleArn` in a variable that only the engine reads,
-`AWS_CONNECTOR_ROLE_ARN`, which wins over `AWS_ROLE_ARN`.
-
-What to do:
-
-- If `connectors.aws.region` names a Region other than the cluster's, the connector reads that one
-  from now on. To keep reading the cluster's, remove the setting. What the connector read in the
-  cluster's Region stays in the graph: `GRAPH_TTL` (off by default) prunes it, or start from an
-  empty graph.
-- With IRSA, check `connectors.aws.roleArn`, which now takes effect. If it is empty, the connector
-  reads the pod's own account.
-- If you name roles, only their accounts are read. To have the engine's own account read too, add the
-  engine's own role, if it may read there. With EKS Pod Identity, on ECS and on EC2 this works from
-  now on.
-- If you write your own manifests, set `AWS_REGION` in the container's `env`, not in a ConfigMap
-  read with `envFrom`: EKS's value replaces the second, not the first. Put the roles in
-  `AWS_CONNECTOR_ROLE_ARN`, and leave `AWS_ROLE_ARN` out of `env`: with it there, IRSA gives the pod
-  no role.
-- With EKS Pod Identity and roles in other accounts, deploy `deploy/aws` again in every account: its
-  roles now allow `sts:TagSession` too. EKS Pod Identity tags the backend's session, AWS passes the
-  tags on to every role it assumes, and a role that does not allow them can refuse it. With roles
-  of your own, allow `sts:TagSession` in them, or turn the tags off in the association:
-  `--disable-session-tags` of `aws eks update-pod-identity-association`.
-
-### The alerts on failing connectors and on dropped events
+### The alerts: four new ones, and four that can fire now
 
 **Affects you if** you loaded `prometheus-alerts.yaml` or imported `grafana-dashboard.json`, from
 `deploy/observability`.
 
-`PerspectiveGraphConnectorFailing` looked back 15 minutes and waited 15, which is how often a
-connector runs by default. Between two failed runs the count went back to zero for a moment, so the
-alert never fired for a connector that failed at every run. Both times are 30 minutes now, and it
-fires after two failed runs in a row. `PerspectiveGraphDeadLettering` had the same fault for a source
-that comes at intervals, such as a cluster's dump every 30 minutes, and it watched each replica by
-itself. Both its times are an hour now, and it adds the replicas up.
+Four rules are new: `PerspectiveGraphDown` (no backend answers a scrape),
+`PerspectiveGraphRunsInMemory` (a backend runs without its database), `PerspectiveGraphIngestRefused`
+(a report was refused) and `PerspectiveGraphPendingEdgesStay` (edges have waited a day for an asset).
+
+Four could not fire when they should have:
+
+- `PerspectiveGraphConnectorFailing` looked back 15 minutes and waited 15, which is how often a connector
+  runs by default. Between two failed runs the count went back to zero for a moment, so it never fired for
+  a connector that failed at every run. Both times are 30 minutes now.
+- `PerspectiveGraphDeadLettering` had the same fault for a source that comes at intervals, such as a
+  cluster's dump every 30 minutes, and it watched each replica by itself. Both its times are an hour now,
+  and it adds the replicas up.
+- `PerspectiveGraphAnalyzerPassSlow` asks for more than 60 seconds, and the backend measured up to 10. It
+  now measures up to ten minutes. The rule is as it was.
+- `PerspectiveGraphAnalyzerStalled` now sees a tenant whose every pass failed since the start. The rule is
+  as it was here too.
 
 What to do:
 
-- Load the new `prometheus-alerts.yaml`, and import the dashboard again: its panel on connector
-  runs looks back 30 minutes now too.
-- If your `CONNECTOR_INTERVAL` is longer than 15 minutes, set `[30m]` and `for: 30m` in the first
-  rule to twice your interval, and `[30m]` in the panel.
-- If a source comes less often than every 30 minutes - one you send, or a connector with a longer
-  interval - set `[1h]` and `for: 1h` in the second rule to twice its interval.
+- Load the new `prometheus-alerts.yaml`, after the backend is upgraded, and import the dashboard again: its
+  panel on connector runs looks back 30 minutes now too. Leave `PerspectiveGraphRunsInMemory` out for a demo
+  that has no database on purpose.
+- If your `CONNECTOR_INTERVAL` is longer than 15 minutes, set `[30m]` and `for: 30m` in the rule for failing
+  connectors to twice your interval, and `[30m]` in the panel. If a source comes less often than every 30
+  minutes - one you send, or a connector with a longer interval - set `[1h]` and `for: 1h` in the rule for
+  dead letters to twice its interval.
+- If `PerspectiveGraphDown` fires and the backend runs, Prometheus does not scrape it: set that up.
+- If `PerspectiveGraphIngestRefused` fires, the backend's log has a line for each report,
+  `ingest: report not accepted`, with its source, the sender's address and the reason. A sender that still
+  signs with an old secret is one. With `this signature was already used` nothing is missing.
+- If the alert on slow passes fires, [SCALE.md](SCALE.md) says what to change. The passes are as fast as they
+  were before.
 
-### The dashboard: "Sign in with SSO" works again
+### `verify-audit` fails for a log that is missing or empty
 
-**Affects you if** the dashboard offers "Sign in with SSO".
+**Affects you if** you run `perspectivegraph verify-audit`, by hand or on a schedule.
 
-With `OIDC_TOKEN_URL` (`auth.oidc.tokenUrl`) set, such a sign-in ends with a request from the page to
-that address. Since 1.5.1 the dashboard's Content-Security-Policy has allowed the page to call its own
-server only, so the browser blocked the request, and every sign-in stopped at its last step. A pasted
-token worked. The policy now allows that one address as well.
-
-What to do:
-
-- With the compose files or the chart, nothing for the policy: the dashboard's container gets the
-  address too. It does not start, and the chart does not render, on one a policy cannot name, such as
-  an IPv6 address.
-- If you mounted an nginx config of your own to get SSO working, its policy is left as it is. Remove
-  the config, or check that its `connect-src` still allows the address: the container's log says so
-  when it does not name it.
-- If you run the dashboard's image another way, set `OIDC_TOKEN_URL` on it too. If another web server
-  of yours serves the page, add the address to the `connect-src` of its policy.
-- The identity provider must accept requests from the dashboard's origin, and issue an access token
-  the engine can check. The sign-in screen says so if it does not, and
-  [the manual](manual/security.md#multi-tenant-isolation--sso-login) has the settings for Entra,
-  Keycloak, Auth0 and Okta.
-- A sign-in has to start from the dashboard. An address that brings a token or a code this tab did not
-  ask for is refused; a token in the address used to be taken from anybody.
-
-A session still lasts as long as its token, but its end now shows: the sign-in screen comes back and
-says why, and signing in returns to the same page. The dashboard used to report "backend unreachable"
-and go on asking. The two exports work behind a sign-in too: they were plain links, which carry no
-credential.
-
-### The API says why it refuses a credential, and locks out guesses only
-
-**Affects you if** people sign in through an identity provider, you raised or lowered
-`AUTH_LOCKOUT_THRESHOLD`, or something of yours reads the API's 401.
-
-Every refusal was a 401, and every token the engine did not accept counted toward the lockout, which
-goes by address, even the same one sent again. So one dashboard left open with an expired token
-locked out everybody behind the same proxy: within about two minutes at the default threshold of 50,
-within half a minute at the single-VM recipe's 10. When the identity provider did not answer once its
-keys were an hour old, everybody was refused, and counted, until it did.
-
-- What counts now is the number of different wrong credentials from one address: the same one sent
-  again counts once. One that has expired does not count, nor one that cannot be checked, nor a genuine
-  one whose time has not come, because the engine's clock is behind.
-- An account that is signed in but has no role gets 403, and so does a token that names no tenant
-  where there are several. While the provider's signing keys cannot be fetched, a token gets 503 with
-  a `Retry-After`. The rest stays 401.
-- The answer carries the reason, in `errors[0].extensions.code`:
-  [the list](manual/security.md#multi-tenant-isolation--sso-login).
-- Keys the provider published stay good for 24 hours while it does not answer with a list of keys, as
-  long as the backend is not restarted; it was one hour. One it withdraws still goes within the hour,
-  as long as it answers.
-- A token's dates allow for 30 seconds between the provider's clock and the engine's.
+For a file that does not exist, or has no record in it, the command said
+`audit chain OK: 0 records verified` and ended with status 0. So a deleted log passed, and so did a
+mistyped path. It now fails, with status 1, and so does `verify-audit -postgres` on a database without
+records. It also reads `STORE_ENCRYPTION_KEY_FILE`, as the backend does. When the key is missing for a
+sealed log, or the connection breaks halfway, it says that the log could not be checked. It said
+`INVALID`, as for a log that somebody has altered.
 
 What to do:
 
-- If you raised the threshold because offices were locked out, set it back.
-- A script or a gateway of yours that knows a refused user by the 401 has to take a 403 that carries a
-  code too. A 403 without one is what it was: that role, or a visitor, may not do that.
-- `perspectivegraph_auth_denied_total` has four more reasons, `expired_credential`, `early_credential`,
-  `no_tenant` and `unverified_credential`; they were counted as `invalid_credential`. The shipped alert
-  on refused credentials leaves them out. The one on 5xx answers counts the 503s, so it can fire while
-  only the identity provider is down. `write_forbidden` counts refused changes only: every page a viewer
-  opened used to add one. In the audit log, `auth.deny` now has a `reason`.
-- To stop trusting a stolen signing key at once, withdraw it at the provider and restart the backend.
-  Everybody still signed in with that key then counts as one wrong credential, so where many share an
-  address, raise `AUTH_LOCKOUT_THRESHOLD` for that restart.
+- If your check has always said `0 records verified`, it has never looked at your log: correct the path.
+  It is the one in `AUDIT_LOG_PATH`: in the chart `/data/audit.log`, on the backend's volume. The manual
+  named another.
+- With `GOVERNANCE_BACKEND=postgres`, as in the single-VM recipe and `.env.production.example`, the log is
+  in the database, and the command is `verify-audit -postgres`.
+- A check that runs before the first record is written fails until there is one.
 
-### The chart: the dashboard passes on where a request comes from
+### The backend's JSON log has no drawings in it
 
-**Affects you if** you set `backend.trustedProxyCidrs`.
+**Affects you if** the backend logs with `LOG_FORMAT=json`, as in the single-VM recipe, and something
+of yours reads the drawing of a critical route in that log.
 
-The chart's dashboard now adds the address each request came from to `X-Forwarded-For`, as the
-dashboard's image does under Compose. With an ingress in front, the backend finds two proxies there:
-the dashboard and the ingress controller.
+Under each `critical attack path detected` line the backend drew the route in plain text, whatever
+the format, so a JSON log was full of lines that are not JSON. The drawing is now there with
+`LOG_FORMAT=text` only, and not at `LOG_LEVEL=error`.
 
-What to do: check that the range holds both, as the cluster's pod CIDR usually does. If it holds only
-one of them - the ingress controller's, as these pages used to say, or the dashboard's - the rate
-limit and the lockout count everybody who comes through the other as one.
+What to do: read the JSON line: it has the route's `id`, `score`, `source`, `target` and `hops`. The
+API has the whole route, under `attackPaths`.
 
-The dashboard's pods now restart when their configuration changes, so this upgrade restarts them once.
+### The single-VM recipe: less log, no dump for a restart, and two things to add
+
+**Affects you if** you run the stack that `make prod-init` sets up.
+
+Docker kept everything a container logged, on the disk of the database. The recipe now keeps at most
+50 MB for each container, with Docker's `json-file` driver. And the `backup` container took a dump at
+every restart, each one pushing an older dump out of the 14 that are kept. It now takes one when the
+newest is a day old, and tries a failed one again after a few minutes.
+
+The page left out two things. The settings you added - connectors, AWS roles, SSO, the repository
+allowlist, retention - are in `.env`, not in `./secrets`: a machine rebuilt without it shows the restored
+graph, with the connectors and SSO off. And a cluster or an account you stop sending stays in the graph,
+with its routes, as long as `GRAPH_TTL` is not set, which it is not by default.
+
+What to do:
+
+- Keep a copy of `.env` with that of `./secrets`.
+- Add `GRAPH_TTL=168h` to it, or more than the longest time between two reports of one source, and run
+  `docker compose up -d`.
+- If this machine's Docker uses another log driver, set in `/etc/docker/daemon.json`, the recipe's
+  containers no longer use it. To keep it, give the services your own `logging:` in a compose file of
+  yours, and add that file at the end of `COMPOSE_FILE` in `.env`.
+- For a dump at a moment of your choice, run `docker compose run --rm backup once`.
+
+### `redteam` fails when it could not check, and says what it left out
+
+**Affects you if** a job runs `perspectivegraph redteam` or `make redteam-aws`, or a script reads what
+they print.
+
+`-roles` asked about the first 200 roles without a word on the others, and a run in which AWS refused
+every question ended like a clean one, with exit code 0. The command now says how many roles it asked
+about, and lists under the totals what the answers leave out. The exit code is 1 when AWS did not answer
+for a principal, or nothing was settled; with `-compare`, also when `-limit` left roles out, or the
+engine read none of them. The table is as it was.
+
+What to do:
+
+- If a job with `-compare` fails on an account with more than 200 roles, add `-limit 0`, which asks about
+  all of them (`LIMIT=0` for `make redteam-aws`).
+- If AWS did not answer, the last lines say why. The credentials need `iam:SimulatePrincipalPolicy`,
+  `iam:ListRoles` for `-roles`, and the AWS connector's read-only permissions for `-compare`.
+- Take `-resource` out of a command with `-compare`: it was ignored there, and is refused now.
+
+### The labs: your shell's AWS profile, and an answer on what is left
+
+**Affects you if** you run `make redteam-aws`, `make validate-harness`, `make validate-harness-aws`, or one
+of the labs that build something on an AWS account: `boundary-lab-aws`, `reachability-lab-aws`,
+`entrypoints-lab-aws`, `public-access-lab-aws` and `terraform-lab-aws`.
+
+- Without `PROFILE=<name>` they used an AWS profile called `pg-admin`, whatever your shell was set to.
+  `make redteam-aws` now uses the credentials of your shell. The labs use the profile in `AWS_PROFILE`, and
+  `pg-admin` only when that is not set.
+- They said that everything was removed, or the instance closed to the internet, also when AWS had refused
+  it. They now ask AWS. When something is left, or AWS does not say, the last lines name it, with the command
+  to run, and the exit code is 1. `make reachability-lab-aws`, which left two instances running until a second
+  command, now checks the engine's answer and tears itself down.
+- `make public-access-lab-aws` sets Block Public Access on the whole account and deletes it at the end, so it
+  runs only where the account has none. It took a refused question for "none", and could then replace your
+  setting and delete it. It now stops unless AWS says that there is none.
+- `make validate-harness` publishes its app, which is built to be broken into, on `127.0.0.1` only. Anybody
+  on the same network could reach it while the harness ran.
+
+What to do:
+
+- Check which account your `AWS_PROFILE` is for before you run a lab, because a lab creates things in it and
+  deletes them at the end. If you relied on `pg-admin`, set `PROFILE=pg-admin`.
+- If you have run `make public-access-lab-aws`, look whether the account still has the setting you want, with
+  the same profile:
+
+  ```bash
+  aws s3control get-public-access-block \
+    --account-id "$(aws sts get-caller-identity --query Account --output text)"
+  ```
+
+- Run the teardown of the other labs you have used once more, with the same `PROFILE` and `REGION`. It says
+  whether something is left:
+
+  ```bash
+  ./scripts/boundary-lab-aws.sh --teardown
+  ./scripts/reachability-lab-aws.sh --teardown
+  ./scripts/entrypoints-lab-aws.sh --teardown
+  ./scripts/terraform-lab-aws.sh --teardown
+  ```
+
+- After `make validate-harness-aws`, if the scenario is still up, check that no rule of its security group
+  lets `0.0.0.0/0` in on port 22.
+- If something on another machine uses the app of `make validate-harness`, run it on the same one.
+
+### The calibration self-test leaves the engine's verdicts alone
+
+**Affects you if** you ran `make calibration-selftest`, or use `perspectivegraph genverdicts`.
+
+`make calibration-selftest` deleted every verdict of the engine on `localhost:8080`, a red team's
+included, and left 500 made-up ones, which count in its accuracy report. It now grades them in a process
+of its own and asks no engine (`genverdicts -local`). Without `-local`, `genverdicts` still posts to an
+engine, but not beside verdicts that came from anywhere else, and `-reset` deletes only what the command
+itself posted.
+
+What to do:
+
+- Count the made-up verdicts of your engine, and delete them if there are any. The last command deletes no
+  others. Where the API needs a token, send an admin's with the first, and set `API_TOKEN` for the last:
+
+  ```bash
+  export API_URL=http://localhost:8080
+  curl -s "$API_URL/validations" |
+    jq '[.validations[]?.source | select(startswith("genverdicts/"))] | length'
+  perspectivegraph genverdicts -api "$API_URL" -reset -count 0
+  ```
+
+- Verdicts of your own that the self-test deleted do not come back: record them again, or restore a
+  backup.
+- To delete every verdict of an engine, use `-reset-all` in place of `-reset`.
+
+### `awscollect` and `genload` sign what they send
+
+**Affects you if** you use `awscollect -ingest`, `make validate-aws` with `INGEST_URL`, `genload`,
+`make seed-load` or `make scale-test`.
+
+They could only send a bearer token, which the ingestion endpoint does not read, so an engine with signed
+ingest refused them. They now sign with `INGEST_HMAC_SECRET`, or with the secret in the file
+`INGEST_HMAC_SECRET_FILE` names, as `perspectivegraph ingest` does. `-token` is still accepted, and does
+nothing.
+
+What to do: have the engine's ingest secret in the environment of the command. `genload`,
+`make seed-load` and `make scale-test` fill the graph with made-up assets, and signed ingest no longer
+keeps them out: do not run them where the environment has the secret of an engine you rely on.
+
+### Without `AUDIT_LOG_PATH` there is no audit log
+
+**Affects you if** `AUDIT_LOG_PATH` is empty (in the chart, `persistence.enabled` is off) and
+`GOVERNANCE_BACKEND` is not `postgres`.
+
+The manual said that the audit log is then kept in memory. It is not: nobody's reads, exports or
+changes are recorded. That has not changed, but the backend now warns at its start, `audit log: off`.
+
+What to do: to have an audit log, set `AUDIT_LOG_PATH` to a file on a volume, or
+`GOVERNANCE_BACKEND=postgres`.
+
+### `STORE_ENCRYPTION_KEY` does not encrypt the graph
+
+**Affects you if** you rely on `STORE_ENCRYPTION_KEY` for encryption at rest.
+
+The security page said that the key keeps a stolen volume or backup from giving away the attack map. It
+encrypts the file-backed stores (suppressions, tickets, verdicts, history) and the audit log. The graph
+is not encrypted by it, and with `GOVERNANCE_BACKEND=postgres` neither are those stores: there it covers
+only the details of the audit records.
+
+What to do: use the encryption of the database or of its disk, and encrypt the dumps you copy
+elsewhere.
+
+### Personal data: the audit log holds IP addresses and owners' names
+
+**Affects you if** you copied the table of personal data from the
+[threat model](THREAT-MODEL.md#what-personal-data-the-system-holds-and-where) into a record of
+processing.
+
+The table said that the audit log never holds an e-mail address or a user name. It holds the owner of
+every suppression and ticket and the source of every verdict, as typed, and, with authentication on, the
+IP address of every request. The table did not list the stores of suppressions, tickets and verdicts.
+
+What to do: correct your record from the new table. Where you may have to erase a name, enter a team
+as the owner.
+
+### A team that triages needs the role `admin`, not `operator`
+
+**Affects you if** you copied `OIDC_GROUP_ROLES` from `.env.production.example`, or gave a team the
+role `operator` for its triage.
+
+An operator reads what a viewer reads, and every change needs `admin`: suppressions, tickets, verdicts
+and fix pull requests. The places where a role is chosen did not say so, and the template gave `operator`
+to `pg-secops`, its example of a security team. They say it now, and the template gives that group
+`admin`.
+
+What to do: map the group that triages to `admin`, or give its people a token with that role.
+
+### The AWS connector needs `SecurityAudit`, and reads one Region
+
+**Affects you if** the role the connector reads with has AWS's `ViewOnlyAccess` policy in place of
+`SecurityAudit`, or an account you read runs things in more than one Region.
+
+- The runbook, `.env.example` and the help of `make validate-aws` said that either policy will do.
+  `ViewOnlyAccess` does not allow `iam:GetAccountAuthorizationDetails`. Without that call no role, trust
+  policy or permission is read, so every route through IAM is missing, and `lastError` in
+  `GET /connectors` shows the refusal.
+- The connector has always read one Region of each account, the one in `AWS_REGION`
+  (`connectors.aws.region`), and IAM. No page said that what runs in the others is not in the graph. A
+  list of Regions in that setting read nothing; the connector now refuses it and says so.
+
+What to do:
+
+- Attach `SecurityAudit` to the role, or deploy the one in
+  [`deploy/aws`](manual/integrations.md#the-read-only-role), which has it.
+- Send the other Regions with a job
+  ([the command](manual/connect-your-own.md#more-clusters-and-more-accounts)).
+
+### Name the cluster, the account and the scope of the dumps you send
+
+**Affects you if** you send `kubectl` or `aws` output to the engine yourself, with the `curl` commands
+the onboarding runbook had until now.
+
+None of them said that the dump is complete, so what is gone from the cluster or the account stays in
+the graph. The one for Kubernetes named neither the cluster nor its account: where the AWS connector
+reads that account, the cluster's machines are in the graph twice, and no route passes from one copy
+to the other. The runbook's commands now have `snapshot`, and `cluster` and `account` where they count.
+
+What to do: take them from [the runbook](manual/onboarding.md) into your jobs. What was sent without them
+stays beside the new copy: set `GRAPH_TTL` to a few scan cycles, or start from an empty graph. A route
+through a new copy has a new id, so suppressions and tickets on the old one do not carry over.
+
+### The guide's step for signed images reported every image as unsigned
+
+**Affects you if** you copied the supply-chain step of the
+[onboarding runbook](manual/onboarding.md) into a pipeline: the lines with `cosign verify "$IMG"`
+and `"slsa_level": 3`.
+
+cosign does not check a keyless signature unless it is told who signs. The guide's command did not
+say it, so cosign stopped, and the script reported `signed: false` for every image, a signed one
+too. The SLSA level was a fixed 3, checked by nothing. The guide now names the signer, sends a level
+only when cosign accepts the attestation, and sends `null`, "not assessed", when the check itself
+fails.
+
+What to do: copy the step again, put your own signer in `SIGNER`, and send the report of each image
+once more. That corrects `signed`. The level stays on the images that have it, and the dashboard goes
+on showing *SLSA L3* there; an image with a new tag starts without it.
+
+### Restoring a database: neither recipe ended with a backend that works
+
+**Affects you if** you copied the restore steps of the runbook, or those for CloudNativePG, into a
+recovery plan of your own.
+
+The runbook restored with `--no-owner`. That gives every table to whoever runs the command, and a
+backend with a role of its own is then refused its tables. The steps for CloudNativePG ended with the
+data in a second cluster that no backend used. Both now go on until the backend runs on the restored data.
+
+What to do: take the new steps ([a database of your own](OPERATIONS.md#4-backup--restore-the-graph-is-sensitive-data),
+[CloudNativePG](manual/kubernetes.md#a-production-database-cloudnativepg)), and try them once before you
+need them.
+
+### `make down` keeps the data, `make down-data` deletes it
+
+**Affects you if** you ran `make demo` and then `make down`, and use the same clone for your own
+account.
+
+The README said that `make down` removes everything. It removes the containers and keeps the two
+volumes, with the graph and the triage in them. The next start took them up again, so the sample's
+routes were listed beside your own.
+
+What to do: run `make down-data` before you connect the account. It is new, says what it deletes and
+asks first. `make down` works as before.
+
+### A fix may change a default in a minor or a patch release
+
+**Affects you if** you approve an upgrade by its version number.
+
+[API stability](API-STABILITY.md) and [SUPPORT](../SUPPORT.md) said that a changed default waits
+for a major release, and that there is nothing to run between versions. Some patch releases did
+otherwise: 1.39.2 stopped accepting the older form of the ingest signature, and 1.39.4 asked for
+`seal-stores` where stores were written before their key. Both pages now name the exception: a fix
+for a security problem, or for one that loses data, may change a default, or refuse something that
+was accepted before, in a minor or a patch release.
+
+What to do: before you upgrade, read this file for every version after the one you run, patch
+releases included. Each such change has a section here.
 
 ---
 
@@ -1208,7 +1851,9 @@ The AGE graph stays as it was: it is the way back. Set `GRAPH_STORE=age` and the
 runs on it again, as it was at the copy; what was written since comes back as the
 connectors run. To copy again after going back, drop the tables' schema first
 (`DROP SCHEMA tables_<graph> CASCADE`): a copy goes into an empty schema only. Once you
-need no way back, `SELECT ag_catalog.drop_graph('<graph>', true)` frees the space.
+need no way back, [remove the AGE graph](OPERATIONS.md#emptying-a-graph-and-removing-an-age-graph).
+Not with `drop_graph` alone: triage, tickets and the audit log are often in the same schema,
+and it deletes them too.
 
 ### Docker Compose: the credentials are in docker-compose.vm.yml, and prod.yml is gone
 
@@ -1284,7 +1929,7 @@ refuses to render until it knows where they come from, with an error that names 
 
 - `secrets.generate=true`: the chart generates an admin token, the ingest secret and the
   encryption keys, and keeps them across upgrades. `helm install` and `helm upgrade` only;
-- `secrets.existingSecret`: a Secret you manage, the way that works under Argo CD and Flux;
+- `secrets.existingSecret`: a Secret you manage, the way that works under Argo CD;
 - `auth.apiTokens` (or `auth.oidc.*`) together with `ingest.hmacSecret`, as values;
 - `backend.env=demo`, to keep running unauthenticated in a cluster you trust.
 
@@ -1306,7 +1951,7 @@ What to do before the next `helm upgrade`:
 To see which profile a release runs:
 
 ```bash
-kubectl get configmap <release>-perspectivegraph-config -o jsonpath='{.data.PG_ENV}'
+kubectl get configmap -l app.kubernetes.io/name=perspectivegraph -o jsonpath='{.items[*].data.PG_ENV}'
 ```
 
 ### Encrypted stores refuse a record the key did not seal
@@ -2117,7 +2762,7 @@ What changes on `helm upgrade`:
   default, on in `values-production.yaml`; `backendFrom` also closes the backend to all but the
   dashboard and the peers you name.
 
-**Action if you render with `helm template`** (Argo CD, Flux): a render without the cluster
+**Action if you render with `helm template`** (Argo CD does): a render without the cluster
 cannot read the existing Secrets, so it would draw new passwords on every sync - and a new
 Postgres password locks the backend out of the database it already has. Before upgrading, set
 `postgres.auth.password` to the current one (`perspective` if you never set it) and
@@ -2280,7 +2925,8 @@ it. Now:
 
 - **Reachable** (`internet_exposed`: a database behind a password, a VM): not compromised
   by exposure alone; it counts when an edge reaches it. It is reported by a new CRITICAL
-  invariant, `no-internet-exposed-sensitive-asset`, on the Violations view.
+  invariant, `no-internet-exposed-sensitive-asset`: `invariantViolations` over GraphQL names
+  the asset, and the dashboard counts it among the *Policy invariants broken*.
 - **Open to anyone** (new property `public_access`: a bucket whose ACL lets anyone *read*,
   a role whose trust admits `"*"` without a condition): compromised as it stands, and now
   listed as a **direct-access path** - the asset alone, no steps, score 1, priority P1 -
@@ -2481,10 +3127,10 @@ $$) AS (id agtype, copies agtype);
 ```
 
 No rows: nothing to do. Rows: the graph is derived from the feeds, so the clean fix is to
-rebuild it - take the backup (OPERATIONS §4), drop the graph
-(`SELECT drop_graph('perspective', true);`), restart the backend, and let the scanners and
-connectors re-ingest. Suppressions, tickets and the audit log are not in the graph and are
-not affected.
+rebuild it - take the backup (OPERATIONS §4), stop the backend,
+[empty the graph](OPERATIONS.md#emptying-a-graph-and-removing-an-age-graph), start the backend,
+and let the scanners and connectors re-ingest. Do not drop the graph for this: suppressions,
+tickets and the audit log can be in its schema, and `drop_graph` deletes them too.
 
 ### An edge waiting for its endpoint no longer holds back the rest of its event
 
@@ -2699,7 +3345,7 @@ demo volume will not start under it. The data is derived - the graph is rebuilt 
 re-ingesting - so the fix is to drop the volume:
 
 ```bash
-make down            # `docker compose down -v` removes the volumes
+docker compose --profile app down --volumes
 make demo
 ```
 
@@ -2738,7 +3384,7 @@ backend:
     tag: latest
 ```
 
-Better, pin a digest - `tag: "@sha256:…"` - which is what
+Better, pin a digest - `tag: "vX.Y.Z@sha256:…"` - which is what
 [OPERATIONS](OPERATIONS.md) asks for in production and what the release publishes.
 
 There was a second, quieter consequence. Artifact Hub scans the images a chart deploys

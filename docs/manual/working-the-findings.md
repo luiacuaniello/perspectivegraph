@@ -20,31 +20,54 @@ the daily workflow:
   `runtime_confirmed`, …) in the NDJSON shape Splunk/Elastic/Sentinel ingest, so
   your SIEM can prioritize alerts about hosts that sit on a reachable path.
 - **Verified remediation** - every generated fix records the exact edge it cuts,
-  so the API *proves* it works: applying it is simulated (what-if, on the same
-  trials before and after) and the plan shows **"✓ verified · removes N paths ·
-  −X%"** instead of trusting the generator. Verified means the cut removes a path
-  or lowers the expected number of sensitive assets compromised; a scaffold that
-  protects nothing is flagged **"⚠ unverified"**.
+  so the API can *check* that it works: it simulates the cut (what-if, on the same
+  trials before and after) and answers how many paths it removes and how much risk.
+  `verified` is true when the cut removes a path or lowers the expected number of
+  sensitive assets compromised, and false for a scaffold that protects nothing. Ask
+  for it in GraphQL, as `verification` on a fix; the dashboard does not show it.
 - **Owned tickets** - raise a tracked, **owned** remediation ticket for a path
   (one open ticket per path, with status), recorded locally and optionally
   dispatched to an external tracker (`TICKET_WEBHOOK_URL` → Jira/GitHub/SOAR;
   dry-run when unset). The dashboard shows **"Ticketed · owner"** and closes it
   when done - the finding→fix→done loop, with accountability.
 
+Drift alerts go to Slack once the backend runs with its webhook, here from a checkout:
+
 ```bash
-ALERT_WEBHOOK_URL=https://hooks.slack.com/services/… make run-backend   # drift → Slack
-curl -s $API/export/ndjson | head                                       # SIEM enrichment feed
+ALERT_WEBHOOK_URL=https://hooks.slack.com/services/… make run-backend
+```
+
+The enrichment feed comes from the API:
+
+```bash
+curl -s http://localhost:8080/export/ndjson | head
 ```
 
 ## Choke-point remediation optimizer
 
 Most critical paths share a handful of edges, so the question that matters isn't
 "what are the 50 paths" but "what is the *smallest set of fixes* that removes the
-most risk". The **Remediation** view answers it: a weighted greedy set-cover over
-the generated artifacts ranks them so the top entries are the few fixes that
-neutralize the most critical-path risk - e.g. *"5 fixes eliminate 92% of
-critical-path risk"* - each with the ready-to-apply Terraform/NetworkPolicy and
-an honest residual for paths needing manual review. The artifact catalog covers
+most risk". A weighted greedy set-cover over the generated artifacts answers it: it
+ranks them so the top entries are the few fixes that neutralize the most
+critical-path risk.
+
+**Today** shows the first three, each with the routes it cuts and its share of the
+risk, and says how many more cover the rest. The whole list is in GraphQL, each fix
+with its ready-to-apply Terraform/NetworkPolicy, its share and the routes it cuts:
+
+```graphql
+{ remediationPlan { title kind coveragePct pathCount filename content } }
+```
+
+The shares add up to 100% when every route has a generated fix; what is missing is for
+you to look at by hand. To check a fix, name it: each check simulates the whole graph,
+and one request may run at most 20 of them.
+
+```graphql
+{ remediationPlan(title: "…") { verification { verified pathsEliminated riskReductionPct } } }
+```
+
+In the dashboard, a route's own fixes are on its page, under *Fix*. The artifact catalog covers
 the full ontology, including the newer edge types: an **IAM privilege-escalation**
 path (`CAN_ESCALATE_TO`) yields a deny-the-primitive policy, and a **cloud
 lateral-movement** edge (`CONNECTS_TO`) yields a security-group segmentation rule.
@@ -57,18 +80,21 @@ it off the active board - **accept-risk**, **false-positive**,
 **mitigating-control** or **duplicate** - with an **accountable owner**, an
 optional note, and an optional **expiry** after which the path automatically
 returns to the board (so *"accept for 30 days"* can't silently become *"accept
-forever"*). The overview then headlines **active** paths and shows how many are
-suppressed; the list dims and labels them and hides them behind a *Show
-suppressed* toggle. The suppression board is the audit of the tool's *own*
-findings - who decided what, and why.
+forever"*). **Today** then counts only the **active** paths, and *Attack paths* leaves
+the suppressed ones out until you tick *Show suppressed*: they come back dimmed.
+`posture { suppressedPaths }` in GraphQL counts them. `GET /suppressions` lists every
+decision on the tool's *own* findings - who decided what, and why.
+
+Over HTTP, suppressing a path, for `ttlDays` days here, needs `admin` when auth is on. The second
+command lists the decisions, the expired ones included; the third takes one back:
 
 ```bash
-# Suppress a path (admin when auth is on); expires automatically after ttlDays.
-curl -s -X POST "$API/suppressions" -H 'Content-Type: application/json' -d '{
+export API_URL=http://localhost:8080
+curl -s -X POST "$API_URL/suppressions" -H 'Content-Type: application/json' -d '{
   "pathId": "ap-1a2b-3c4d", "reason": "mitigating-control",
   "owner": "secops@acme", "note": "WAF rule blocks this", "ttlDays": 30 }'
-curl -s "$API/suppressions"                       # the triage board (incl. expired)
-curl -s -X DELETE "$API/suppressions/ap-1a2b-3c4d"  # un-suppress
+curl -s "$API_URL/suppressions"
+curl -s -X DELETE "$API_URL/suppressions/ap-1a2b-3c4d"
 ```
 
 Set `SUPPRESSIONS_PATH` to persist decisions across restarts (else they live in
@@ -85,18 +111,26 @@ questions a point-in-time tool can't:
   `firstSeen`/`openForSeconds`, surfaced as an **"open 5d"** badge - persistence,
   not just existence, is what you triage on.
 - **MTTR.** When a path stops appearing (fixed, or its asset went away) it's
-  marked resolved; *resolved − first_seen* is its time-to-remediate, rolled up
-  into an **MTTR** card - the accountability metric management actually asks for.
+  marked resolved; *resolved − first_seen* is its time-to-remediate, and
+  `mttrSeconds` is the mean of them - the accountability metric management
+  actually asks for.
 - **Regressions.** A path that resolved and came back is flagged **"⟳ reopened
   N×"** - the deploy-introduced-it-again signal, distinct from a brand-new path.
-- **Exposure trend.** A sampled (critical-paths, account-compromise %) series
-  drives a **sparkline** on the overview: a rising line is a regression to chase,
-  a falling one is progress you can show a board.
+- **Exposure trend.** `trend` is a series of samples, each with the number of critical
+  paths and the account-compromise %: a rising line is a regression to chase, a
+  falling one is progress. It holds the last 2,000 samples, at most one a minute:
+  about 33 hours. For a longer view, let Prometheus keep
+  `perspectivegraph_analyzer_critical_paths`.
 
-It's all in GraphQL (`history { trend mttrSeconds openPaths resolvedPaths
-oldestOpenSince }`, plus `firstSeen`/`openForSeconds`/`reopens` per path); set
-`HISTORY_PATH` so "open for 5 days" survives a restart (else it's in-memory).
-With `GOVERNANCE_BACKEND=postgres` every replica reads one shared history, and only the
+The dashboard shows the two badges on a route's page. The MTTR and the trend are in
+GraphQL only, and each path there has its `firstSeen`, `openForSeconds` and `reopens`:
+
+```graphql
+{ history { mttrSeconds openPaths resolvedPaths oldestOpenSince trend { at criticalPaths riskPct } } }
+```
+
+Set `HISTORY_PATH` so "open for 5 days" survives a restart (else it's in-memory). With
+`GOVERNANCE_BACKEND=postgres` every replica reads one shared history, and only the
 replica analysing the tenant writes it: two replicas a write apart would otherwise close and
 reopen each other's paths on every pass, and the reopen counts and the MTTR would describe
 that instead of your estate.

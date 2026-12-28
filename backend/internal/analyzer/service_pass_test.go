@@ -48,6 +48,29 @@ func hookedManager(t *testing.T) (*graph.Manager, *graph.VersionedStore, *hooked
 	return mgr, store, hs
 }
 
+// A tenant whose passes have all failed since the start has its count of checks, at 0:
+// PerspectiveGraphAnalyzerStalled fires on a count that stands still, and a series that does
+// not exist does not stand still.
+func TestATenantNoPassSucceedsForCountsZeroChecks(t *testing.T) {
+	ctx := context.Background()
+	mgr, err := graph.NewManager(ctx, func(_ context.Context, tenant string) (graph.Store, error) {
+		if tenant == "cannot-open" {
+			return nil, errors.New("the database went away")
+		}
+		return &hookedStore{Store: memory.New(), fail: true}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(mgr, time.Minute, nil)
+	for _, tenant := range []string{"cannot-open", "cannot-read"} {
+		svc.runTenant(ctx, tenant)
+		if n, ok := scraped(t, `perspectivegraph_analyzer_checks_total{tenant="`+tenant+`"}`); !ok || n != 0 {
+			t.Errorf("%s: checks = %v, exported %v; want 0, exported", tenant, n, ok)
+		}
+	}
+}
+
 // A pass is dated when it reads the graph, not when it ends. A write that commits while
 // the pass runs is not in it; dated at its end, the pass claimed that write, and a gate
 // waiting for a pass newer than its own ingest went green on a pass that never saw the

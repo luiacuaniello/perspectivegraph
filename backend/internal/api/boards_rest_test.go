@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/auth"
+	"github.com/luiacuaniello/perspectivegraph/internal/suppress"
 	"github.com/luiacuaniello/perspectivegraph/internal/ticket"
 	"github.com/luiacuaniello/perspectivegraph/internal/validation"
 )
@@ -230,6 +231,38 @@ func TestMalformedVerdictBodyIs400(t *testing.T) {
 	rec := serve(t, a, httptest.NewRequest(http.MethodPost, "/validations", strings.NewReader(`{`)))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status %d, want 400", rec.Code)
+	}
+}
+
+// The boards as the stores in the database give them when they hold nothing: no list.
+type noSuppressions struct{ suppress.Suppressions }
+type noTickets struct{ ticket.Tickets }
+type noVerdicts struct{ validation.Verdicts }
+
+func (noSuppressions) List(context.Context, string) ([]suppress.Record, error) { return nil, nil }
+func (noTickets) List(context.Context, string) ([]ticket.Ticket, error)        { return nil, nil }
+func (noVerdicts) List(context.Context, string) ([]validation.Record, error)   { return nil, nil }
+
+// A board with nothing on it is an empty list, wherever it is kept.
+func TestAnEmptyBoardIsAnEmptyList(t *testing.T) {
+	a, sup := newAPI(t)
+	tk, vs := withBoards(t, a)
+	inMemory := func() { a.WithSuppress(sup).WithTickets(tk).WithValidation(vs) }
+	inTheDatabase := func() {
+		a.WithSuppress(noSuppressions{sup}).WithTickets(noTickets{tk}).WithValidation(noVerdicts{vs})
+	}
+	for store, use := range map[string]func(){"in memory": inMemory, "in the database": inTheDatabase} {
+		use()
+		for _, board := range []string{"suppressions", "tickets", "validations"} {
+			rec := serve(t, a, httptest.NewRequest(http.MethodGet, "/"+board, nil))
+			var got map[string]json.RawMessage
+			if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+				t.Fatalf("GET /%s: %v", board, err)
+			}
+			if string(got[board]) != "[]" {
+				t.Errorf("GET /%s, kept %s: %q is %s, want []", board, store, board, got[board])
+			}
+		}
 	}
 }
 

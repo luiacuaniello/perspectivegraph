@@ -52,7 +52,7 @@ func TestALineTheKeyDidNotSealIsRefused(t *testing.T) {
 	}
 	l.Record(ctx, "view.attack_paths", "tok", "viewer", "acme", nil)
 	_ = l.Close()
-	seq, prev, err := tail(sealed, sealer)
+	seq, prev, _, err := tail(sealed, sealer)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +107,7 @@ func TestSealFileSealsTheChainWithoutBreakingIt(t *testing.T) {
 	plain.Record(ctx, "suppress.create", "tok", "admin", "acme", map[string]any{"path": "ap-1"})
 	plain.Record(ctx, "view.attack_paths", "tok", "viewer", "acme", nil)
 	_ = plain.Close()
-	seq, prev, err := tail(path, cryptostore.Nop())
+	seq, prev, _, err := tail(path, cryptostore.Nop())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,5 +282,9 @@ func TestFieldsTheKeyDidNotSealAreRefused(t *testing.T) {
 	}
 	if out, err := openFields(object, cryptostore.Nop()); err != nil || string(out) != string(object) {
 		t.Errorf("with the key off the fields read as written: %q, %v", out, err)
+	}
+	// Sealed fields and no key: the key is what is missing, and the chain is not at fault.
+	if out, err := openFields(wrapped, cryptostore.Nop()); !errors.Is(err, cryptostore.ErrSealed) {
+		t.Errorf("sealed fields without the key = %q, %v; want ErrSealed", out, err)
 	}
 }

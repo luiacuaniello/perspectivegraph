@@ -275,6 +275,19 @@ func TestFixturesServeTheSampleDump(t *testing.T) {
 	}
 }
 
+// A run that finds no dump to read is an error, not an empty cluster.
+func TestAFixturesRunThatReadsNothingIsAnError(t *testing.T) {
+	for _, dir := range []string{"", t.TempDir()} {
+		conn, err := NewFromConfig(Config{Mode: "fixtures", Cluster: "demo", FixturesDir: dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if evs, err := conn.Collect(context.Background()); err == nil || len(evs) != 0 || !strings.Contains(err.Error(), "K8S_FIXTURES_DIR") {
+			t.Errorf("K8S_FIXTURES_DIR=%q: %d events, error %v; want an error that names the setting", dir, len(evs), err)
+		}
+	}
+}
+
 func TestConfigRefusesWhatCannotWork(t *testing.T) {
 	t.Setenv("KUBERNETES_SERVICE_HOST", "")
 	for name, cfg := range map[string]Config{

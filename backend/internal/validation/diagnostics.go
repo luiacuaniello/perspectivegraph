@@ -182,8 +182,8 @@ func reliabilityDiagram(samples []calSample) []ReliabilityBin {
 }
 
 const (
-	// cvMinSamples: below this, k folds are too thin to cross-validate, so the
-	// recalibrated Brier is reported in-sample (the optimistic floor) with that caveat.
+	// cvMinSamples: below this, k folds are too thin to cross-validate. The recalibrated
+	// Brier is then leave-one-out, and the per-basis one in-sample (the optimistic floor).
 	cvMinSamples = 20
 	cvFolds      = 5
 )

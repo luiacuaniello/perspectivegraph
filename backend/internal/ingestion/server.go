@@ -7,12 +7,16 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/audit"
 	"github.com/luiacuaniello/perspectivegraph/internal/auth"
+	"github.com/luiacuaniello/perspectivegraph/internal/clientip"
 	"github.com/luiacuaniello/perspectivegraph/internal/coverage"
 	"github.com/luiacuaniello/perspectivegraph/internal/metrics"
 	"github.com/luiacuaniello/perspectivegraph/internal/ratelimit"
@@ -60,6 +64,7 @@ type Server struct {
 	limiter    *ratelimit.Limiter
 	connStatus func() any // agentless connector health, for GET /connectors
 	coverage   *coverage.Store
+	ips        *clientip.Resolver // how the log names a sender's address
 }
 
 func NewServer(pub Publisher, collectors ...Collector) *Server {
@@ -131,9 +136,9 @@ func (s *Server) Handler() http.Handler {
 		return s.limiter.Middleware(h)
 	}
 	// Tool-specific webhook, e.g. POST /ingest/trivy
-	mux.Handle("POST /ingest/{source}", guard(http.HandlerFunc(s.handleTool)))
+	mux.Handle("POST /ingest/{source}", s.counted(guard(http.HandlerFunc(s.handleTool))))
 	// Generic pre-normalized events (one Event or a JSON array of Events).
-	mux.Handle("POST /ingest/events", guard(http.HandlerFunc(s.handleEvents)))
+	mux.Handle("POST /ingest/events", s.counted(guard(http.HandlerFunc(s.handleEvents))))
 	// Outermost, as on the API: a rejected webhook is the one an operator asks about.
 	return reqid.Middleware(tracing.Handler(mux))
 }
@@ -153,7 +158,9 @@ func (s *Server) handleTool(w http.ResponseWriter, r *http.Request) {
 	source := r.PathValue("source")
 	c, ok := s.collectors[source]
 	if !ok {
-		http.Error(w, "unknown collector: "+source, http.StatusNotFound)
+		known := append(slices.Collect(maps.Keys(s.collectors)), "events")
+		slices.Sort(known)
+		http.Error(w, "unknown collector: "+source+" - known: "+strings.Join(known, ", "), http.StatusNotFound)
 		return
 	}
 	defer r.Body.Close()

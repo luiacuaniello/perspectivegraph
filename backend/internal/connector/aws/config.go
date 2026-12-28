@@ -3,6 +3,7 @@ package aws
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
@@ -50,6 +51,9 @@ type Config struct {
 func NewFromConfig(ctx context.Context, cfg Config) (Source, error) {
 	switch cfg.Mode {
 	case "sdk":
+		if strings.Contains(cfg.Region, ",") {
+			return nil, fmt.Errorf("the region is %q: one Region, not a list; the manual says how to send what runs in another", cfg.Region)
+		}
 		roles := splitARNs(cfg.RoleARN)
 		if len(roles) <= 1 {
 			// One account: the shape this connector has always had.
@@ -80,6 +84,11 @@ func NewFromConfig(ctx context.Context, cfg Config) (Source, error) {
 	case "", "fixtures":
 		c := New(Fixtures(cfg.FixturesDir))
 		c.tap = cfg.Tap
+		// Fixtures is the default mode, so a Region and a role set without a mode end here.
+		// A run that read nothing would count as a success, and its empty board would look
+		// like a clean account. Said at each run, because the files may arrive later.
+		c.nothing = fmt.Errorf("nothing is read: AWS_CONNECTOR_MODE is fixtures, and AWS_FIXTURES_DIR=%q holds neither "+
+			"cloudnet-sample.json nor iam-sample.json; to read the account, set AWS_CONNECTOR_MODE=sdk", cfg.FixturesDir)
 		return c, nil
 	default:
 		return nil, fmt.Errorf("unknown aws connector mode %q (want fixtures|sdk)", cfg.Mode)

@@ -11,7 +11,7 @@ next section lists what changes when real findings go into the graph.
 
 | You run it with | Where the settings go |
 |---|---|
-| Docker Compose | A `.env` file next to `docker-compose.yml`. Copy [`.env.example`](../../.env.example) (every key, with the reasons behind it) or, for production, [`.env.production.example`](../../.env.production.example) - or let `make prod-init` write it ([production on one machine](single-vm.md)). `docker-compose.yml` passes every key on this page to the backend; a variable set in the shell wins over the file. |
+| Docker Compose | A `.env` file next to `docker-compose.yml`. Copy [`.env.example`](../../.env.example) (every key, with the reasons behind it) or, for production, [`.env.production.example`](../../.env.production.example) - or let `make prod-init` write it ([production on one machine](single-vm.md)). `docker-compose.yml` passes every key on this page to the backend except `POSTGRES_HOST`, `POSTGRES_PORT`, `API_ADDR` and `INGEST_ADDR`, which it sets for its own containers: for a database of your own, set `POSTGRES_DSN`. A variable set in the shell wins over the file. |
 | Helm | The chart's values - the **Helm** column below. [`values-production.yaml`](../../deploy/helm/perspectivegraph/values-production.yaml) is the production starting point, and [`values-ha.yaml`](../../deploy/helm/perspectivegraph/values-ha.yaml) adds replicas. |
 | The binary | Environment variables. The backend also reads a `.env` in its working directory and in the parent. |
 
@@ -51,12 +51,18 @@ setting. The rest are not enforced, and the
 | Encryption in transit | `TLS_CERT_FILE` + `TLS_KEY_FILE` (or TLS at the proxy), `POSTGRES_SSLMODE=verify-full`, `NATS_TLS_*` | recommended |
 | NATS credentials | `NATS_USER` + `NATS_PASSWORD` for a NATS you run yourself (the chart's has them) | recommended |
 | State that survives a restart | `GOVERNANCE_BACKEND=postgres`, or the `*_PATH` settings on a volume; `AUDIT_LOG_PATH`, `AUDIT_RETENTION` | recommended |
-| Encryption at rest | `STORE_ENCRYPTION_KEY` | recommended |
+| Encryption at rest | `STORE_ENCRYPTION_KEY` for the file-backed stores and the audit log; for the graph and the rest of the database, the encryption of the database or its disk | recommended |
 | The edge | `CORS_ALLOWED_ORIGINS` (your dashboard's origin), `TRUSTED_PROXY_CIDRS` (behind a proxy), `METRICS_ADDR` (off the API port) | recommended |
 | Logs a pipeline can read | `LOG_FORMAT=json` | recommended |
 
 Below, **Default** is what the backend uses when the variable is unset or empty, and **Helm** is
 the chart value that sets it.
+
+A value the backend cannot read, `GRAPH_TTL=7d` for instance, counts as unset. The backend starts
+with the default, and an error line in its log names the setting, the value and what is used
+instead. Durations are written with `s`, `m` and `h`: seven days are `168h`. A few settings, such
+as `GRAPH_STORE` and `TRUSTED_PROXY_CIDRS`, stop the backend instead, and its last log line says
+why.
 
 ## Deployment profile
 
@@ -71,7 +77,8 @@ The graph lives in PostgreSQL: in plain tables, which any PostgreSQL can hold - 
 With `postgres.cloudnativepg.enabled`, the chart sets these itself: the host is the
 operator's `-rw` Service, the password comes from the Secret the operator generates, the
 mode is `verify-full`, and libpq's own `PGSSLROOTCERT` points the driver at the operator's CA
-([Kubernetes](kubernetes.md#a-production-database-cloudnativepg)).
+([Kubernetes](kubernetes.md#a-production-database-cloudnativepg)). For a database of your own
+with a private CA, `postgres.caSecret` does the same.
 
 | Setting | What it does |
 |---|---|
@@ -84,7 +91,7 @@ mode is `verify-full`, and libpq's own `PGSSLROOTCERT` points the driver at the 
 | `POSTGRES_DSN`<br>Default: built from the keys above<br>Helm: `postgres.dsn` | *Secret.* A full libpq connection string. When set, the six keys above are ignored; use it for what they cannot say, such as `sslrootcert`. |
 | `GRAPH_STORE`<br>Default: `auto`<br>Helm: `graph.store` | Where the graph is kept: `tables`, `age` (deprecated: 2.0.0 removes it), or `auto`, which goes by where the install's graphs are - in Apache AGE while AGE holds any of them and the plain tables none, in plain tables otherwise, a new install's included, even where AGE is installed. It decides for the whole install, not tenant by tenant, and refuses to start when both stores hold graphs of it: name the store. The backend refuses to open a tenant's graph in one store while the other holds it: copy it over first, with `perspectivegraph copy-graph`. |
 | `AGE_GRAPH_NAME`<br>Default: `perspective`<br>Helm: `postgres.graph` | The graph's name: the schema `tables_<name>` for plain tables, or the AGE graph; either is created on startup. Another tenant's graph is `<name>_<tenant>`. |
-| `GRAPH_STRICT`<br>Default: `false`<br>Helm: `backend.graphStrict` | Refuse to start when the graph store cannot be opened, instead of falling back to an in-memory graph that a restart loses. `PG_ENV=production` does the same. |
+| `GRAPH_STRICT`<br>Default: `false`<br>Helm: `backend.graphStrict` | Refuse to start when the graph store cannot be opened, instead of falling back to an in-memory graph that a restart loses. `PG_ENV=production` does the same, and `docker-compose.yml` sets this to `true`: that stack always has its database. |
 
 ## Event bus: NATS JetStream
 
@@ -98,7 +105,7 @@ mode is `verify-full`, and libpq's own `PGSSLROOTCERT` points the driver at the 
 | `NATS_USER`<br>Default: none<br>Helm: `nats.auth.user` | Credentials for a NATS that requires them. Without them, anything that reaches the bus can publish onto it, past ingest authentication. |
 | `NATS_PASSWORD`<br>Default: none<br>Helm: `nats.auth.password` | *Secret.* The chart generates one for its own NATS and keeps it across upgrades. |
 | `NATS_TLS_CA`<br>Default: none<br>Helm: `nats.tls.enabled`, `nats.tls.secretName` | A private CA to trust. Leave the three TLS keys empty inside a service mesh, which encrypts the hop already. |
-| `NATS_TLS_CERT`<br>Default: none<br>Helm: `nats.tls.secretName` | A client certificate, for mutual TLS. |
+| `NATS_TLS_CERT`<br>Default: none<br>Helm: `nats.tls.secretName`, `nats.tls.clientCertificate` | A client certificate, for mutual TLS. With the chart, set `nats.tls.clientCertificate` to `false` when the Secret holds none. |
 | `NATS_TLS_KEY`<br>Default: none<br>Helm: `nats.tls.secretName` | Its key. |
 
 ## Servers, TLS and logs
@@ -109,6 +116,8 @@ mode is `verify-full`, and libpq's own `PGSSLROOTCERT` points the driver at the 
 | `INGEST_ADDR`<br>Default: `:8081`<br>Helm: `service.ingestPort` | The ingestion endpoint: the write side of the graph. Never publish it beyond the scanners that post to it. |
 | `TLS_CERT_FILE`<br>Default: none<br>Helm: `backend.tls.enabled`, `backend.tls.secretName` | With `TLS_KEY_FILE`, both servers speak HTTPS (TLS 1.2 or later) themselves. Empty: plain HTTP, for TLS that ends at a proxy or ingress. |
 | `TLS_KEY_FILE`<br>Default: none<br>Helm: `backend.tls.secretName` | The key for `TLS_CERT_FILE`. |
+| `BACKEND_TLS_NAME`<br>Default: `backend`<br>Helm: `backend.tls.serverName` | Read by the dashboard's container, not by the backend. With both TLS files set, `docker-compose.yml` has the dashboard call the backend over HTTPS and check its certificate: this is the name the certificate is for. |
+| `BACKEND_CA_FILE`<br>Default: the public authorities<br>Helm: `backend.tls.caKey` | Read by the dashboard's container too: a file, mounted into it, with the authority that issued that certificate. |
 | `METRICS_ADDR`<br>Default: none<br>Helm: `backend.metricsAddr` | Moves Prometheus `/metrics` off the API port. Recommended in production: some series carry a `tenant` label, so on a reachable API port anyone can list the tenants. |
 | `CORS_ALLOWED_ORIGINS`<br>Default: `http://localhost:5173,http://localhost:3000`<br>Helm: `backend.corsAllowedOrigins` | Browser origins allowed to call the API. Set your dashboard's origin in production; an empty value allows none, `*` allows any. |
 | `TRUSTED_PROXY_CIDRS`<br>Default: none<br>Helm: `backend.trustedProxyCidrs` | The proxies in front of the backend, whose `X-Forwarded-For` is believed; the dashboard's own nginx is one. Set it behind a proxy, or every request looks like the proxy's and one attacker's guesses lock everyone out. Leave it empty without one. |
@@ -139,7 +148,7 @@ spans nobody sees. [Running it](running.md#tracing) says what a trace holds.
 
 | Setting | What it does |
 |---|---|
-| `API_TOKENS`<br>Default: none<br>Helm: `auth.apiTokens` | *Secret.* Bearer tokens, comma-separated, each `token:role[:tenant[:expiry[:apps]]]`; the role is `viewer`, `operator` or `admin`. A token can be stored as `sha256$<hex>` so only its hash sits at rest. [Security](security.md) has the details. |
+| `API_TOKENS`<br>Default: none<br>Helm: `auth.apiTokens` | *Secret.* Bearer tokens, comma-separated, each `token:role[:tenant[:expiry[:apps]]]`; the role is `viewer`, `operator` or `admin`. An operator reads what a viewer reads, and every change needs `admin`. A token can be stored as `sha256$<hex>` so only its hash sits at rest. [Security](security.md) has the details. |
 | `API_ANONYMOUS_ROLE`<br>Default: none<br>Helm: `auth.anonymousRole` | `viewer` publishes the instance read-only: a request with no credential gets that role instead of a 401. Writes stay admin-only. Only for data meant to be public. |
 | `API_RATE_RPS`<br>Default: `60`<br>Helm: `auth.apiRateRps` | Requests per second per client IP on the API. `0` disables the limit. |
 | `AUTH_LOCKOUT_THRESHOLD`<br>Default: `50`<br>Helm: `backend.authLockoutThreshold` | Different wrong credentials from one IP within 5 minutes before it is locked out for 15. The same one sent again counts once, an expired one not at all. `0` disables it. |
@@ -172,10 +181,10 @@ spans nobody sees. [Running it](running.md#tracing) says what a trace holds.
 
 | Setting | What it does |
 |---|---|
-| `STORE_ENCRYPTION_KEY`<br>Default: none<br>Helm: `crypto.storeEncryptionKey` | *Secret.* Encrypts the file-backed stores and the audit log at rest (AES-256-GCM). 64 hex characters are the key itself; anything else is a passphrase, which becomes the key through a single SHA-256, so `PG_ENV=production` refuses one. Generate one with `openssl rand -hex 32`. With a key, a record it did not seal is refused, and the engine does not start on a store written before the key was set: seal those once with `perspectivegraph seal-stores`, or `STORE_SEAL_EXISTING`. |
+| `STORE_ENCRYPTION_KEY`<br>Default: none<br>Helm: `crypto.storeEncryptionKey` | *Secret.* Encrypts the file-backed stores and the audit log at rest (AES-256-GCM). 64 hex characters are the key itself; anything else is a passphrase, which becomes the key through a single SHA-256, so `PG_ENV=production` refuses one. Generate one with `openssl rand -hex 32`. With a key, a record it did not seal is refused, and the engine does not start on a store written before the key was set: seal those once with `perspectivegraph seal-stores`, or `STORE_SEAL_EXISTING`. What one key has sealed no other opens: read [changing a credential](../OPERATIONS.md#changing-a-credential) before you change it. |
 | `STORE_SEAL_EXISTING`<br>Default: `false`<br>Helm: `crypto.sealExisting` | Seals, at startup and before the stores open, what they hold from before `STORE_ENCRYPTION_KEY` was set, and logs it store by store - `perspectivegraph seal-stores` for an engine that is hard to stop and run a command against, a Kubernetes pod. For one start: left on, every start seals whatever plaintext it finds, which is what the refusal exists to stop. |
 | `EXPORT_SIGNING_KEY`<br>Default: none<br>Helm: `crypto.exportSigningKey` | *Secret.* Signs the OSCAL and SIEM exports (Ed25519); the public key is at `GET /export/pubkey`. |
-| `AUDIT_LOG_PATH`<br>Default: none<br>Helm: `persistence.enabled` | The tamper-evident audit log: who changed, viewed or exported which attack paths. Empty: kept in memory only. |
+| `AUDIT_LOG_PATH`<br>Default: none<br>Helm: `persistence.enabled` | The tamper-evident audit log: who changed, viewed or exported which attack paths. Not used with `GOVERNANCE_BACKEND=postgres`, which keeps the log in the database. With neither, nothing is recorded, and the backend says so in its log at the start. |
 | `AUDIT_RETENTION`<br>Default: kept forever<br>Helm: `auditRetention` | How long audit records are kept, e.g. `2160h` (90 days). Applies with `GOVERNANCE_BACKEND=postgres`; a file-backed log is rotated instead. |
 | `AUDIT_READS_WINDOW`<br>Default: `1m`<br>Helm: `auditReadsWindow` | Repeated reads. The first read of the attack map, the graph or the API by a principal is recorded at once; the same read made again within the window is counted, and the window ends with one record carrying `repeats`, `first` and `last`. Writes, exports and denials are always one record each. `0` records every read. |
 | `EXFIL_ALERT_THRESHOLD`<br>Default: `0` (off)<br>Helm: `backend.exfilAlertThreshold` | Attack-path views or exports by one user within 5 minutes before an exfiltration alert. |
@@ -215,15 +224,15 @@ Suppressions, tickets, red-team verdicts and posture history. Each lives in memo
 
 | Setting | What it does |
 |---|---|
-| `CONNECTORS_ENABLED`<br>Default: none<br>Helm: `connectors.enabled` | `aws`, `azure`, `kubernetes`, comma-separated. Empty: data arrives only by ingestion. |
+| `CONNECTORS_ENABLED`<br>Default: none<br>Helm: `connectors.enabled` | `aws`, `azure`, `kubernetes`, comma-separated. Empty: data arrives only by ingestion. One that cannot start does not stop the backend: `GET /connectors` lists it with its error. |
 | `CONNECTOR_INTERVAL`<br>Default: `15m`<br>Helm: `connectors.interval` | How often each connector reads. |
 | `CONNECTOR_TIMEOUT`<br>Default: `2m`<br>Helm: `connectors.timeout` | The longest one read may take. |
 | `CONNECTOR_TENANT`<br>Default: the default tenant<br>Helm: `connectors.tenant` | The tenant whose graph the connectors feed. |
-| `AWS_CONNECTOR_MODE`<br>Default: `fixtures`<br>Helm: `connectors.aws.mode` | `sdk` reads the live account; `fixtures` reads sample files, with no credentials. |
-| `AWS_REGION`<br>Default: none<br>Helm: `connectors.aws.region` | The region the connector reads. |
+| `AWS_CONNECTOR_MODE`<br>Default: `fixtures`<br>Helm: `connectors.aws.mode` | `sdk` reads the live account. `fixtures` reads files you put in `AWS_FIXTURES_DIR`, with no credentials; without them each run is an error. |
+| `AWS_REGION`<br>Default: none<br>Helm: `connectors.aws.region` | The Region the connector reads: one, not a list. What runs in another Region is not in the graph until you [send it](connect-your-own.md#more-clusters-and-more-accounts). |
 | `AWS_ROLE_ARN`<br>Default: none<br>Helm: `connectors.aws.roleArn` | A read-only role to assume, or several, comma-separated, one per account. Only the accounts of the roles named are read. To read the engine's own account beside them, name a role there that may read it: the engine's own, if it has the read-only policy. With no role named, the connector uses the standard AWS credential chain directly. |
 | `AWS_CONNECTOR_ROLE_ARN`<br>Default: none<br>Helm: `connectors.aws.roleArn` | The same, under a name nothing but the engine reads; it wins over `AWS_ROLE_ARN`. In an EKS pod with IRSA use this one: there EKS sets `AWS_ROLE_ARN` to the pod's own role. |
-| `AWS_FIXTURES_DIR`<br>Default: none<br>Helm: `connectors.aws.fixturesDir` | Where `fixtures` mode reads from. |
+| `AWS_FIXTURES_DIR`<br>Default: none<br>Helm: `connectors.aws.fixturesDir` | Where `fixtures` mode reads from. The images carry no files for it. |
 | `AZURE_CONNECTOR_MODE`<br>Default: `fixtures`<br>Helm: `connectors.azure.mode` | Only `fixtures` is built so far. |
 | `AZURE_FIXTURES_DIR`<br>Default: none<br>Helm: `connectors.azure.fixturesDir` | Where `fixtures` mode reads from. |
 | `K8S_CONNECTOR_MODE`<br>Default: `incluster`<br>Helm: `connectors.kubernetes.mode` | `incluster` reads the cluster the backend runs in, with its service account (the chart grants it read access); `fixtures` reads a kubectl dump from disk. |

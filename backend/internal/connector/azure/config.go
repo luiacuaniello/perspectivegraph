@@ -20,7 +20,11 @@ type Config struct {
 func NewFromConfig(_ context.Context, cfg Config) (*Connector, error) {
 	switch cfg.Mode {
 	case "", "fixtures":
-		return New(Fixtures(cfg.FixturesDir)), nil
+		c := New(Fixtures(cfg.FixturesDir))
+		// A run that read nothing would count as a success. Said at each run, because the
+		// file may arrive later.
+		c.nothing = fmt.Errorf("nothing is read: AZURE_FIXTURES_DIR=%q holds no azure-network-sample.json", cfg.FixturesDir)
+		return c, nil
 	case "sdk":
 		return nil, fmt.Errorf("azure connector sdk mode is not wired yet - use fixtures (feed `az network`/`az vm -o json` through the normalized shape) until the live SDK transport is added")
 	default:

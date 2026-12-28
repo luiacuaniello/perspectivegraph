@@ -44,6 +44,10 @@ func TestEncryptedAtRest(t *testing.T) {
 	if _, err := New(path, WithSealer(wrong)); err == nil {
 		t.Fatal("expected decryption failure with the wrong key")
 	}
+	// Without a key it is refused as well, and the error says that the key is what is missing.
+	if _, err := New(path); !errors.Is(err, cryptostore.ErrSealed) {
+		t.Errorf("a sealed store opened without its key: %v, want ErrSealed", err)
+	}
 }
 
 func TestPutValidation(t *testing.T) {

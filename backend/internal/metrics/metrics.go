@@ -7,11 +7,17 @@ package metrics
 
 import (
 	"net/http"
+	"slices"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
+
+// passBuckets time a pass and its parts. The library's default buckets end at 10 s, and a
+// quantile is never above the last one: on a large graph, where a pass takes minutes, the
+// alert on slow passes could not fire and the dashboard showed 10 s for all of them.
+var passBuckets = slices.Concat(prometheus.DefBuckets, []float64{30, 60, 120, 300, 600})
 
 var (
 	// reg is a private registry: we control exactly what is exposed (no global
@@ -40,6 +46,15 @@ var (
 		Name: "perspectivegraph_ingest_events_total",
 		Help: "Events accepted at the ingest webhook, by source collector.",
 	}, []string{"source"})
+
+	// IngestRequests counts the reports sent to the ingest endpoint by what became of them.
+	// IngestEvents counts only what was taken: a refused report left no trace of itself, so a
+	// scanner whose reports stopped arriving looked like one with no news. One refused for its
+	// signature is in AuthDenied as well.
+	IngestRequests = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "perspectivegraph_ingest_requests_total",
+		Help: "Reports sent to the ingest endpoint, by source collector (events: pre-normalized ones; unknown: a source without a collector) and result: accepted, refused (for its signature, its size or its content), limited (over INGEST_RATE_RPS) or failed (the event bus did not take it).",
+	}, []string{"source", "result"})
 
 	IngestNodes = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "perspectivegraph_ingest_nodes_total",
@@ -81,7 +96,7 @@ var (
 	AnalyzerPassSeconds = prometheus.NewHistogram(prometheus.HistogramOpts{
 		Name:    "perspectivegraph_analyzer_pass_seconds",
 		Help:    "Duration of a single tenant's analyzer pass.",
-		Buckets: prometheus.DefBuckets,
+		Buckets: passBuckets,
 	})
 
 	AnalyzerCriticalPaths = prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -105,7 +120,7 @@ var (
 	AnalyzerPathfindSeconds = prometheus.NewHistogram(prometheus.HistogramOpts{
 		Name:    "perspectivegraph_analyzer_pathfind_seconds",
 		Help:    "Duration of just the critical-path search within a pass (parallel per-seed Dijkstra).",
-		Buckets: prometheus.DefBuckets,
+		Buckets: passBuckets,
 	})
 
 	// AnalyzerRiskSeconds is the Monte Carlo's share of a pass: on a large graph most of it.
@@ -122,7 +137,7 @@ var (
 	AnalyzerSnapshotSeconds = prometheus.NewHistogram(prometheus.HistogramOpts{
 		Name:    "perspectivegraph_analyzer_snapshot_seconds",
 		Help:    "Duration of acquiring the graph snapshot for a pass (full read or delta patch).",
-		Buckets: prometheus.DefBuckets,
+		Buckets: passBuckets,
 	})
 
 	AnalyzerSnapshots = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -257,7 +272,7 @@ func init() {
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 		BuildInfo, GraphStoreInfo,
-		IngestEvents, IngestNodes, IngestEdges,
+		IngestEvents, IngestRequests, IngestNodes, IngestEdges,
 		NormalizeEvents, BrokerDeadLettered, BrokerConnected,
 		AnalyzerPasses, AnalyzerPassSeconds, AnalyzerCriticalPaths,
 		AnalyzerGraphNodes, AnalyzerGraphEdges, AnalyzerPathfindSeconds, AnalyzerRiskSeconds,

@@ -37,7 +37,12 @@ func NewFromConfig(cfg Config) (*Connector, error) {
 		}
 		return New(t, cfg.Cluster, cfg.Account), nil
 	case "fixtures":
-		return New(Fixtures(cfg.FixturesDir), cfg.Cluster, cfg.Account), nil
+		c := New(Fixtures(cfg.FixturesDir), cfg.Cluster, cfg.Account)
+		// A run that read nothing would count as a success. Said at each run, because the
+		// dump may arrive later.
+		c.nothing = fmt.Errorf("nothing is read: K8S_CONNECTOR_MODE is fixtures, and K8S_FIXTURES_DIR=%q holds no "+
+			"k8s-sample.json; to read the cluster the backend runs in, set K8S_CONNECTOR_MODE=incluster", cfg.FixturesDir)
+		return c, nil
 	default:
 		return nil, fmt.Errorf("unknown kubernetes connector mode %q (want incluster or fixtures)", cfg.Mode)
 	}

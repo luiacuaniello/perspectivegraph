@@ -203,6 +203,17 @@ func TestARecordTheKeyDidNotSealIsNotATornTail(t *testing.T) {
 		t.Fatalf("a one-record log written before the key opened with it: %v, want ErrPlaintext", err)
 	}
 
+	// The other way round, a key that got lost: nor is a sealed record a torn tail.
+	keyless := filepath.Join(t.TempDir(), "v.log")
+	keyed, err := New(keyless, WithSealer(sealer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed(t, keyed, 1)
+	if _, err := New(keyless); !errors.Is(err, cryptostore.ErrSealed) {
+		t.Fatalf("a sealed one-record log opened without its key: %v, want ErrSealed", err)
+	}
+
 	// The rule the tolerance exists for still holds: a sealed log whose final line was
 	// torn by a crash loads every record before it. Cut inside the sealed prefix, that
 	// line decodes to a few bytes of it, which is neither plaintext nor a record.

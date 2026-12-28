@@ -31,12 +31,12 @@ Go 1.27.3. Once one has gone in as `chore(deps)`, nothing releases it until a `f
 names it, as the one that cut 1.39.5 did for NATS 2.15.3.
 
 Two footers ask for more than a version. `BREAKING CHANGE:` is the Conventional Commits one;
-`BEHAVIOUR CHANGE:` is this project's, for a change that alters what a deployment does
-without breaking the stable interface - a control that starts refusing something, a default
-that flips. Either way an operator has to be told what to do, and that is the job of
-[docs/UPGRADING.md](docs/UPGRADING.md), not of the CHANGELOG: a pull request whose commits
-carry either footer fails the *Behaviour changes carry a note* check until it adds a section
-there.
+`BEHAVIOUR CHANGE:` is this project's, for a change that alters what a deployment does in a
+minor or a patch release - a control that starts refusing something, a default that flips.
+[API stability](docs/API-STABILITY.md) says when that is allowed. Either way an operator has
+to be told what to do, and that is the job of [docs/UPGRADING.md](docs/UPGRADING.md), not of
+the CHANGELOG: a pull request whose commits carry either footer fails the *Behaviour changes
+carry a note* check until it adds a section there.
 
 What release-please reads is the commit that lands on `main`. A squashed pull request of one
 commit keeps that commit's subject; one of several takes the pull request's title, which the
@@ -57,9 +57,17 @@ last paragraph.
    [`release-please-config.json`](release-please-config.json) lists: the chart, the compose
    files, the Trivy plugin manifest, and the commands in the README, SECURITY.md, the
    operations runbook and the manual. A new file that names the version needs both, the
-   marker on the line and an entry in `extra-files`. A test fails on a file that carries the
-   marker without the entry, but nothing finds a version written without the marker: that
-   one keeps naming the version it was written with.
+   marker on the line and an entry in `extra-files`.
+
+   A block of commands has the marker around it instead, as two HTML comments: see the source
+   of [the README's install command](README.md#install). A comment at the end of a command
+   breaks it when it is pasted into an interactive zsh, which passes the comment on as
+   arguments. A release rewrites the first version of every line between the two comments, so
+   no other version may stand there, the operator's or an address range's.
+
+   Tests fail on a file that carries the marker without the entry, on a marked version that is
+   not the current release, and on a marker inside a block of commands. But nothing finds a
+   version written without the marker: that one keeps naming the version it was written with.
 2. **Merging it is the release.** release-please tags the merge commit `vX.Y.Z` and creates
    the GitHub release with the CHANGELOG section as its notes, and the same workflow then
    calls [Publish images](.github/workflows/publish-images.yml) with the tag. The release

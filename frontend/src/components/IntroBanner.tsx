@@ -63,10 +63,10 @@ export default function IntroBanner({ onDismiss }: { onDismiss: () => void }) {
 
       <ul className="mt-4 grid gap-x-6 gap-y-2 text-[13px] text-slate-600 sm:grid-cols-2">
         <li className="flex gap-2">
-          <span className="font-semibold text-flag">%</span>
+          <span className="font-semibold text-flag">P1</span>
           <span>
-            The percentage is the <span className="font-medium text-slate-800">exploit likelihood</span> of that whole
-            route - higher means easier for an attacker. Start at the top.
+            The number is a <span className="font-medium text-slate-800">priority out of 100</span>: how likely the
+            route is and how much it matters. From 70 it is P1. Start at the top.
           </span>
         </li>
         <li className="flex gap-2">
@@ -86,8 +86,8 @@ export default function IntroBanner({ onDismiss }: { onDismiss: () => void }) {
         <li className="flex gap-2">
           <CheckIcon className="mt-0.5 h-4 w-4 shrink-0 text-slate-500" />
           <span>
-            <span className="font-medium text-slate-800">Remediation</span> shows the fewest fixes that remove the most
-            risk - the choke points. Fix those first.
+            <span className="font-medium text-slate-800">Today</span> shows the fixes that remove the most risk - the
+            choke points. Do those first.
           </span>
         </li>
       </ul>

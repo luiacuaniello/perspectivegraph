@@ -55,9 +55,15 @@ rebuild:
 
 ```bash
 curl -s localhost:8080/auth/config
-# open:  {"authRequired":false,"mode":"none"}
-# secured: {"authRequired":true,"mode":"both","oidc":{"clientId":"…","authorizeUrl":"…"}}
-# published read-only (API_ANONYMOUS_ROLE): {"authRequired":false,"mode":"token","anonymousRole":"viewer"}
+```
+
+An open backend, a secured one, and one published read-only (`API_ANONYMOUS_ROLE`) answer, in
+this order:
+
+```json
+{"authRequired":false,"mode":"none"}
+{"authRequired":true,"mode":"both","oidc":{"clientId":"…","authorizeUrl":"…"}}
+{"authRequired":false,"mode":"token","anonymousRole":"viewer"}
 ```
 
 A user pastes a token or clicks **Sign in with SSO**, which runs the full **OIDC
@@ -104,10 +110,14 @@ sits behind the same authentication as the data and describes only the caller:
 
 ```bash
 curl -s -H "Authorization: Bearer $TOKEN" localhost:8080/auth/me
-# {"subject":"token:1a2b3c4d","role":"viewer","tenant":"default","anonymous":false,"canWrite":false}
 ```
 
-`subject` is the caller's name in the audit log - a fingerprint, never the token.
+```json
+{"subject":"token:1a2b3c4d","role":"viewer","tenant":"default","anonymous":false,"canWrite":false}
+```
+
+`subject` is the caller's name in the audit log: for a static token its fingerprint, never the
+token; for someone signed in with SSO, `jwt:` and the `sub` their provider gave them.
 `canWrite` is the server's own write check answered in advance: suppressions, tickets,
 verdicts and fix PRs need `admin`. `apps` appears when reads are scoped to applications, and
 `anonymous` is true for a caller with no credential - on an open instance, or a visitor to
@@ -118,7 +128,10 @@ path:
 
 ```bash
 curl -s -H "Authorization: Bearer $OLD_TOKEN" localhost:8080/auth/me
-# {"errors":[{"message":"unauthorized: this credential has expired","extensions":{"code":"expired_credential"}}]}
+```
+
+```json
+{"errors":[{"message":"unauthorized: this credential has expired","extensions":{"code":"expired_credential"}}]}
 ```
 
 | `code` | Status | What it means |
@@ -139,10 +152,10 @@ an AI answer. A 429 without one is the rate limit.
 ### Trying SSO end-to-end on a laptop (the bundled Keycloak)
 
 An opt-in compose profile stands up a demo IdP, so the login gate can be exercised
-without a cloud tenant:
+without a cloud tenant. Its realm is called `demo`, and so are its one user and the password:
 
 ```bash
-docker compose --profile app --profile sso up -d   # realm "demo", user demo/demo
+docker compose --profile app --profile sso up -d
 ```
 
 Then put these in `.env`, run the same command again so that the backend and the dashboard
@@ -193,7 +206,8 @@ Every door is open by default for zero-config local dev - and the backend
 - **GraphQL API (read path)** - a bearer credential: a static token mapped to a
   role+tenant, or an **OIDC/JWT** (RS256/384/512 or ES256/384/512, verified against the
   JWKS - each algorithm only with a key of its own kind and curve; `role` and
-  `tenant` claims). RBAC roles are `viewer` / `operator` / `admin`; GraphiQL is
+  `tenant` claims). RBAC roles are `viewer` / `operator` / `admin`. An operator reads what a
+  viewer reads and changes nothing: every change needs `admin`. GraphiQL is
   disabled when auth is on, and the dashboard asks its users to sign in.
   A query is read one way: a POST with a JSON body sent as `application/json`, or a GET
   with it in the URL; any other content type is refused with 415, before the body is read.
@@ -212,39 +226,22 @@ Every door is open by default for zero-config local dev - and the backend
   request and denial, **every view of the attack paths or the graph**
   (`view.attack_paths` / `view.graph` - with the path ids seen), and **every export**
   (`export.oscal` / `export.ndjson` - the moment the whole map leaves the tool) is
-  appended to a **hash-chained** JSONL file (each record links to the previous via
-  SHA-256, so tampering is detectable). It answers "who saw - or exfiltrated -
-  which attack paths". A read made again within `AUDIT_READS_WINDOW` (a minute by
-  default) is counted rather than written again: the first is recorded as it happens,
-  and the window ends with one record saying how many times it was repeated, and when -
-  so a polling dashboard does not write a record every five seconds. Verify the chain
-  any time:
+  appended to a **hash chain** (each record links to the previous via SHA-256, so
+  tampering is detectable). It answers "who saw - or exfiltrated - which attack paths". A
+  read made again within `AUDIT_READS_WINDOW` (a minute by default) is counted rather than
+  written again: the first is recorded as it happens, and the window ends with one record
+  saying how many times it was repeated, and when - so a polling dashboard does not write a
+  record every five seconds.
 
-  ```bash
-  perspectivegraph verify-audit /var/log/perspectivegraph/audit.log
-  # → audit chain OK: N records verified
+  The log is the file `AUDIT_LOG_PATH` names, written by one backend. With
+  `GOVERNANCE_BACKEND=postgres` it is in the database, where several replicas can write: a
+  chain for each tenant and one for the system. The runbook says how to
+  [verify the chain](../OPERATIONS.md#verifying-the-chain) and
+  [how long its records are kept](../OPERATIONS.md#retention-and-rotation).
 
-  # Under GOVERNANCE_BACKEND=postgres the log lives in the database instead (which is
-  # what lets replicas exceed 1), as a chain per tenant and one for the system. Same
-  # check, addressed through POSTGRES_DSN / POSTGRES_* rather than an argument, so the
-  # password stays out of the process list; -tenant checks one tenant's chain:
-  perspectivegraph verify-audit -postgres
-  perspectivegraph verify-audit -postgres -tenant acme
-  ```
-
-  In the database, the leader also records every hour, in the system chain, where every
-  other chain ends - so a chain cut short or deleted whole fails the check, which the
-  links of a chain alone cannot show.
-
-  **Retention.** Left alone the chain grows forever. `AUDIT_RETENTION=2160h` (90 days)
-  prunes the database-backed chains, oldest records first, leaving a checkpoint so the
-  survivors still verify against the hash of the last record removed - deleting from the
-  middle stays impossible to do invisibly, which is the point of a chain. The file-backed
-  chain is rotated instead. Both are in the
-  [operations runbook](../OPERATIONS.md#retention-and-rotation).
+A backend with one tenant, signed reports, a token for the API and an audit log:
 
 ```bash
-# Single-tenant, signed + token-gated, with an audit trail:
 INGEST_HMAC_SECRET=$(openssl rand -hex 32) \
 API_TOKENS=$(openssl rand -hex 16):admin \
 AUDIT_LOG_PATH=./audit.log \
@@ -286,8 +283,11 @@ somebody builds a custom mapping inside the IdP first - so map the groups you al
 have:
 
 ```bash
-OIDC_GROUP_ROLES=pg-viewers=viewer,pg-secops=operator,pg-admins=admin
+OIDC_GROUP_ROLES=pg-viewers=viewer,pg-secops=admin,pg-admins=admin
 ```
+
+The team that triages, `pg-secops` here, needs `admin`: suppressions, tickets, verdicts and fix
+pull requests are changes.
 
 - **The provider has to be told to send the groups**, on its side. In Entra: *Token
   configuration*, *Add groups claim*; it sends object ids, not names, so map those. In Okta: a
@@ -315,22 +315,28 @@ OIDC_GROUP_ROLES=pg-viewers=viewer,pg-secops=operator,pg-admins=admin
 
 **For machines, use static tokens** - CI jobs, an ingest sender, a scripted
 integration. Give each one its own entry so it can be withdrawn alone, always set an
-expiry, and store the hash rather than the value:
+expiry, and store the hash rather than the value. An entry is `token:role:tenant:expiry:apps`,
+and with `sha256$…` as its token it holds the digest alone:
 
 ```bash
-# token : role : tenant : expiry : apps      (sha256$… stores only the digest)
 API_TOKENS='sha256$9f2b…:operator:acme:2027-12-31,sha256$41ac…:viewer:acme'
 ```
 
 A token is any string that is hard to guess and contains no `:` or `,`; nothing is
 registered anywhere. Generate one, keep only its digest in the configuration, and hand the
-token itself to the client:
+token itself to the client, which sends `Authorization: Bearer` and the token. Take the digest
+with `printf`: `echo` adds a newline, and the digest is another. A Mac without `sha256sum` has
+`shasum -a 256`:
 
 ```bash
-TOKEN=$(openssl rand -hex 32)                  # what the client sends: Authorization: Bearer $TOKEN
-printf '%s' "$TOKEN" | sha256sum                # printf, not echo: a trailing newline changes the digest
-                                                # (older macOS without sha256sum: shasum -a 256)
-API_TOKENS='sha256$<that digest>:viewer:acme:2027-12-31'
+TOKEN=$(openssl rand -hex 32)
+printf '%s' "$TOKEN" | sha256sum
+```
+
+The digest goes behind `sha256$` in the entry, `9f2b…` here:
+
+```bash
+API_TOKENS='sha256$9f2b…:viewer:acme:2027-12-31'
 ```
 
 **In a Compose `.env` file, keep the single quotes** (or write `sha256$$…`). Compose expands
@@ -340,15 +346,18 @@ each token resolves to before handing it over:
 
 ```bash
 curl -s -H "Authorization: Bearer $TOKEN" https://pg.example.com/auth/me
-# "invalid_credential"  → a wrong token, or its entry was dropped at startup (the log says why)
-# "expired_credential"  → past the expiry in its entry
-# "anonymous": true     → the API is not checking credentials at all
-# anything else         → the role, tenant and apps this token grants
 ```
 
+- `"invalid_credential"`: a wrong token, or its entry was dropped at startup (the log says why).
+- `"expired_credential"`: past the expiry in its entry.
+- `"anonymous": true`: the API is not checking credentials at all.
+- Anything else is what this token grants: its role, tenant and apps.
+
 The honest limit: `API_TOKENS` is read **once at startup**. Withdrawing a static
-token before its expiry means restarting the process (a rolling restart on
-Kubernetes). That is acceptable for machine credentials on a scheduled rotation, and
+token before its expiry means restarting the process. On Kubernetes `helm upgrade` does
+that when `auth.apiTokens` changes; after a change in a Secret of your own, run
+`kubectl rollout restart` ([when it is needed](kubernetes.md#changing-a-value-later)). That
+is acceptable for machine credentials on a scheduled rotation, and
 it is the reason people should be on OIDC, where disabling the account is enough: the
 token already issued ends at its own time, no other follows, and this service is not
 involved at all.
@@ -357,12 +366,12 @@ involved at all.
 
 The images and the compose stack are built to the bar you'd expect in a review:
 
-- **Tiny, reproducible images.** The backend is a multi-stage build → a static
-  (CGO-off, `-trimpath`, stripped) binary on `distroless/static:nonroot` - **~14 MB,
-  no shell, no package manager, no root.** The dashboard is a Vite build served by
-  nginx on `alpine-slim`, without the optional modules. Every base image (incl.
-  Postgres/AGE, OpenSearch, and the chart's NATS) is **pinned by SHA-256 digest**, not a
-  floating tag - reproducible and tamper-evident.
+- **Small images, from pinned inputs.** The backend is a multi-stage build → a static
+  (CGO-off, `-trimpath`, stripped) binary of about 35 MB (13 MB compressed) on
+  `distroless/static:nonroot` - **no shell, no package manager, no root.** The dashboard is a
+  Vite build served by nginx on `alpine-slim`, without the optional modules. Every base image
+  (incl. Postgres/AGE, OpenSearch, and the chart's NATS) is **pinned by SHA-256 digest**, not a
+  floating tag, so every build starts from the same bases.
 - **Least privilege at runtime.** Every compose service sets
   `no-new-privileges:true`; the backend additionally runs `read_only: true`,
   `cap_drop: [ALL]`, non-root, with a `tmpfs` `/tmp` - it writes only to its volume.
@@ -409,10 +418,13 @@ Beyond the container surface, the backend itself is built defensively:
 - **Self-applied SAST.** CI runs `gosec` (static security analysis of the tool's
   own Go) and `gitleaks` (secret scan) alongside `govulncheck` + Trivy - a security
   tool held to the bar it sets.
-- **At-rest encryption of its own sensitive-asset data.** `STORE_ENCRYPTION_KEY`
-  encrypts the governance stores (suppressions/tickets/validations/history) **and
-  the audit log** with AES-256-GCM, so a stolen volume or backup doesn't hand over
-  the attack map plus who-viewed-it in plaintext. AES-GCM also authenticates what it
+- **At-rest encryption of triage and audit records.** `STORE_ENCRYPTION_KEY`
+  encrypts the file-backed governance stores (suppressions/tickets/validations/history)
+  **and the audit log** with AES-256-GCM, so a stolen volume doesn't hand over what people
+  decided and who looked at what. **It does not encrypt the graph**, the attack map itself:
+  give the database, its disk and its dumps encryption of their own. With
+  `GOVERNANCE_BACKEND=postgres` the four stores are in that database too, and the key seals
+  only the details of each audit record. AES-GCM also authenticates what it
   opens, so with the key set a record it did not seal is **refused**, not read:
   someone who can write to the volume without the key cannot add a suppression, or
   rewrite the audit chain, whose hashes carry no key. Stores written before the key

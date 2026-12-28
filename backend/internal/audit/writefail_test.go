@@ -1,6 +1,7 @@
 package audit
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/luiacuaniello/perspectivegraph/internal/cryptostore"
 	"github.com/luiacuaniello/perspectivegraph/internal/metrics"
 )
 
@@ -195,6 +197,118 @@ func TestNothingIsAppendedAfterATornRecordUntilItIsCutBack(t *testing.T) {
 	}
 	if n, _ := recs[1].Fields["records_lost"].(float64); n != 2 {
 		t.Errorf("the gap record says %v records were lost, want 2", recs[1].Fields["records_lost"])
+	}
+}
+
+// A machine that loses power while a record is written leaves the start of a line at the end
+// of the file, and the next start used to stop on it. The part is cut off, the chain names
+// the gap at once, so it verifies before the next record comes, and the log goes on. With
+// only the newline missing the record is whole, and it is kept.
+func TestARecordCutShortByACrashDoesNotStopTheNextStart(t *testing.T) {
+	ctx := context.Background()
+	key, err := cryptostore.New(strings.Repeat("ab", 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, sealer := range map[string]cryptostore.Sealer{"plaintext": cryptostore.Nop(), "sealed": key} {
+		path := filepath.Join(t.TempDir(), "audit.log")
+		reopen := func() *Log {
+			t.Helper()
+			l, err := Open(path, WithSealer(sealer))
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			return l
+		}
+		l := reopen()
+		l.Record(ctx, "first", "tok", "viewer", "", nil)
+		l.Record(ctx, "last", "tok", "viewer", "", nil)
+		_ = l.Close()
+		whole, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := bytes.IndexByte(whole, '\n') + 1 // of the last record
+		for _, cut := range []int{start + 1, start + 4, start + 12, (start + len(whole)) / 2, len(whole) - 2, len(whole) - 1} {
+			if err := os.WriteFile(path, whole[:cut], 0o600); err != nil {
+				t.Fatal(err)
+			}
+			l := reopen()
+			if n, err := Verify(path, WithSealer(sealer)); err != nil || n != 2 {
+				t.Errorf("%s, cut at byte %d of %d: started, the log verifies %d record(s), %v; want 2", name, cut, len(whole), n, err)
+			}
+			l.Record(ctx, "after", "tok", "viewer", "", nil)
+			_ = l.Close()
+			if n, err := Verify(path, WithSealer(sealer)); err != nil || n != 3 {
+				t.Errorf("%s, cut at byte %d of %d: with one more record the log verifies %d, %v; want 3", name, cut, len(whole), n, err)
+			}
+			if sealer.Enabled() {
+				continue
+			}
+			want := "first,audit.gap,after"
+			if cut == len(whole)-1 {
+				want = "first,last,after"
+			}
+			if got, _ := actions(t, path); strings.Join(got, ",") != want {
+				t.Errorf("cut at byte %d of %d: the log holds %v, want %s", cut, len(whole), got, want)
+			}
+		}
+	}
+}
+
+// Nothing else is taken for a record cut short, and what stops the start leaves the file as
+// it was: a damaged line that has its newline, and a last line the key did not seal. A file
+// with another system's line endings is whole, and nothing is cut from it.
+func TestOnlyALineWithoutItsEndIsCutOff(t *testing.T) {
+	ctx := context.Background()
+	key, err := cryptostore.New(strings.Repeat("ab", 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "audit.log")
+	records := func(sealer cryptostore.Sealer) []byte {
+		t.Helper()
+		_ = os.Remove(path)
+		l, err := Open(path, WithSealer(sealer))
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.Record(ctx, "first", "tok", "viewer", "", nil)
+		l.Record(ctx, "last", "tok", "viewer", "", nil)
+		_ = l.Close()
+		whole, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return whole
+	}
+	whole, sealed := records(cryptostore.Nop()), records(key)
+	second := func(log []byte) []byte { return log[bytes.IndexByte(log, '\n')+1 : len(log)-1] }
+	then := func(log, line []byte) []byte { return append(bytes.Clone(log[:bytes.IndexByte(log, '\n')+1]), line...) }
+	for _, tc := range []struct {
+		name   string
+		data   []byte
+		sealer cryptostore.Sealer
+		opens  bool
+	}{
+		{"half a line and a newline", append(bytes.Clone(whole[:len(whole)-20]), '\n'), cryptostore.Nop(), false},
+		{"a last line the key did not seal", then(sealed, second(whole)), key, false},
+		{"a sealed last line, without the key", then(whole, second(sealed)), cryptostore.Nop(), false},
+		{"other line endings", bytes.ReplaceAll(whole, []byte("\n"), []byte("\r\n")), cryptostore.Nop(), true},
+	} {
+		if err := os.WriteFile(path, tc.data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		l, err := Open(path, WithSealer(tc.sealer))
+		if (err == nil) != tc.opens {
+			t.Errorf("%s: Open = %v, want it to open: %v", tc.name, err, tc.opens)
+		}
+		if l != nil {
+			_ = l.Close()
+		}
+		if got, _ := os.ReadFile(path); !bytes.Equal(got, tc.data) {
+			t.Errorf("%s: the file changed from %d bytes to %d", tc.name, len(tc.data), len(got))
+		}
 	}
 }
 

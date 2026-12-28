@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/audit"
@@ -39,6 +40,41 @@ func TestRepeatedReadsReachTheAuditLogFolded(t *testing.T) {
 			t.Errorf("window %s: %d records (%v), want %d", tc.window, n, err, tc.want)
 		}
 	}
+}
+
+// Retention is due once a day at a window of 90 days, and a process that lives for less than a
+// day still prunes: the first time comes minutes after the start. A replica that is not the
+// leader leaves the chains alone, and prunes minutes after it has become the leader.
+func TestAuditRetentionPrunesSoonAfterAStartAndThenOnceADay(t *testing.T) {
+	const window = 90 * 24 * time.Hour
+	synctest.Test(t, func(t *testing.T) { // the clock is synctest's: no time passes here
+		var (
+			leader leaderSwitch
+			prunes atomic.Int64
+		)
+		ctx, cancel := context.WithCancel(t.Context())
+		go auditRetention(ctx, func(_ context.Context, cutoff time.Time) (int64, error) {
+			prunes.Add(1)
+			if want := time.Now().Add(-window); !cutoff.Equal(want) {
+				t.Errorf("pruned before %s, want %s", cutoff, want)
+			}
+			return 0, nil
+		}, window, &leader)
+		after := func(d time.Duration, want int64, when string) {
+			t.Helper()
+			time.Sleep(d)
+			synctest.Wait()
+			if got := prunes.Load(); got != want {
+				t.Fatalf("%s: %d prune(s), want %d", when, got, want)
+			}
+		}
+		after(20*time.Hour, 0, "20 hours as a follower")
+		leader.on.Store(true)
+		after(10*time.Minute, 1, "minutes after it leads")
+		after(23*time.Hour, 1, "within the same day")
+		after(2*time.Hour, 2, "a day later")
+		cancel()
+	})
 }
 
 // Only the leader anchors the audit chains: every replica doing it would write the same

@@ -39,7 +39,7 @@ func (a *API) listTickets(w http.ResponseWriter, r *http.Request) {
 		list = kept
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"tickets":    list,
+		"tickets":    orEmpty(list),
 		"persistent": a.ticket.Persistent(),
 		"dispatches": a.ticket.Dispatches(),
 	})

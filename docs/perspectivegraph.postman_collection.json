@@ -1,7 +1,7 @@
 {
 	"info": {
 		"name": "PerspectiveGraph API",
-		"description": "All PerspectiveGraph endpoints: health checks, the scanner-webhook ingest API (:8081) and the GraphQL API (:8080).\n\nRun the **Ingest** folder top-to-bottom to reproduce the demo (`make seed`): six core sources + two discovery collectors (Kubernetes, cloud network) that correlate into six ranked attack paths. The analyzer recomputes paths on its interval (default 30s), so give it a moment before querying GraphQL.\n\nAdjust `apiUrl` / `ingestUrl` collection variables to point at another deployment.\n\nThreat intel: run the backend with THREATINTEL=on to enrich CVEs with CISA KEV (exploited in the wild) + FIRST EPSS (30-day exploitation probability); the GraphQL queries below expose node.kev / node.epss and posture.kevOnPaths.\n\nAuth: if the backend runs with INGEST_HMAC_SECRET / API_TOKENS set, fill the collection variables `ingestHmacSecret` and `apiToken` - a pre-request script then signs ingest requests (HMAC) and adds the bearer token to GraphQL requests automatically. Leave them empty for an open (dev) backend.\n\nMulti-tenant: set the `tenant` collection variable (and use that tenant's `ingestHmacSecret`/`apiToken`) to scope ingest + queries to one tenant; the pre-request script adds the X-Tenant header automatically.\n\nAction layer: drift alerts fire to ALERT_WEBHOOK_URL when a new path appears; per-path Falco/Sigma detections are on the GraphQL AttackPath; GET /export/ndjson is the SIEM enrichment feed.\n\nRequest correlation: every response carries an **X-Request-Id** header, and the same id is written into the audit log (`fields.request_id`) and onto log lines made with that request's context - so one identifier joins what you saw, what the app logged and what was audited. Send your own X-Request-Id to keep an id you already correlate on; it is honoured when it is at most 64 characters of letters, digits, `-`, `_` or `.`, and replaced otherwise, since that value is echoed back and logged.",
+		"description": "All PerspectiveGraph endpoints: health checks, the scanner-webhook ingest API (:8081) and the GraphQL API (:8080).\n\nRun the **Ingest** folder top-to-bottom to load a sample estate: scanner reports, build and supply-chain provenance, data classification and the discovery sources (Kubernetes, cloud network, IAM, SSO, EKS, Lambda, API Gateway). They correlate into ten ranked attack paths. The analyzer recomputes paths on its interval (default 30s), so give it a moment before querying GraphQL.\n\nAdjust `apiUrl` / `ingestUrl` collection variables to point at another deployment.\n\nThreat intel: run the backend with THREATINTEL=on to enrich CVEs with CISA KEV (exploited in the wild) + FIRST EPSS (30-day exploitation probability); the GraphQL queries below expose node.kev / node.epss and posture.kevOnPaths.\n\nAuth: if the backend runs with INGEST_HMAC_SECRET / API_TOKENS set, fill the collection variables `ingestHmacSecret` and `apiToken` - a pre-request script then signs ingest requests (HMAC) and adds the bearer token to GraphQL requests automatically. Leave them empty for an open (dev) backend.\n\nMulti-tenant: set the `tenant` collection variable (and use that tenant's `ingestHmacSecret`/`apiToken`) to scope ingest + queries to one tenant; the pre-request script adds the X-Tenant header automatically.\n\nAction layer: drift alerts fire to ALERT_WEBHOOK_URL when a new path appears; per-path Falco/Sigma detections are on the GraphQL AttackPath; GET /export/ndjson is the SIEM enrichment feed.\n\nRequest correlation: every response carries an **X-Request-Id** header, and the same id is written into the audit log (`fields.request_id`) and onto log lines made with that request's context - so one identifier joins what you saw, what the app logged and what was audited. Send your own X-Request-Id to keep an id you already correlate on; it is honoured when it is at most 64 characters of letters, digits, `-`, `_` or `.`, and replaced otherwise, since that value is echoed back and logged.",
 		"schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
 	},
 	"variable": [
@@ -154,7 +154,7 @@
 								"metrics"
 							]
 						},
-						"description": "Prometheus exposition: ingest/normalize/analyzer-pass/dead-letter counters + Go runtime. Scale metrics: perspectivegraph_analyzer_graph_{nodes,edges} (graph size), _analyzer_pathfind_seconds (parallel per-seed Dijkstra latency), _analyzer_snapshot_seconds + _analyzer_snapshots_total{mode=\"full|delta\"} (incremental snapshotting). With replicas: _analyzer_tenants (the tenants a replica analyses) and _analyzer_checks_total{tenant} (a pass, or the graph found unchanged); the per-tenant gauges come from the replica analysing the tenant. Always open, unthrottled."
+						"description": "Prometheus exposition: ingest/normalize/analyzer-pass/dead-letter counters + Go runtime. perspectivegraph_ingest_requests_total{source,result} counts the reports sent to the ingest endpoint: accepted, refused (for their signature, size or content), limited (over the rate limit) or failed. Scale metrics: perspectivegraph_analyzer_graph_{nodes,edges} (graph size), _analyzer_pathfind_seconds (parallel per-seed Dijkstra latency), _analyzer_snapshot_seconds + _analyzer_snapshots_total{mode=\"full|delta\"} (incremental snapshotting). With replicas: _analyzer_tenants (the tenants a replica analyses) and _analyzer_checks_total{tenant} (a pass, or the graph found unchanged); the per-tenant gauges come from the replica analysing the tenant. Always open, unthrottled."
 					},
 					"response": []
 				},
@@ -172,7 +172,7 @@
 								"connectors"
 							]
 						},
-						"description": "Status of the agentless PULL connectors (e.g. aws, azure): last run, events emitted, errors. Empty when CONNECTORS_ENABLED is unset."
+						"description": "Status of the agentless PULL connectors (e.g. aws, azure): last run, events emitted, errors. A connector that cannot start is listed too, with its error. Empty when CONNECTORS_ENABLED is unset."
 					}
 				},
 				{
@@ -215,7 +215,7 @@
 		},
 		{
 			"name": "Ingest - scanner webhooks",
-			"description": "Same payloads and order as `make seed` (six sources). Re-posting is idempotent (deterministic node ids, upsert semantics).",
+			"description": "A sample payload for each source, to send in this order. Re-posting is idempotent (deterministic node ids, upsert semantics).",
 			"item": [
 				{
 					"name": "1. Infra & identity context",
@@ -1523,7 +1523,7 @@
 								"variables": ""
 							}
 						},
-						"description": "How this version's rules were checked on a real AWS account: the latest run of each lab (make public-access-lab-aws, entrypoints-lab-aws, boundary-lab-aws), with every question put both to AWS - S3's judgement of a policy, a stranger's request, IAM's policy simulator - and to the engine. Built into the binary: evidence about the engine, not about the estate it reads. The Accuracy page shows the same records."
+						"description": "How the engine's rules were checked against somebody else's answers: the last recorded run of each lab that keeps a record. Four ran on a real AWS account (make public-access-lab-aws, entrypoints-lab-aws, boundary-lab-aws, terraform-lab-aws), with every question put both to AWS - S3's judgement of a policy, a stranger's request, IAM's policy simulator - and to the engine. One, make kubehound-lab, ran on KubeHound's test cluster and has KubeHound's answers: `authority` says whose they are. Built into the binary: evidence about the engine, not about the estate it reads. `engine` is the version a run was made with, and can be older than the one you ask. The Accuracy page shows the same records."
 					},
 					"response": []
 				},
@@ -2049,7 +2049,7 @@
 								"validations"
 							]
 						},
-						"description": "Record a red-team/BAS verdict on a path: outcome ∈ confirmed | refuted | partial (references a path id from attackPaths) | missed (a real path the engine did NOT surface - needs route, not pathId). source required. Admin role when auth is on. The server captures the path's predicted score and structure at verdict time, so this feeds precision/recall AND the calibration diagnostics. Optional `detected` (true/false) on a confirmed verdict reports whether the attempt was caught/blocked - the evidence for the detection axis (#7). For OFFLINE/synthetic verdicts whose path isn't live (e.g. the `genverdicts` self-test), you may also supply `predictedScore`/`hops`/`correlatedHops`/`predictedPriority` (and `predictedCompromise` for target scope) as a fallback; for a live path the server-captured values always win. The path's triage Priority is captured the same way, so the verdict log can grade the ORDER an operator works through, not only S(P). Optional `scope`: `path` (default) grades this path's S(P); `target` grades the per-target compromise probability - use it when the verdict means \"the crown jewel was reached (by any route)\" rather than \"this exact path works\". The two scopes calibrate as separate tracks (`calibration` vs `calibration.target`)."
+						"description": "Record a red-team/BAS verdict on a path: outcome ∈ confirmed | refuted | partial (references a path id from attackPaths) | missed (a real path the engine did NOT surface - needs route, not pathId). source required. Admin role when auth is on. The server captures the path's predicted score and structure at verdict time, so this feeds precision/recall AND the calibration diagnostics. Optional `detected` (true/false) on a confirmed verdict reports whether the attempt was caught/blocked - the evidence for the detection axis (#7). For OFFLINE/synthetic verdicts whose path isn't live (e.g. those `genverdicts` posts), you may also supply `predictedScore`/`hops`/`correlatedHops`/`predictedPriority` (and `predictedCompromise` for target scope) as a fallback; for a live path the server-captured values always win. The path's triage Priority is captured the same way, so the verdict log can grade the ORDER an operator works through, not only S(P). Optional `scope`: `path` (default) grades this path's S(P); `target` grades the per-target compromise probability - use it when the verdict means \"the crown jewel was reached (by any route)\" rather than \"this exact path works\". The two scopes calibrate as separate tracks (`calibration` vs `calibration.target`)."
 					}
 				},
 				{

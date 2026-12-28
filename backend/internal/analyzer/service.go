@@ -142,7 +142,7 @@ type Service struct {
 	incremental bool // patch a cached snapshot from deltas instead of re-reading the whole graph each pass
 
 	ttl        time.Duration // staleness TTL; 0 disables pruning
-	pruneEvery time.Duration // how often to run the (leader-only) pruner
+	pruneEvery time.Duration // how often to prune a tenant's graph
 
 	history  history.Temporal // temporal store (path lifecycle + posture trend)
 	observer PassObserver     // sees every computed pass (nil: none)
@@ -199,10 +199,10 @@ func (s *Service) WithMaxHops(h int) *Service {
 }
 
 // WithTTL enables staleness pruning: nodes/edges not observed within d are
-// removed (leader-only) so assets that left the source feeds stop producing
-// phantom attack paths. A non-positive d disables pruning (the default). The
-// pruner runs at most once per derived cadence (≈ d/6, clamped to [interval, 1h])
-// so it isn't re-scanning every pass. Returns the service for chaining.
+// removed, by the replica that holds the tenant, so assets that left the source
+// feeds stop producing phantom attack paths. A non-positive d disables pruning (the
+// default). The pruner runs at most once per derived cadence (≈ d/6, clamped to
+// [interval, 1h]) so it isn't re-scanning every pass. Returns the service for chaining.
 func (s *Service) WithTTL(d time.Duration) *Service {
 	if d <= 0 {
 		s.ttl = 0
@@ -486,6 +486,10 @@ func (s *Service) runOnce(ctx context.Context) {
 }
 
 func (s *Service) runTenant(ctx context.Context, tenant string) {
+	// The tenant's count exists from its first tick, at 0. An alert on a count that stands
+	// still reads nothing where there is no series, and it stayed silent for a tenant whose
+	// every pass had failed since the start.
+	metrics.AnalyzerChecks.WithLabelValues(tenant)
 	store, err := s.manager.For(ctx, tenant)
 	if err != nil {
 		slog.Error("analyzer: store unavailable", "tenant", tenant, "err", err)

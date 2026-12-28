@@ -297,7 +297,7 @@ export default function LoginGate({ children }: { children: ReactNode }) {
 }
 
 // whyTurnedAway puts the engine's reason into the reader's next step. An engine older than
-// the reasons (1.44.2) gives none, and gets the sentence that covers them all.
+// the reasons (1.45.0) gives none, and gets the sentence that covers them all.
 function whyTurnedAway(why: ApiError, viaSso: boolean): string {
   switch (why.code) {
     case "expired_credential":

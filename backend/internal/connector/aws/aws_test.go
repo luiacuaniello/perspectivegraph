@@ -2,6 +2,8 @@ package aws
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -52,6 +54,51 @@ func TestMissingFixturesIsNotFatal(t *testing.T) {
 	}
 	if len(events) != 0 {
 		t.Fatalf("missing fixtures should yield no events, got %d", len(events))
+	}
+}
+
+// Fixtures is the mode of a connector configured without one. When its directory holds none of
+// the files, every run is an error that names the setting to change: a Region and a role with
+// no mode beside them used to read nothing and report success. The files may come later, and
+// the next run reads them.
+func TestAFixturesRunThatReadsNothingIsAnError(t *testing.T) {
+	ctx, dir := context.Background(), t.TempDir()
+	for _, cfg := range []Config{
+		{Region: "eu-west-1", RoleARN: roleOne},
+		{Mode: "fixtures", FixturesDir: filepath.Join(dir, "none")},
+		{Mode: "fixtures", FixturesDir: dir},
+	} {
+		src, err := NewFromConfig(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if evs, err := src.Collect(ctx); err == nil || len(evs) != 0 || !strings.Contains(err.Error(), "AWS_CONNECTOR_MODE=sdk") {
+			t.Errorf("%+v: %d events, error %v; want an error that names AWS_CONNECTOR_MODE=sdk", cfg, len(evs), err)
+		}
+	}
+
+	src, err := NewFromConfig(ctx, Config{Mode: "fixtures", FixturesDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dump, err := os.ReadFile(filepath.Join(testdata, "iam-sample.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "iam-sample.json"), dump, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if evs, err := src.Collect(ctx); err != nil || len(evs) == 0 {
+		t.Errorf("one of the files is there: %d events, error %v; want them read", len(evs), err)
+	}
+}
+
+// Roles are a list and the Region is not. Written as one, every call of every run would fail;
+// it is refused at the start instead, with the rule.
+func TestAListOfRegionsIsRefused(t *testing.T) {
+	_, err := NewFromConfig(context.Background(), Config{Mode: "sdk", Region: "eu-west-1,us-east-1"})
+	if err == nil || !strings.Contains(err.Error(), `"eu-west-1,us-east-1": one Region, not a list`) {
+		t.Errorf("got %v, want the Region refused", err)
 	}
 }
 

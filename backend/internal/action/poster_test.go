@@ -3,8 +3,11 @@ package action
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -157,7 +160,10 @@ func TestEmptyMultiSinkIsSafe(t *testing.T) {
 	MultiSink{}.OnCriticalPaths(context.Background(), "default", nil) // must not panic
 }
 
-func TestConsoleSinkRendersAPathWithoutPanicking(t *testing.T) {
+// Each critical path is one line of the log, and a drawing under it where a person reads the
+// log. In a JSON log every line has to be JSON, and a level that leaves the line out leaves
+// the drawing out too.
+func TestConsoleSinkDrawsOnlyForAPerson(t *testing.T) {
 	p := analyzer.AttackPath{
 		ID: "p1",
 		Nodes: []ontology.Node{
@@ -167,6 +173,37 @@ func TestConsoleSinkRendersAPathWithoutPanicking(t *testing.T) {
 		Steps: []analyzer.Step{{From: "lb", To: "role", EdgeType: ontology.EdgeExposes, Probability: 0.9}},
 		Score: 0.55,
 	}
-	ConsoleSink{}.OnCriticalPaths(context.Background(), "default", []analyzer.AttackPath{p})
-	ConsoleSink{}.OnCriticalPaths(context.Background(), "default", nil)
+	logger, stdout := slog.Default(), os.Stdout
+	t.Cleanup(func() { slog.SetDefault(logger); os.Stdout = stdout })
+	for _, c := range []struct {
+		draw  bool
+		level slog.Level
+		lines int // of the log
+		drawn bool
+	}{
+		{true, slog.LevelInfo, 1, true},
+		{false, slog.LevelInfo, 1, false},
+		{true, slog.LevelError, 0, false},
+	} {
+		printed, err := os.Create(filepath.Join(t.TempDir(), "stdout"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Stdout = printed
+		var logged strings.Builder
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&logged, &slog.HandlerOptions{Level: c.level})))
+		ConsoleSink{Draw: c.draw}.OnCriticalPaths(context.Background(), "default", []analyzer.AttackPath{p})
+		ConsoleSink{Draw: c.draw}.OnCriticalPaths(context.Background(), "default", nil)
+		_ = printed.Close()
+		out, err := os.ReadFile(printed.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Count(logged.String(), "\n"); got != c.lines {
+			t.Errorf("draw %v, level %s: %d log line(s), want %d", c.draw, c.level, got, c.lines)
+		}
+		if drawn := strings.Contains(string(out), "payments-admin"); drawn != c.drawn || !c.drawn && len(out) > 0 {
+			t.Errorf("draw %v, level %s: printed %q, want a drawing: %v", c.draw, c.level, out, c.drawn)
+		}
+	}
 }

@@ -9,11 +9,14 @@ copies them into `src/content/docs/` at build time, turning links between docume
 links between pages and links into the code into links to GitHub; that folder is generated
 and ignored by git.
 
+`npm run dev` serves the site at http://localhost:4321, built from the Markdown when it starts.
+`npm run build` is what CI runs, and fails on any link or anchor that points nowhere:
+
 ```bash
 cd site
 npm ci
-npm run dev      # http://localhost:4321, rebuilt from the Markdown on start
-npm run build    # what CI runs: fails on any link or anchor that points nowhere
+npm run dev
+npm run build
 ```
 
 The front page, `landing/index.mdx`, is the one page written here: it only points into the

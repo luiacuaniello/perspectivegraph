@@ -74,6 +74,19 @@ func TestAzureConnectorFixturesPull(t *testing.T) {
 	}
 }
 
+// A run that finds no file to read is an error, not an empty subscription.
+func TestAFixturesRunThatReadsNothingIsAnError(t *testing.T) {
+	for _, dir := range []string{"", t.TempDir()} {
+		c, err := NewFromConfig(context.Background(), Config{FixturesDir: dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if evs, err := c.Collect(context.Background()); err == nil || len(evs) != 0 || !strings.Contains(err.Error(), "AZURE_FIXTURES_DIR") {
+			t.Errorf("AZURE_FIXTURES_DIR=%q: %d events, error %v; want an error that names the setting", dir, len(evs), err)
+		}
+	}
+}
+
 // The mapper's core job: Azure's "Internet" service tag becomes 0.0.0.0/0 (so
 // cloudnet flags exposure) while a specific CIDR is preserved as-is.
 func TestMapNetworkToCloudnet(t *testing.T) {

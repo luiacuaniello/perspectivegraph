@@ -1,14 +1,9 @@
-{{- if and (or .Values.secrets.create .Values.secrets.generate) (not .Values.secrets.existingSecret) }}
-# Skipped when secrets.existingSecret is set: bring your own Secret (External
-# Secrets / Sealed Secrets / Vault) carrying these keys, and the backend reads it.
-apiVersion: v1
-kind: Secret
-metadata:
-  name: {{ include "perspectivegraph.secretName" . }}
-  labels:
-    {{- include "perspectivegraph.labels" . | nindent 4 }}
-type: Opaque
-stringData:
+{{- /*
+  What the Secret and the ConfigMap hold, apart from the objects: the backend's pod template
+  compares it with what is in the cluster, or takes its hash, so that a changed value replaces
+  the pods. They read both only when they start.
+*/}}
+{{- define "perspectivegraph.secretData" }}
   POSTGRES_PASSWORD: {{ include "perspectivegraph.postgresPassword" . | quote }}
   GITHUB_TOKEN: {{ .Values.github.token | quote }}
   GITLAB_TOKEN: {{ .Values.gitlab.token | quote }}
@@ -31,15 +26,8 @@ stringData:
   STORE_ENCRYPTION_KEY: {{ include "perspectivegraph.generated" (list . "STORE_ENCRYPTION_KEY" .Values.crypto.storeEncryptionKey "hex") | quote }}
   EXPORT_SIGNING_KEY: {{ include "perspectivegraph.generated" (list . "EXPORT_SIGNING_KEY" .Values.crypto.exportSigningKey "hex") | quote }}
   OTEL_EXPORTER_OTLP_HEADERS: {{ .Values.tracing.headers | quote }}
----
 {{- end }}
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: {{ include "perspectivegraph.fullname" . }}-config
-  labels:
-    {{- include "perspectivegraph.labels" . | nindent 4 }}
-data:
+{{- define "perspectivegraph.config" }}
   POSTGRES_HOST: {{ include "perspectivegraph.postgresHost" . | quote }}
   POSTGRES_PORT: {{ include "perspectivegraph.postgresPort" . | quote }}
   POSTGRES_USER: {{ .Values.postgres.auth.user | quote }}
@@ -62,7 +50,7 @@ data:
   API_ADDR: {{ printf ":%d" (int .Values.service.apiPort) | quote }}
   INGEST_ADDR: {{ printf ":%d" (int .Values.service.ingestPort) | quote }}
   ANALYZER_INTERVAL: {{ .Values.backend.analyzerInterval | quote }}
-  ANALYZER_WORKERS: {{ .Values.backend.analyzerWorkers | quote }}
+  ANALYZER_WORKERS: {{ include "perspectivegraph.setting" .Values.backend.analyzerWorkers }}
   ANALYZER_INCREMENTAL: {{ .Values.backend.analyzerIncremental | quote }}
   ATTACKER_PROFILE_PRIORS: {{ .Values.backend.attackerProfilePriors | quote }}
   EPSS_TRAVERSAL_GAMMA: {{ .Values.backend.epssTraversalGamma | quote }}
@@ -83,13 +71,16 @@ data:
   # defaults, so listing a key costs nothing until someone sets it.
   CORS_ALLOWED_ORIGINS: {{ .Values.backend.corsAllowedOrigins | default "" | quote }}
   METRICS_ADDR: {{ .Values.backend.metricsAddr | default "" | quote }}
-  GRAPHQL_INTROSPECTION: {{ .Values.backend.graphqlIntrospection | default "" | quote }}
+  {{- /* YAML reads an unquoted on or off as a boolean, and the backend reads the words. */}}
+  {{- $introspection := .Values.backend.graphqlIntrospection }}
+  {{- if kindIs "bool" $introspection }}{{ $introspection = ternary "on" "off" $introspection }}{{ end }}
+  GRAPHQL_INTROSPECTION: {{ include "perspectivegraph.setting" $introspection }}
   TRUSTED_PROXY_CIDRS: {{ .Values.backend.trustedProxyCidrs | default "" | quote }}
-  AUTH_LOCKOUT_THRESHOLD: {{ .Values.backend.authLockoutThreshold | default "" | quote }}
-  EXFIL_ALERT_THRESHOLD: {{ .Values.backend.exfilAlertThreshold | default "" | quote }}
+  AUTH_LOCKOUT_THRESHOLD: {{ include "perspectivegraph.setting" .Values.backend.authLockoutThreshold }}
+  EXFIL_ALERT_THRESHOLD: {{ include "perspectivegraph.setting" .Values.backend.exfilAlertThreshold }}
   COVERAGE_STALE_AFTER: {{ .Values.backend.coverageStaleAfter | default "" | quote }}
   GRAPH_STRICT: {{ .Values.backend.graphStrict | default "" | quote }}
-  ANALYZER_MAX_HOPS: {{ .Values.backend.analyzerMaxHops | default "" | quote }}
+  ANALYZER_MAX_HOPS: {{ include "perspectivegraph.setting" .Values.backend.analyzerMaxHops }}
   ANALYZER_DB_PATHS: {{ .Values.backend.analyzerDbPaths | default "" | quote }}
   POSTGRES_DSN: {{ .Values.postgres.dsn | default "" | quote }}
   THREATINTEL: {{ .Values.threatIntel.enabled | default "" | quote }}
@@ -111,9 +102,9 @@ data:
   OTEL_RESOURCE_ATTRIBUTES: {{ .Values.tracing.resourceAttributes | default "" | quote }}
   PG_ENV: {{ .Values.backend.env | quote }}
   STORE_SEAL_EXISTING: {{ .Values.crypto.sealExisting | quote }}
-  API_RATE_RPS: {{ .Values.auth.apiRateRps | quote }}
+  API_RATE_RPS: {{ include "perspectivegraph.setting" .Values.auth.apiRateRps }}
   INGEST_HMAC_ACCEPT_V1: {{ .Values.ingest.hmacAcceptV1 | quote }}
-  INGEST_RATE_RPS: {{ .Values.auth.ingestRateRps | quote }}
+  INGEST_RATE_RPS: {{ include "perspectivegraph.setting" .Values.auth.ingestRateRps }}
   GRAPH_TTL: {{ .Values.graph.ttl | quote }}
   GRAPH_STORE: {{ .Values.graph.store | default "auto" | quote }}
   GRAPH_SWEEP: {{ .Values.graph.sweep | quote }}
@@ -167,8 +158,8 @@ data:
   # non-secret tuning for Anthropic (Claude) and the HuggingFace fallback.
   ANTHROPIC_MODEL: {{ .Values.ai.model | quote }}
   ANTHROPIC_BASE_URL: {{ .Values.ai.baseUrl | quote }}
-  AI_MAX_TOKENS: {{ .Values.ai.maxTokens | quote }}
-  AI_RATE_PER_MIN: {{ .Values.ai.ratePerMin | quote }}
+  AI_MAX_TOKENS: {{ include "perspectivegraph.setting" .Values.ai.maxTokens }}
+  AI_RATE_PER_MIN: {{ include "perspectivegraph.setting" .Values.ai.ratePerMin }}
   HF_MODEL: {{ .Values.ai.hf.model | quote }}
   HF_BASE_URL: {{ .Values.ai.hf.baseUrl | quote }}
   # Where triage decisions live. "postgres" shares them across replicas and takes the
@@ -193,6 +184,74 @@ data:
   # A read repeated within this window is one audit record; "0" records every read.
   AUDIT_READS_WINDOW: {{ .Values.auditReadsWindow | quote }}
 {{- end }}
+{{- end }}
+
+{{- /*
+  The ConfigMap's settings in two parts. The pod template carries a hash of the first, and for
+  the second, the addresses, the number that perspectivegraph.revision gives.
+*/}}
+{{- define "perspectivegraph.configParts" }}
+{{- $hashed := dict }}
+{{- $counted := dict }}
+{{- range $key, $value := include "perspectivegraph.config" . | fromYaml }}
+{{- $count := or (has $key (list "POSTGRES_DSN" "ALERT_WEBHOOK_URL")) (contains "@" (toString $value)) }}
+{{- $_ := set (ternary $counted $hashed $count) $key $value }}
+{{- end }}
+{{- dict "hashed" $hashed "counted" $counted | toYaml }}
+{{- end }}
+{{- if include "perspectivegraph.createsSecret" . }}
+# Skipped when secrets.existingSecret is set: bring your own Secret (External
+# Secrets / Sealed Secrets / Vault) carrying these keys, and the backend reads it.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "perspectivegraph.secretName" . }}
+  labels:
+    {{- include "perspectivegraph.labels" . | nindent 4 }}
+  annotations:
+    # Left in place by `helm uninstall`, like the volumes it belongs to: the bundled database
+    # goes on asking for the password it was created with, and STORE_ENCRYPTION_KEY is the only
+    # key to what it sealed. An install under the same name takes the Secret back. The second
+    # line says the same to Argo CD.
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    {{- with include "perspectivegraph.secretRevision" . }}
+    perspectivegraph/revision: {{ . | quote }}
+    {{- end }}
+type: Opaque
+stringData:
+  {{- include "perspectivegraph.secretData" . }}
+---
+{{- end }}
+{{- with include "perspectivegraph.leavesSecret" . }}
+# Declared once more, as it is, by the upgrade that moves to a Secret of yours. One an older
+# chart wrote does not carry the annotation yet, so Helm would delete it, and with it the only
+# key to what it sealed.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "perspectivegraph.fullname" $ }}-secrets
+  labels:
+    {{- include "perspectivegraph.labels" $ | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+type: Opaque
+data:
+  {{- . | nindent 2 }}
+---
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "perspectivegraph.fullname" . }}-config
+  labels:
+    {{- include "perspectivegraph.labels" . | nindent 4 }}
+  {{- with include "perspectivegraph.configRevision" . }}
+  annotations:
+    perspectivegraph/revision: {{ . | quote }}
+  {{- end }}
+data:
+  {{- include "perspectivegraph.config" . }}
 {{- if include "perspectivegraph.bundledPostgres" . }}
 ---
 apiVersion: v1

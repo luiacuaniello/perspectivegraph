@@ -18,20 +18,26 @@ Components:
   • NATS JetStream (event bus)
   {{- end }}
 
+{{- $ingest := printf "http://localhost:%v" .Values.service.ingestPort }}
+{{- if .Values.backend.tls.enabled }}{{ $ingest = printf "'https://<a name in its certificate>:%v'" .Values.service.ingestPort }}{{ end }}
+
 Reach the dashboard and API:
 {{- if .Values.ingress.enabled }}
-  http://{{ .Values.ingress.host }}/            (dashboard)
-  http://{{ .Values.ingress.host }}/graphql     (GraphQL)
+{{- $ingest = printf "%s://%s" (ternary "https" "http" .Values.ingress.tls.enabled) .Values.ingress.host }}
+  {{ $ingest }}/            (dashboard)
+  {{ $ingest }}/graphql     (GraphQL)
 {{- else }}
-  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "perspectivegraph.backendHost" . }} {{ .Values.service.apiPort }}:{{ .Values.service.apiPort }}
   {{- if .Values.frontend.enabled }}
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "perspectivegraph.fullname" . }}-frontend 8080:{{ .Values.service.frontendPort }}
+      the dashboard, on http://localhost:8080
   {{- end }}
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "perspectivegraph.backendHost" . }} 18080:{{ .Values.service.apiPort }} {{ .Values.service.ingestPort }}:{{ .Values.service.ingestPort }}
+      the API on port 18080, and ingestion on {{ .Values.service.ingestPort }}
 {{- end }}
 
 Feed a scanner report (example, with PR context for the commenter) - the release binary
 signs it when ingestion requires a signature (INGEST_HMAC_SECRET):
-  INGEST_URL=http://<ingest-host> perspectivegraph ingest -repo app -slug acme/app -pr 42 semgrep semgrep.json
+  INGEST_URL={{ $ingest }} perspectivegraph ingest -repo app -slug acme/app -pr 42 semgrep semgrep.json
 
 {{- if not .Values.github.token }}
 
@@ -47,7 +53,7 @@ Credentials were generated into Secret {{ include "perspectivegraph.secretName" 
   ingest secret:    kubectl -n {{ .Release.Namespace }} get secret {{ include "perspectivegraph.secretName" . }} -o jsonpath='{.data.INGEST_HMAC_SECRET}' | base64 -d
   {{- end }}
   Back the Secret up: STORE_ENCRYPTION_KEY in it is the only key to the encrypted stores and
-  the audit log. A render without the cluster (helm template, Argo CD, Flux) would draw new
+  the audit log. A render without the cluster (helm template, Argo CD) would draw new
   values - there, use secrets.existingSecret instead.
 {{- end }}
 {{- /* Only outside the production profile: there, the chart does not render without a
@@ -63,10 +69,39 @@ Credentials were generated into Secret {{ include "perspectivegraph.secretName" 
    or set a token and an ingest secret yourself, e.g.
      --set auth.apiTokens="$(openssl rand -hex 16):admin" --set ingest.hmacSecret="$(openssl rand -hex 32)"
 {{- end }}
-{{- if not .Values.persistence.enabled }}
+{{- if and .Values.ingress.enabled (not .Values.backend.trustedProxyCidrs) }}
 
-NOTE: persistence.enabled=false - suppressions, tickets, red-team validations,
-   posture/MTTR history and the tamper-evident audit log are IN-MEMORY and reset
-   on pod restart. Set persistence.enabled=true (a ReadWriteOnce PVC) for durable
-   governance; keep backend.replicas=1 while it is on.
+NOTE: backend.trustedProxyCidrs is empty, so the backend takes the address of the ingress
+   controller or of the dashboard for every visitor's. They share one rate limit and one
+   lockout: the wrong credentials of one of them shut out all. Set it to the network those
+   pods are on, usually the cluster's pod CIDR.
+{{- end }}
+{{- if include "perspectivegraph.leavesVolume" . }}
+
+NOTE: persistence is off now, and the volume claim {{ include "perspectivegraph.dataClaim" . }} was kept.
+   The triage decisions, tickets, red-team verdicts, history and audit log written until now
+   are in the files on it, and nothing copies them into the database: the backend goes on
+   without them. persistence.enabled=true with governanceBackend=file goes back to them.
+{{- end }}
+{{- if not (or .Values.persistence.enabled (eq .Values.governanceBackend "postgres")) }}
+
+NOTE: triage decisions, tickets, red-team verdicts and history are kept in memory, and a
+   restart of the pod loses them. There is no audit log at all, not even in memory.
+   governanceBackend=postgres keeps all of it in the database.
+   {{- if eq (int .Values.backend.replicas) 1 }}
+   persistence.enabled=true keeps it in files on a volume instead, for one replica only.
+   {{- end }}
+{{- end }}
+{{- $own := list }}
+{{- if or .Values.secrets.existingSecret .Values.backend.tls.enabled }}{{ $own = append $own (printf "deployment/%s" (include "perspectivegraph.backendHost" .)) }}{{ end }}
+{{- if and .Values.backend.tls.enabled .Values.frontend.enabled }}{{ $own = append $own (printf "deployment/%s-frontend" (include "perspectivegraph.fullname" .)) }}{{ end }}
+{{- if and (include "perspectivegraph.natsAuth" .) .Values.nats.auth.existingSecret }}
+{{- $own = append $own (printf "deployment/%s" (include "perspectivegraph.backendHost" .)) }}
+{{- if .Values.nats.enabled }}{{ $own = append $own (printf "statefulset/%s" (include "perspectivegraph.natsHost" .)) }}{{ end }}
+{{- end }}
+{{- with $own }}
+
+NOTE: `helm upgrade` restarts the pods when a value changes. It does not see what changes in a
+   Secret of your own. After a new credential or certificate there, run:
+     kubectl -n {{ $.Release.Namespace }} rollout restart {{ uniq . | join " " }}
 {{- end }}

@@ -32,3 +32,17 @@ type Connector interface {
 	// API call doesn't blank out the whole pull.
 	Collect(ctx context.Context) ([]ontology.Event, error)
 }
+
+// Failing is a connector that is enabled and could not be built: under its name, every
+// collection fails with err. Left out instead, it would be missing from GET /connectors and
+// from the metrics, and nothing watched would say that its source is not read.
+func Failing(source string, err error) Connector { return failing{source, err} }
+
+type failing struct {
+	source string
+	err    error
+}
+
+func (f failing) Source() string { return f.source }
+
+func (f failing) Collect(context.Context) ([]ontology.Event, error) { return nil, f.err }

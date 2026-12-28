@@ -1,4 +1,21 @@
-{{- if .Values.persistence.enabled }}
+{{- $leaves := include "perspectivegraph.leavesVolume" . }}
+{{- if or .Values.persistence.enabled $leaves }}
+{{- /*
+  Declared once more by the upgrade that turns persistence off. Helm leaves a claim alone when
+  the one in the cluster carries the annotation below, and one made by an older chart does not
+  yet: without this, that upgrade would delete it. The size and the class are the ones it has,
+  because a claim can neither shrink nor change its class. The class Kubernetes chose stays
+  named from then on: left out by the upgrade that turns persistence on again, it is a class
+  taken away, which Kubernetes refuses.
+*/}}
+{{- $claim := include "perspectivegraph.dataClaim" . }}
+{{- $live := lookup "v1" "PersistentVolumeClaim" .Release.Namespace $claim }}
+{{- $size := .Values.persistence.size }}
+{{- $class := .Values.persistence.storageClass | default (dig "spec" "storageClassName" "" $live) }}
+{{- if $leaves }}
+{{- $size = dig "spec" "resources" "requests" "storage" $size $live }}
+{{- $class = dig "spec" "storageClassName" $class $live }}
+{{- end }}
 # Durable home for the file-backed governance stores (suppressions, tickets,
 # red-team validations, posture/MTTR history) and the tamper-evident audit log.
 # ReadWriteOnce + single-writer design ⇒ backend.replicas must stay 1 (enforced
@@ -6,16 +23,22 @@
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: {{ include "perspectivegraph.fullname" . }}-data
+  name: {{ $claim }}
   labels:
     {{- include "perspectivegraph.labels" . | nindent 4 }}
     app.kubernetes.io/component: backend
+  annotations:
+    # No feed brings these records back, so no changed value deletes them: the claim stays
+    # when persistence is turned off and after `helm uninstall`. The second line says the
+    # same to Argo CD.
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
 spec:
   accessModes: ["ReadWriteOnce"]
-  {{- with .Values.persistence.storageClass }}
+  {{- with $class }}
   storageClassName: {{ . }}
   {{- end }}
   resources:
     requests:
-      storage: {{ .Values.persistence.size }}
+      storage: {{ $size }}
 {{- end }}

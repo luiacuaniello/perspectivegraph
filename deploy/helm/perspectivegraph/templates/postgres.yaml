@@ -22,6 +22,10 @@ spec:
       # No Kubernetes API token: nothing in this pod calls the API, and a token mounted by
       # default is a credential an attacker inside the container gets for free.
       automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       # The `restricted` Pod Security Standard, minus readOnlyRootFilesystem - which it
       # does not require, and which this container DOES need (the bundled Postgres writes
       # its data directory).
@@ -49,7 +53,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: postgres
-          image: "{{ .Values.postgres.image.repository }}:{{ .Values.postgres.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
+          image: {{ include "perspectivegraph.image" (list . .Values.postgres.image.repository .Values.postgres.image.tag) | quote }}
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -92,11 +96,17 @@ spec:
             initialDelaySeconds: 30
             periodSeconds: 20
             failureThreshold: 3
+          # Over TCP: the server the image's first start runs its init scripts on listens on
+          # the socket alone, and stops before the real one starts.
           readinessProbe:
             exec:
-              command: ["pg_isready", "-U", {{ .Values.postgres.auth.user | quote }}]
+              command: ["pg_isready", "-h", "127.0.0.1", "-U", {{ .Values.postgres.auth.user | quote }}]
             initialDelaySeconds: 5
             periodSeconds: 5
+          {{- with .Values.postgres.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           volumeMounts:
             - name: data
               mountPath: /var/lib/postgresql/data

@@ -23,7 +23,7 @@ set -euo pipefail
 
 # ── Config (override via env) ────────────────────────────────────────
 TARGET_IMAGE=${TARGET_IMAGE:-ghcr.io/christophetd/log4shell-vulnerable-app:latest}
-TARGET_PORT=${TARGET_PORT:-8888}          # host port -> the app's :8080
+TARGET_PORT=${TARGET_PORT:-8888}          # port on 127.0.0.1 -> the app's :8080
 TARGET_INNER_PORT=${TARGET_INNER_PORT:-8080}
 CALLBACK_PORT=${CALLBACK_PORT:-1389}      # where the app's JNDI lookup calls back
 INGEST_URL=${INGEST_URL:-http://localhost:8081}
@@ -64,10 +64,12 @@ ok "stack is up"
 # ── 1. Bring up the genuinely-vulnerable target ──────────────────────
 say "1. start the vulnerable target ($TARGET_IMAGE)"
 docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+# On 127.0.0.1 alone: without an address Docker publishes the port on every one this machine
+# has, ahead of the firewall on Linux, and this app runs the code of whoever reaches it.
 docker run -d --rm --name "$CONTAINER" \
   --add-host=host.docker.internal:host-gateway \
   ${MITIGATED:+-e LOG4J_FORMAT_MSG_NO_LOOKUPS=true} \
-  -p "${TARGET_PORT}:${TARGET_INNER_PORT}" "$TARGET_IMAGE" >/dev/null \
+  -p "127.0.0.1:${TARGET_PORT}:${TARGET_INNER_PORT}" "$TARGET_IMAGE" >/dev/null \
   || die "could not start $TARGET_IMAGE (can you pull it? try: docker pull $TARGET_IMAGE)"
 [ -n "$MITIGATED" ] && warn "MITIGATED mode: the app runs with the log4j lookup disabled - expect a REFUTED verdict at a high predicted score"
 for i in $(seq 1 30); do

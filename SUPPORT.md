@@ -53,8 +53,8 @@ not a maintenance window - see [API stability](docs/API-STABILITY.md).
 
 ### Why, said plainly
 
-One maintainer, and a cadence measured in days rather than quarters: **six minor releases
-in the eight days after 1.0**. Backporting security fixes onto a maintenance branch is a
+One maintainer, and a cadence measured in days rather than quarters: **five minor releases
+in the six days after 1.0**. Backporting security fixes onto a maintenance branch is a
 promise about future weeks of one person's time, and this project would break it. A support
 window that exists on paper and fails on the day a CVE lands is worse than an honest
 "upgrade", because the paper one gets written into somebody's risk register as a control.
@@ -85,22 +85,33 @@ The reason "always run the latest" is a workable policy here is that upgrading i
 to be boring:
 
 - **SemVer, with the stable surface enumerated.** The GraphQL API, the ingest contract, the
-  operational endpoints, the environment variables and the CLI only break in a major
-  release. [API stability](docs/API-STABILITY.md) lists them and the deprecation path.
+  operational endpoints, the environment variables and the CLI break only in a major release,
+  with one exception: a fix for a security problem, or for one that loses data, may change a
+  default or refuse something that was accepted before, in any release.
+  [API stability](docs/API-STABILITY.md) has the list, the exception and the deprecation path.
 - **The schema contract is machine-guarded.** `docs/api/schema.graphql` is a snapshot and a
   test fails CI on any drift, so a breaking API change cannot arrive unnoticed in a patch.
 - **A CHANGELOG per release**, generated from Conventional Commits rather than written from
   memory, and an [upgrade note](docs/UPGRADING.md) for every release that needs you to do
   something - a new setting, a request that now fails. Most releases need neither.
-- **No migration step.** The backend creates and upgrades its own graph and governance
-  schema on start-up. There is nothing to run between versions.
-- **Rollback is a redeploy** of the previous digest. One caveat worth knowing before you
-  need it: a release rolled back onto a governance database that a *newer* release already
-  migrated refuses to start rather than writing a schema it does not understand - it fails
-  loudly instead of corrupting state, so take the backup in
-  [OPERATIONS §4](docs/OPERATIONS.md#4-backup--restore-the-graph-is-sensitive-data) first.
-- **The graph is derived state.** In the worst case it is rebuilt by re-ingesting the
-  feeds, so an upgrade gone wrong costs you history, not the map.
+- **Usually nothing to run.** The backend creates and upgrades its own graph and governance
+  schema on start-up. The few releases that need a command or a setting from you, patch
+  releases among them, have an upgrade note that says so.
+- **Rollback is a redeploy** of the previous digest, unless the upgrade changed what is
+  stored. So take the backup in
+  [OPERATIONS §4](docs/OPERATIONS.md#4-backup--restore-the-graph-is-sensitive-data) before
+  every upgrade. Three cases need more than the redeploy:
+  - A newer release has migrated the governance database. The older one then refuses to start
+    rather than write to a schema it does not understand: restore the backup.
+  - You go back to a release before 1.43.0. One consumer on the bus has to be
+    [deleted by hand](docs/UPGRADING.md#the-bus-has-a-second-consumer-for-the-reports-a-merge-gate-waits-on).
+  - You go back to a release before 1.39.4, and a tenant's name has capitals, spaces or
+    characters outside `[a-z0-9_]`. The governance stores have to
+    [come from the backup](docs/UPGRADING.md#a-tenant-has-one-spelling-from-authentication-on)
+    too.
+- **The graph is derived state; what people decided is not.** The feeds rebuild the graph.
+  The suppressions, the tickets, the verdicts, the history and the audit log are what the
+  backup is for.
 
 ### 3. Artefacts you can pin and verify
 
@@ -119,10 +130,10 @@ The practical recipe, in the order a release manager would want it:
    advisories.
 3. **Verify** the cosign signature, the SBOM and the provenance attestation as a gate in
    your own pipeline, so an unverifiable artefact fails your process rather than mine.
-4. **Read [UPGRADING.md](docs/UPGRADING.md)** for the target version - the releases that
-   need an action from you, and what it is - then the CHANGELOG for the rest. The
-   CHANGELOG is generated from commit subjects and states what changed in a line; it is
-   not where the operator instruction lives.
+4. **Read [UPGRADING.md](docs/UPGRADING.md)** for every version after the one you run, patch
+   releases included - which need an action from you, and what it is - then the CHANGELOG for
+   the rest. The CHANGELOG is generated from commit subjects and states what changed in a
+   line; it is not where the operator instruction lives.
 5. **Stage it**, then roll forward with the backup already taken.
 6. **Keep your configuration under your own change control.** The environment variables are
    part of the stable surface, so your `.env` or Helm values are a reviewable artefact that
@@ -151,8 +162,8 @@ maintainer to keep existing:
   the SBOM and provenance generation. A fork inherits a working pipeline: the release
   workflow derives its signing identity from whichever repository runs it, so a fork signs
   its own images without editing anything. What a fork does have to change is the published
-  image namespace, which is written out in `README.md`, `SECURITY.md`, `docs/MANUAL.md` and
-  the chart's `values.yaml`, along with the verification commands that name it.
+  image namespace, which is written out in the chart, the Compose files and the verification
+  commands: `git grep -l ghcr.io/luiacuaniello` lists every file.
 
 That is not a substitute for a second maintainer. It is what makes taking over possible
 rather than theoretical, and it is [worth contributing to](CONTRIBUTING.md).

@@ -59,7 +59,7 @@ func New(cidrs []string) (*Resolver, error) {
 		// to write "the one ingress in front of me".
 		addr, err := netip.ParseAddr(raw)
 		if err != nil {
-			return nil, fmt.Errorf("clientip: %q is neither a CIDR nor an address", raw)
+			return nil, fmt.Errorf("%q is neither a CIDR nor an address", raw)
 		}
 		r.trusted = append(r.trusted, netip.PrefixFrom(addr, addr.BitLen()))
 	}

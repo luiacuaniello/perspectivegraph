@@ -701,7 +701,7 @@ export interface Me {
 }
 
 // ApiError is an answer that says no. code is the engine's name for the reason, where it
-// gives one (from 1.44.2): what the page decides from. The message is for the reader.
+// gives one (from 1.45.0): what the page decides from. The message is for the reader.
 export class ApiError extends Error {
   readonly status: number;
   readonly code?: string;

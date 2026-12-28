@@ -3,7 +3,7 @@
 # database into /backups (./backups on the host) every BACKUP_HOURS (24), keeping the newest
 # BACKUP_KEEP (14).
 #
-#   (no argument)  the service: a dump now, then one every BACKUP_HOURS
+#   (no argument)  the service: a dump whenever the newest is BACKUP_HOURS old
 #   once           one dump, then exit:  docker compose run --rm backup once
 #   check          the healthcheck: is there a dump younger than BACKUP_HOURS + 1h?
 #
@@ -25,8 +25,11 @@ if [ "$hours" -lt 1 ] || [ "$keep" -lt 1 ]; then
 	exit 2
 fi
 
+# younger_than MINUTES: is there a dump younger than that?
+younger_than() { [ -n "$(find /backups -maxdepth 1 -name 'pg-graph-*.dump' -mmin "-$1")" ]; }
+
 if [ "${1:-}" = check ]; then
-	[ -n "$(find /backups -maxdepth 1 -name 'pg-graph-*.dump' -mmin -$((hours * 60 + 60)))" ]
+	younger_than $((hours * 60 + 60))
 	exit
 fi
 
@@ -56,7 +59,18 @@ if [ "${1:-}" = once ]; then
 	dump
 	exit
 fi
+# Looked at every five minutes, by the age of the newest dump: a restart of this container
+# then takes no extra one, which would push an older one out. A dump that fails is tried again
+# after five minutes, then ten, and so on up to BACKUP_HOURS: after a reboot the database can
+# come up later than this container, but a full disk stays full.
+retry=300
 while :; do
-	dump || true
-	sleep $((hours * 3600))
+	if younger_than $((hours * 60)) || dump; then
+		retry=300
+		sleep 300
+	else
+		sleep "$retry"
+		retry=$((retry * 2))
+		[ "$retry" -le $((hours * 3600)) ] || retry=$((hours * 3600))
+	fi
 done

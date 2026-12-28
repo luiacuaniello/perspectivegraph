@@ -90,7 +90,7 @@ func (a *API) listValidations(w http.ResponseWriter, r *http.Request) {
 		list = kept
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"validations": list,
+		"validations": orEmpty(list),
 		"metrics":     metrics,
 		"calibration": cal,
 		"persistent":  a.validation.Persistent(),

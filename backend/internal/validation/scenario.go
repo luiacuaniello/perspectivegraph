@@ -1,7 +1,7 @@
 package validation
 
 // Calibration self-test scenarios - the single source of truth shared by the
-// `genverdicts` CLI (which posts them over HTTP) and the in-process CI test (which
+// `genverdicts` CLI (which grades them, or posts them over HTTP) and the in-process CI test (which
 // Puts them and asserts the diagnosis). Each scenario draws verdicts from a KNOWN
 // reality so the calibration diagnostics can be checked against ground truth without
 // real vulnerable infrastructure. This validates the *instrument*, never the engine's

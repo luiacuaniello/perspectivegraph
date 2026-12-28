@@ -5,7 +5,10 @@ declares the **stable public surface** and the compatibility rules that govern i
 can build on it and know what a version bump means.
 
 > **As of 1.0 these rules are in force.** The surface below will not break without a
-> **major** bump, and every change is called out in the [CHANGELOG](../CHANGELOG.md).
+> **major** bump, with one exception: a fix for a security problem, or for one that loses
+> data, may change a default or refuse something that was accepted before, in a minor or a
+> patch release. Each one has a section in [UPGRADING.md](UPGRADING.md), with who is affected
+> and what to do. Every change is called out in the [CHANGELOG](../CHANGELOG.md).
 > The GraphQL schema was already held to them before 1.0 - it is machine-guarded, see
 > "Enforcement" - so this is a promise the tests have been keeping for some time, not one
 > made on the day.
@@ -41,7 +44,7 @@ can build on it and know what a version bump means.
 4. **Configuration.** The environment-variable **names and semantics** documented in
    [`.env.example`](../.env.example). A new opt-in knob with a safe default is minor;
    renaming or removing a variable, or changing a default in a way that alters behavior, is
-   breaking.
+   breaking, except in a fix of the kind named above.
 5. **CLI.** The subcommands `perspectivegraph help` lists, and their documented flags:
    `gate`, `ingest`, `redteam`, `mcp`, `awscollect`, `verify-audit` (`<file>`, or
    `-postgres` and `-tenant`), `seal-stores` (`-dry-run`), `copy-graph` (`-tenant`, `-all`,
@@ -61,6 +64,10 @@ can build on it and know what a version bump means.
 - **Anything marked experimental** in the schema or the docs.
 - **The Go packages under `internal/`** - implementation detail, not an importable API. No
   source-compatibility guarantee for code that imports them.
+- **The REST endpoints not named above**: `/suppressions`, `/tickets`, `/validations`,
+  `/remediation/pr`, `/gate/impact`, `/export/...` and `/ai/...` on the API port, and
+  `/connectors` on the ingest port. The manual describes them, and the CHANGELOG lists what
+  changes in them.
 - **Exact scores, orderings, and AI-generated wording.** The numbers move as the models and
   calibration improve; the *shape* of the response is what is stable, not the values.
 - **Log lines, the demo seed data, Helm chart internals, and metric label cardinality.**

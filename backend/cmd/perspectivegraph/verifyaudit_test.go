@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -14,6 +16,7 @@ import (
 	_ "github.com/lib/pq"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/audit"
+	"github.com/luiacuaniello/perspectivegraph/internal/cryptostore"
 	"github.com/luiacuaniello/perspectivegraph/internal/pgmigrate"
 )
 
@@ -57,7 +60,7 @@ func govDB(t *testing.T) (*sql.DB, string) {
 	}
 	t.Cleanup(func() { _, _ = admin.Exec(`DROP SCHEMA IF EXISTS ` + testSchema + ` CASCADE`) })
 
-	scoped := withSearchPath(t, dsn)
+	scoped := withSearchPath(t, dsn, testSchema)
 	db, err := sql.Open("postgres", scoped)
 	if err != nil {
 		t.Fatalf("scoped pool: %v", err)
@@ -76,11 +79,11 @@ func govDB(t *testing.T) (*sql.DB, string) {
 	return db, scoped
 }
 
-// withSearchPath returns dsn with the connection pinned to testSchema, in whichever of the
+// withSearchPath returns dsn with the connection pinned to schemas, in whichever of the
 // two DSN forms the caller used.
-func withSearchPath(t *testing.T, dsn string) string {
+func withSearchPath(t *testing.T, dsn, schemas string) string {
 	t.Helper()
-	const opt = "-c search_path=" + testSchema
+	opt := "-c search_path=" + schemas
 	if !strings.HasPrefix(dsn, "postgres://") && !strings.HasPrefix(dsn, "postgresql://") {
 		return dsn + " options='" + opt + "'"
 	}
@@ -241,6 +244,121 @@ func TestVerifyAuditStillReadsAFileChain(t *testing.T) {
 	}
 	if got := out.String(); !strings.Contains(got, "audit chain OK: 2 records verified") {
 		t.Errorf("got %q, want the 2-record OK line", got)
+	}
+}
+
+// "audit chain OK" is said of records that were read. A file that is not there - a mistyped
+// path, a deleted log, or the file of a deployment that keeps its log in the database - and
+// an empty one are errors, or a scheduled check would stay green after somebody removed the
+// log. Neither is called INVALID: nothing in the chain was found altered.
+func TestVerifyAuditRefusesALogThatIsNotThere(t *testing.T) {
+	dir := t.TempDir()
+	empty := filepath.Join(dir, "empty.log")
+	if err := os.WriteFile(empty, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(dir, "audti.log")
+	for _, tc := range []struct {
+		path, backend string
+		want          []string
+	}{
+		{missing, "file", []string{missing, "no such file"}},
+		{missing, "postgres", []string{missing, "verify-audit -postgres"}},
+		{empty, "file", []string{empty, "no records"}},
+		{dir, "file", []string{"could not be checked", "is a directory"}},
+	} {
+		t.Setenv("GOVERNANCE_BACKEND", tc.backend)
+		var out bytes.Buffer
+		err := runVerifyAudit([]string{tc.path}, &out)
+		if err == nil {
+			t.Errorf("%s, GOVERNANCE_BACKEND=%s: accepted, saying %q", tc.path, tc.backend, out.String())
+			continue
+		}
+		for _, want := range tc.want {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("GOVERNANCE_BACKEND=%s: got %q, want it to say %q", tc.backend, err, want)
+			}
+		}
+		if strings.Contains(err.Error(), "INVALID") || out.Len() > 0 {
+			t.Errorf("GOVERNANCE_BACKEND=%s: got %q and printed %q, want neither a verdict nor a report", tc.backend, err, out.String())
+		}
+	}
+}
+
+// The same for the log in the database: its chains are there from the first start, and hold
+// nothing until the first record. Chains that all hold nothing are no log in order.
+func TestVerifyAuditRefusesADatabaseWithNoRecords(t *testing.T) {
+	var out bytes.Buffer
+	err := reportChains(&out, []audit.ChainReport{{Legacy: true}, {}}, nil, false)
+	if err == nil || !strings.Contains(err.Error(), "no records") || strings.Contains(err.Error(), "INVALID") || out.Len() > 0 {
+		t.Errorf("got %v and printed %q, want an error that says there are no records, and no report", err, out.String())
+	}
+	if err := reportChains(&out, []audit.ChainReport{{Legacy: true}, {}, {Tenant: "acme", Records: 1}}, nil, false); err != nil {
+		t.Errorf("one record in one chain: %v", err)
+	}
+
+	// Somebody who asks about one tenant is told of that one: the system chain has records all the
+	// same, for a name mistyped too. A chain that retention emptied is there.
+	system := audit.ChainReport{Records: 40}
+	out.Reset()
+	err = reportChains(&out, []audit.ChainReport{system, {Tenant: "acmee"}}, nil, true)
+	if err == nil || !strings.Contains(err.Error(), `no records of tenant "acmee"`) || strings.Contains(err.Error(), "INVALID") || out.Len() > 0 {
+		t.Errorf("got %v and printed %q, want an error that names the tenant, and no report", err, out.String())
+	}
+	for _, r := range []audit.ChainReport{{Tenant: "acme", Records: 1}, {Tenant: "acme", Pruned: &audit.Checkpoint{}}} {
+		if err := reportChains(&out, []audit.ChainReport{system, r}, nil, true); err != nil {
+			t.Errorf("%+v: %v", r, err)
+		}
+	}
+
+	// Nor is a chain altered because the connection broke in the middle of it.
+	broken := fmt.Errorf("system chain: %w", &audit.NotRead{Err: io.ErrUnexpectedEOF})
+	err = reportChains(&out, []audit.ChainReport{{Records: 3}}, broken, false)
+	if err == nil || !strings.Contains(err.Error(), "could not be checked") || strings.Contains(err.Error(), "INVALID") {
+		t.Errorf("a connection that broke: %v, want an error that says the chain could not be checked", err)
+	}
+}
+
+// The key comes from where the server takes it, STORE_ENCRYPTION_KEY_FILE included: the
+// single-machine recipe hands it over as a file, and without it a sound sealed log would be
+// called INVALID. When the key is missing, the answer is about the key.
+func TestVerifyAuditReadsTheKeyAsTheServerDoes(t *testing.T) {
+	key := strings.Repeat("ab", 32)
+	sealer, err := cryptostore.New(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	path, keyFile := filepath.Join(dir, "audit.log"), filepath.Join(dir, "key")
+	if err := os.WriteFile(keyFile, []byte(key+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	log, err := audit.Open(path, audit.WithSealer(sealer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	log.Record(context.Background(), "view.graph", "token:abc123", "viewer", "acme", nil)
+	if err := log.Close(); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("STORE_ENCRYPTION_KEY", "")
+	for _, tc := range []struct{ file, want string }{
+		{keyFile, ""},
+		{filepath.Join(dir, "nowhere"), "STORE_ENCRYPTION_KEY_FILE is set to"},
+		{"", "set STORE_ENCRYPTION_KEY"},
+	} {
+		t.Setenv("STORE_ENCRYPTION_KEY_FILE", tc.file)
+		var out bytes.Buffer
+		err := runVerifyAudit([]string{path}, &out)
+		if tc.want == "" {
+			if err != nil || !strings.Contains(out.String(), "audit chain OK: 1 records verified") {
+				t.Errorf("STORE_ENCRYPTION_KEY_FILE=%s: %v, printed %q; want the log verified", tc.file, err, out.String())
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "INVALID") {
+			t.Errorf("STORE_ENCRYPTION_KEY_FILE=%q: %v; want an error that says %q and does not call the chain INVALID", tc.file, err, tc.want)
+		}
 	}
 }
 

@@ -144,7 +144,7 @@ func newSinks(cfg config.Config) (action.MultiSink, *impact.Ledger, *action.Repo
 		return nil, nil, nil, fmt.Errorf("PR_ATTRIBUTION %q is not diff|commit", cfg.PRAttribution)
 	}
 	sinks := action.MultiSink{
-		action.ConsoleSink{},
+		action.ConsoleSink{Draw: cfg.LogFormat != "json"},
 		action.NewGitHubCommenter(action.GitHubConfig{
 			Token:       cfg.GitHubToken,
 			BaseURL:     cfg.GitHubAPIURL,
@@ -198,7 +198,11 @@ func newSealers(cfg config.Config) (cryptostore.Sealer, *exportsign.Signer, erro
 	if err != nil {
 		return nil, nil, fmt.Errorf("store encryption: %w", err)
 	}
-	if sealer.Enabled() {
+	switch {
+	case sealer.Enabled() && cfg.GovernanceBackend == "postgres":
+		slog.Info("at-rest encryption: the details of the audit records are AES-256-GCM encrypted; " +
+			"the rest of the governance state is in the database, which has to encrypt it itself")
+	case sealer.Enabled():
 		slog.Info("at-rest encryption: governance stores + audit log are AES-256-GCM encrypted")
 	}
 	if cryptostore.IsPassphrase(cfg.StoreEncryptionKey) {
@@ -266,20 +270,17 @@ func openGovernancePool(ctx context.Context, cfg config.Config, cl *closers) (*s
 // openHistory opens the temporal history: one store, shared - the analyzer writes each pass,
 // the API reads it.
 func openHistory(cfg config.Config, govDB *sql.DB, sealer cryptostore.Sealer) (history.Temporal, error) {
-	var historyStore history.Temporal
 	if govDB != nil {
 		pgHistory, herr := history.NewPG(govDB, 0, 0)
 		if herr != nil {
 			return nil, fmt.Errorf("history store: %w", herr)
 		}
-		historyStore = pgHistory
 		slog.Info("history store: postgres-backed")
-	} else {
-		fileHistory, herr := history.New(cfg.HistoryPath, history.WithSealer(sealer))
-		if herr != nil {
-			return nil, fmt.Errorf("history store: %w", herr)
-		}
-		historyStore = fileHistory
+		return pgHistory, nil
+	}
+	historyStore, herr := history.New(cfg.HistoryPath, history.WithSealer(sealer))
+	if herr != nil {
+		return nil, fmt.Errorf("history store: %w", herr)
 	}
 	if historyStore.Persistent() {
 		slog.Info("history store: file-backed", "path", cfg.HistoryPath)
@@ -369,7 +370,7 @@ func newAnalyzer(cfg config.Config, manager *graph.Manager, sinks action.MultiSi
 		analyzerSvc.WithPassObserver(attribution)
 	}
 	if cfg.GraphTTL > 0 {
-		slog.Info("staleness pruning enabled - assets not re-observed within the TTL are removed (leader only)", "ttl", cfg.GraphTTL)
+		slog.Info("staleness pruning enabled - assets not re-observed within the TTL are removed", "ttl", cfg.GraphTTL)
 	}
 	if cfg.AnalyzerIncremental {
 		slog.Info("incremental analysis enabled - patching a resident snapshot with per-pass deltas instead of re-reading the whole graph")
@@ -423,7 +424,7 @@ func openAuditLog(ctx context.Context, cfg config.Config, govDB *sql.DB, sealer 
 			slog.Info("audit log enabled (postgres, a chain per tenant)")
 			go auditAnchors(ctx, alog, auditAnchorEvery, elector)
 			if cfg.AuditRetention > 0 {
-				go auditRetention(ctx, alog, cfg.AuditRetention, elector)
+				go auditRetention(ctx, alog.PruneBefore, cfg.AuditRetention, elector)
 				slog.Info("audit retention enabled - records older than this are pruned, oldest first (leader only)",
 					"retention", cfg.AuditRetention)
 			}
@@ -448,6 +449,9 @@ func openAuditLog(ctx context.Context, cfg config.Config, govDB *sql.DB, sealer 
 			auditRec = reads
 			slog.Info("audit: repeated reads folded into one record per window", "window", cfg.AuditReadsWindow)
 		}
+	} else {
+		slog.Warn("audit log: off - nobody's reads, exports or changes are recorded, not even in memory " +
+			"(set AUDIT_LOG_PATH, or GOVERNANCE_BACKEND=postgres)")
 	}
 	return auditRec, nil
 }
@@ -511,7 +515,7 @@ func newIngestAuth(cfg config.Config) (*clientip.Resolver, *auth.HMACVerifier, e
 	// separately and disagreed, which is how a spoofed header walked past the lockout.
 	ips, err := clientip.New(cfg.TrustedProxyCIDRs)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("TRUSTED_PROXY_CIDRS: %w", err)
 	}
 	if ips.TrustsAny() {
 		slog.Info("trusted proxies configured: X-Forwarded-For is honoured from them",
@@ -626,6 +630,13 @@ func newLimiters(cfg config.Config, ips *clientip.Resolver) (forIngest, forAPI, 
 	// a fifth of the minute's allowance lets someone ask a follow-up without waiting.
 	aiLimiter := ratelimit.New(cfg.AIRatePerMin/60, max(1, int(cfg.AIRatePerMin/5))).WithClientIP(ips)
 	return ingestLimiter, apiLimiter, aiLimiter
+}
+
+// newIngestServer builds the webhook. What it logs and what its limiter counts name a sender by
+// the same address.
+func newIngestServer(bus ingestion.Publisher, hmac *auth.HMACVerifier, rec audit.Recorder, limiter *ratelimit.Limiter, ips *clientip.Resolver) *ingestion.Server {
+	return ingestion.NewServer(bus, ingestCollectors()...).
+		WithHMAC(hmac).WithAudit(rec).WithRateLimit(limiter).WithClientIP(ips)
 }
 
 // openGovernanceStores opens the triage records: suppressions, tickets and red-team/BAS
@@ -829,10 +840,18 @@ func serve(ctx context.Context, wg *sync.WaitGroup, fatal context.CancelCauseFun
 		slog.Info("metrics on a separate listener - not on the API port", "addr", cfg.MetricsAddr)
 	}
 
-	scheme := "http"
-	if cfg.TLSCertFile != "" && cfg.TLSKeyFile != "" {
-		scheme = "https"
-	}
 	slog.Info("perspectivegraph running",
-		"api", cfg.APIAddr, "ingest", cfg.IngestAddr, "graph", backend, "scheme", scheme)
+		"api", cfg.APIAddr, "ingest", cfg.IngestAddr, "graph", backend, "scheme", servedScheme(cfg.TLSCertFile, cfg.TLSKeyFile))
+}
+
+// servedScheme is what the API and ingest speak, as serveHTTP decides it. One file without the
+// other looks like HTTPS in the configuration and is plain HTTP, so it gets a line of its own.
+func servedScheme(certFile, keyFile string) string {
+	switch {
+	case certFile != "" && keyFile != "":
+		return "https"
+	case certFile != "" || keyFile != "":
+		slog.Warn("only one of TLS_CERT_FILE and TLS_KEY_FILE is set: the API and ingest speak plain HTTP, HTTPS needs both")
+	}
+	return "http"
 }

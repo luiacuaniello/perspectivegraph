@@ -40,6 +40,14 @@ type ChainReport struct {
 	Pruned *Checkpoint
 }
 
+// NotRead is what kept a verifier from reading a chain to its end: a file that may not be
+// opened, a connection that broke. It says nothing of the chain, so it is no sign that a
+// record was altered.
+type NotRead struct{ Err error }
+
+func (e *NotRead) Error() string { return e.Err.Error() }
+func (e *NotRead) Unwrap() error { return e.Err }
+
 // VerifyPG walks every audit chain in the database, as VerifyChainsPG does, and reports how
 // many records held.
 func VerifyPG(ctx context.Context, db *sql.DB, opts ...Option) (records int, err error) {
@@ -82,7 +90,7 @@ func verifyChains(ctx context.Context, db *sql.DB, only []string, open func([]by
 	// chain nobody touched.
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
-		return nil, err
+		return nil, &NotRead{Err: err}
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -102,7 +110,7 @@ func verifyChains(ctx context.Context, db *sql.DB, only []string, open func([]by
 
 	chained, err := hasChains(ctx, tx)
 	if err != nil {
-		return nil, err
+		return nil, &NotRead{Err: err}
 	}
 	// The system chain first: its anchors say where every other chain must reach.
 	anchors := anchorsRead{chains: map[string]*head{}}
@@ -126,7 +134,7 @@ func verifyChains(ctx context.Context, db *sql.DB, only []string, open func([]by
 	tenants := only
 	if tenants == nil {
 		if tenants, err = everyChain(ctx, tx, anchors); err != nil {
-			return done(fmt.Errorf("list the audit chains: %w", err))
+			return done(fmt.Errorf("list the audit chains: %w", &NotRead{Err: err}))
 		}
 	}
 	for _, tenant := range tenants {
@@ -215,7 +223,7 @@ func walk(ctx context.Context, q queryer, c chainRef, open func([]byte) ([]byte,
 	rep := ChainReport{Tenant: c.tenant, Legacy: c.legacy}
 	cp, err := c.checkpoint(ctx, q)
 	if err != nil {
-		return rep, fmt.Errorf("%s: read the retention checkpoint: %w", c, err)
+		return rep, fmt.Errorf("%s: read the retention checkpoint: %w", c, &NotRead{Err: err})
 	}
 	prev := ""
 	var expectSeq int64 = 1
@@ -227,7 +235,7 @@ func walk(ctx context.Context, q queryer, c chainRef, open func([]byte) ([]byte,
 
 	rows, err := c.records(ctx, q)
 	if err != nil {
-		return rep, fmt.Errorf("%s: %w", c, err)
+		return rep, fmt.Errorf("%s: %w", c, &NotRead{Err: err})
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
@@ -273,7 +281,7 @@ func walk(ctx context.Context, q queryer, c chainRef, open func([]byte) ([]byte,
 		rep.Records++
 	}
 	if err := rows.Err(); err != nil {
-		return rep, fmt.Errorf("%s: %w", c, err)
+		return rep, fmt.Errorf("%s: %w", c, &NotRead{Err: err})
 	}
 	return rep, nil
 }
@@ -413,6 +421,9 @@ func everyChain(ctx context.Context, q queryer, anchors anchorsRead) ([]string, 
 
 func openFields(b []byte, sealer sealerLike) ([]byte, error) {
 	if sealer == nil || !sealer.Enabled() {
+		if sealedFields(b) {
+			return nil, cryptostore.ErrSealed
+		}
 		return b, nil
 	}
 	// Fields written before the key are the record's own JSON - an object, or null for a
