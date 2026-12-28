@@ -22,7 +22,7 @@ import CommitVerdictView from "./components/CommitVerdictView";
 import ShortcutsDialog from "./components/ShortcutsDialog";
 import ThemeToggle from "./components/ThemeToggle";
 import { InfoIcon } from "./components/icons";
-import { hasRuntimeToken, signOut } from "./api/client";
+import { hasRuntimeToken, signOut, trouble } from "./api/client";
 import { hashFor, parseHash, type CommitRef } from "./routeHash";
 import { plainKey } from "./keyboard";
 
@@ -80,8 +80,9 @@ export default function App() {
   // application's label. Deriving closes that window by construction: data for another
   // scope or route simply is not this one's data.
   const [graphFetch, setGraphFetch] = useState<{ key: string; data: GraphData } | null>(null);
-  // The key of a fetch that failed, so the loading line stops; the error banner says why.
-  const [graphFailed, setGraphFailed] = useState<string | null>(null);
+  // A fetch that failed, and why: said where the graph would be. The banner is about the
+  // dashboard's own data, and goes at the next poll that answers.
+  const [graphFailed, setGraphFailed] = useState<{ key: string; why: string } | null>(null);
   // Triage: hide suppressed paths by default; bump reloadKey to refetch after a
   // suppress / un-suppress so the board reflects the decision immediately.
   const [showSuppressed, setShowSuppressed] = useState(false);
@@ -144,16 +145,23 @@ export default function App() {
 
   useEffect(() => {
     let alive = true;
-    let lastFp = "";
+    let shown: string | null = null; // the fingerprint of the data on screen
+    let loading = false;
 
-    const refreshFull = () =>
-      fetchDashboard(app || undefined)
-        .then((d) => {
-          if (!alive) return;
-          setData(d);
-          setError(null);
-        })
-        .catch((e) => alive && setError(String(e.message ?? e)));
+    const load = async (fp: string) => {
+      if (loading) return; // one at a time: on a large estate a full load outlasts a poll
+      loading = true;
+      try {
+        const d = await fetchDashboard(app || undefined);
+        if (!alive) return;
+        setData(d);
+        setError(null);
+        // Only now: a load that failed is owed another, however still the graph is.
+        shown = fp;
+      } finally {
+        loading = false;
+      }
+    };
 
     // The temporal view is light and evolves on a steady graph, so poll it on its
     // own cadence rather than only on the (heavy) dashboard refetch.
@@ -162,7 +170,8 @@ export default function App() {
         .then((h) => alive && setHistory(h))
         .catch(() => {});
 
-    // Poll the cheap fingerprint; only re-pull the full dashboard when it moves.
+    // Poll the cheap fingerprint; only re-pull the full dashboard when it moves. Asked
+    // before the data, never after: a change between the two is then seen by the next poll.
     const poll = () =>
       fetchStatus()
         .then((s) => {
@@ -170,29 +179,18 @@ export default function App() {
           if (s.analyzedAt) setAnalyzedAt(s.analyzedAt);
           setPruned({ nodes: s.prunedNodes ?? 0, edges: s.prunedEdges ?? 0 });
           const fp = statusFingerprint(s);
-          if (fp !== lastFp) {
-            lastFp = fp;
-            return refreshFull();
-          }
+          if (fp !== shown) return load(fp);
+          // Nothing moved, and the backend answers: what went wrong before is over.
+          setError(null);
         })
-        .catch((e) => alive && setError(String(e.message ?? e)));
+        .catch((e) => alive && setError(trouble(e)));
 
-    // Initial: one full load, then prime the fingerprint so polls stay cheap.
-    refreshFull().then(() =>
-      fetchStatus()
-        .then((s) => {
-          lastFp = statusFingerprint(s);
-          if (!alive) return;
-          if (s.analyzedAt) setAnalyzedAt(s.analyzedAt);
-          setPruned({ nodes: s.prunedNodes ?? 0, edges: s.prunedEdges ?? 0 });
-        })
-        .catch(() => {}),
-    );
-    refreshHistory();
-    const t = setInterval(() => {
+    const refresh = () => {
       poll();
       refreshHistory();
-    }, POLL_MS);
+    };
+    refresh();
+    const t = setInterval(refresh, POLL_MS);
     return () => {
       alive = false;
       clearInterval(t);
@@ -244,7 +242,8 @@ export default function App() {
   const routeIds = useMemo(() => (routeKey ? routeKey.split("\u0000") : undefined), [routeKey]);
   const graphKey = `${app}\u0001${routeKey}`;
   const graphData = graphFetch && graphFetch.key === graphKey ? graphFetch.data : null;
-  const graphLoading = graphOpen && !!routeIds && !graphData && graphFailed !== graphKey;
+  const graphTrouble = graphFailed?.key === graphKey ? graphFailed.why : null;
+  const graphLoading = graphOpen && !!routeIds && !graphData && !graphTrouble;
 
   const pathNeighbourhood = useMemo(() => {
     if (!graphData || !selected) return { nodes: [], edges: [] };
@@ -275,9 +274,7 @@ export default function App() {
         if (!stale) setGraphFetch({ key: graphKey, data });
       },
       (e) => {
-        if (stale) return;
-        setError(String(e.message ?? e));
-        setGraphFailed(graphKey);
+        if (!stale) setGraphFailed({ key: graphKey, why: trouble(e) });
       },
     );
     return () => {
@@ -400,7 +397,7 @@ export default function App() {
           <div className="flex flex-wrap items-center gap-2">
             {error && (
               <span className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-[12px] text-amber-700">
-                backend unreachable: {error}
+                {error}
               </span>
             )}
             {view === "today" && intro.dismissed && (
@@ -538,13 +535,20 @@ export default function App() {
                           {graphLoading && (
                             <div className="grid h-full place-items-center text-xs text-muted">Loading the graph around this route…</div>
                           )}
-                          <GraphCanvas
-                            nodes={pathNeighbourhood.nodes}
-                            edges={pathNeighbourhood.edges}
-                            highlightNodes={highlightNodes}
-                            highlightEdges={highlightEdges}
-                            route={routeIds}
-                          />
+                          {graphTrouble ? (
+                            // Not an empty canvas: that reads as a route with nothing around it.
+                            <div role="alert" className="grid h-full place-items-center px-4 text-center text-xs text-flag">
+                              The graph around this route could not be loaded: {graphTrouble}
+                            </div>
+                          ) : (
+                            <GraphCanvas
+                              nodes={pathNeighbourhood.nodes}
+                              edges={pathNeighbourhood.edges}
+                              highlightNodes={highlightNodes}
+                              highlightEdges={highlightEdges}
+                              route={routeIds}
+                            />
+                          )}
                         </Suspense>
                       </div>
                     </div>

@@ -1,8 +1,11 @@
-import { fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as client from "../api/client";
 import ExportMenu from "./ExportMenu";
 
 describe("ExportMenu", () => {
+  afterEach(() => vi.restoreAllMocks());
+
   it("keeps the downloads behind one control, each saying who it is for", () => {
     render(<ExportMenu canExport showPlayground />);
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
@@ -14,8 +17,58 @@ describe("ExportMenu", () => {
       "SIEM enrichmentPer-asset risk for Splunk, Elastic, Sentinel · NDJSON",
       "GraphQL playground ↗Query the API directly",
     ]);
-    expect(items[0]).toHaveAttribute("download", "perspectivegraph-oscal.json");
-    expect(items[1]).toHaveAttribute("download", "perspectivegraph-enrichment.ndjson");
+  });
+
+  it("saves the one that is chosen, then closes", async () => {
+    const download = vi.spyOn(client, "downloadExport").mockResolvedValue();
+    render(<ExportMenu canExport showPlayground={false} />);
+    fireEvent.click(screen.getByRole("button", { name: "Export" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /SIEM/ }));
+    await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());
+    expect(download.mock.calls).toEqual([["ndjson"]]);
+  });
+
+  it("stays open to say why an export was not saved, until it is tried again", async () => {
+    vi.spyOn(client, "downloadExport").mockRejectedValue(new TypeError("Failed to fetch"));
+    render(<ExportMenu canExport showPlayground={false} />);
+    fireEvent.click(screen.getByRole("button", { name: "Export" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /OSCAL/ }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Not saved: backend unreachable: Failed to fetch");
+    fireEvent.click(screen.getByRole("button", { name: "Export" }));
+    fireEvent.click(screen.getByRole("button", { name: "Export" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("prepares one file at a time, and says that it does", async () => {
+    let arrive = () => {};
+    const download = vi.spyOn(client, "downloadExport").mockReturnValue(new Promise((resolve) => (arrive = resolve)));
+    render(<ExportMenu canExport showPlayground={false} />);
+    fireEvent.click(screen.getByRole("button", { name: "Export" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /OSCAL/ }));
+    expect(screen.getByRole("status")).toHaveTextContent("Preparing the file");
+    fireEvent.click(screen.getByRole("menuitem", { name: /OSCAL/ }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /SIEM/ }));
+    expect(download).toHaveBeenCalledTimes(1);
+
+    arrive();
+    await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "Export" }));
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("menuitem", { name: /SIEM/ }));
+    expect(download).toHaveBeenCalledTimes(2);
+  });
+
+  it("comes back to say that an export failed after the menu was closed", async () => {
+    let fail: (e: Error) => void = () => {};
+    vi.spyOn(client, "downloadExport").mockReturnValue(new Promise((_, reject) => (fail = reject)));
+    render(<ExportMenu canExport showPlayground={false} />);
+    fireEvent.click(screen.getByRole("button", { name: "Export" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /OSCAL/ }));
+    fireEvent.mouseDown(document.body);
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    fail(new TypeError("Failed to fetch"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Not saved: backend unreachable: Failed to fetch");
+    expect(screen.getByRole("menuitem", { name: /OSCAL/ })).toBeEnabled();
   });
 
   it("closes on Escape", () => {

@@ -61,7 +61,7 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: Elevated 401/403 rate on the API
+          summary: Many refused credentials on the API or ingest
           description: Possible credential stuffing or a misconfigured client; cross-check the audit log auth.deny events.
 
       - alert: PerspectiveGraphHTTPErrorRatio
@@ -71,7 +71,7 @@ groups:
           severity: warning
         annotations:
           summary: API 5xx error ratio above 5%
-          description: The backend is returning server errors; check its logs and the database/bus health.
+          description: The backend is returning server errors; check its logs and the database/bus health, and the identity provider if perspectivegraph_auth_denied_total{reason="unverified_credential"} is rising.
 
       - alert: PerspectiveGraphBusDisconnected
         # Reconnects are retried for ever, so a bus that never comes back does not end the

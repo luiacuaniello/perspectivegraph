@@ -111,7 +111,7 @@ mode is `verify-full`, and libpq's own `PGSSLROOTCERT` points the driver at the 
 | `TLS_KEY_FILE`<br>Default: none<br>Helm: `backend.tls.secretName` | The key for `TLS_CERT_FILE`. |
 | `METRICS_ADDR`<br>Default: none<br>Helm: `backend.metricsAddr` | Moves Prometheus `/metrics` off the API port. Recommended in production: some series carry a `tenant` label, so on a reachable API port anyone can list the tenants. |
 | `CORS_ALLOWED_ORIGINS`<br>Default: `http://localhost:5173,http://localhost:3000`<br>Helm: `backend.corsAllowedOrigins` | Browser origins allowed to call the API. Set your dashboard's origin in production; an empty value allows none, `*` allows any. |
-| `TRUSTED_PROXY_CIDRS`<br>Default: none<br>Helm: `backend.trustedProxyCidrs` | The proxies in front of the backend, whose `X-Forwarded-For` is believed. Set it behind a proxy, or every request looks like the proxy's and one attacker's failed logins lock everyone out. Leave it empty without one. |
+| `TRUSTED_PROXY_CIDRS`<br>Default: none<br>Helm: `backend.trustedProxyCidrs` | The proxies in front of the backend, whose `X-Forwarded-For` is believed; the dashboard's own nginx is one. Set it behind a proxy, or every request looks like the proxy's and one attacker's guesses lock everyone out. Leave it empty without one. |
 | `GRAPHQL_INTROSPECTION`<br>Default: follows authentication<br>Helm: `backend.graphqlIntrospection` | Whether the schema can be queried: on while the API is open, off once it needs a credential. `on` or `off` overrides it. |
 | `LOG_LEVEL`<br>Default: `info`<br>Helm: `backend.logLevel` | `debug`, `info`, `warn` or `error`. |
 | `LOG_FORMAT`<br>Default: `text`<br>Helm: `backend.logFormat` | `json` for a log pipeline. |
@@ -142,16 +142,16 @@ spans nobody sees. [Running it](running.md#tracing) says what a trace holds.
 | `API_TOKENS`<br>Default: none<br>Helm: `auth.apiTokens` | *Secret.* Bearer tokens, comma-separated, each `token:role[:tenant[:expiry[:apps]]]`; the role is `viewer`, `operator` or `admin`. A token can be stored as `sha256$<hex>` so only its hash sits at rest. [Security](security.md) has the details. |
 | `API_ANONYMOUS_ROLE`<br>Default: none<br>Helm: `auth.anonymousRole` | `viewer` publishes the instance read-only: a request with no credential gets that role instead of a 401. Writes stay admin-only. Only for data meant to be public. |
 | `API_RATE_RPS`<br>Default: `60`<br>Helm: `auth.apiRateRps` | Requests per second per client IP on the API. `0` disables the limit. |
-| `AUTH_LOCKOUT_THRESHOLD`<br>Default: `50`<br>Helm: `backend.authLockoutThreshold` | Failed logins from one IP within 5 minutes before it is locked out for 15. `0` disables it. |
-| `OIDC_JWKS_URL`<br>Default: none<br>Helm: `auth.oidc.jwksUrl` | Turns on SSO: RS256 tokens are verified against these keys. Then `OIDC_ISSUER` and `OIDC_AUDIENCE` are required, and the backend refuses to start without them. |
+| `AUTH_LOCKOUT_THRESHOLD`<br>Default: `50`<br>Helm: `backend.authLockoutThreshold` | Different wrong credentials from one IP within 5 minutes before it is locked out for 15. The same one sent again counts once, an expired one not at all. `0` disables it. |
+| `OIDC_JWKS_URL`<br>Default: none<br>Helm: `auth.oidc.jwksUrl` | Turns on SSO: tokens signed with RSA or EC keys (RS256/384/512, ES256/384/512) are verified against these. Then `OIDC_ISSUER` and `OIDC_AUDIENCE` are required, and the backend refuses to start without them. |
 | `OIDC_ISSUER`<br>Default: none<br>Helm: `auth.oidc.issuer` | The issuer the tokens must name. Required with `OIDC_JWKS_URL`. |
-| `OIDC_AUDIENCE`<br>Default: none<br>Helm: `auth.oidc.audience` | The audience the tokens must carry. Required with `OIDC_JWKS_URL`. |
+| `OIDC_AUDIENCE`<br>Default: none<br>Helm: `auth.oidc.audience` | The audience the tokens must carry. Required with `OIDC_JWKS_URL`. Most providers issue an access token for it only when asked to ([SSO login](security.md#multi-tenant-isolation--sso-login)). |
 | `OIDC_CLIENT_ID`<br>Default: none<br>Helm: `auth.oidc.clientId` | With `OIDC_AUTHORIZE_URL`, shows "Sign in with SSO" on the dashboard. Not a secret. |
 | `OIDC_AUTHORIZE_URL`<br>Default: none<br>Helm: `auth.oidc.authorizeUrl` | The IdP's authorization endpoint, where "Sign in with SSO" sends the browser. |
-| `OIDC_TOKEN_URL`<br>Default: none<br>Helm: `auth.oidc.tokenUrl` | The IdP's token endpoint. When set, the dashboard uses Authorization Code with PKCE; the IdP must allow CORS from the dashboard's origin. |
-| `OIDC_SCOPES`<br>Default: `openid profile email`<br>Helm: `auth.oidc.scopes` | The scopes the dashboard asks for at sign-in. |
+| `OIDC_TOKEN_URL`<br>Default: none<br>Helm: `auth.oidc.tokenUrl` | The IdP's token endpoint. When set, the dashboard uses Authorization Code with PKCE. The page itself calls it, so the dashboard's container reads this too, to allow the address in the page's policy, and the IdP must accept requests from the dashboard's origin ([SSO login](security.md#multi-tenant-isolation--sso-login)). |
+| `OIDC_SCOPES`<br>Default: `openid profile email`<br>Helm: `auth.oidc.scopes` | The scopes the dashboard asks for at sign-in. In Entra, add the one of the API that `OIDC_AUDIENCE` names. |
 | `OIDC_LOGOUT_URL`<br>Default: none<br>Helm: `auth.oidc.logoutUrl` | The IdP's end-session endpoint, so "Sign out" ends the IdP session too. |
-| `OIDC_GROUP_ROLES`<br>Default: none<br>Helm: `auth.oidc.groupRoles` | Maps directory groups to roles, e.g. `pg-viewers=viewer,pg-admins=admin`. Without it or a role claim, a signed-in user gets no access. |
+| `OIDC_GROUP_ROLES`<br>Default: none<br>Helm: `auth.oidc.groupRoles` | Maps directory groups to roles, e.g. `pg-viewers=viewer,pg-admins=admin`. The provider has to be told to send them ([how](security.md#choosing-between-sso-and-static-tokens)). Without it or a role claim, a signed-in user gets no access. |
 | `OIDC_DEFAULT_ROLE`<br>Default: none<br>Helm: `auth.oidc.defaultRole` | A role for every user the IdP signs in, mapped group or not. A deliberate widening, logged at startup. |
 | `OIDC_ROLE_CLAIM`<br>Default: `role`<br>Helm: `auth.oidc.roleClaim` | Claim names, for directories that namespace them (Auth0 and Entra often do). |
 | `OIDC_GROUPS_CLAIM`<br>Default: `groups`<br>Helm: `auth.oidc.groupsClaim` | The claim that lists a user's groups, read by `OIDC_GROUP_ROLES`. |

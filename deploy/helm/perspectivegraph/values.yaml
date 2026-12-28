@@ -43,13 +43,15 @@ backend:
   # Move Prometheus /metrics off the API port, e.g. "127.0.0.1:9090". See
   # docs/OPERATIONS.md - the series carry a tenant label.
   metricsAddr: ""
-  # Reverse proxies in front of the backend (CIDRs or addresses, comma-separated).
-  # Empty = trust none: per-IP controls key on the peer and X-Forwarded-For is ignored.
-  # An ingress DOES sit in front in this chart, so set it to the ingress controller's
-  # pod CIDR if you want per-client rate limiting and lockout rather than per-ingress.
   # "on" | "off" | "" (follow the auth posture: on while open, off once authenticated).
   graphqlIntrospection: ""
+  # Reverse proxies in front of the backend (CIDRs or addresses, comma-separated).
+  # Empty = trust none: per-IP controls key on the peer and X-Forwarded-For is ignored.
+  # In this chart two of them DO sit in front, the ingress controller and the dashboard's
+  # nginx, so set it to the pod CIDR that holds both if you want rate limiting and lockout
+  # per client rather than one for everybody who comes through them.
   trustedProxyCidrs: ""
+  # Different wrong credentials from one address before it is locked out (backend default 50).
   authLockoutThreshold: ""
   exfilAlertThreshold: ""
   coverageStaleAfter: ""
@@ -445,6 +447,9 @@ auth:
   # SPA-facing coordinates the dashboard login gate reads from GET /auth/config to
   # run the Authorization-Code + PKCE flow; leave empty to keep the bearer-token
   # login. (issuer/audience/jwksUrl drive server-side token verification.)
+  # The page itself calls tokenUrl: the chart adds it to the dashboard's
+  # Content-Security-Policy, and the IdP must accept requests from the dashboard's origin
+  # and issue an access token that is a JWT for `audience` (docs/manual/security.md).
   oidc:
     issuer: ""
     audience: ""

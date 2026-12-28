@@ -700,29 +700,83 @@ export interface Me {
   canWrite: boolean;
 }
 
-// CredentialRejected is a 401 from /auth/me: the token this tab holds is wrong, expired or
-// revoked. Distinct from every other failure, which says nothing about the credential.
-export class CredentialRejected extends Error {}
-
-// fetchMe returns null when the answer is unknown - a backend older than /auth/me, or a
-// network failure - so the caller keeps its best guess instead of treating it as a verdict.
-export async function fetchMe(): Promise<Me | null> {
-  const headers: Record<string, string> = { Accept: "application/json" };
-  const token = authToken();
-  if (token) headers.Authorization = `Bearer ${token}`;
-  let res: Response;
-  try {
-    res = await fetch("/auth/me", { headers });
-  } catch {
-    return null;
+// ApiError is an answer that says no. code is the engine's name for the reason, where it
+// gives one (from 1.44.2): what the page decides from. The message is for the reader.
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
   }
-  if (res.status === 401) throw new CredentialRejected("credential not accepted");
-  if (!res.ok) return null;
+}
+
+// trouble says what stopped a request. "Unreachable" is kept for a backend that did not
+// answer: one that turned this address away, or cannot check a sign-in while the identity
+// provider is down, says so itself.
+export function trouble(e: unknown): string {
+  const message = e instanceof Error ? e.message : String(e);
+  const answered = e instanceof ApiError && (!!e.code || e.status < 502);
+  return answered ? message : `backend unreachable: ${message}`;
+}
+
+let turnedAway: ((why: ApiError) => void) | null = null;
+
+// onTurnedAway tells the login gate that the API refused this tab's credential, whichever
+// request met the refusal. The credential is already gone by then.
+export function onTurnedAway(tell: (why: ApiError) => void): () => void {
+  turnedAway = tell;
+  return () => {
+    if (turnedAway === tell) turnedAway = null;
+  };
+}
+
+// ask sends every request of the page: this tab's credential goes with it, and an answer
+// that turns the credential away ends the session. An expired token used to stay: the page
+// said "backend unreachable" and went on asking with it every few seconds, which the engine
+// counted as guessing until it locked the address out, for everybody behind it.
+async function ask(path: string, init: RequestInit = {}, name = "HTTP"): Promise<Response> {
+  const token = authToken();
+  const headers = { ...(init.headers as Record<string, string>) };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(path, { ...init, headers });
+  if (res.ok) return res;
+
+  // The sign-in's refusals and GraphQL's have one shape, the REST endpoints' another.
+  const body = (await res.json().catch(() => null)) as {
+    error?: string;
+    errors?: { message?: string; extensions?: { code?: string } }[];
+  } | null;
+  const first = body?.errors?.[0];
+  const no = new ApiError(first?.message ?? body?.error ?? `${name} ${res.status}`, res.status, first?.extensions?.code);
+  // A 401 in another shape is not the API's: it comes from something in front of it, whose
+  // session this token is not. A 403 with a code is about who is asking; without one, about
+  // what they asked for.
+  const credential = (res.status === 401 && !!first) || no.code === "insufficient_role" || no.code === "no_tenant";
+  // Only a credential this tab was given can be withdrawn here: a build-time token would
+  // come straight back. And only the one still in use: the answer to a request sent before
+  // a new sign-in is not about the new one.
+  if (credential && hasRuntimeToken() && authToken() === token) {
+    clearAuthToken();
+    turnedAway?.(no);
+  }
+  throw no;
+}
+
+// fetchMe returns null when this backend has no answer - one older than /auth/me, or a
+// refused credential - so the caller keeps its best guess instead of treating it as a
+// verdict. It throws when the answer may still come: a backend that is starting, one that
+// cannot check a sign-in while the identity provider is down, or an address that has asked
+// too much or is locked out for a while.
+export async function fetchMe(): Promise<Me | null> {
   try {
-    return (await res.json()) as Me;
-  } catch {
+    const res = await ask("/auth/me", { headers: { Accept: "application/json" } });
     // An unproxied path falls through to the SPA and answers index.html with a 200.
-    return null;
+    return (await res.json().catch(() => null)) as Me | null;
+  } catch (e) {
+    if (e instanceof ApiError && e.status < 500 && e.status !== 429) return null;
+    throw e;
   }
 }
 
@@ -736,7 +790,7 @@ export async function signOut(): Promise<void> {
   clearAuthToken();
   const oidc = cfg?.oidc;
   if (oidc?.logoutUrl && oidc.clientId) {
-    const u = new URL(oidc.logoutUrl);
+    const u = new URL(oidc.logoutUrl, window.location.origin);
     u.searchParams.set("client_id", oidc.clientId);
     u.searchParams.set("post_logout_redirect_uri", window.location.origin + window.location.pathname);
     window.location.href = u.toString();
@@ -746,17 +800,17 @@ export async function signOut(): Promise<void> {
 }
 
 async function gql<T>(query: string, variables?: Record<string, unknown>): Promise<T> {
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  const token = authToken();
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetch(ENDPOINT, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(variables ? { query, variables } : { query }),
-  });
-  if (!res.ok) throw new Error(`GraphQL HTTP ${res.status}`);
+  const res = await ask(
+    ENDPOINT,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(variables ? { query, variables } : { query }),
+    },
+    "GraphQL HTTP",
+  );
   const body = await res.json();
-  if (body.errors?.length) throw new Error(body.errors[0].message);
+  if (body.errors?.length) throw new ApiError(body.errors[0].message, res.status);
   return body.data as T;
 }
 
@@ -782,8 +836,19 @@ export function humanDuration(seconds: number): string {
   return `${d < 10 ? d.toFixed(1) : Math.round(d)}d`;
 }
 
-// Same-origin download URLs for the SIEM (NDJSON) and compliance (OSCAL) exports.
-export const exportUrl = (kind: "ndjson" | "oscal") => `/export/${kind}`;
+// The SIEM (NDJSON) and compliance (OSCAL) exports, saved as a file. Fetched rather than
+// linked: a link carries no credential, so on an instance with sign-in the download failed.
+const EXPORT_FILES = { ndjson: "perspectivegraph-enrichment.ndjson", oscal: "perspectivegraph-oscal.json" };
+
+export async function downloadExport(kind: keyof typeof EXPORT_FILES): Promise<void> {
+  const res = await ask(`/export/${kind}`);
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(await res.blob());
+  link.download = EXPORT_FILES[kind];
+  link.click();
+  // Not at once: some browsers read the address after the click returns.
+  setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
+}
 
 // What-if: simulate cutting one or more edges and get the residual quantified
 // risk + surviving paths. Uses GraphQL variables so node names with quotes are safe.
@@ -952,20 +1017,7 @@ export interface SuppressionInput {
 }
 
 async function rest<T>(path: string, init?: RequestInit): Promise<T> {
-  const headers: Record<string, string> = { "Content-Type": "application/json", ...(init?.headers as Record<string, string>) };
-  const token = authToken();
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetch(path, { ...init, headers });
-  if (!res.ok) {
-    let msg = `HTTP ${res.status}`;
-    try {
-      const body = await res.json();
-      if (body?.error) msg = body.error;
-    } catch {
-      /* non-JSON error body */
-    }
-    throw new Error(msg);
-  }
+  const res = await ask(path, { ...init, headers: { "Content-Type": "application/json", ...(init?.headers as Record<string, string>) } });
   if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
 }

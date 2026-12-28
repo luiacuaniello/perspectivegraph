@@ -127,6 +127,89 @@ What to do:
 - If a source comes less often than every 30 minutes - one you send, or a connector with a longer
   interval - set `[1h]` and `for: 1h` in the second rule to twice its interval.
 
+### The dashboard: "Sign in with SSO" works again
+
+**Affects you if** the dashboard offers "Sign in with SSO".
+
+With `OIDC_TOKEN_URL` (`auth.oidc.tokenUrl`) set, such a sign-in ends with a request from the page to
+that address. Since 1.5.1 the dashboard's Content-Security-Policy has allowed the page to call its own
+server only, so the browser blocked the request, and every sign-in stopped at its last step. A pasted
+token worked. The policy now allows that one address as well.
+
+What to do:
+
+- With the compose files or the chart, nothing for the policy: the dashboard's container gets the
+  address too. It does not start, and the chart does not render, on one a policy cannot name, such as
+  an IPv6 address.
+- If you mounted an nginx config of your own to get SSO working, its policy is left as it is. Remove
+  the config, or check that its `connect-src` still allows the address: the container's log says so
+  when it does not name it.
+- If you run the dashboard's image another way, set `OIDC_TOKEN_URL` on it too. If another web server
+  of yours serves the page, add the address to the `connect-src` of its policy.
+- The identity provider must accept requests from the dashboard's origin, and issue an access token
+  the engine can check. The sign-in screen says so if it does not, and
+  [the manual](manual/security.md#multi-tenant-isolation--sso-login) has the settings for Entra,
+  Keycloak, Auth0 and Okta.
+- A sign-in has to start from the dashboard. An address that brings a token or a code this tab did not
+  ask for is refused; a token in the address used to be taken from anybody.
+
+A session still lasts as long as its token, but its end now shows: the sign-in screen comes back and
+says why, and signing in returns to the same page. The dashboard used to report "backend unreachable"
+and go on asking. The two exports work behind a sign-in too: they were plain links, which carry no
+credential.
+
+### The API says why it refuses a credential, and locks out guesses only
+
+**Affects you if** people sign in through an identity provider, you raised or lowered
+`AUTH_LOCKOUT_THRESHOLD`, or something of yours reads the API's 401.
+
+Every refusal was a 401, and every token the engine did not accept counted toward the lockout, which
+goes by address, even the same one sent again. So one dashboard left open with an expired token
+locked out everybody behind the same proxy: within about two minutes at the default threshold of 50,
+within half a minute at the single-VM recipe's 10. When the identity provider did not answer once its
+keys were an hour old, everybody was refused, and counted, until it did.
+
+- What counts now is the number of different wrong credentials from one address: the same one sent
+  again counts once. One that has expired does not count, nor one that cannot be checked, nor a genuine
+  one whose time has not come, because the engine's clock is behind.
+- An account that is signed in but has no role gets 403, and so does a token that names no tenant
+  where there are several. While the provider's signing keys cannot be fetched, a token gets 503 with
+  a `Retry-After`. The rest stays 401.
+- The answer carries the reason, in `errors[0].extensions.code`:
+  [the list](manual/security.md#multi-tenant-isolation--sso-login).
+- Keys the provider published stay good for 24 hours while it does not answer with a list of keys, as
+  long as the backend is not restarted; it was one hour. One it withdraws still goes within the hour,
+  as long as it answers.
+- A token's dates allow for 30 seconds between the provider's clock and the engine's.
+
+What to do:
+
+- If you raised the threshold because offices were locked out, set it back.
+- A script or a gateway of yours that knows a refused user by the 401 has to take a 403 that carries a
+  code too. A 403 without one is what it was: that role, or a visitor, may not do that.
+- `perspectivegraph_auth_denied_total` has four more reasons, `expired_credential`, `early_credential`,
+  `no_tenant` and `unverified_credential`; they were counted as `invalid_credential`. The shipped alert
+  on refused credentials leaves them out. The one on 5xx answers counts the 503s, so it can fire while
+  only the identity provider is down. `write_forbidden` counts refused changes only: every page a viewer
+  opened used to add one. In the audit log, `auth.deny` now has a `reason`.
+- To stop trusting a stolen signing key at once, withdraw it at the provider and restart the backend.
+  Everybody still signed in with that key then counts as one wrong credential, so where many share an
+  address, raise `AUTH_LOCKOUT_THRESHOLD` for that restart.
+
+### The chart: the dashboard passes on where a request comes from
+
+**Affects you if** you set `backend.trustedProxyCidrs`.
+
+The chart's dashboard now adds the address each request came from to `X-Forwarded-For`, as the
+dashboard's image does under Compose. With an ingress in front, the backend finds two proxies there:
+the dashboard and the ingress controller.
+
+What to do: check that the range holds both, as the cluster's pod CIDR usually does. If it holds only
+one of them - the ingress controller's, as these pages used to say, or the dashboard's - the rate
+limit and the lockout count everybody who comes through the other as one.
+
+The dashboard's pods now restart when their configuration changes, so this upgrade restarts them once.
+
 ---
 
 ## 1.44.1

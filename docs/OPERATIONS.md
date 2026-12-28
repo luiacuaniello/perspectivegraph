@@ -34,8 +34,10 @@ API_TOKENS=<token>:<role>[:<tenant>[:<YYYY-MM-DD>]],...  # role is viewer|admin
                                               # open endpoint. Check startup warnings.
 OIDC_ISSUER=https://idp.example.com/realms/pg # + OIDC_CLIENT_ID, OIDC_JWKS_URL,
                                               #   OIDC_AUDIENCE, OIDC_AUTHORIZE_URL,
-                                              #   OIDC_TOKEN_URL, OIDC_SCOPES
-AUTH_LOCKOUT_THRESHOLD=5                       # brute-force lockout
+                                              #   OIDC_TOKEN_URL (the dashboard's
+                                              #   container needs that one too),
+                                              #   OIDC_SCOPES
+AUTH_LOCKOUT_THRESHOLD=5                       # different wrong credentials from one IP
 
 # Ingest authentication + throttling
 INGEST_HMAC_SECRETS=<tenant>:<hmac-secret>,... # per-tenant webhook HMAC
@@ -384,8 +386,16 @@ Pin to a signed, digest-referenced image and verify it before rollout (see
   `perspectivegraph_analyzer_*`, ingest and auth counters, and
   `perspectivegraph_broker_connected` (0 while the bus is reconnecting).
   `perspectivegraph_auth_denied_total{surface,reason}` counts refused credentials where
-  they are refused (API and ingest; `anonymous_ai` and `anonymous_gate` are visitors turned
-  away from the paid and the heavy endpoints); `perspectivegraph_ingest_signatures_total{version}`
+  they are refused (API and ingest), and three refusals that turn no credential away:
+  `write_forbidden` is a change asked for without the admin role, `anonymous_ai` and
+  `anonymous_gate` are visitors who have to sign in for the paid and the heavy endpoints. For a
+  credential the API refuses, the reason is the `code` the caller got and the `reason` of the
+  `auth.deny` record in the audit log: `invalid_credential` is what guessing looks like,
+  `expired_credential` is sessions coming to their end, and `unverified_credential` means that
+  the identity provider's keys cannot be fetched
+  ([all of them](manual/security.md#multi-tenant-isolation--sso-login)). A request from an
+  address that is locked out is recorded as `auth.locked`;
+  `perspectivegraph_ingest_signatures_total{version}`
   shows whether anything still signs v1; `perspectivegraph_graph_pending_edges` counts
   edges waiting for an endpoint. The pending count is refreshed by the passes of the
   replica analysing the tenant, so it can trail the writes until the next one.
@@ -402,8 +412,8 @@ Pin to a signed, digest-referenced image and verify it before rollout (see
   shipped rules raise an `info` alert while any replica reports it (§3).
 - Suggested SLOs to alert on: ingest error rate, every tenant checked
   (`perspectivegraph_analyzer_checks_total`, summed over the replicas), analyzer pass
-  duration vs `ANALYZER_INTERVAL`, connector `last_error`, and `auth.deny` spikes (possible
-  credential stuffing) from the audit log.
+  duration vs `ANALYZER_INTERVAL`, connector `last_error`, and spikes of `auth.deny` with the
+  reason `invalid_credential` (possible credential stuffing) from the audit log.
 - **Ready-to-use**: [`deploy/observability`](../deploy/observability) ships a Grafana
   dashboard and Prometheus alert rules for exactly these signals - import the dashboard,
   load the rules, point a scrape at `/metrics`. For analyzer load/scale characterization see
@@ -820,8 +830,8 @@ open-instance banner. The backend tells the two apart; the page does not guess.
 
 **Per visitor, not per proxy.** A published instance is always reached through a proxy:
 in the compose recipe every visitor comes through the dashboard's nginx. Keyed on that
-peer, the rate limit and the brute-force lockout are one key for everybody, and fifty wrong
-tokens from one person lock every visitor out. That was reproduced on a real stack. So the
+peer, the rate limit and the brute-force lockout are one key for everybody, and one person
+who tries fifty wrong tokens locks every visitor out. That was reproduced on a real stack. So the
 override sets `TRUSTED_PROXY_CIDRS=172.16.0.0/12`, the range Docker gives `docker0` and the
 compose networks after it, and the backend reads the real client from `X-Forwarded-For`.
 It believes only the hops those addresses appended, so a visitor cannot choose a key or
@@ -834,8 +844,9 @@ aim a lockout at someone else. Two conditions:
   address pool, or more than fifteen networks on the host), set `TRUSTED_PROXY_CIDRS` to
   that subnet.
 
-On Kubernetes the ingress controller is the proxy: set `backend.trustedProxyCidrs` to its
-pod CIDR.
+On Kubernetes there are two on the way, the ingress controller and the dashboard's own
+nginx: set `backend.trustedProxyCidrs` to a range that holds both, usually the cluster's pod
+CIDR.
 
 **Checklist for a published instance**
 

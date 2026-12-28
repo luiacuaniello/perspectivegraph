@@ -21,7 +21,8 @@
 #     credential: whatIf re-runs the whole simulation, kShortestPaths enumerates routes.
 #   * The rate limit and the brute-force lockout stay PER VISITOR. Every visitor reaches the
 #     backend through the dashboard's nginx, so without trusting that proxy the backend sees
-#     one client for everybody: fifty wrong tokens from one person lock every visitor out.
+#     one client for everybody: fifty different wrong tokens from one person lock every
+#     visitor out.
 #     Your TLS proxy must set X-Forwarded-For - Caddy, nginx and Traefik do by default.
 #
 # WHAT THIS DOES NOT DO

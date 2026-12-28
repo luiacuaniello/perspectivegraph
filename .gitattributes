@@ -1,0 +1,3 @@
+# A shell script copied into an image runs there, wherever the checkout was made: with the
+# line ends Git gives it on Windows, the container stops at its first line.
+*.sh text eol=lf

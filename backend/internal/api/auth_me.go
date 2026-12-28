@@ -34,9 +34,9 @@ type Me struct {
 }
 
 // handleAuthMe serves GET /auth/me. It sits behind the same authentication as the data
-// it describes: a wrong or expired credential gets 401 here as everywhere else, and so
-// counts toward the brute-force lockout like any other failed attempt. It tells a caller
-// nothing about anyone but themselves.
+// it describes: a wrong or expired credential gets 401 here as everywhere else, and a wrong
+// one counts toward the brute-force lockout. It tells a caller nothing about anyone but
+// themselves.
 func (a *API) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 	p := auth.PrincipalFromContext(r.Context())
 	me := Me{
@@ -44,7 +44,7 @@ func (a *API) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 		Tenant:    p.Tenant,
 		Apps:      p.Apps,
 		Anonymous: p.Subject == auth.AnonymousSubject,
-		CanWrite:  a.adminWritable(r),
+		CanWrite:  a.mayWrite(r),
 	}
 	if a.authEnabled() {
 		me.Role = p.Role.String()

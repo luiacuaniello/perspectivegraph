@@ -783,6 +783,8 @@ jobs:
           docker build -t perspectivegraph-dashboard:ci frontend
           docker build -t perspectivegraph-postgres:ci deploy/postgres
           docker build -t perspectivegraph-caddy:ci deploy/caddy
+      - name: The dashboard lets an SSO sign-in finish
+        run: bash scripts/dashboard-csp-smoke.sh perspectivegraph-dashboard:ci
       # Installed from a SHA-pinned action rather than curling an install script off
       # a moving branch and piping it to a shell. The old form re-fetched whatever
       # `main` happened to contain at that moment and executed it in CI: a scanner

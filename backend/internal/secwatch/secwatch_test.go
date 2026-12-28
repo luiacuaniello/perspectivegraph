@@ -53,6 +53,34 @@ func TestThresholdAndCooldown(t *testing.T) {
 	}
 }
 
+// Guessing means trying different credentials. One that comes back unchanged - a revoked
+// token in a script or an open tab - is one failure however often it is sent, so it never
+// adds up to a lockout; and it neither ages out while it keeps coming nor hides the others.
+func TestTheSameIDCountsOnce(t *testing.T) {
+	now := time.Unix(0, 0)
+	w := New(3, time.Minute, 10*time.Minute, func(string, int) {})
+	w.now = func() time.Time { return now }
+
+	for i := 0; i < 1000; i++ {
+		if w.ObserveDistinct("ip", 7); w.Tripped("ip") {
+			t.Fatalf("the same credential locked its address out after %d requests", i+1)
+		}
+		now = now.Add(100 * time.Millisecond)
+	}
+	w.ObserveDistinct("ip", 1)
+	if w.Tripped("ip") {
+		t.Fatal("two different credentials tripped a threshold of three")
+	}
+	w.ObserveDistinct("other", 2)
+	w.ObserveDistinct("ip", 2)
+	if !w.Tripped("ip") {
+		t.Fatal("three different credentials within the window did not trip a threshold of three")
+	}
+	if w.Tripped("other") {
+		t.Error("one address's guesses counted against another")
+	}
+}
+
 func TestWindowExpiry(t *testing.T) {
 	now := time.Unix(0, 0)
 	w := New(3, time.Minute, time.Minute, func(string, int) {})
@@ -71,5 +99,9 @@ func TestWeightedCount(t *testing.T) {
 	w := New(100, time.Minute, time.Minute, func(string, int) {})
 	if !w.Observe("principal", 250) {
 		t.Fatal("a single large-count observation should trip the threshold")
+	}
+	// An export of nothing is still an export.
+	if w = New(1, time.Minute, time.Minute, func(string, int) {}); !w.Observe("principal", 0) {
+		t.Fatal("an observation of zero did not count as one")
 	}
 }

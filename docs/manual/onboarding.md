@@ -93,7 +93,8 @@ request must be signed/authorized - otherwise you get `401`.
 - **API** (`API_TOKENS` set): send `Authorization: Bearer <viewer-token>` on
   every GraphQL request. The in-browser playground is disabled when auth is on.
   `GET /auth/me` with the same header shows what the token resolved to - the quickest way
-  to tell a wrong token (401) from a role that is too low (`"canWrite": false`).
+  to tell a wrong token (401, `invalid_credential`) from one that expired (401,
+  `expired_credential`) and from a role that is too low (`"canWrite": false`).
 
 - **Multi-tenant** (`INGEST_HMAC_SECRETS` / token `:tenant` suffix): add
   `-H "X-Tenant: <your-tenant>"` to ingest requests and sign with *that tenant's*

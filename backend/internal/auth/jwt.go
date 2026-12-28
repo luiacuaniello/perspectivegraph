@@ -33,7 +33,7 @@ import (
 // same JWKS: another application's user silently becomes this one's, carrying whatever
 // role and tenant claims their token happens to hold.
 type JWTConfig struct {
-	JWKSURL string // OIDC JWKS endpoint (RS256 public keys)
+	JWKSURL string // OIDC JWKS endpoint (RSA and EC public keys)
 	// Issuer and Audience are REQUIRED whenever JWKSURL is set; the startup gate
 	// enforces it. See the type comment for what skipping them actually costs.
 	Issuer      string // expected "iss"
@@ -43,11 +43,10 @@ type JWTConfig struct {
 	AppsClaim   string // claim holding the application allowlist (default "apps")
 
 	// GroupsClaim and GroupRoles map directory groups onto roles, because that is
-	// where enterprise IdPs actually keep authorisation. Okta and Entra hand out
-	// `groups: ["sec-eng", "pg-admins"]`; neither mints a `role` claim unless someone
-	// builds a custom mapping in the IdP first. Without this, every SSO user arrived
-	// with no role and saw nothing, and the fix lived in a system this project does
-	// not own.
+	// where enterprise IdPs actually keep authorisation. Okta, Entra and Keycloak can be
+	// told to send the groups the directory already has; a `role` claim takes a mapping
+	// built for this one application. Without this, every SSO user arrived with no role
+	// and saw nothing, and the fix lived in a system this project does not own.
 	//
 	// GroupRoles is group -> role. A subject in several mapped groups gets the
 	// HIGHEST role among them, which is what group membership already means to the
@@ -68,12 +67,14 @@ type JWTConfig struct {
 	RequireTenant bool
 }
 
-// JWTAuthenticator verifies RS256 JWTs against a cached JWKS and maps the
+// JWTAuthenticator verifies RSA- and ECDSA-signed JWTs against a cached JWKS and maps the
 // claims to a Principal.
 type JWTAuthenticator struct {
 	cfg            JWTConfig
 	keys           *jwksCache
 	warnedNoTenant atomic.Bool
+	// When explain last wrote, in Unix seconds: of tokens the provider signed, and of others.
+	explainedSigned, explainedOther atomic.Int64
 }
 
 func NewJWTAuthenticator(cfg JWTConfig) *JWTAuthenticator {
@@ -95,17 +96,30 @@ func NewJWTAuthenticator(cfg JWTConfig) *JWTAuthenticator {
 func (j *JWTAuthenticator) Enabled() bool { return j.cfg.JWKSURL != "" }
 
 func (j *JWTAuthenticator) Authenticate(r *http.Request) (Principal, bool) {
+	p, _, ok := j.resolve(r)
+	return p, ok
+}
+
+// clockSkew is how far the identity provider's clock and this one may disagree. Without it
+// a token whose "nbf" is the second it was minted is refused right after the sign-in by a
+// machine that runs a little behind.
+const clockSkew = 30 * time.Second
+
+func (j *JWTAuthenticator) resolve(r *http.Request) (Principal, refusal, bool) {
 	raw := bearer(r)
 	// JWTs have three dot-separated parts; skip opaque static tokens cheaply.
 	if raw == "" || len(splitN(raw, '.')) != 3 {
-		return Principal{}, false
+		return Principal{}, refusedUnknown, false
 	}
 
 	claims := jwt.MapClaims{}
 	// Asymmetric algorithms only: RSA, and ECDSA for identity providers that sign with
 	// EC keys (ES256 is a common default). Never HS* - the JWKS is public - and never
 	// "none". keyfunc also checks each algorithm against its key's type and curve.
-	opts := []jwt.ParserOption{jwt.WithValidMethods([]string{"RS256", "RS384", "RS512", "ES256", "ES384", "ES512"})}
+	opts := []jwt.ParserOption{
+		jwt.WithValidMethods([]string{"RS256", "RS384", "RS512", "ES256", "ES384", "ES512"}),
+		jwt.WithLeeway(clockSkew),
+	}
 	if j.cfg.Issuer != "" {
 		opts = append(opts, jwt.WithIssuer(j.cfg.Issuer))
 	}
@@ -114,7 +128,11 @@ func (j *JWTAuthenticator) Authenticate(r *http.Request) (Principal, bool) {
 	}
 	tok, err := jwt.ParseWithClaims(raw, claims, j.keys.keyfunc(r.Context()), opts...)
 	if err != nil || !tok.Valid {
-		return Principal{}, false
+		why := whyRefused(err)
+		if why == refusedUnknown || why == refusedEarly {
+			j.explain(err, claims)
+		}
+		return Principal{}, why, false
 	}
 
 	role := j.roleFrom(claims)
@@ -126,13 +144,59 @@ func (j *JWTAuthenticator) Authenticate(r *http.Request) (Principal, bool) {
 			slog.Warn("OIDC token refused: it names no tenant, and this deployment serves several. Set the claim "+
 				"in the IdP for every user - \"default\" for the default tenant's", "claim", j.cfg.TenantClaim)
 		}
-		return Principal{}, false
+		return Principal{}, refusedNoTenant, false
 	}
 	sub, _ := claims["sub"].(string)
 	if sub == "" {
 		sub = "jwt"
 	}
-	return Principal{Subject: "jwt:" + sub, Role: role, Tenant: tenant, Apps: parseAppsClaim(claims[j.cfg.AppsClaim])}, true
+	return Principal{Subject: "jwt:" + sub, Role: role, Tenant: tenant, Apps: parseAppsClaim(claims[j.cfg.AppsClaim])}, refusedUnknown, true
+}
+
+// whyRefused reads the reason out of a verification error. The library checks the signature
+// before the claims and then reports every claim that fails, so a token whose only fault is
+// its dates is one this identity provider signed for this audience.
+func whyRefused(err error) refusal {
+	if errors.Is(err, errKeysOutOfReach) {
+		return refusedUnverified
+	}
+	for _, other := range []error{jwt.ErrTokenInvalidIssuer, jwt.ErrTokenInvalidAudience, jwt.ErrTokenRequiredClaimMissing, jwt.ErrInvalidType} {
+		if errors.Is(err, other) {
+			return refusedUnknown
+		}
+	}
+	switch early, expired := errors.Is(err, jwt.ErrTokenNotValidYet), errors.Is(err, jwt.ErrTokenExpired); {
+	case early == expired: // neither, or a token that ends before it starts
+		return refusedUnknown
+	case early:
+		return refusedEarly
+	}
+	return refusedExpired
+}
+
+// explain logs why a token was refused. The answer says only that it was, and the person who
+// reads "not accepted" right after a good sign-in cannot tell a wrong OIDC_AUDIENCE from a
+// wrong OIDC_ISSUER or OIDC_JWKS_URL, the usual mistakes of a first SSO setup.
+//
+// Once a minute and cut short, because anybody can send a token. The provider's own tokens
+// have a minute of their own: nobody else can produce one, so a script that keeps sending
+// something else does not use up the line that names the setting.
+func (j *JWTAuthenticator) explain(err error, claims jwt.MapClaims) {
+	signed := errors.Is(err, jwt.ErrTokenInvalidClaims)
+	explained := &j.explainedOther
+	if signed {
+		explained = &j.explainedSigned
+	}
+	now, last := time.Now().Unix(), explained.Load()
+	if now-last < 60 || !explained.CompareAndSwap(last, now) {
+		return
+	}
+	about := []any{"reason", fmt.Sprintf("%.300s", err)}
+	if signed {
+		// Past the signature: these are the identity provider's words, not a stranger's.
+		about = append(about, "iss", claims["iss"], "want_iss", j.cfg.Issuer, "aud", claims["aud"], "want_aud", j.cfg.Audience)
+	}
+	slog.Warn("OIDC token refused", about...)
 }
 
 // roleFrom resolves the role a token grants, from the role claim and the group claim
@@ -191,7 +255,7 @@ func splitN(s string, sep byte) []string {
 	return append(out, s[start:])
 }
 
-// ── JWKS cache (minimal, RSA) ────────────────────────────────────────
+// ── JWKS cache (minimal: RSA and EC keys) ───────────────────────────
 
 type jwksCache struct {
 	url    string
@@ -199,9 +263,11 @@ type jwksCache struct {
 
 	refreshMu sync.Mutex // serializes refreshes so a stale cache triggers one fetch, not a herd
 
-	mu      sync.RWMutex
-	keys    map[string]crypto.PublicKey // kid -> *rsa.PublicKey or *ecdsa.PublicKey
-	fetched time.Time
+	mu       sync.RWMutex
+	keys     map[string]crypto.PublicKey // kid -> *rsa.PublicKey or *ecdsa.PublicKey
+	fetched  time.Time                   // when the keys were last fetched
+	failedAt time.Time                   // when a fetch last failed
+	failure  error                       // and why
 }
 
 func newJWKSCache(url string) *jwksCache {
@@ -219,17 +285,43 @@ const jwksTTL = time.Hour
 // bogus kids can't turn the auth path into a JWKS-fetch amplifier.
 const jwksMinRefetch = time.Minute
 
+// jwksRetry is how long a failed fetch stands before the next one. Requests that need the
+// keys meanwhile get the same failure at once: each used to wait its turn for a fetch of its
+// own, fifteen seconds apiece when the IdP hangs.
+const jwksRetry = 30 * time.Second
+
+// jwksMaxAge is how long a key this IdP published stays good while it cannot be asked again.
+// A key past its hour is refreshed first, so one the IdP withdrew goes as soon as the IdP
+// answers; what this decides is only that an IdP down for a while does not sign everybody
+// out of here. The tokens still end at their own time.
+const jwksMaxAge = 24 * time.Hour
+
+// jwksPatience is how long requests go on with the keys they have while one of them fetches
+// the list again: just after its hour is up, and just after a fetch failed. At any other
+// time they wait for that fetch. The hour is only looked at when a token arrives, so after a
+// quiet night the first request finds a list twelve hours old, and whoever sent a second one
+// beside it got in with a key the IdP had withdrawn the evening before.
+const jwksPatience = 5 * time.Minute
+
+// errKeysOutOfReach marks a token that could not be judged, as opposed to one judged bad.
+var errKeysOutOfReach = errors.New("jwks: the identity provider's keys are out of reach")
+
 // keyfunc returns a jwt.Keyfunc that resolves the signing key by "kid",
 // refetching the JWKS on a cache miss or when stale.
 func (c *jwksCache) keyfunc(ctx context.Context) jwt.Keyfunc {
 	return func(token *jwt.Token) (any, error) {
 		kid, _ := token.Header["kid"].(string)
-		key := c.get(kid)
-		if key == nil {
-			if err := c.refreshOnce(ctx); err != nil {
-				return nil, err
+		key, age, sinceFailure := c.get(kid)
+		if key == nil || age > jwksTTL {
+			usable := key != nil && age <= jwksMaxAge
+			expected := age <= jwksTTL+jwksPatience || sinceFailure <= jwksPatience
+			err := c.refreshOnce(ctx, !usable || !expected)
+			// Read again after a failure too: the answer may have withdrawn the old keys and
+			// brought none to replace them.
+			key, _, _ = c.get(kid)
+			if err != nil && (!usable || key == nil) {
+				return nil, fmt.Errorf("%w: %w", errKeysOutOfReach, err)
 			}
-			key = c.get(kid)
 		}
 		if key == nil {
 			return nil, fmt.Errorf("jwks: no key for kid %q", kid)
@@ -260,31 +352,58 @@ func keyFitsAlg(key crypto.PublicKey, alg string) error {
 	return fmt.Errorf("jwks: key does not fit algorithm %q", alg)
 }
 
+// errRefreshing is refreshOnce's answer to a caller that would not wait for another's fetch.
+var errRefreshing = errors.New("jwks: another request is fetching the keys")
+
 // refreshOnce serializes concurrent refreshes: the first waiter fetches, the rest
 // observe the now-fresh cache and return without a second network call. It is only
-// reached on a cache miss (unknown kid), so it refetches unless the JWKS was
-// already pulled within jwksMinRefetch - that picks up rotated keys within a
-// minute while still rate-limiting bogus-kid spam (the hour-long jwksTTL governs
-// proactive staleness of already-known keys, see get).
-func (c *jwksCache) refreshOnce(ctx context.Context) error {
-	c.refreshMu.Lock()
+// reached on a cache miss (unknown kid) or past the TTL, so it refetches unless the JWKS
+// was already pulled within jwksMinRefetch - that picks up rotated keys within a
+// minute while still rate-limiting bogus-kid spam - or a fetch failed within jwksRetry.
+//
+// wait is false for a caller that holds a key it may go on with (jwksPatience): while an IdP
+// hangs, one request waits out the timeout and the others do not.
+func (c *jwksCache) refreshOnce(ctx context.Context, wait bool) error {
+	if wait {
+		c.refreshMu.Lock()
+	} else if !c.refreshMu.TryLock() {
+		return errRefreshing
+	}
 	defer c.refreshMu.Unlock()
 	c.mu.RLock()
-	recent := len(c.keys) > 0 && time.Since(c.fetched) <= jwksMinRefetch
+	recent := time.Since(c.fetched) <= jwksMinRefetch
+	failing, failure := time.Since(c.failedAt) <= jwksRetry, c.failure
 	c.mu.RUnlock()
 	if recent {
 		return nil
 	}
-	return c.refresh(ctx)
+	if failing {
+		return failure
+	}
+	// Not the request's own context: whoever closes the tab first would fail the fetch for
+	// everybody who waits for it. The client's timeout bounds it.
+	err := c.refresh(context.WithoutCancel(ctx))
+	if err == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.failedAt, c.failure = time.Now(), err
+	last := "never"
+	if !c.fetched.IsZero() {
+		last = c.fetched.UTC().Format(time.RFC3339)
+	}
+	slog.Warn("OIDC: could not fetch the identity provider's keys; keys fetched in the last day stay good, other tokens get a 503",
+		"err", err, "last_fetched", last)
+	return err
 }
 
-func (c *jwksCache) get(kid string) crypto.PublicKey {
+// get returns the key kid names, if the last list held it, how old that list is, and how
+// long ago a fetch last failed.
+func (c *jwksCache) get(kid string) (key crypto.PublicKey, age, sinceFailure time.Duration) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if time.Since(c.fetched) > jwksTTL {
-		return nil // force a refresh
-	}
-	return c.keys[kid]
+	return c.keys[kid], time.Since(c.fetched), time.Since(c.failedAt)
 }
 
 func (c *jwksCache) refresh(ctx context.Context) error {
@@ -325,6 +444,20 @@ func (c *jwksCache) refresh(ctx context.Context) error {
 			N: new(big.Int).SetBytes(nBytes),
 			E: int(new(big.Int).SetBytes(eBytes).Int64()),
 		}
+	}
+	if len(keys) == 0 && len(doc.Keys) == 0 {
+		// Not a provider that withdrew its last key but a gateway's error in JSON, or the
+		// address of another document. Taking it for the list refused everybody signed in,
+		// each of them as a guess.
+		return errors.New("jwks: the answer lists no key: OIDC_JWKS_URL has to be the address of the key list")
+	}
+	if len(keys) == 0 {
+		// A provider that moved to keys the engine cannot check. The ones it listed before are
+		// withdrawn, so nothing they signed is good any more, but nobody is guessing either.
+		c.mu.Lock()
+		c.keys = nil
+		c.mu.Unlock()
+		return errors.New("jwks: none of the keys listed is an RSA or EC one, the types this engine checks, and the ones listed before are withdrawn")
 	}
 	c.mu.Lock()
 	c.keys, c.fetched = keys, time.Now()

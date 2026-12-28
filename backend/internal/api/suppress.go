@@ -23,14 +23,18 @@ type suppressRequest struct {
 	TTLDays   int    `json:"ttlDays"`   // alternative to expiresAt
 }
 
-// adminWritable reports whether the caller may perform an admin write (suppress,
+// mayWrite reports whether the caller may perform an admin write (suppress,
 // ticket, …). Writes are admin-only, but only when auth is enabled - in open/dev
 // mode there is no RBAC, matching how the rest of the API behaves unauthenticated.
+func (a *API) mayWrite(r *http.Request) bool {
+	return !a.authEnabled() || auth.PrincipalFromContext(r.Context()).Role >= auth.RoleAdmin
+}
+
+// adminWritable is mayWrite for a request that asks for the write, and counts a refusal.
+// /auth/me only asks whether one would be taken: counted there, every page a viewer opened
+// was a refused write.
 func (a *API) adminWritable(r *http.Request) bool {
-	if !a.authEnabled() {
-		return true
-	}
-	if auth.PrincipalFromContext(r.Context()).Role >= auth.RoleAdmin {
+	if a.mayWrite(r) {
 		return true
 	}
 	metrics.AuthDenied.WithLabelValues("api", "write_forbidden").Inc()

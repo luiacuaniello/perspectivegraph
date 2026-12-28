@@ -157,7 +157,7 @@ func (h *HMACVerifier) Require(rec audit.Recorder, next http.Handler) http.Handl
 			// record's tenant, every name a caller made up would open an audit chain of its own.
 			rec.Record(r.Context(), "auth.deny", "hmac", "", "", map[string]any{
 				"reason": "unknown tenant", "tenant": tenant, "remote": h.ips.Of(r)})
-			unauthorized(w, "unknown tenant")
+			refuse(w, http.StatusUnauthorized, "unknown_tenant", "unauthorized: unknown tenant")
 			return
 		}
 		body, err := readAll(w, r, h.maxBody)
@@ -168,7 +168,7 @@ func (h *HMACVerifier) Require(rec audit.Recorder, next http.Handler) http.Handl
 		deny := func(reason, msg string) {
 			metrics.AuthDenied.WithLabelValues("ingest", reason).Inc()
 			rec.Record(r.Context(), "auth.deny", "hmac", "", tenant, map[string]any{"reason": reason, "remote": h.ips.Of(r)})
-			unauthorized(w, msg)
+			refuse(w, http.StatusUnauthorized, reason, "unauthorized: "+msg)
 		}
 		// v2 when the sender sent it; then it is the only signature that counts, so a
 		// wrong one is not rescued by a v1 alongside.
