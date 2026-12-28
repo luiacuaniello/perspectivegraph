@@ -494,7 +494,8 @@ export default function App() {
                       className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-edge bg-panel px-3.5 py-2.5 text-[13px] text-slate-700"
                     >
                       <span>
-                        The route in this link is not open any more - it may have been fixed, or it is
+                        The route in this link is not listed any more - it may have been fixed, a likelier
+                        route between the same two assets may have taken its place, or it is
                         outside the application scope shown. Showing the top route instead.
                       </span>
                       <button

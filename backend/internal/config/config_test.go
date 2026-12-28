@@ -223,6 +223,16 @@ func TestGraphStoreIsReadAsCompared(t *testing.T) {
 	}
 }
 
+// A Falco alert counts for a day unless the operator says otherwise.
+func TestTheAlertWindowIsADayUnlessSet(t *testing.T) {
+	for set, want := range map[string]time.Duration{"": 24 * time.Hour, "90m": 90 * time.Minute, "0": 24 * time.Hour} {
+		t.Setenv("FALCO_ALERT_WINDOW", set)
+		if got := Load().AlertWindow; got != want {
+			t.Errorf("FALCO_ALERT_WINDOW=%q read as %v, want %v", set, got, want)
+		}
+	}
+}
+
 // In an EKS pod with IRSA, AWS_ROLE_ARN is not the operator's to set: EKS puts the pod's own role
 // there. The roles to read other accounts with come under the engine's own name, which wins.
 func TestTheRolesToAssumeHaveANameOfTheirOwn(t *testing.T) {
@@ -306,38 +316,24 @@ func TestTheShippedAlertsAreTheOnesThePagesName(t *testing.T) {
 	}
 }
 
-// What runs or is sent at intervals fails at most once per interval. Looked at over one interval,
-// the count of failures goes back to nothing for a moment between two of them, so an alert that
-// waits as long never fires, however long the failing has lasted: the shipped rules look back over
-// two, and wait for two.
-func TestTheShippedAlertsSpanTwoFailures(t *testing.T) {
+// A connector fails at most once per interval. Looked at over one interval, the count of failures
+// goes back to nothing for a moment between two of them, so an alert that waits as long never
+// fires, however long the failing has lasted: the shipped rule looks back over two, and waits for
+// two.
+func TestTheConnectorAlertSpansTwoFailures(t *testing.T) {
 	t.Setenv("CONNECTOR_INTERVAL", "")
 	rules, err := os.ReadFile(filepath.Join(repoRoot(t), "deploy", "observability", "prometheus-alerts.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	manual, err := os.ReadFile(filepath.Join(repoRoot(t), "docs", "manual", "connect-your-own.md"))
-	if err != nil {
-		t.Fatal(err)
+	every := Load().ConnectorInterval
+	m := regexp.MustCompile(`alert: PerspectiveGraphConnectorFailing\n(?:\s+#.*\n)*\s+expr: .*\[(\w+)\]\)+ > 0\n\s+for: (\w+)\n`).FindSubmatch(rules)
+	if m == nil {
+		t.Fatal("no rule of the shape this test reads")
 	}
-	cron := regexp.MustCompile(`(?m)^\*/(\d+) \* \* \* \* kubectl get`).FindSubmatch(manual)
-	if cron == nil {
-		t.Fatal("the manual has no cluster's dump sent every so many minutes")
-	}
-	dump, _ := time.ParseDuration(string(cron[1]) + "m")
-	for alert, every := range map[string]time.Duration{
-		"PerspectiveGraphConnectorFailing": Load().ConnectorInterval,
-		"PerspectiveGraphDeadLettering":    dump,
-	} {
-		m := regexp.MustCompile(`alert: ` + alert + `\n(?:\s+#.*\n)*\s+expr: .*\[(\w+)\]\)+ > 0\n\s+for: (\w+)\n`).FindSubmatch(rules)
-		if m == nil {
-			t.Errorf("%s: no rule of the shape this test reads", alert)
-			continue
-		}
-		for _, span := range m[1:] {
-			if d, err := time.ParseDuration(string(span)); err != nil || d != 2*every {
-				t.Errorf("%s: a time of %s, %v, for a failure every %s", alert, span, err, every)
-			}
+	for _, span := range m[1:] {
+		if d, err := time.ParseDuration(string(span)); err != nil || d != 2*every {
+			t.Errorf("a time of %s, %v, for a failure every %s", span, err, every)
 		}
 	}
 }

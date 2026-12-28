@@ -53,10 +53,15 @@ single binary from the [releases page](https://github.com/luiacuaniello/perspect
 and it posts to the local stack by default:
 
 ```bash
-kubectl get ingress,service,pod,serviceaccount,role,clusterrole,rolebinding,clusterrolebinding,node -A -o json |
-  jq -c . |
+kubectl get ingress,service,pod,serviceaccount,role,clusterrole,rolebinding,clusterrolebinding,node -A -o json > cluster.json &&
+  jq -c . cluster.json |
   perspectivegraph ingest -cluster prod-eu -account 111111111111 -snapshot cluster:prod-eu k8s -
 ```
+
+Keep the `&&`. When kubectl may not read a kind, or gets no answer, it writes what it has and ends
+with an error: the dump is then not sent, and the graph keeps what it knew. The engine checks the
+dump as well. One without any pod, or without another kind that every cluster has, adds what it
+holds and removes nothing, and `ingest` ends with an error that names what is missing.
 
 On EKS, name the cluster by its EKS name: that is how its pods meet the Pod Identity
 associations and access entries the AWS connector reads, so a route can run from a pod into
@@ -122,8 +127,11 @@ generated (`secrets/ingest_hmac_secret`). In a crontab, `PATH` has to name the f
 
 ```text
 PATH=/usr/local/bin:/usr/bin:/bin
-*/30 * * * * kubectl get ingress,service,pod,serviceaccount,role,clusterrole,rolebinding,clusterrolebinding,node -A -o json | jq -c . | INGEST_HMAC_SECRET_FILE=/etc/perspectivegraph/ingest_hmac_secret perspectivegraph ingest -url https://perspectivegraph.example.com -cluster prod-eu -account 111111111111 -snapshot cluster:prod-eu k8s -
+*/30 * * * * umask 077; kubectl get ingress,service,pod,serviceaccount,role,clusterrole,rolebinding,clusterrolebinding,node -A -o json > cluster.json && jq -c . cluster.json | INGEST_HMAC_SECRET_FILE=/etc/perspectivegraph/ingest_hmac_secret perspectivegraph ingest -url https://perspectivegraph.example.com -cluster prod-eu -account 111111111111 -snapshot cluster:prod-eu k8s -
 ```
+
+The dump stays in the home directory of the job's user. `umask 077` makes a new file readable by
+that user alone.
 
 **Pull requests** get their verdict from the [merge gate](ci-gate.md), pointed at the same
 address.
@@ -233,6 +241,11 @@ Each connector reports its last run, whether it succeeded, the error if not, and
 events it produced. A Pod Identity that is not working shows here as a credentials error from
 the AWS connector, not as an empty board.
 
+With several replicas, one of them runs the connectors. The others answer
+`"readBy":"another replica"`: what they say of the runs is old, or there is none. The forward
+above goes to one pod. When you get such an answer, forward to another pod, with
+`pod/<its name>` in the place of `svc/…`.
+
 ### Any other Kubernetes
 
 GKE, AKS, a cluster of your own: the same chart. The Kubernetes connector reads any cluster,
@@ -245,7 +258,7 @@ sample file, and there is no GCP connector.
 ### More clusters and more accounts
 
 **Clusters.** The connector reads the cluster the engine runs in. Every other cluster sends
-its dump, from a job that can read it - the same `kubectl get … | perspectivegraph ingest`
+its dump, from a job that can read it - the same `kubectl get` and `perspectivegraph ingest`
 as above, with `-url https://perspectivegraph.example.com`, its own `-cluster` name and
 `-account`, and the ingest secret from the chart's Secret.
 
@@ -291,10 +304,20 @@ Two questions, and an empty board answers neither.
 ```bash
 curl -s https://perspectivegraph.example.com/graphql -H 'Content-Type: application/json' \
   -H "Authorization: Bearer $API_TOKEN" \
-  -d '{"query":"{ ingestCoverage { source events nodes lastSeen stale } }"}'
+  -d '{"query":"{ ingestCoverage { source events nodes lastSeen stale failing } }"}'
 ```
 
-A source that is missing, or `stale`, is a feed to fix, not a finding. The first attack paths
+The list covers the time since the engine started, and your connectors are in it too. After a
+restart a source is back with its next report or run. `failing` is a connector whose last run
+failed or read only a part: ask for `lastError` to see why. Falco is never `stale`, because it is
+silent while nothing happens.
+
+With several replicas, each lists the reports it received itself, and only the one that runs the
+connectors has them in its list. So a source that is missing from one answer may be in the next: ask
+a few times before you look for a fault. The same goes for `GET /connectors`, and for the line on the
+dashboard's first page that says how many sources report.
+
+What is missing, `stale` or `failing` is a feed to fix, not a finding. The first attack paths
 appear after the next analyzer pass once a scanner report and the topology it sits in have both
 arrived - [the order that builds a correct graph](onboarding.md#1-the-order-that-builds-a-correct-graph)
 says which is which.

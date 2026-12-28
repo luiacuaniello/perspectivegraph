@@ -54,13 +54,15 @@ func NewRoutes(ctx context.Context, before, after graph.Snapshot, was func(id st
 
 // searchable is a graph as the path search reads it.
 type searchable struct {
-	nodes map[string]ontology.Node
-	adj   map[string][]outEdge
+	nodes    map[string]ontology.Node
+	adj      map[string][]outEdge
+	keys     routeKeys
+	reported reported
 }
 
 func searched(snap graph.Snapshot) searchable {
 	nodes := snap.NodeByID()
-	return searchable{nodes, buildAdjacency(snap.Edges, nodes)}
+	return searchable{nodes, buildAdjacency(snap.Edges, nodes), routeKeysOf(nodes), reportedOver(snap.Edges, nodes)}
 }
 
 // difference is where a graph may have a route another has not: the entries and the
@@ -147,7 +149,7 @@ func closure(from []string, next func(id string, visit func(string))) map[string
 
 // newFrom are the new routes from one entry to the sensitive assets given.
 func (g searchable) newFrom(seed string, jewels []string, old searchable, was func(string) []string, tolerance float64, sc *scratch) []Route {
-	dist, prev := dijkstra(seed, g.adj, sc)
+	dist, prev := dijkstra(seed, g, sc)
 	var steps []Step
 	var probs []float64
 	score := func(seed, jewel string, prev map[string]Step) float64 {
@@ -169,10 +171,13 @@ func (g searchable) newFrom(seed string, jewels []string, old searchable, was fu
 	then := getScratch() // the search of before beside that of after
 	defer putScratch(then)
 	for _, id := range was(seed) {
+		if len(out) == 0 {
+			return nil // the next replica of the entry has nothing left to explain
+		}
 		if !old.nodes[id].IsSeed() {
 			continue
 		}
-		dist, prev := dijkstra(id, old.adj, then)
+		dist, prev := dijkstra(id, old, then)
 		out = slices.DeleteFunc(out, func(r Route) bool {
 			return slices.ContainsFunc(was(r.Target), func(jewel string) bool {
 				_, reached := dist[jewel]

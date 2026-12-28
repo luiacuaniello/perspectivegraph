@@ -196,6 +196,9 @@ func TestARefusedKindRetractsNothing(t *testing.T) {
 		t.Fatal("the kinds that could be read were dropped")
 	}
 	for _, ev := range evs {
+		if ev.PartialOf != "cluster:prod-eu" {
+			t.Errorf("an incomplete pull is a part of %q, want its cluster: the next complete one takes its place", ev.PartialOf)
+		}
 		if ev.Snapshot != nil {
 			t.Fatal("an incomplete pull declared a snapshot: it would retract every binding")
 		}

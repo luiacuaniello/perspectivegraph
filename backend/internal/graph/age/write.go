@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"sort"
 	"strconv"
 	"strings"
@@ -194,6 +195,28 @@ func (p props) without(keys []string) props {
 	return out
 }
 
+// fill returns what p has left to say to a row storing raw (graph.Fit). Of a row that cannot be
+// read nothing is known to be missing, and a late write leaves it as it is.
+func (p props) fill(raw string, late bool, lateClaim func(key string) bool) (props, error) {
+	old, ok := decodeStored(raw)
+	switch {
+	case !ok && late:
+		return props{}, nil
+	case !ok:
+		return p, nil
+	}
+	written := maps.Clone(p.values)
+	for _, k := range p.remove {
+		written[k] = nil
+	}
+	skip, add := graph.Fit(old, written, late, lateClaim)
+	more, err := renderProps(add)
+	if err != nil {
+		return props{}, err
+	}
+	return p.without(skip).overlay(more), nil
+}
+
 // decodeValue reads one agtype value written as JSON, numbers kept as written.
 func decodeValue(text string) (any, error) {
 	dec := json.NewDecoder(strings.NewReader(text))
@@ -339,6 +362,8 @@ func asInt(v any) (int64, bool) {
 type vertexWrite struct {
 	id    string
 	props props
+	late  bool             // its source has asserted it since: it only fills in what the row lacks
+	since map[elemKey]bool // what else of the batch its source has asserted since, claims too
 }
 
 // labelWrite is a batch's vertices of one label, in first-seen order.
@@ -438,14 +463,20 @@ func (s *Store) writeVertices(ctx context.Context, tx *sql.Tx, labels []labelWri
 				continue
 			}
 			for _, r := range found[i] {
-				c := classify(r.raw, v.props, nil, refresh)
+				p := v.props
+				if v.late || graph.NeedsStored(p.values) {
+					if p, err = p.fill(r.raw, v.late, func(key string) bool { return v.since[claimOf(v.id, key)] }); err != nil {
+						return false, err
+					}
+				}
+				c := classify(r.raw, p, nil, refresh)
 				if c == unchanged {
 					continue
 				}
 				changed = changed || c == modified
 				gids = append(gids, r.gid)
-				removes = append(removes, removeText(v.props.remove))
-				sets = append(sets, v.props.mapText())
+				removes = append(removes, removeText(p.remove))
+				sets = append(sets, p.mapText())
 			}
 		}
 		if len(inserts) > 0 {

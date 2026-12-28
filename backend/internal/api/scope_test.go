@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/auth"
+	"github.com/luiacuaniello/perspectivegraph/internal/coverage"
 )
 
 // bypasses lists, as file:line, every place in src where a resolver takes a tenant or an
@@ -96,6 +98,38 @@ func (a *API) x(p graphql.ResolveParams) {
 }`
 	if got := bypasses(t, "planted.go", planted); len(got) != 4 {
 		t.Errorf("the check found %d of the 4 planted bypasses: %v", len(got), got)
+	}
+}
+
+// A connector that fails is among the feeds, for every caller. Why it fails can name
+// accounts and roles, which a caller limited to some applications is not shown.
+func TestAFailingConnectorIsAmongTheFeeds(t *testing.T) {
+	cov := coverage.New()
+	cov.Record("default", "trivy", 5, 4)
+	cov.RecordRun("default", "aws", 0, 0, 0, "arn:aws:iam::111122223333:role/reader: access denied")
+	a := seededAPI(t).WithCoverage(cov)
+	const q = `{ ingestCoverage { source firstSeen lastSeen events stale failing lastError } }`
+	for caller, want := range map[string]struct {
+		ctx context.Context
+		why string
+	}{
+		"the tenant's admin": {unscopedAdmin(), "arn:aws:iam::111122223333:role/reader: access denied"},
+		"an application's":   {scopedAdmin("payments-api"), ""},
+	} {
+		feeds, _ := query(t, a, q, want.ctx)["ingestCoverage"].([]any)
+		if len(feeds) != 2 {
+			t.Fatalf("%s: feeds %v, want the scanner and the connector", caller, feeds)
+		}
+		trivy, aws := feeds[0].(map[string]any), feeds[1].(map[string]any)
+		if trivy["source"] != "trivy" || trivy["failing"] != false || trivy["lastError"] != "" || trivy["lastSeen"] == nil {
+			t.Errorf("%s: the scanner is %v", caller, trivy)
+		}
+		if aws["source"] != "aws" || aws["failing"] != true || aws["lastError"] != want.why || aws["stale"] != false {
+			t.Errorf("%s: the connector is %v, want it failing with %q", caller, aws, want.why)
+		}
+		if aws["firstSeen"] != nil || aws["lastSeen"] != nil {
+			t.Errorf("%s: a connector that never read anything was heard from: %v", caller, aws)
+		}
 	}
 }
 

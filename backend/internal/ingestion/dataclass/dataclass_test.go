@@ -1,6 +1,7 @@
 package dataclass
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -54,6 +55,84 @@ func TestParse(t *testing.T) {
 	}
 	if db.Properties[ontology.PropCrownJewelBasis] != "classified:dlp:pci" {
 		t.Errorf("per-record source override lost: %v", db.Properties[ontology.PropCrownJewelBasis])
+	}
+}
+
+// The words of a classifier are its own. One that nothing reads marked nothing, and one for a
+// store that is no bucket and no database made a bucket of that name: both without a word.
+func TestTheWordsOfAClassifier(t *testing.T) {
+	for _, tc := range []struct {
+		label, kind string
+		wantLabel   ontology.Label // "" is a refusal
+		wantClass   string
+		sensitive   bool
+		remark      bool
+	}{
+		{"", "PII", ontology.LabelBucket, "pii", true, false},
+		{"bucket", "personal", ontology.LabelBucket, "personal", true, false},
+		{"S3", " Credentials ", ontology.LabelBucket, "credentials", true, false},
+		{"", "secrets", ontology.LabelBucket, "secrets", true, false},
+		{"", "SensitiveData:S3Object/Personal", ontology.LabelBucket, "personal", true, false},
+		{"", "SensitiveData:S3Object/Credentials", ontology.LabelBucket, "credentials", true, false},
+		{"", "SensitiveData:S3Object/Financial", ontology.LabelBucket, "financial", true, false},
+		{"", "SensitiveData:S3Object/Multiple", ontology.LabelBucket, "sensitive", true, false},
+		{"", "SensitiveData:S3Object/CustomIdentifier", ontology.LabelBucket, "sensitive", true, false},
+		{"DATABASE", "pci", ontology.LabelDatabase, "pci", true, false},
+		{"RDS", "pci", ontology.LabelDatabase, "pci", true, false},
+
+		{"", "public", ontology.LabelBucket, "public", false, false},
+		{"", "Internal", ontology.LabelBucket, "internal", false, false},
+		{"", "customer", ontology.LabelBucket, "customer", false, true},
+		{"", "Policy:IAMUser/S3BucketPublic", ontology.LabelBucket, "policy:iamuser/s3bucketpublic", false, true},
+
+		{"DynamoDB", "pii", "", "", false, false},
+	} {
+		var notes ingestion.Notes
+		events, err := New().Parse(strings.NewReader(`{"records":[{"asset":"exports","label":"`+tc.label+`","kind":"`+tc.kind+`"}]}`), ingestion.Options{Notes: &notes})
+		if tc.wantLabel == "" {
+			if want := `.records[0] ("exports"): its label is "` + tc.label + `", and must be Bucket or Database`; err == nil || err.Error() != want {
+				t.Errorf("label %q: err = %v, want %s", tc.label, err, want)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("label %q, kind %q: %v", tc.label, tc.kind, err)
+			continue
+		}
+		n := events[0].Nodes[0]
+		class, _ := n.Properties[ontology.PropClassification].(string)
+		if n.Label != tc.wantLabel || class != tc.wantClass || ontology.SensitiveClass(class) != tc.sensitive {
+			t.Errorf("label %q, kind %q: a %s of the class %q, sensitive: %v; want a %s of the class %q, sensitive: %v",
+				tc.label, tc.kind, n.Label, class, ontology.SensitiveClass(class), tc.wantLabel, tc.wantClass, tc.sensitive)
+		}
+		if remarked := len(notes.Warnings) == 1 && strings.HasPrefix(notes.Warnings[0], `kind(s) that mark nothing as sensitive: "`+tc.wantClass+`"; those that do are pii, `); remarked != tc.remark || !remarked && notes.Warnings != nil {
+			t.Errorf("kind %q: remarks %q, want one: %v", tc.kind, notes.Warnings, tc.remark)
+		}
+	}
+}
+
+// A classifier has a record for each object of a bucket, or for each thing it found. What it
+// found counts, in whatever order the records come, and another one's answer stands beside it.
+func TestOneAnswerForAnAssetByClassifier(t *testing.T) {
+	for _, tc := range []struct{ name, records, want string }{
+		{"found, then not", `{"asset":"x","kind":"pii"},{"asset":"x","kind":"public"}`, "[classified:macie:pii]"},
+		{"not, then found", `{"asset":"x","kind":"public"},{"asset":"x","kind":"pii"}`, "[classified:macie:pii]"},
+		{"found, and another finding", `{"asset":"x","kind":"SensitiveData:S3Object/Personal"},{"asset":"x","kind":"Policy:IAMUser/S3BucketPublic"}`, "[classified:macie:personal]"},
+		{"another finding, then nothing", `{"asset":"x","kind":"Policy:IAMUser/S3BucketPublic"},{"asset":"x","kind":"internal"}`, "[classified:macie:internal]"},
+		{"two classifiers", `{"asset":"x","kind":"pii"},{"asset":"x","kind":"public","source":"dlp"}`, "[classified:macie:pii classified:dlp:public]"},
+		{"two assets", `{"asset":"x","kind":"pii"},{"asset":"y","kind":"public"}`, "[classified:macie:pii classified:macie:public]"},
+	} {
+		events, err := New().Parse(strings.NewReader(`{"source":"macie","records":[`+tc.records+`]}`), ingestion.Options{})
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		var got []any
+		for _, n := range events[0].Nodes {
+			got = append(got, n.Properties[ontology.PropCrownJewelBasis])
+		}
+		if fmt.Sprint(got) != tc.want {
+			t.Errorf("%s: %v, want %s", tc.name, got, tc.want)
+		}
 	}
 }
 

@@ -2,6 +2,11 @@ package fuzz
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -22,6 +27,7 @@ import (
 	"github.com/luiacuaniello/perspectivegraph/internal/ingestion/supplychain"
 	"github.com/luiacuaniello/perspectivegraph/internal/ingestion/terraform"
 	"github.com/luiacuaniello/perspectivegraph/internal/ingestion/trivy"
+	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
 
 // The fuzzers explore random mutations. This does the complementary job: it aims the
@@ -79,10 +85,8 @@ func hostilePayloads() map[string][]byte {
 	}
 }
 
-// Every parser, every payload: no panic, no hang, and whatever comes back is either an
-// error or a set of events - never a half-built one.
-func TestCollectorsSurviveHostileInput(t *testing.T) {
-	parsers := map[string]parser{
+func parsers() map[string]parser {
+	return map[string]parser{
 		"build":       build.New(),
 		"cloudnet":    cloudnet.New(),
 		"custodian":   custodian.New(),
@@ -99,8 +103,155 @@ func TestCollectorsSurviveHostileInput(t *testing.T) {
 		"trivy":       trivy.New(),
 		"terraform":   terraform.New(),
 	}
+}
 
-	for pname, p := range parsers {
+// A document that is not the source's own is refused. Read as a report with nothing in it,
+// it was accepted, and one sent as a complete snapshot took away all the source had said.
+func TestCollectorsRefuseADocumentThatIsNotTheirs(t *testing.T) {
+	documents := map[string]string{
+		"an empty object":          `{}`,
+		"an object of nothing":     `[{}]`,
+		"a proxy's error":          `{"message":"Forbidden"}`,
+		"describe-instances":       `{"Reservations":[{"Instances":[{"InstanceId":"i-1"}]}]}`,
+		"describe-security-groups": `{"SecurityGroups":[{"GroupId":"sg-1"}]}`,
+		"list-roles":               `{"Roles":[{"RoleName":"web","Arn":"arn:aws:iam::111111111111:role/web"}]}`,
+		"list-policies":            `{"Policies":[{"PolicyName":"web","Arn":"arn:aws:iam::111111111111:policy/web"}]}`,
+		"SARIF":                    `{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"Semgrep OSS"}},"results":[{"ruleId":"sqli"}]}]}`,
+		"GitLab's SAST report":     `{"version":"15.0.4","scan":{"type":"sast"},"vulnerabilities":[]}`,
+		"one Kubernetes object":    `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"web"}}`,
+		"items of no kind":         `{"kind":"PodList","items":[{"metadata":{"name":"web"}}]}`,
+	}
+	for pname, p := range parsers() {
+		for dname, doc := range documents {
+			if pname == "custodian" && dname == "list-policies" {
+				continue // a bundle's own field has that name
+			}
+			if _, err := p.Parse(strings.NewReader(doc), ingestion.Options{}); err == nil {
+				t.Errorf("%s accepted %s: %s", pname, dname, doc)
+			}
+		}
+	}
+
+	// What a source writes when there is nothing to report is its document all the same: null
+	// is what the AWS connector writes for a list with nothing in it.
+	for pname, doc := range map[string]string{
+		"apigateway": `{"account":"111111111111","region":"eu-west-1"}`,
+		"cloudnet":   `{"provider":"aws","security_groups":null,"instances":null,"vpc_peerings":null}`,
+		"custodian":  `{"provider":"aws","account_id":"111111111111","policies":[]}`,
+		"eks":        `{"clusters":null}`,
+		"falco":      `[]`,
+		"iam":        `{"UserDetailList":null,"GroupDetailList":null,"RoleDetailList":null,"Policies":null}`,
+		"k8s":        `{"apiVersion":"v1","items":[],"kind":"List","metadata":{"resourceVersion":""}}`,
+		"lambda":     `{"functions":null}`,
+		"semgrep":    `{"version":"1.99.0","results":[],"errors":[],"paths":{"scanned":["app.py"]}}`,
+		"trivy":      `{"ArtifactName":"app:1.0","ArtifactType":"container_image","Results":[{"Target":"app","Class":"os-pkgs"}]}`,
+	} {
+		if _, err := parsers()[pname].Parse(strings.NewReader(doc), ingestion.Options{}); err != nil {
+			t.Errorf("%s refused a report that found nothing: %v", pname, err)
+		}
+	}
+}
+
+// sampleOf is a report as the source writes it.
+func sampleOf(t *testing.T, source string) []byte {
+	t.Helper()
+	sample := "../../../testdata/" + source + "-sample.json"
+	if source == "terraform" {
+		sample = "../terraform/testdata/web-create.json"
+	}
+	doc, err := os.ReadFile(sample)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return doc
+}
+
+// A report is one document. Of two in one file - `cat a.json b.json`, one export for each
+// account - only the first was read, and the answer was that all had been taken. (Falco also
+// writes its alerts one after the other; its sample is a list of them.)
+func TestCollectorsRefuseWhatFollowsTheReport(t *testing.T) {
+	for pname, p := range parsers() {
+		doc := sampleOf(t, pname)
+		if _, err := p.Parse(strings.NewReader(string(doc)+"\n\n"), ingestion.Options{}); err != nil {
+			t.Errorf("%s refused its own sample: %v", pname, err)
+		}
+		for what, rest := range map[string]string{"a second report": string(doc), "a line of text": "done\n"} {
+			if _, err := p.Parse(strings.NewReader(string(doc)+"\n"+rest), ingestion.Options{}); err == nil {
+				t.Errorf("%s read its report, passed over %s and said nothing", pname, what)
+			}
+		}
+	}
+}
+
+// nowhere is a bus that takes everything and keeps nothing.
+type nowhere struct{}
+
+func (nowhere) Publish(context.Context, ontology.Event) error { return nil }
+
+// What the engine makes of any source's report, as `awscollect -json` prints it, and the
+// events that the repository and the Postman collection show how to write can be sent to
+// /ingest/events as they are, without a remark: its checks refuse a slip, not a sender.
+func TestEventsTakesWhatACarefulSenderSends(t *testing.T) {
+	bodies := map[string][]byte{}
+	for source, p := range parsers() {
+		events, err := p.Parse(bytes.NewReader(sampleOf(t, source)), ingestion.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bodies["the events of "+source], err = json.Marshal(events); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, file := range []string{"context.json", "gate-local-estate.json"} {
+		body, err := os.ReadFile("../../../testdata/" + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bodies[file] = body
+	}
+	type item struct {
+		Name    string
+		Item    []item
+		Request struct {
+			URL  struct{ Raw string }
+			Body struct{ Raw string }
+		}
+	}
+	var collection item
+	raw, err := os.ReadFile("../../../../docs/perspectivegraph.postman_collection.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &collection); err != nil {
+		t.Fatal(err)
+	}
+	shown := 0
+	for _, folder := range collection.Item {
+		for _, it := range folder.Item {
+			if strings.HasSuffix(it.Request.URL.Raw, "/ingest/events") {
+				bodies["Postman: "+it.Name] = []byte(it.Request.Body.Raw)
+				shown++
+			}
+		}
+	}
+	if shown == 0 {
+		t.Error("the Postman collection has no request to /ingest/events")
+	}
+
+	h := ingestion.NewServer(nowhere{}).Handler()
+	for name, body := range bodies {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/ingest/events", bytes.NewReader(body)))
+		if rec.Code != http.StatusAccepted || strings.Contains(rec.Body.String(), "warnings") {
+			t.Errorf("%s: %d %s", name, rec.Code, rec.Body)
+		}
+	}
+}
+
+// Every parser, every payload: no panic, no hang, and whatever comes back is either an
+// error or a set of events - never a half-built one.
+func TestCollectorsSurviveHostileInput(t *testing.T) {
+	for pname, p := range parsers() {
 		for hname, payload := range hostilePayloads() {
 			t.Run(pname+"/"+hname, func(t *testing.T) {
 				done := make(chan struct{})

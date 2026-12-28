@@ -38,6 +38,7 @@ func runAwsCollect(args []string) error {
 	ingest := fs.String("ingest", "", "if set, POST the discovered events to this ingest base URL for full path scoring; signed with INGEST_HMAC_SECRET, or the file INGEST_HMAC_SECRET_FILE names")
 	_ = fs.String("token", "", "does nothing: the ingestion endpoint takes a signature, not a bearer token")
 	asJSON := fs.Bool("json", false, "print the raw discovered events as JSON instead of a summary")
+	timeout := fs.Duration("timeout", 90*time.Second, "the longest the whole read may take, all accounts together")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -49,7 +50,7 @@ func runAwsCollect(args []string) error {
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
 
 	conn, err := awsconn.NewFromConfig(ctx, awsconn.Config{Mode: "sdk", Region: *region, RoleARN: *role})
@@ -58,6 +59,9 @@ func runAwsCollect(args []string) error {
 	}
 	events, err := conn.Collect(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			err = fmt.Errorf("out of time after %s (raise -timeout): %w", *timeout, err)
+		}
 		// Collect joins per-feed errors but still returns partial events, so surface the
 		// error as a warning rather than dropping what did come back.
 		fmt.Fprintf(os.Stderr, "awscollect: partial collect: %v\n", err)

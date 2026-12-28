@@ -705,9 +705,9 @@ grant: the AWS-managed **SecurityAudit**
 policy (covers `ec2:Describe*`, `iam:GetAccountAuthorizationDetails`, and the
 `iam:GetPolicy`/`iam:GetPolicyVersion` used to resolve permissions boundaries).
 `scripts/validate-aws-readonly.sh`; the same thing standalone is
-`perspectivegraph awscollect -region <r> [-role <arn>] [-json] [-ingest <url>]`. Where each
-tenant signs with a secret of its own, let the `ingest` command name the tenant, with that
-tenant's secret in the environment:
+`perspectivegraph awscollect -region <r> [-role <arn>] [-json] [-ingest <url>]`. It stops after
+90 seconds; `-timeout 5m` gives a large account more time. Where each tenant signs with a secret
+of its own, let the `ingest` command name the tenant, with that tenant's secret in the environment:
 
 ```bash
 perspectivegraph awscollect -region eu-west-1 -json |
@@ -737,7 +737,8 @@ The holdout breaks the circle with **time**:
    recording what the engine predicted from that day's evidence.
 2. One window later (30 days by default - what EPSS itself forecasts over) the forecast
    is **graded** against an event that had not happened when it was sealed: did this CVE
-   enter KEV in the meantime?
+   enter KEV in the meantime? The day CISA added it decides, so a pass that comes late gives
+   the same grade. A pass that cannot read KEV seals and grades nothing: the forecasts wait.
 
 That is a genuine out-of-sample prediction, and it is the construction FIRST uses to
 evaluate EPSS. A CVE already in KEV is never sealed - there is no forecast left to make,

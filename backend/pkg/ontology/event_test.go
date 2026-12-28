@@ -79,6 +79,29 @@ func TestIsValidLabelAndEdgeType(t *testing.T) {
 	}
 }
 
+// A route is named by what replaces its assets, where something does, and by the assets
+// themselves everywhere else: an estate without either keeps the ids it has.
+func TestRouteKeyIsTheWorkloadOrTheID(t *testing.T) {
+	pod := func(id string, workload any) Node {
+		return Node{ID: id, Label: LabelContainer, Properties: map[string]any{PropWorkload: workload}}
+	}
+	first, next := pod("Container:1111", "payments/Deployment/api"), pod("Container:2222", "payments/Deployment/api")
+	if RouteKey(first) != RouteKey(next) {
+		t.Errorf("two replicas are named %q and %q: a rollout would lose every decision", RouteKey(first), RouteKey(next))
+	}
+	if other := pod("Container:3333", "payments/Deployment/web"); RouteKey(other) == RouteKey(first) {
+		t.Errorf("two workloads share the name %q", RouteKey(first))
+	}
+	if vm := (Node{ID: "VirtualMachine:1", Label: LabelVirtualMachine, Properties: first.Properties}); RouteKey(vm) == RouteKey(first) {
+		t.Errorf("assets of two kinds share the name %q", RouteKey(first))
+	}
+	for _, n := range []Node{{ID: "Container:4444", Label: LabelContainer}, pod("Container:4444", ""), pod("Container:4444", 7)} {
+		if RouteKey(n) != n.ID {
+			t.Errorf("RouteKey(%+v) = %q, want the asset's own id", n, RouteKey(n))
+		}
+	}
+}
+
 func TestNodeBoolDefaultsToFalse(t *testing.T) {
 	n := Node{Properties: map[string]any{"internet_exposed": true, "count": 3, "name": "x"}}
 	if !n.Bool("internet_exposed") {
@@ -92,6 +115,30 @@ func TestNodeBoolDefaultsToFalse(t *testing.T) {
 	}
 	if (Node{}).Bool("anything") {
 		t.Error("a node with no properties map panicked or read true")
+	}
+}
+
+// An owner's tags take back a guess from the name, and nothing that rests on more than it.
+func TestTheOwnersNoCancelsOnlyAGuess(t *testing.T) {
+	for _, c := range []struct {
+		name         string
+		basis, class any
+		denied       bool
+		want         bool
+	}{
+		{"a guess", "inferred:customer", nil, false, true},
+		{"a guess its owner denies", "inferred:customer", nil, true, false},
+		{"a guess about what a classifier found harmless", "inferred:customer", "public", true, false},
+		{"a classifier's finding", "classified:macie:pii", "pii", true, true},
+		{"a classifier's finding the guess was written over", "inferred:customer", "PII ", true, true},
+		{"a tag", "tagged", nil, true, true},
+		{"a privilege, which writes no basis", nil, nil, true, true},
+	} {
+		n := Node{Properties: map[string]any{PropCrownJewel: true, PropCrownJewelBasis: c.basis,
+			PropClassification: c.class, PropTaggedNotSensitive: c.denied}}
+		if n.Bool(PropCrownJewel) != c.want {
+			t.Errorf("%s, denied %v: sensitive = %v, want %v", c.name, c.denied, !c.want, c.want)
+		}
 	}
 }
 

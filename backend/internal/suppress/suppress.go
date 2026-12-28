@@ -3,10 +3,11 @@
 // correlation is a false positive, a compensating control already covers it, or
 // it duplicates another path - without deleting the underlying graph data.
 //
-// A suppression is keyed by attack-path id (stable across passes for the same
-// seed→crown-jewel pair) and tenant, and always carries an accountable owner and
-// a reason; it may carry an expiry, after which the path automatically returns to
-// the active set (so "accept for 30 days" can't silently become "accept forever").
+// A suppression is keyed by attack-path id (the same while the path goes through the
+// same assets, a pod counting as its workload) and tenant, and always carries an
+// accountable owner and a reason; it may carry an expiry, after which the path
+// automatically returns to the active set (so "accept for 30 days" can't silently
+// become "accept forever").
 // The store is the system of record for who decided what, and why - the audit of
 // the tool's own findings that a security tool must have.
 package suppress

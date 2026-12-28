@@ -23,7 +23,6 @@ package apigateway
 
 import (
 	"cmp"
-	"encoding/json"
 	"fmt"
 	"io"
 	"maps"
@@ -98,7 +97,8 @@ func (*Collector) Source() string { return "apigateway" }
 
 func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event, error) {
 	var b bundle
-	if err := json.NewDecoder(r).Decode(&b); err != nil {
+	// region is always written, also for an account that has no API.
+	if err := ingestion.Decode(r, ingestion.Document(&b, "region", "rest_apis", "http_apis", "registered")); err != nil {
 		return nil, fmt.Errorf("decode apigateway bundle: %w", err)
 	}
 	account := opts.Account

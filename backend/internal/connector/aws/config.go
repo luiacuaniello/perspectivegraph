@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
@@ -41,7 +42,7 @@ type Config struct {
 	// Tap, when set, is handed each feed's raw JSON - the describe-* shapes themselves -
 	// once its collector has parsed it, with the account it was read from. The gate reads
 	// a Terraform plan's network against the account's, and the events alone no longer
-	// say which instances use which security group.
+	// say which instances use which security group. It is called for one feed at a time.
 	Tap func(feed Feed, account string, raw []byte)
 }
 
@@ -69,6 +70,15 @@ func NewFromConfig(ctx context.Context, cfg Config) (Source, error) {
 			return c, nil
 		}
 		multi := &multiConnector{}
+		tap := cfg.Tap
+		if tap != nil {
+			var one sync.Mutex // several accounts are read at the same time
+			tap = func(feed Feed, account string, raw []byte) {
+				one.Lock()
+				defer one.Unlock()
+				cfg.Tap(feed, account, raw)
+			}
+		}
 		for _, role := range roles {
 			perAccount := cfg
 			perAccount.RoleARN = role
@@ -77,7 +87,7 @@ func NewFromConfig(ctx context.Context, cfg Config) (Source, error) {
 				return nil, fmt.Errorf("account %s: %w", role, err)
 			}
 			c := New(t)
-			c.role, c.tap = role, cfg.Tap
+			c.role, c.tap = role, tap
 			multi.accounts = append(multi.accounts, c)
 		}
 		return multi, nil

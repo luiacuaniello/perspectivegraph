@@ -8,9 +8,11 @@
 package trivy
 
 import (
-	"encoding/json"
+	"cmp"
 	"fmt"
 	"io"
+	"maps"
+	"path"
 	"strings"
 	"time"
 
@@ -27,23 +29,34 @@ type report struct {
 	Metadata struct {
 		Reference string   `json:"Reference"`
 		RepoTags  []string `json:"RepoTags"`
+		// RepoDigests names the image by its digest, once for each repository it is in.
+		RepoDigests []string `json:"RepoDigests"`
 	} `json:"Metadata"`
 	Results []struct {
-		Target          string `json:"Target"`
+		Target string `json:"Target"`
+		// Class is what Trivy looked at: os-pkgs and lang-pkgs are packages, whose CVEs it
+		// reports; secret, license and config are the results of its other scanners.
+		Class           string `json:"Class"`
 		Type            string `json:"Type"`
 		Vulnerabilities []struct {
 			VulnerabilityID  string `json:"VulnerabilityID"`
 			PkgName          string `json:"PkgName"`
+			PkgIdentifier    struct{ PURL string }
 			InstalledVersion string `json:"InstalledVersion"`
 			FixedVersion     string `json:"FixedVersion"`
 			Severity         string `json:"Severity"`
 			Title            string `json:"Title"`
 			CVSS             map[string]struct {
-				V3Score float64 `json:"V3Score"`
+				V3Score  float64 `json:"V3Score"`
+				V40Score float64 `json:"V40Score"`
 			} `json:"CVSS"`
 		} `json:"Vulnerabilities"`
 	} `json:"Results"`
 }
+
+// sameImageProb weighs the step from an image's digest to the tag that was scanned: a tag can
+// move to another image after the scan.
+const sameImageProb = 0.9
 
 type Collector struct{}
 
@@ -52,7 +65,7 @@ func (*Collector) Source() string { return "trivy" }
 
 func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event, error) {
 	var rep report
-	if err := json.NewDecoder(r).Decode(&rep); err != nil {
+	if err := ingestion.Decode(r, &rep); err != nil {
 		return nil, fmt.Errorf("decode trivy report: %w", err)
 	}
 	if rep.ArtifactName == "" {
@@ -61,6 +74,9 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 
 	imageProps := map[string]any{"artifact_type": rep.ArtifactType}
 	name := imageName(rep, imageProps)
+	if rep.ArtifactType == "filesystem" || rep.ArtifactType == "repository" {
+		name = filesName(rep, opts)
+	}
 	imageID := ontology.NewID(ontology.LabelImage, name)
 	for k, v := range opts.PRProps() { // PR context for the action layer
 		imageProps[k] = v
@@ -74,6 +90,17 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 
 	nodes := []ontology.Node{image}
 	var edges []ontology.Edge
+	if rep.ArtifactType == "container_image" && !strings.Contains(name, "@") {
+		// Scanned by its tag, the image is run by its digest too: a workload pinned to the
+		// digest the tag had reaches what the scan found through this edge. It belongs to
+		// the scan of the tag, and goes when that finds the tag on another image. Its weight
+		// leaves a workload that names the tag its shorter way, and so its route the same.
+		for _, digest := range rep.Metadata.RepoDigests {
+			id := ontology.NewID(ontology.LabelImage, digest)
+			nodes = append(nodes, ontology.Node{ID: id, Label: ontology.LabelImage, Name: digest, Properties: maps.Clone(imageProps)})
+			edges = append(edges, ontology.Edge{Type: ontology.EdgeHosts, From: id, To: imageID, ExploitProbability: sameImageProb})
+		}
+	}
 	seenLib := map[string]bool{}
 	seenCVE := map[string]bool{}
 
@@ -83,7 +110,7 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 				continue
 			}
 
-			libID := ingestion.ComponentID(ontology.LabelLibrary, v.PkgName, v.InstalledVersion)
+			libID := ingestion.ComponentID(ontology.LabelLibrary, v.PkgName, v.InstalledVersion, v.PkgIdentifier.PURL)
 			if !seenLib[libID] {
 				seenLib[libID] = true
 				nodes = append(nodes, ontology.Node{
@@ -107,17 +134,15 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 			cveID := ontology.NewID(ontology.LabelCVE, v.VulnerabilityID)
 			if !seenCVE[cveID] {
 				seenCVE[cveID] = true
-				nodes = append(nodes, ontology.Node{
-					ID:    cveID,
-					Label: ontology.LabelCVE,
-					Name:  v.VulnerabilityID,
-					Properties: map[string]any{
-						ontology.PropSeverity: strings.ToUpper(v.Severity),
-						ontology.PropCVSS:     cvssScore(v.CVSS),
-						"fixed_version":       v.FixedVersion,
-						"title":               v.Title,
-					},
-				})
+				props := map[string]any{
+					ontology.PropSeverity:     strings.ToUpper(v.Severity),
+					ontology.PropFixedVersion: v.FixedVersion,
+					"title":                   v.Title,
+				}
+				if score := cvssScore(v.CVSS); score > 0 { // 0 is not a score: none is known
+					props[ontology.PropCVSS] = score
+				}
+				nodes = append(nodes, ontology.Node{ID: cveID, Label: ontology.LabelCVE, Name: v.VulnerabilityID, Properties: props})
 			}
 			// Library exposes (is affected by) the CVE.
 			edges = append(edges, ontology.Edge{
@@ -125,6 +150,10 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 				From:               libID,
 				To:                 cveID,
 				ExploitProbability: severityProbability(v.Severity),
+				Properties: map[string]any{
+					ontology.PropSeverity:     strings.ToUpper(v.Severity),
+					ontology.PropFixedVersion: v.FixedVersion,
+				},
 			})
 		}
 	}
@@ -149,13 +178,30 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 // Only an image scanned by reference qualifies: a filesystem or repository scan names
 // its target by a path ("."), which two different projects share, and so does an
 // archive saved without a tag. A report with no scanned target at all saw nothing and
-// proves nothing. And a pull request's scan describes an image that may never run.
+// proves nothing, and neither does one of a scan that did not look for vulnerabilities
+// (lookedForCVEs). And a pull request's scan describes an image that may never run.
 // A scan filtered by severity or fixability is complete for its filter only; a pipeline
 // that sends one beside an unfiltered feed of the same image says so with
 // ?snapshot=none (see the ingest webhook).
 func completeScan(rep report, name string, opts ingestion.Options) bool {
-	return rep.ArtifactType == "container_image" && !isArchivePath(name) && len(rep.Results) > 0 &&
+	return rep.ArtifactType == "container_image" && !isArchivePath(name) && lookedForCVEs(rep) &&
 		opts.PRProps() == nil
+}
+
+// lookedForCVEs reports whether vulnerabilities are among what the scan looked for: one of
+// its results is of packages, or lists vulnerabilities. A scan for secrets alone
+// (`trivy --scanners secret`), licenses or misconfigurations has results too, and says nothing
+// of the CVEs another scan found. Results without a class, as old versions of Trivy wrote
+// them, are taken to be of packages.
+func lookedForCVEs(rep report) bool {
+	other := false
+	for _, res := range rep.Results {
+		if res.Class == "os-pkgs" || res.Class == "lang-pkgs" || res.Vulnerabilities != nil {
+			return true
+		}
+		other = other || res.Class != ""
+	}
+	return len(rep.Results) > 0 && !other
 }
 
 // imageName is the name the scanned image is known by in the estate: the key a running
@@ -169,10 +215,8 @@ func completeScan(rep report, name string, opts ingestion.Options) bool {
 // tag the archive was saved with, in Metadata.Reference and RepoTags, so the name is
 // recoverable.
 //
-// It is recovered only in place of a path, never in place of a name somebody scanned
-// by: `trivy image nginx` reports Reference "nginx:latest", and a workload that runs
-// "nginx" must keep joining the image it always joined. What was substituted is recorded
-// on the node, so the graph shows where the name came from.
+// It is recovered only in place of a path, never in place of a name somebody scanned by.
+// What was substituted is recorded on the node, so the graph shows where the name came from.
 func imageName(rep report, props map[string]any) string {
 	if rep.ArtifactType != "container_image" || !isArchivePath(rep.ArtifactName) {
 		return rep.ArtifactName
@@ -196,6 +240,30 @@ func imageName(rep report, props map[string]any) string {
 	return rep.ArtifactName
 }
 
+// filesName is the name of a scan of files, for which Trivy has the path it was given and no
+// more. That is "." for whoever scans the project they stand in, so all projects were one
+// asset. What the sender calls the repository comes first, and a folder inside it after. The
+// "./" keeps it apart from an image of that name.
+func filesName(rep report, opts ingestion.Options) string {
+	dir := path.Clean(rep.ArtifactName)
+	named := dir != "." && !strings.HasPrefix(dir, "..") && !path.IsAbs(dir)
+	if rep.ArtifactType == "repository" && named {
+		return rep.ArtifactName // the URL it was cloned from
+	}
+	name := "."
+	if repo := cmp.Or(opts.Repository, opts.RepoSlug); repo != "" {
+		name += "/" + repo
+	}
+	if named {
+		name += "/" + dir
+	}
+	if name == "." {
+		opts.Notes.Warn("nothing names what was scanned: its findings are on %q, with those of every other scan of that path; name it with ?repo= (ingest -repo)", rep.ArtifactName)
+		return rep.ArtifactName
+	}
+	return name
+}
+
 // isArchivePath reports whether an ArtifactName is a filesystem path rather than an
 // image reference. A reference always starts with a letter or digit, so a leading "/",
 // "." or "~" - or a Windows separator - is a path; so is an archive extension, which
@@ -217,15 +285,18 @@ func severityProbability(sev string) float64 {
 	return ingestion.SeverityProbability(sev)
 }
 
-// cvssScore returns the highest V3 base score across reporting sources.
+// cvssScore returns the highest V3 base score across reporting sources, the highest V4 score of
+// an advisory that is scored with CVSS 4 alone, and 0 for one without a score.
 func cvssScore(sources map[string]struct {
-	V3Score float64 `json:"V3Score"`
+	V3Score  float64 `json:"V3Score"`
+	V40Score float64 `json:"V40Score"`
 }) float64 {
-	var max float64
+	var v3, v4 float64
 	for _, s := range sources {
-		if s.V3Score > max {
-			max = s.V3Score
-		}
+		v3, v4 = max(v3, s.V3Score), max(v4, s.V40Score)
 	}
-	return max
+	if v3 == 0 {
+		return v4
+	}
+	return v3
 }

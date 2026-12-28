@@ -50,9 +50,9 @@ type GatePublisher interface {
 	PublishGateBatch(ctx context.Context, events []ontology.Event) (id string, messages int, err error)
 }
 
-// tooLarge is implemented by a Publisher's error for an event holding one element too
-// large to send on its own (broker.ErrTooLarge). It is answered 413 rather than 502: the
-// request cannot succeed by being retried.
+// tooLarge is implemented by a Publisher's error for an event holding an element too large
+// to send (broker.ErrTooLarge). It is answered 413 rather than 502: the request cannot
+// succeed by being retried.
 type tooLarge interface{ TooLarge() bool }
 
 // Server receives scanner output over HTTP and publishes normalized events.
@@ -166,12 +166,17 @@ func (s *Server) handleTool(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 
 	q := r.URL.Query()
+	var notes Notes
 	opts := Options{
 		Repository: q.Get("repo"),
 		RepoSlug:   q.Get("slug"),
 		CommitSHA:  q.Get("sha"),
 		Account:    q.Get("account"),
 		Cluster:    q.Get("cluster"),
+		Notes:      &notes,
+	}
+	if scope := q.Get("snapshot"); scope != "none" {
+		opts.Snapshot = scope
 	}
 	if n, err := strconv.Atoi(q.Get("pr")); err == nil {
 		opts.PRNumber = n
@@ -185,8 +190,24 @@ func (s *Server) handleTool(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	// Declared complete, and not: it is taken for what it holds, and takes nothing away. What it
+	// adds belongs to that scope all the same, for the next complete report to take back.
+	if notes.Incomplete != "" {
+		for i := range events {
+			if sn := events[i].Snapshot; sn != nil {
+				events[i].Snapshot, events[i].PartialOf = nil, sn.Scope
+			}
+		}
+		slog.Warn("a report declared complete is not: nothing was retracted",
+			"source", source, "scope", opts.Snapshot, "why", notes.Incomplete)
+	}
+	if len(notes.Ignored) > 0 {
+		// Cut, because the names are the sender's and there may be any number of them.
+		slog.Info("a report holds resources of types this source does not read",
+			"source", source, "types", fmt.Sprintf("%.500s", fmt.Sprint(notes.Ignored)))
+	}
 	// A report that names a commit comes from CI, and a merge gate may be waiting on it.
-	s.publishAll(w, r.Context(), events, opts.CommitSHA != "")
+	s.publishAll(w, r.Context(), events, opts.CommitSHA != "", notes)
 }
 
 // declareSnapshot settles whether an ingest is a complete snapshot, whose omissions the
@@ -216,7 +237,7 @@ func declareSnapshot(events []ontology.Event, param string, pr bool, now time.Ti
 		ev := &events[i]
 		switch {
 		case pr || param == "none":
-			ev.Snapshot = nil
+			ev.Snapshot, ev.PartialOf = nil, ""
 		case param != "":
 			ev.Snapshot = &ontology.Snapshot{Scope: param}
 		}
@@ -237,31 +258,27 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Accept either a single event or an array.
-	var events []ontology.Event
-	if err := json.Unmarshal(body, &events); err != nil {
-		var single ontology.Event
-		if err2 := json.Unmarshal(body, &single); err2 != nil {
-			http.Error(w, "body must be an Event or array of Events", http.StatusBadRequest)
-			return
-		}
-		events = []ontology.Event{single}
+	var notes Notes
+	events, err := readEvents(body, &notes)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
 	}
 	// A snapshot is declared with the query parameter, never by a field in the body: one
 	// way to ask, and not one an event copied from elsewhere can carry in unnoticed.
 	for i := range events {
-		events[i].Snapshot = nil
+		events[i].Snapshot, events[i].PartialOf = nil, ""
 	}
 	if err := declareSnapshot(events, r.URL.Query().Get("snapshot"), false, time.Now().UTC()); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	s.publishAll(w, r.Context(), events, false)
+	s.publishAll(w, r.Context(), events, false, notes)
 }
 
 // publishAll puts a request's events on the bus, on the gate lane when gate is set and the
-// publisher has one.
-func (s *Server) publishAll(w http.ResponseWriter, ctx context.Context, events []ontology.Event, gate bool) {
+// publisher has one, and answers with what was taken and with the notes on it.
+func (s *Server) publishAll(w http.ResponseWriter, ctx context.Context, events []ontology.Event, gate bool, notes Notes) {
 	tenant := auth.PrincipalFromContext(ctx).Tenant
 	// The vocabulary is a closed set, and this is the door an arbitrary one comes
 	// through: /ingest/events takes pre-normalized Events, so a poster chooses every
@@ -334,6 +351,15 @@ func (s *Server) publishAll(w http.ResponseWriter, ctx context.Context, events [
 	// the graph - the merge gate does, before it trusts a verdict (GraphQL ingestBatch).
 	if batch != "" {
 		resp["batch"] = batch
+	}
+	if notes.Incomplete != "" {
+		resp["incomplete"] = notes.Incomplete
+	}
+	if len(notes.Ignored) > 0 {
+		resp["ignored"] = notes.Ignored
+	}
+	if len(notes.Warnings) > 0 {
+		resp["warnings"] = notes.Warnings
 	}
 	_ = json.NewEncoder(w).Encode(resp)
 }

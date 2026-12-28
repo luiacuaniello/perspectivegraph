@@ -137,7 +137,8 @@ func (s *Store) create(ctx context.Context, tx *sql.Tx) error {
 		`CREATE INDEX IF NOT EXISTS pending_edges_dst ON {g}.pending_edges (dst)`,
 		`CREATE INDEX IF NOT EXISTS pending_edges_parked_at ON {g}.pending_edges (parked_at)`,
 		// Who asserted each element: a node is (n, id), an edge (e, type, from, to) - the
-		// AGE store's provenance table, column for column, so it can be copied across.
+		// AGE store's provenance table, column for column, so it can be copied across. And
+		// when the last snapshot applied to a scope was taken: (s) and the scope alone.
 		`CREATE TABLE IF NOT EXISTS {g}.origins (
 			kind    text NOT NULL,
 			a       text NOT NULL,
@@ -238,6 +239,7 @@ func (s *Store) Snapshot(ctx context.Context) (graph.Snapshot, error) {
 		if snap.Nodes, err = s.nodes(ctx, tx, `SELECT id, label, name, props, last_seen FROM {g}.nodes`); err != nil {
 			return err
 		}
+		graph.Settle(snap.Nodes)
 		snap.Edges, err = s.edges(ctx, tx, `SELECT src, type, dst, p, props, last_seen FROM {g}.edges`)
 		return err
 	})
@@ -255,6 +257,7 @@ func (s *Store) SnapshotSince(ctx context.Context, since int64) (graph.Delta, er
 			WHERE last_seen >= $1`, since); err != nil {
 			return err
 		}
+		graph.Settle(d.Nodes)
 		d.Edges, err = s.edges(ctx, tx, `SELECT src, type, dst, p, props, last_seen FROM {g}.edges
 			WHERE last_seen >= $1`, since)
 		return err

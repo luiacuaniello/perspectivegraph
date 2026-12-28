@@ -280,7 +280,11 @@ type Plan struct {
 func Read(r io.Reader, account, region string) (*Plan, error) {
 	var raw planJSON
 	dec := json.NewDecoder(r)
-	if err := dec.Decode(&raw); err != nil {
+	err := dec.Decode(&raw)
+	if err == nil {
+		err = ingestion.NothingAfter(dec)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("decode terraform plan: %w", err)
 	}
 	if raw.PlannedValues == nil && raw.ResourceChanges == nil {

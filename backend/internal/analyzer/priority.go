@@ -5,7 +5,9 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"time"
 
+	"github.com/luiacuaniello/perspectivegraph/internal/graph"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
 
@@ -18,7 +20,8 @@ import (
 // confidence), what's at the end (a classified-PII jewel vs an inferred one), and
 // leverage (an entry that opens many paths). Priority blends those into one
 // number in [0,100]. Blast radius is measured across the whole set, so this runs
-// on the full result, not per path.
+// on the full result, not per path: it is how many sensitive assets the entry reaches, with
+// the replicas of a workload taken as one entry, or one asset.
 //
 // The weights below sum to 1.0:
 //
@@ -30,18 +33,25 @@ import (
 // a live alert it is not a prediction but a present fact, the data is readable now. The
 // two do not add up; one path is either, and the total is capped at 1 regardless.
 func Prioritize(paths []AttackPath) {
-	entryBlast := make(map[string]int, len(paths))
+	reaches := make(map[string]map[string]bool, len(paths))
 	for i := range paths {
-		entryBlast[paths[i].Source().ID]++
+		entry := ontology.RouteKey(paths[i].Source())
+		if reaches[entry] == nil {
+			reaches[entry] = map[string]bool{}
+		}
+		reaches[entry][ontology.RouteKey(paths[i].Target())] = true
 	}
 	for i := range paths {
-		paths[i].setPriority(entryBlast[paths[i].Source().ID])
+		paths[i].setPriority(len(reaches[ontology.RouteKey(paths[i].Source())]))
 	}
 	sort.SliceStable(paths, func(i, j int) bool {
 		if paths[i].Priority != paths[j].Priority {
 			return paths[i].Priority > paths[j].Priority
 		}
-		return paths[i].Score > paths[j].Score
+		if paths[i].Score != paths[j].Score {
+			return paths[i].Score > paths[j].Score
+		}
+		return paths[i].ID < paths[j].ID
 	})
 }
 
@@ -120,7 +130,7 @@ func bandOf(priority float64) string {
 // P2. No security team triages that way. Each case below is a fact about the route,
 // not an estimate, and each one alone is what a team drops everything for:
 //
-//   - a runtime sensor fired on it: it is happening, not predicted;
+//   - a runtime sensor fired on it, and the alert is recent: observed, not predicted;
 //   - the asset is open to anyone: nothing needs exploiting;
 //   - a known-exploited (KEV) weakness sits on a route an attacker is likely to walk;
 //   - the route is likely (≥80%), the evidence behind that is not merely assumed, and
@@ -131,7 +141,7 @@ func bandOf(priority float64) string {
 func (p *AttackPath) p1Fact() string {
 	switch {
 	case p.RuntimeConfirmed:
-		return "a runtime alert fired on this route: it is happening, not predicted"
+		return "a runtime alert fired on this route" + p.alertedAt() + ": observed, not predicted"
 	case p.DirectAccess:
 		return "the asset is open to anyone: there is nothing to exploit"
 	case p.kevOnPath() && p.Score >= 0.5:
@@ -142,6 +152,21 @@ func (p *AttackPath) p1Fact() string {
 		return fmt.Sprintf("an attacker is likely (%.0f%%) to complete this route, on evidence rather than assumption, into a high-value asset", p.Score*100)
 	}
 	return ""
+}
+
+// alertedAt says when the latest live alert on the route fired, " (2026-12-28 14:05 UTC)", or
+// nothing when no alert says when.
+func (p *AttackPath) alertedAt() string {
+	var last time.Time
+	for _, n := range p.Nodes {
+		if at, ok := graph.AlertTime(n.Properties); ok && n.Bool(ontology.PropRuntimeAlert) && at.After(last) {
+			last = at
+		}
+	}
+	if last.IsZero() {
+		return ""
+	}
+	return last.UTC().Format(" (2006-01-02 15:04 UTC)")
 }
 
 // Verdict is a red-team or BAS test result on a path, as ApplyVerdicts reads it.
@@ -185,7 +210,7 @@ func ApplyVerdicts(paths []AttackPath, verdictOf func(pathID string) (Verdict, b
 				p.PriorityFactors = append(append([]string(nil), p.PriorityFactors...),
 					"evidence conflict: refuted by "+src)
 				if p.RuntimeConfirmed {
-					p.PriorityReason = "the evidence conflicts - a runtime alert fired on this route, but " + src + " could not walk it"
+					p.PriorityReason = "the evidence conflicts - a runtime alert fired on this route" + p.alertedAt() + ", but " + src + " could not walk it"
 				} else {
 					p.PriorityReason = "the evidence conflicts - the asset is open to anyone, but " + src + " could not reach it"
 				}
@@ -207,7 +232,10 @@ func ApplyVerdicts(paths []AttackPath, verdictOf func(pathID string) (Verdict, b
 			if out[i].Priority != out[j].Priority {
 				return out[i].Priority > out[j].Priority
 			}
-			return out[i].Score > out[j].Score
+			if out[i].Score != out[j].Score {
+				return out[i].Score > out[j].Score
+			}
+			return out[i].ID < out[j].ID
 		})
 	}
 	return out

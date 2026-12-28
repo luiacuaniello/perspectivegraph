@@ -10,21 +10,19 @@ claim.
 The hot loop is the **analyzer pass**: fetch the graph, run per-seed pathfinding from every
 internet-exposed node to every sensitive asset, score the paths and publish them, then
 simulate the risk over the whole graph and publish that. The simulation is most of a pass
-([How the cost grows](#how-the-cost-grows)). Two knobs bound its cost:
+([How the cost grows](#how-the-cost-grows)). One knob bounds its cost:
 
 - **`ANALYZER_WORKERS`** - how many cores a pass spreads over: the per-seed pathfinding and
   the simulation's trials. `0` (default) = one worker per CPU. The output is **identical**
   regardless of the value; it only trades CPU for pass latency. Lower it to leave cores to
   the API while a pass runs.
-- **`ANALYZER_INCREMENTAL`** - keep the graph resident and patch it with each pass's delta
-  instead of re-reading the whole thing. On a large Apache AGE graph the re-read dominates,
-  so this is the fetch-cost win; it trades memory for fetch time. Off by default. A delta
-  carries no deletions, so after anything is removed - a prune, a complete snapshot's sweep,
-  on any replica - the next pass re-reads the whole graph.
 
-Secondary: `ANALYZER_MAX_HOPS` bounds path length (longer = more enumeration),
-`ANALYZER_INTERVAL` sets how often a pass runs, and the store choice (in-memory, plain
-tables or AGE) sets the fetch cost.
+A pass reads the whole graph every time. On a large Apache AGE graph that read dominates;
+plain tables read it 13 to 27 times faster ([ADR 0001](adr/0001-graph-storage.md#measured)).
+
+Secondary: `ANALYZER_INTERVAL` sets how often a pass runs, and the store choice (in-memory,
+plain tables or AGE) sets the fetch cost. `ANALYZER_MAX_HOPS` does not make a pass faster: it
+limits the search in the database (`ANALYZER_DB_PATHS`), not the one in process.
 
 ## Measure it
 
@@ -78,7 +76,7 @@ genload: posted 4000 nodes + 14000 edges in 8 events (1731 KiB) -> 202 Accepted
   avg pass time:    0.76 s   (over 1 passes since the load)
   avg pathfind:     0.07 s
   ingest -> ready:  31 s wall
-  knobs:            ANALYZER_WORKERS=auto  ANALYZER_INCREMENTAL=false
+  knobs:            ANALYZER_WORKERS=auto
   ------------------------------------------------
 ```
 
@@ -126,7 +124,8 @@ above. Chunks can land on different replicas in any order: an edge that arrives 
 its endpoint is parked and lands in the write that brings it. Measured with two
 replicas and a 1.5 MB report through the merge gate: two messages, 6,000 edges parked
 and landed, 6,002 vertices, no duplicates, and the gate's verdict taken after the last
-chunk.
+chunk. The images and the CVEs that a chunk's edges touch are sent again with it: what an
+edge is worth, and which image it belongs to, is read from them.
 
 ### As the graph grows
 
@@ -226,15 +225,16 @@ The sample above is one point. This is the shape, measured on the synthetic laye
 | 100k nodes / 450k edges | 0.84 s | 82 s | 22 s | 690 MB |
 
 Pathfinding is **sub-linear in nodes** - ten times the graph costs about four times the
-time - because the work is per-seed Dijkstra over a sparse graph. The simulation is not: it
+time - because the work is per-seed Dijkstra over a sparse graph. Each route that somebody
+suppressed or refuted adds a search for the next one between the same two assets, counted in
+the same metric: with 500 of them, 1.2 s more on a graph of 10k nodes, on three cores. The simulation is not: it
 is trials times edges, so it grows with the graph, and it is nine tenths of a pass or more.
 Up to 1.42 it ran on one core: in the same benchmark, 1.42's simulation took 9.4 s at 10k
 nodes and 125 s at 100k, four times the default 30 s interval. Eight workers do not
 make it eight times faster - about five times at 10k nodes, four at 100k - and on this
 machine they could not: an M1's eight cores are four performance and four efficiency cores.
 Memory grows roughly linearly with edges. On Apache AGE the graph *fetch* comes on top
-(`perspectivegraph_analyzer_snapshot_seconds`), which is what `ANALYZER_INCREMENTAL`
-addresses.
+(`perspectivegraph_analyzer_snapshot_seconds`).
 
 Reproduce with `make bench`, on a quiet machine: the parallel column is the first to move
 when anything else runs - with a browser busy on the same laptop, the 10k-node simulation
@@ -265,7 +265,7 @@ still being collected:
 | up to 50k nodes | `cpu: 2`, `memory: 1Gi` | `memory: 2Gi` |
 | up to 100k nodes | `cpu: 4`, `memory: 2Gi` | `memory: 4Gi` |
 
-Three notes that matter more than the numbers:
+Two notes that matter more than the numbers:
 
 - **Set something.** The chart default is `resources: {}`, which is BestEffort QoS: the
   kubelet evicts that pod first under node pressure, and an analyzer pass over a large
@@ -274,8 +274,6 @@ Three notes that matter more than the numbers:
 - **No CPU limit.** Throttling an analyzer pass only makes it longer, and a pass that
   overruns `ANALYZER_INTERVAL` is the failure this table exists to avoid. Request CPU so
   the scheduler reserves it; do not cap it.
-- **`ANALYZER_INCREMENTAL` trades memory for fetch time**, so it moves you up a row
-  rather than down one: the graph stays resident between passes.
 
 These are a starting point measured on a synthetic layered graph. Run `make scale-test`
 against your own size and shape before treating them as more than that.
@@ -389,10 +387,9 @@ nothing is given up, because the chain moved into the database rather than being
   before the simulation runs, so a long one delays the dashboard's refresh, not the merge
   gate or the alerts.
 - **Fetch-dominated on AGE (`perspectivegraph_analyzer_snapshot_seconds` close to the pass
-  time)**: turn on `ANALYZER_INCREMENTAL` so a pass patches the resident graph instead of
-  re-reading it.
-- **Pathfind-dominated (deep/wide graph)**: raise `ANALYZER_WORKERS` up to the core count;
-  consider a lower `ANALYZER_MAX_HOPS` if paths beyond N hops are not actionable.
+  time)**: copy the graph into plain tables ([how](UPGRADING.md#the-graph-in-plain-tables)),
+  which are read 13 to 27 times faster.
+- **Pathfind-dominated (deep/wide graph)**: more cores, as above.
 - **Database**: for a production-size graph use an external, resourced PostgreSQL - a
   managed one, with the graph in plain tables, or one you run with AGE
   ([OPERATIONS.md §3](OPERATIONS.md#3-the-database-postgresql--apache-age) has the

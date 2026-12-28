@@ -255,6 +255,53 @@ func TestANilLedgerCountsEveryRoute(t *testing.T) {
 	}
 }
 
+// A commit answers for the route it opened, and for no other, whichever pods carry it: a
+// roll-out that replaces them opens nothing, and closes nothing either.
+func TestARolloutIsNoChangeOfTheCommitsRoutes(t *testing.T) {
+	image := ontology.Node{ID: "img", Label: ontology.LabelImage, Properties: stamp}
+	through := func(pod ontology.Node, asset string) analyzer.AttackPath {
+		return analyzer.AttackPath{Score: 0.5, Nodes: []ontology.Node{pod, image, {ID: asset}}}
+	}
+	named := func(id string) ontology.Node { return replica(id, nil) }
+	unnamed := func(id string) ontology.Node { return ontology.Node{ID: id, Label: ontology.LabelContainer} }
+	with := graph.Snapshot{Nodes: []ontology.Node{image}}
+	for _, tc := range []struct {
+		name  string
+		first ontology.Node // the pod while the commit arrives
+	}{
+		{"with its workload known", named("web-1")},
+		{"with its workload known only later", unnamed("web-1")},
+	} {
+		l := NewLedger().WithStore(newMemStore())
+		l.ObservePass(tenant, graph.Snapshot{}, []analyzer.AttackPath{through(tc.first, "db")})
+		l.ObservePass(tenant, with, []analyzer.AttackPath{through(tc.first, "db"), through(tc.first, "admin")}) // opens the second
+		must(t, l.RecordPass(context.Background(), tenant))
+		for _, pod := range []ontology.Node{named("web-1"), named("web-2"), named("web-3")} {
+			l.ObservePass(tenant, with, []analyzer.AttackPath{through(pod, "db"), through(pod, "admin")})
+			if v := l.Judge(tenant, slug, sha, through(pod, "db")); v.Counts {
+				t.Errorf("%s, through %s: the route that was there counts against the commit: %+v", tc.name, pod.ID, v)
+			}
+			if v := l.Judge(tenant, slug, sha, through(pod, "admin")); !v.Counts || v.Change != Introduced {
+				t.Errorf("%s, through %s: the route the commit opened: %+v, want it introduced", tc.name, pod.ID, v)
+			}
+		}
+	}
+
+	// Where two pods turn out to be replicas of one workload, the likelier one is what was there.
+	pair := func(pod func(id string) ontology.Node) []analyzer.AttackPath {
+		likely := through(pod("web-1"), "db")
+		likely.Score = 0.8
+		return []analyzer.AttackPath{likely, through(pod("web-2"), "db")}
+	}
+	l := NewLedger()
+	l.ObservePass(tenant, graph.Snapshot{}, pair(unnamed))
+	l.ObservePass(tenant, with, pair(unnamed))
+	l.ObservePass(tenant, with, pair(named))
+	if v := l.Judge(tenant, slug, sha, pair(named)[0]); v.Counts {
+		t.Errorf("two pods whose workload is known only later: the route that was there counts against the commit: %+v", v)
+	}
+}
+
 func pathOf(from, to string, score float64) analyzer.AttackPath {
 	return analyzer.AttackPath{Score: score, Nodes: []ontology.Node{{ID: from}, {ID: to}}}
 }

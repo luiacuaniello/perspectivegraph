@@ -412,8 +412,8 @@ func TestTheLiveFeedsHandedToAPlanSayWhoseTheyAre(t *testing.T) {
 	}
 }
 
-// The connector writes no feed of the APIs for a Region that has none, which is not one it
-// could not read: a function the plan lets any API call is then called by none.
+// The connector writes an empty feed of the APIs for a Region that has none, and no feed when
+// it could not read them: a function the plan lets any API call is then called by none.
 func TestARegionReadWithoutAPIsHoldsNone(t *testing.T) {
 	const acct = "111122223333"
 	held := `{"address": "aws_iam_role.fn", "mode": "managed", "type": "aws_iam_role", "name": "fn",
@@ -448,6 +448,9 @@ func TestARegionReadWithoutAPIsHoldsNone(t *testing.T) {
 	calls := []byte(`{"account": "` + acct + `", "region": "eu-north-1", "http_apis": [{"apiId": "http1", "name": "orders-http", "protocolType": "HTTP", "stages": ["$default"], "autoDeploy": ["$default"],
 	  "routes": [{"routeKey": "GET /orders", "authorizationType": "NONE", "target": "integrations/i1"}],
 	  "integrations": [{"integrationId": "i1", "integrationType": "AWS_PROXY", "integrationUri": "arn:aws:lambda:eu-north-1:` + acct + `:function:orders"}]}]}`)
+	none := func(region string) map[string][]byte {
+		return map[string][]byte{"cloudnet": network, "apigateway": fmt.Appendf(nil, `{"account": %q, "region": %q}`, acct, region)}
+	}
 	for _, c := range []struct {
 		name, path, region string
 		feeds              map[string][]byte
@@ -455,10 +458,10 @@ func TestARegionReadWithoutAPIsHoldsNone(t *testing.T) {
 		unknown            bool
 		paths              int
 	}{
-		{"the Region has none", path, "eu-north-1", map[string][]byte{"cloudnet": network}, nil, false, 0},
+		{"the Region has none", path, "eu-north-1", none("eu-north-1"), nil, false, 0},
 		{"they were not read", path, "eu-north-1", map[string][]byte{"cloudnet": network}, errors.New("fetch apigateway: AccessDenied"), true, 0},
-		{"another Region has none", path, "eu-west-1", map[string][]byte{"cloudnet": network}, nil, true, 0},
-		{"the Region has none, and the role is given more", more, "eu-north-1", map[string][]byte{"cloudnet": network}, nil, false, 0},
+		{"another Region has none", path, "eu-west-1", none("eu-west-1"), nil, true, 0},
+		{"the Region has none, and the role is given more", more, "eu-north-1", none("eu-north-1"), nil, false, 0},
 		{"the same, where the Region has one that leads to the function", more, "eu-north-1", map[string][]byte{"cloudnet": network, "apigateway": calls}, nil, false, 1},
 	} {
 		o := localOpts{slug: localSlug, sha: localSHA, repository: localSlug, attribution: "diff", awsRegion: c.region,

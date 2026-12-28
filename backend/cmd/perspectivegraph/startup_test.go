@@ -14,6 +14,7 @@ import (
 
 	"github.com/luiacuaniello/perspectivegraph/internal/audit"
 	"github.com/luiacuaniello/perspectivegraph/internal/config"
+	"github.com/luiacuaniello/perspectivegraph/internal/coverage"
 	"github.com/luiacuaniello/perspectivegraph/internal/cryptostore"
 	"github.com/luiacuaniello/perspectivegraph/internal/leader"
 	"github.com/luiacuaniello/perspectivegraph/internal/metrics"
@@ -160,13 +161,18 @@ func TestAConnectorThatCannotStartStaysInSight(t *testing.T) {
 	logged := captureLog(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // Run collects once and returns
+	cov := coverage.New()
 	sched := buildConnectors(ctx, config.Config{
 		ConnectorsEnabled:  []string{"AWS", "azure", "k8s", "kubernetes"},
 		AWSConnectorMode:   "live",
 		AzureConnectorMode: "fixtures",
 		AzureFixturesDir:   "../../testdata",
-	}, noBus{}, leader.AlwaysLeader{})
+		ConnectorTenant:    "acme",
+	}, noBus{}, leader.AlwaysLeader{}, cov)
 	_ = sched.Run(ctx)
+	if reported := cov.Snapshot("acme"); len(reported) != 4 {
+		t.Errorf("the list of sources has %d connectors, want the 4 that ran: %+v", len(reported), reported)
+	}
 	why := map[string]string{ // empty: it ran
 		"aws":        `unknown aws connector mode "live"`,
 		"azure":      "",

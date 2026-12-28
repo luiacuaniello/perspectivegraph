@@ -483,22 +483,8 @@ func (o localOpts) collectEstate(ctx context.Context) (estate, error) {
 		out.events = append(out.events, live.events...)
 		out.feeds = live.feeds
 		out.partial = partial
-		if partial == "" {
-			live.whole(o.awsRegion)
-		}
 	}
 	return out, nil
-}
-
-// whole gives an API Gateway feed to an account that has none after a read that failed nowhere:
-// the connector writes none for a Region without APIs, and to have none is not the same as
-// not having been read.
-func (r liveRead) whole(region string) {
-	for account, feeds := range r.feeds {
-		if name := string(awsconnector.FeedAPIGateway); feeds[name] == nil {
-			feeds[name] = fmt.Appendf(nil, `{"account": %q, "region": %q}`, account, region)
-		}
-	}
 }
 
 // collect2 separates the two ways a live read goes wrong, which the first version of this
@@ -619,6 +605,7 @@ func (o localOpts) parseReports(specs []reportSpec, stamped bool) ([]ingestion.C
 // asset nothing described, and no ordering would have saved it (compare).
 func applyEvents(ctx context.Context, norm *normalization.Normalizer, events []ontology.Event) error {
 	for _, ev := range events {
+		ev.Merged = true
 		if err := norm.Handle(ctx, ev); err != nil && !errors.Is(err, graph.ErrEndpointsMissing) {
 			return fmt.Errorf("apply event: %w", err)
 		}

@@ -85,6 +85,16 @@ the suppressed ones out until you tick *Show suppressed*: they come back dimmed.
 `posture { suppressedPaths }` in GraphQL counts them. `GET /suppressions` lists every
 decision on the tool's *own* findings - who decided what, and why.
 
+A decision is about one path. The list shows the likeliest path from an entry to a
+sensitive asset. When you suppress it, or a test refutes it, the list shows the next
+likeliest between the two as well, so a decision does not hide another open path. (After 32
+such paths between the same two, the engine stops looking and logs a warning.)
+
+A decision lasts as long as the path goes through the same assets. A pod counts as the
+workload that runs it (its Deployment, StatefulSet, DaemonSet or CronJob), and an EC2
+instance of an Auto Scaling group counts as the group. A rollout, a restart, a node drain
+or a change of scale does not end a decision.
+
 Over HTTP, suppressing a path, for `ttlDays` days here, needs `admin` when auth is on. The second
 command lists the decisions, the expired ones included; the third takes one back:
 
@@ -110,12 +120,18 @@ questions a point-in-time tool can't:
 - **"How long has this path been open?"** Every attack path carries a
   `firstSeen`/`openForSeconds`, surfaced as an **"open 5d"** badge - persistence,
   not just existence, is what you triage on.
-- **MTTR.** When a path stops appearing (fixed, or its asset went away) it's
+- **MTTR.** When a path is closed (fixed, or its asset went away) it's
   marked resolved; *resolved − first_seen* is its time-to-remediate, and
   `mttrSeconds` is the mean of them - the accountability metric management
-  actually asks for.
+  actually asks for. Every repair counts, and `resolvedPaths` says how many there
+  were: a path that came back and was fixed again counts twice, each time with the time
+  it had been open. A path that leaves the list only because a likelier one opened
+  between the same entry and asset is still open: it keeps its age, and no alert
+  calls it resolved.
 - **Regressions.** A path that resolved and came back is flagged **"⟳ reopened
   N×"** - the deploy-introduced-it-again signal, distinct from a brand-new path.
+  To tell the two apart, the history keeps the 10,000 paths of each tenant that were
+  resolved last. An older one that comes back counts as new; its repair stays in the MTTR.
 - **Exposure trend.** `trend` is a series of samples, each with the number of critical
   paths and the account-compromise %: a rising line is a regression to chase, a
   falling one is progress. It holds the last 2,000 samples, at most one a minute:
@@ -134,3 +150,9 @@ Set `HISTORY_PATH` so "open for 5 days" survives a restart (else it's in-memory)
 replica analysing the tenant writes it: two replicas a write apart would otherwise close and
 reopen each other's paths on every pass, and the reopen counts and the MTTR would describe
 that instead of your estate.
+
+Without a database the graph is in memory ([`GRAPH_STRICT`](configuration.md#database-postgresql--apache-age)):
+it is empty after a restart, and its paths come back as each source reports again. With
+`HISTORY_PATH` set, a path that was open before the restart stays open while it is missing, and
+keeps its age. It is resolved if it is not back a day after the start, or if it was last listed
+more than a week ago.

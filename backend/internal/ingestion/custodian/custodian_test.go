@@ -2,6 +2,7 @@ package custodian
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"strings"
 	"testing"
@@ -201,6 +202,123 @@ func TestIdentitiesAreKeyedLikeTheOtherAWSSources(t *testing.T) {
 	}
 	if ids[ontology.NewID(ontology.LabelIAMRole, "admin")] {
 		t.Error("a role keyed on its bare name merges with the Kubernetes ClusterRole of that name")
+	}
+}
+
+// The account can come with the request (?account=) as it does for the other AWS sources.
+// Two accounts' databases of one name were one asset without it, public through one and
+// sensitive through the other.
+func TestTheAccountGivenWithTheBundleScopesIt(t *testing.T) {
+	const orders = `"policies":[{"resource":"aws.rds","resources":[{"DBInstanceIdentifier":"orders"}]}]}`
+	id := func(body, given string) string {
+		t.Helper()
+		events, err := New().Parse(strings.NewReader(body), ingestion.Options{Account: given})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return events[0].Nodes[0].ID
+	}
+	mine, theirs := id(`{`+orders, account), id(`{`+orders, "222222222222")
+	if mine == theirs {
+		t.Error("two accounts' databases of one name are one asset")
+	}
+	if written := id(`{"account_id":"`+account+`",`+orders, ""); written != mine {
+		t.Errorf("the account in the bundle gives %s, the one in the request %s", written, mine)
+	}
+	if both := id(`{"account_id":"`+account+`",`+orders, account); both != mine {
+		t.Errorf("the same account said twice gives %s, want %s", both, mine)
+	}
+	_, err := New().Parse(strings.NewReader(`{"account_id":"`+account+`",`+orders), ingestion.Options{Account: "222222222222"})
+	if err == nil || !strings.Contains(err.Error(), account) || !strings.Contains(err.Error(), "222222222222") {
+		t.Errorf("the bundle and the request name two accounts: err = %v, want both in it", err)
+	}
+}
+
+// Custodian lists a role without its policies: the filter that looks for one adds them,
+// under keys of its own. A report that lists them all says of a role that it is no
+// administrator too, so that one that was is taken back; a report without them says nothing.
+func TestAnAdministratorRoleAsCustodianExportsIt(t *testing.T) {
+	const admin = `{"PolicyName":"AdministratorAccess","PolicyArn":"arn:aws:iam::aws:policy/AdministratorAccess"}`
+	const readOnly = `{"PolicyName":"ReadOnlyAccess","PolicyArn":"arn:aws:iam::aws:policy/ReadOnlyAccess"}`
+	for _, tc := range []struct {
+		policies string
+		want     bool
+		said     bool
+	}{
+		{`"c7n:AttachedPolicies":[` + readOnly + `,` + admin + `],"c7n:MatchedPolicies":[` + admin + `]`, true, true},
+		{`"c7n:AttachedPolicies":[` + readOnly + `,` + admin + `]`, true, true},
+		{`"c7n:MatchedPolicies":["arn:aws:iam::aws:policy/AdministratorAccess"]`, true, true},
+		{`"AttachedManagedPolicies":[` + admin + `]`, true, true},
+		{`"c7n:AttachedPolicies":[` + readOnly + `],"c7n:MatchedPolicies":[]`, false, true},
+		{`"AttachedManagedPolicies":[]`, false, true},
+		{`"c7n:MatchedPolicies":[]`, false, false},
+		{`"Path":"/"`, false, false},
+	} {
+		ev := parseBundle(t, `{"account_id":"`+account+`","policies":[
+		 {"resource":"aws.iam-role","resources":[{"RoleName":"ops","Arn":"arn:aws:iam::`+account+`:role/ops",`+tc.policies+`}]},
+		 {"resource":"aws.s3","resources":[{"Name":"exports","Tags":[{"Key":"classification","Value":"pii"}]}]}]}`)
+		marked, said, reaches := false, false, false
+		for _, n := range ev.Nodes {
+			if n.Label == ontology.LabelIAMRole {
+				_, said = n.Properties[ontology.PropCrownJewel]
+				marked = n.Bool(ontology.PropCrownJewel)
+			}
+		}
+		for _, e := range ev.Edges {
+			reaches = reaches || e.Type == ontology.EdgeHasPermission
+		}
+		if marked != tc.want || reaches != tc.want || said != tc.said {
+			t.Errorf("%s: administrator = %v (said: %v), reaches the data = %v, want %v (%v)", tc.policies, marked, said, reaches, tc.want, tc.said)
+		}
+	}
+}
+
+// Custodian has a type for every AWS service, and the reader knows a few. What it leaves
+// out it counts, by type, so that whoever sent it is told.
+func TestTypesTheReaderDoesNotKnowAreCounted(t *testing.T) {
+	var notes ingestion.Notes
+	_, err := New().Parse(strings.NewReader(`{"account_id":"`+account+`","policies":[
+	  {"resource":"aws.s3","resources":[{"Name":"exports"}]},
+	  {"resource":"aws.rds-cluster","resources":[{},{}]},
+	  {"resource":"aws.rds-cluster","resources":[{}]},
+	  {"resource":"aws.dynamodb-table","resources":[]},
+	  {"resource":"aws.account","resources":[{"account_id":"`+account+`"}]},
+	  {"resources":[{}]}]}`), ingestion.Options{Notes: &notes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (map[string]int{"aws.rds-cluster": 3, "(no type given)": 1}); !maps.Equal(notes.Ignored, want) {
+		t.Errorf("ignored %v, want %v", notes.Ignored, want)
+	}
+}
+
+// The owner's tags can say that a store holds nothing sensitive. The answer is written either
+// way, so that it is taken back once the tag is gone. A value nobody agreed on is no answer.
+func TestTheTagsCanSayThatAStoreIsNotSensitive(t *testing.T) {
+	for _, tc := range []struct {
+		tags            string
+		denied, claimed bool
+	}{
+		{``, false, false},
+		{`{"Key":"crown-jewel","Value":"false"}`, true, false},
+		{`{"Key":"Crown-Jewel","Value":"False"}`, true, false},
+		{`{"Key":"classification","Value":"public"}`, true, false},
+		{`{"Key":"Data-Classification","Value":"Public"}`, true, false},
+		{`{"Key":"sensitivity","Value":"high"}`, false, false},
+		{`{"Key":"classification","Value":"internal"}`, false, false},
+		{`{"Key":"visibility","Value":"public"}`, false, false},
+		{`{"Key":"crown-jewel","Value":"false"},{"Key":"data","Value":"pii"}`, false, true},
+	} {
+		ev := parseBundle(t, `{"policies":[{"resource":"aws.s3","resources":[{"Name":"logos","Tags":[`+tc.tags+`]}]},
+			{"resource":"aws.rds","resources":[{"DBInstanceIdentifier":"orders","TagList":[`+tc.tags+`]}]}]}`)
+		if len(ev.Nodes) != 2 {
+			t.Fatalf("%d nodes, want the bucket and the database", len(ev.Nodes))
+		}
+		for _, n := range ev.Nodes {
+			if n.Properties[ontology.PropTaggedNotSensitive] != tc.denied || n.Bool(ontology.PropCrownJewel) != tc.claimed {
+				t.Errorf("%s with the tags [%s]: %v, want denied %v, sensitive %v", n.Label, tc.tags, n.Properties, tc.denied, tc.claimed)
+			}
+		}
 	}
 }
 

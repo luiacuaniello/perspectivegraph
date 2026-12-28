@@ -71,9 +71,9 @@ backend:
   # per-seed pathfinding and the risk simulation (0 = auto = CPUs; the result is
   # identical, it only trades CPU for pass latency). Size backend.resources.requests.cpu
   # with it: docs/SCALE.md derives the request from the pass's CPU time.
-  # analyzerIncremental keeps the graph resident and patches it with the
-  # per-pass delta instead of re-reading it all each pass - the fetch-cost win on a
-  # large AGE graph; off by default (trades memory for fetch cost).
+  # analyzerIncremental is ignored: every pass reads the whole graph, and true logs a
+  # warning at start. analyzerMaxHops limits the search in the database (analyzerDbPaths), not
+  # the one in process.
   analyzerMaxHops: ""
   analyzerDbPaths: ""
   analyzerWorkers: 0
@@ -629,6 +629,9 @@ graph:
   # no longer lists, and an element nobody asserts any more leaves the graph. false
   # keeps everything until ttl, as before 1.23.
   sweep: true
+  # How long a Falco alert counts as live (FALCO_ALERT_WINDOW), from the time it fired.
+  # After that its routes go back to their own priority.
+  alertWindow: 24h
   # Where the graph is kept (GRAPH_STORE). auto goes by where the install's graphs are:
   # in Apache AGE while AGE holds any of them and the plain tables none, in plain tables
   # otherwise - a new install's too, on the chart's own Postgres and CloudNativePG, which

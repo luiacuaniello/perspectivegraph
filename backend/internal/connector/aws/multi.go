@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
@@ -18,6 +20,7 @@ import (
 // sees a single "aws" source, so nothing downstream learns a new concept.
 type multiConnector struct {
 	accounts []*Connector
+	first    int // the account the next pass begins with
 }
 
 // Mode reports the shared transport mode plus how many accounts are behind it, because
@@ -32,23 +35,49 @@ func (m *multiConnector) Mode() string {
 
 func (*multiConnector) Source() string { return "aws" }
 
+// accountsAtOnce is how many accounts are read at the same time. One that takes all the time
+// a pass has must not keep the others from being read.
+const accountsAtOnce = 4
+
 // Collect pulls every account. One account failing does not sink the rest: its error is
 // joined, under the role it was read with, and the others' events are still returned, for the
 // same reason a failed feed does not sink its siblings. An estate where one role has expired
 // should lose that account's assets for a pass, not the whole picture.
+//
+// Each pass begins with the accounts the last one did not begin with. Where there are more
+// slow ones than are read at once, the time runs out on others each time, not always on those
+// at the end of the list.
 func (m *multiConnector) Collect(ctx context.Context) ([]ontology.Event, error) {
-	var (
-		out  []ontology.Event
-		errs []error
-	)
-	for _, c := range m.accounts {
-		evs, err := c.Collect(ctx)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("account %s: %w", c.role, err))
+	n, first := len(m.accounts), m.first
+	m.first = (first + accountsAtOnce) % max(n, 1)
+	evs, errs := make([][]ontology.Event, n), make([]error, n)
+	atOnce(accountsAtOnce, n, func(i int) {
+		i = (first + i) % n
+		c := m.accounts[i]
+		var err error
+		if err = ctx.Err(); err == nil {
+			evs[i], err = c.Collect(ctx)
 		}
-		out = append(out, evs...)
+		if err != nil {
+			errs[i] = fmt.Errorf("account %s: %w", c.role, err)
+		}
+	})
+	return slices.Concat(evs...), errors.Join(errs...)
+}
+
+// atOnce calls do for 0 up to n, at most limit of them at a time, and returns when all are
+// done.
+func atOnce(limit, n int, do func(i int)) {
+	var wg sync.WaitGroup
+	free := make(chan struct{}, limit)
+	for i := range n {
+		free <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-free }()
+			do(i)
+		})
 	}
-	return out, errors.Join(errs...)
+	wg.Wait()
 }
 
 // splitARNs parses the comma-separated role list. Empty entries are dropped rather than

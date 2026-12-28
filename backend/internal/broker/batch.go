@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -36,16 +37,23 @@ import (
 // last one landed. The gate waits for that before it trusts a verdict.
 
 // ErrTooLarge is returned for an event holding one node or edge that does not fit in a
-// message on its own. Nothing can split it further. It reports TooLarge, which the ingest
-// door answers with 413 rather than 502 - without the bus importing the HTTP layer.
-var ErrTooLarge error = tooLargeError{}
+// message, alone or with the nodes it has to travel with, or whose nodes would have to
+// travel too often (splitEvent). Nothing can split it further. It reports TooLarge, which the
+// ingest door answers with 413 rather than 502 - without the bus importing the HTTP layer.
+var ErrTooLarge error = tooLargeError{"a node or an edge, with the images and CVEs it refers to, is too large for the messages of the event bus"}
 
-type tooLargeError struct{}
+// errTooOften is the ErrTooLarge of an event whose nodes would have to travel too often: no
+// element of it is too large, and sent in parts it can pass.
+var errTooOften error = tooLargeError{"the event joins so many images to so many CVEs that the event bus would carry them over and over: send it in parts, a few images in each"}
 
-func (tooLargeError) Error() string {
-	return "a single node or edge is larger than the event bus accepts in one message"
+type tooLargeError struct{ why string }
+
+func (e tooLargeError) Error() string { return e.why }
+func (tooLargeError) TooLarge() bool  { return true }
+func (tooLargeError) Is(err error) bool {
+	_, is := err.(tooLargeError)
+	return is
 }
-func (tooLargeError) TooLarge() bool { return true }
 
 // Message headers of a batched publish.
 const (
@@ -54,11 +62,18 @@ const (
 	hdrTotal = "Pg-Batch-Total"
 )
 
-// batchTTL is how long the bucket remembers a batch - far longer than a gate waits.
-const batchTTL = time.Hour
+// batchTTL is how long the bucket remembers a batch - far longer than a gate waits, and
+// longer than a failing event is retried: a batch forgotten before its last message landed
+// is never complete, and a complete snapshot in it would retract nothing.
+const batchTTL = 3 * time.Hour
 
 // headerRoom is what a message keeps free under max_payload for its headers.
 const headerRoom = 1024
+
+// maxAgain is how many times its own size an event may have the bus carry again, in images
+// and CVEs that are sent with every chunk that needs them. An export of a whole registry, in
+// which each edge needs another image, takes about two.
+const maxAgain = 4
 
 var batchIDRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
@@ -219,10 +234,18 @@ func (b *Broker) BatchStatus(ctx context.Context, id string) (BatchStatus, error
 	return st, nil
 }
 
-// splitEvent serialises ev as one message body, or as several when it exceeds limit:
-// nodes first, in order, then edges, each chunk a copy of the event's other fields.
+// splitEvent serialises ev as one message body, or as several when it exceeds limit: the
+// nodes first, in order, then the edges, each chunk a copy of the event's other fields.
 // Keeping the nodes ahead of the edges lets most edges land at once; one that arrives
 // before its endpoint is parked by the store until it does (graph.EdgeParker).
+//
+// An image or a CVE that an edge touches is sent in the same chunk as the edge, and again
+// in the next chunk that needs it; so is the image a workload runs. The normalizer sees one
+// chunk at a time, and what it works out for one element it reads off another: the id an
+// image's edges end at, from the image's name; the weight of an edge into a CVE, from the
+// CVE's name. Neither can be read off the edge, whose ends are hashes. A chunk of edges
+// alone left a scanned image without its libraries, and a known-exploited CVE at the weight
+// of its severity.
 func splitEvent(ev ontology.Event, limit int) ([][]byte, error) {
 	whole, err := json.Marshal(ev)
 	if err != nil {
@@ -231,96 +254,199 @@ func splitEvent(ev ontology.Event, limit int) ([][]byte, error) {
 	if len(whole) <= limit {
 		return [][]byte{whole}, nil
 	}
-	var out [][]byte
-	emit := func(nodes []ontology.Node, edges []ontology.Edge) error {
-		chunk := ev
-		chunk.Nodes, chunk.Edges = nodes, edges
-		body, err := json.Marshal(chunk)
-		if err != nil {
-			return err
+	s := newSplitter(ev, limit, len(whole))
+	// The edges are cut first, to know which nodes they take along, and sent last. Those that
+	// need the same node go one after the other, so that it is sent again only where a chunk
+	// ends between them.
+	edges := slices.Clone(ev.Edges)
+	slices.SortStableFunc(edges, func(a, b ontology.Edge) int { return slices.Compare(s.ends(a), s.ends(b)) })
+	for _, e := range edges {
+		b, _ := json.Marshal(e)
+		if err := s.add(len(b), s.ends(e)); err != nil {
+			return nil, err
 		}
-		if len(body) <= limit {
-			out = append(out, body)
-			return nil
-		}
-		// The size estimate below undershoots only by JSON punctuation; if it did, halve.
-		if len(nodes)+len(edges) <= 1 {
-			return ErrTooLarge
-		}
-		if len(nodes) > 1 {
-			if err := emitHalves(nodes, func(n []ontology.Node) error { return emitNodes(&out, ev, n, limit) }); err != nil {
-				return err
-			}
-			return nil
-		}
-		return emitHalves(edges, func(e []ontology.Edge) error { return emitEdges(&out, ev, e, limit) })
+		s.chunk.Edges = append(s.chunk.Edges, e)
 	}
-	envelope := ev
-	envelope.Nodes, envelope.Edges = nil, nil
-	env, _ := json.Marshal(envelope)
-	budget := limit - len(env)
+	last, err := s.finish()
+	if err != nil {
+		return nil, err
+	}
+	for i, n := range ev.Nodes {
+		if s.sent[i] {
+			continue
+		}
+		err := s.add(s.size[i], s.runs(n))
+		if errors.Is(err, ErrTooLarge) {
+			err = s.add(s.size[i], nil) // joined to its image all the same, if with a note that it was inferred
+		}
+		if err != nil {
+			return nil, err
+		}
+		s.put(i)
+	}
+	first, err := s.finish()
+	if err != nil {
+		return nil, err
+	}
+	return append(first, last...), nil
+}
 
-	size, start := 0, 0
+// splitter fills one chunk after another with the elements of an event.
+type splitter struct {
+	ev     ontology.Event
+	limit  int
+	whole  int                    // the size of the event in one piece
+	named  map[string]int         // its images and CVEs, by id
+	weight map[ontology.Label]int // the bytes of all its images, and of all its CVEs
+	images map[string][]int       // its images, by the last name of their reference
+	size   []int                  // the size of each node
+	sent   []bool                 // the nodes put in a chunk so far
+	again  int                    // the bytes spent on nodes that had been sent before
+
+	empty int            // the size of a chunk with nothing in it
+	chunk ontology.Event // the one being filled
+	used  int            // its size, or a few bytes more
+	in    map[int]bool   // the nodes in it
+	out   [][]byte
+}
+
+func newSplitter(ev ontology.Event, limit, whole int) *splitter {
+	s := &splitter{ev: ev, limit: limit, whole: whole, named: map[string]int{}, weight: map[ontology.Label]int{}, images: map[string][]int{},
+		size: make([]int, len(ev.Nodes)), sent: make([]bool, len(ev.Nodes))}
 	for i, n := range ev.Nodes {
 		b, _ := json.Marshal(n)
-		if size+len(b)+1 > budget && i > start {
-			if err := emit(ev.Nodes[start:i], nil); err != nil {
-				return nil, err
-			}
-			size, start = 0, i
+		s.size[i] = len(b)
+		if n.Label == ontology.LabelImage || n.Label == ontology.LabelCVE {
+			s.named[n.ID] = i
+			s.weight[n.Label] += s.size[i]
 		}
-		size += len(b) + 1
+		if name := lastName(n.Name); n.Label == ontology.LabelImage && name != "" {
+			s.images[name] = append(s.images[name], i)
+		}
 	}
-	if start < len(ev.Nodes) {
-		if err := emit(ev.Nodes[start:], nil); err != nil {
+	s.start()
+	b, _ := json.Marshal(s.chunk)
+	s.empty, s.used = len(b), len(b)
+	return s
+}
+
+// lastName is an image reference without registry, path, tag and digest: what every
+// spelling of one image has in common.
+func lastName(ref string) string {
+	name := ref[strings.LastIndex(ref, "/")+1:]
+	if i := strings.IndexAny(name, ":@"); i >= 0 {
+		name = name[:i]
+	}
+	return strings.ToLower(name)
+}
+
+// runs are the images a workload names: every container of a pod has one.
+func (s *splitter) runs(n ontology.Node) []int {
+	refs, _ := n.Properties[ontology.PropImageRefs].(string)
+	if refs == "" {
+		refs, _ = n.Properties[ontology.PropImageRef].(string)
+	}
+	var with []int
+	var names []string // an image has one last name, so each name is taken once and no image twice
+	for _, ref := range strings.Split(refs, ",") {
+		if name := lastName(ref); !slices.Contains(names, name) {
+			names = append(names, name)
+			with = append(with, s.images[name]...)
+		}
+	}
+	return with
+}
+
+// ends are the nodes that have to be in the same chunk as this edge. Of an image and a CVE
+// the first is the one whose kind weighs more in this event: sorted by it, the edges send the
+// lighter kind again and not the heavier one.
+func (s *splitter) ends(e ontology.Edge) []int {
+	var with []int
+	for _, id := range []string{e.To, e.From} {
+		if i, ok := s.named[id]; ok && !slices.Contains(with, i) {
+			with = append(with, i)
+		}
+	}
+	if len(with) == 2 && s.weight[s.ev.Nodes[with[1]].Label] > s.weight[s.ev.Nodes[with[0]].Label] {
+		slices.Reverse(with)
+	}
+	return with
+}
+
+func (s *splitter) start() {
+	s.chunk, s.used, s.in = s.ev, s.empty, map[int]bool{}
+	s.chunk.Nodes, s.chunk.Edges = nil, nil
+}
+
+func (s *splitter) put(i int) {
+	s.chunk.Nodes = append(s.chunk.Nodes, s.ev.Nodes[i])
+	s.sent[i], s.in[i] = true, true
+}
+
+// add makes room for an element of this size and puts the nodes it needs beside it; the
+// caller puts in the element. What no message can hold is refused, and so is an event made to
+// have the bus carry a few large nodes over and over (maxAgain).
+func (s *splitter) add(size int, with []int) error {
+	all := s.empty + size + 1
+	for _, i := range with {
+		all += s.size[i] + 1
+	}
+	if all > s.limit {
+		return ErrTooLarge
+	}
+	need, again := s.cost(with)
+	if s.used+size+1+need > s.limit {
+		if err := s.flush(); err != nil {
+			return err
+		}
+		need, again = s.cost(with)
+	}
+	if s.again+again > maxAgain*s.whole {
+		return errTooOften
+	}
+	for _, i := range with {
+		if !s.in[i] {
+			s.put(i)
+		}
+	}
+	s.used += size + 1 + need
+	s.again += again
+	return nil
+}
+
+// cost is how many bytes these nodes add to the chunk, and how many of those were sent
+// before.
+func (s *splitter) cost(with []int) (need, again int) {
+	for _, i := range with {
+		if s.in[i] {
+			continue
+		}
+		need += s.size[i] + 1
+		if s.sent[i] {
+			again += s.size[i] + 1
+		}
+	}
+	return need, again
+}
+
+func (s *splitter) flush() error {
+	body, err := json.Marshal(s.chunk)
+	if err != nil {
+		return fmt.Errorf("marshal event: %w", err)
+	}
+	s.out = append(s.out, body)
+	s.start()
+	return nil
+}
+
+// finish closes the chunk being filled and hands over the chunks so far.
+func (s *splitter) finish() ([][]byte, error) {
+	if len(s.chunk.Nodes)+len(s.chunk.Edges) > 0 {
+		if err := s.flush(); err != nil {
 			return nil, err
 		}
 	}
-	size, start = 0, 0
-	for i, e := range ev.Edges {
-		b, _ := json.Marshal(e)
-		if size+len(b)+1 > budget && i > start {
-			if err := emit(nil, ev.Edges[start:i]); err != nil {
-				return nil, err
-			}
-			size, start = 0, i
-		}
-		size += len(b) + 1
-	}
-	if start < len(ev.Edges) {
-		if err := emit(nil, ev.Edges[start:]); err != nil {
-			return nil, err
-		}
-	}
+	out := s.out
+	s.out = nil
 	return out, nil
-}
-
-func emitHalves[T any](xs []T, f func([]T) error) error {
-	mid := len(xs) / 2
-	if err := f(xs[:mid]); err != nil {
-		return err
-	}
-	return f(xs[mid:])
-}
-
-func emitNodes(out *[][]byte, ev ontology.Event, nodes []ontology.Node, limit int) error {
-	chunk := ev
-	chunk.Nodes, chunk.Edges = nodes, nil
-	parts, err := splitEvent(chunk, limit)
-	if err != nil {
-		return err
-	}
-	*out = append(*out, parts...)
-	return nil
-}
-
-func emitEdges(out *[][]byte, ev ontology.Event, edges []ontology.Edge, limit int) error {
-	chunk := ev
-	chunk.Nodes, chunk.Edges = nil, edges
-	parts, err := splitEvent(chunk, limit)
-	if err != nil {
-		return err
-	}
-	*out = append(*out, parts...)
-	return nil
 }

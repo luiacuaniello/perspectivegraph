@@ -5,10 +5,13 @@
 package graph
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -44,7 +47,12 @@ type RawPath struct {
 type PruneStats struct {
 	Nodes int
 	Edges int
+	// Claims counts what somebody once said of an asset that stays, and nobody has repeated.
+	Claims int
 }
+
+// Removed reports whether the prune changed the graph.
+func (s PruneStats) Removed() bool { return s.Nodes+s.Edges+s.Claims > 0 }
 
 // Pruner is an OPTIONAL Store capability: delete nodes and edges whose last
 // observation predates a cutoff, so assets that have fallen out of the source
@@ -105,13 +113,80 @@ type Origin struct {
 	Scope string
 	// Seen is when the engine received the assertion. A snapshot retracts only what
 	// was asserted before it was taken, so an older snapshot landing late cannot undo a
-	// newer one.
+	// newer one - nor can any older report (see OriginWriter).
 	Seen time.Time
+}
+
+// partialMark ends the scope recorded for what was read of a scope that could not be read
+// in full (ontology.Event.PartialOf). A valid scope holds no space, so nobody can declare
+// one that ends like this.
+const partialMark = " (partial)"
+
+// PartialScope is the scope recorded for a partial read of scope.
+func PartialScope(scope string) string { return scope + partialMark }
+
+// SweptScopes are the scopes a complete snapshot of scope retracts from: the scope itself,
+// and what an earlier read of it that failed in part had recorded.
+func SweptScopes(scope string) []string { return []string{scope, PartialScope(scope)} }
+
+// WholeScope is the scope an origin belongs to, whether it was read in full or in part.
+func WholeScope(scope string) string { return strings.TrimSuffix(scope, partialMark) }
+
+// ClockSlack is how far ahead of this replica's clock a recorded time may be and still
+// count as one. Beyond it some clock was wrong, and an element with such a time would take
+// no report of its source before that moment came.
+const ClockSlack = time.Minute
+
+// OvertakenBy reports whether what the same source said at t is newer than this assertion,
+// which then reached the store late.
+func (o Origin) OvertakenBy(t, now time.Time) bool {
+	return t.After(o.Seen) && !t.After(now.Add(ClockSlack))
+}
+
+// Fill is what an event has left to say of a node the store has: all but what is outdated
+// (Outdated), and of a late event the name only if the node has none.
+func Fill(stored, n ontology.Node, late bool, lateClaim func(key string) bool) ontology.Node {
+	if late {
+		n.Label = stored.Label
+		if stored.Name != "" {
+			n.Name = stored.Name
+		}
+	}
+	if skip, add := Fit(stored.Properties, n.Properties, late, lateClaim); len(skip)+len(add) > 0 {
+		n.Properties = maps.Clone(n.Properties)
+		for _, k := range skip {
+			delete(n.Properties, k)
+		}
+		maps.Copy(n.Properties, add)
+	}
+	return n
+}
+
+// Fit is how a write goes with what is stored: the keys to leave out, of which the node knows
+// better (Outdated), and what changes besides (consequences).
+func Fit(stored, written map[string]any, late bool, lateClaim func(key string) bool) (skip []string, add map[string]any) {
+	skip = Outdated(stored, written, late, lateClaim)
+	if len(skip) > 0 {
+		written = maps.Clone(written)
+		for _, k := range skip {
+			delete(written, k)
+		}
+	}
+	return skip, consequences(stored, written)
 }
 
 // OriginWriter is an OPTIONAL Store capability: a batch write (see BatchWriter) that
 // also records the origin of every element it writes, parked edges included. That
 // record is what a Sweeper retracts by; a store that keeps none never sweeps anything.
+//
+// It is also what keeps reports in order. A message the store could not take is tried
+// again on a clock of its own, so a report can land after a newer one of the same source.
+// Where o's source has asserted an element since o.Seen, a node takes from this write only
+// what it lacks (Fill), and an edge stays as it is. A claim goes by the origin of that claim
+// (IsClaim), and an alert by its own time. When a
+// newer snapshot of o's scope has been swept, the write changes nothing: what it left out
+// must not come back. What other sources said does not count, and equal times are not late:
+// all the messages of one snapshot carry the same.
 type OriginWriter interface {
 	UpsertBatchFrom(ctx context.Context, o Origin, nodes []ontology.Node, edges []ontology.Edge) error
 }
@@ -123,18 +198,23 @@ type SweepStats struct {
 	// Parked counts edges another source still asserts that joined a removed node. They
 	// wait for it (EdgeParker), and land again if it comes back.
 	Parked int
+	// Claims counts what the source had said of an asset that stays, and says no more
+	// (claims.go).
+	Claims int
 }
 
 // Removed reports whether the sweep changed the graph.
-func (s SweepStats) Removed() bool { return s.Nodes+s.Edges+s.Parked > 0 }
+func (s SweepStats) Removed() bool { return s.Nodes+s.Edges+s.Parked+s.Claims > 0 }
 
 // Sweeper is an OPTIONAL Store capability: apply the omissions of a complete snapshot.
 //
 // Sweep withdraws the (source, scope) origin from every element it was recorded on
 // before taken - everything the source asserted in that scope and did not assert again
-// in the snapshot taken then. An element left with no origin at all is removed: nobody
+// in the snapshot taken then - and with it the origin of the scope's partial reads
+// (PartialScope). An element left with no origin at all is removed: nobody
 // says it exists any more. Removing a node removes its edges; one that another origin
-// still asserts is parked rather than lost.
+// still asserts is parked rather than lost. The store remembers taken, for a report of the
+// scope from before it that lands afterwards (OriginWriter).
 //
 // Two things are never swept. An element that was never given an origin - written
 // before provenance existed, or through a path that records none - is not a candidate:
@@ -223,7 +303,8 @@ type Store interface {
 	// in the graph yet: the broker redelivers the event with backoff, so the edge
 	// lands once its nodes arrive (eventual consistency instead of dangling edges).
 	UpsertEdge(ctx context.Context, e ontology.Edge) error
-	// Snapshot returns the full graph for traversal/visualization.
+	// Snapshot returns the full graph for traversal/visualization, its flags settled (see
+	// Settled), as every read that hands out nodes does.
 	Snapshot(ctx context.Context) (Snapshot, error)
 	// Ping verifies the backend is reachable.
 	Ping(ctx context.Context) error
@@ -269,14 +350,19 @@ func Supersedes(incoming, stored ontology.Edge) bool {
 // MergeProps overlays b onto a without mutating either map. It is the Store
 // contract's property-merge rule: upserting a node accumulates properties from
 // successive observations (later writes win per key), so a stub re-upsert can
-// never erase what another collector recorded. Every implementation must apply
-// it in UpsertNode.
+// never erase what another collector recorded; a nil value takes a property out. Every
+// implementation must apply it in UpsertNode. What several sources say of one asset has a
+// key for each (claims.go).
 func MergeProps(a, b map[string]any) map[string]any {
 	out := make(map[string]any, len(a)+len(b))
 	for k, v := range a {
 		out[k] = v
 	}
 	for k, v := range b {
+		if v == nil {
+			delete(out, k)
+			continue
+		}
 		out[k] = v
 	}
 	return out
@@ -338,7 +424,7 @@ func (v *VersionedStore) Prune(ctx context.Context, before time.Time) (PruneStat
 		return PruneStats{}, nil
 	}
 	stats, err := p.Prune(ctx, before)
-	if err == nil && stats.Nodes+stats.Edges > 0 {
+	if err == nil && stats.Removed() {
 		v.version.Add(1)
 	}
 	return stats, err
@@ -403,9 +489,14 @@ func As[C any](s Store) (C, bool) {
 // used to return at the first such edge, so every edge listed after it waited on a
 // node it had nothing to do with - and was lost with it if that node never came.
 func ApplyEvent(ctx context.Context, s Store, ev ontology.Event) error {
+	received := ev.Received
+	if received.IsZero() {
+		received = time.Now()
+	}
 	seen := ev.ObservedAt
-	if seen.IsZero() {
-		seen = time.Now()
+	// Seen at a time still to come, an element would not go stale until then.
+	if seen.IsZero() || seen.After(received.Add(ClockSlack)) {
+		seen = received
 	}
 	ts := seen.Unix()
 
@@ -420,6 +511,11 @@ func ApplyEvent(ctx context.Context, s Store, ev ontology.Event) error {
 	// forever. The endpoint-missing error below stays an error precisely because that
 	// one IS worth redelivering - the node it waits for is still arriving.
 	dropped := map[string]bool{}
+	proposal := ev.CarriesPRContext() && !ev.Merged
+	number := "" // of the pull request, which not every node of its report carries
+	for _, n := range ev.Nodes {
+		number = cmp.Or(number, changeNumber(n.Properties))
+	}
 	nodes := make([]ontology.Node, 0, len(ev.Nodes))
 	for _, n := range ev.Nodes {
 		if !ontology.IsValidLabel(n.Label) {
@@ -429,6 +525,8 @@ func ApplyEvent(ctx context.Context, s Store, ev ontology.Event) error {
 			continue
 		}
 		n.Properties = withLastSeen(n.Properties, ts)
+		claim(n.Properties, ev.Source, number, proposal, ev.Merged)
+		dateAlert(n.Properties, received)
 		nodes = append(nodes, n)
 	}
 	edges := make([]ontology.Edge, 0, len(ev.Edges))
@@ -445,12 +543,18 @@ func ApplyEvent(ctx context.Context, s Store, ev ontology.Event) error {
 	}
 	// Who says so. A snapshot's elements carry its scope and the time it was taken, so
 	// the sweep that follows it can tell what it asserted from what it left out.
-	origin := Origin{Source: ev.Source, Seen: time.Now()}
+	origin := Origin{Source: ev.Source, Seen: received}
+	if proposal {
+		// What a change says and what runs are two stories, each with an order of its own.
+		origin.Source += " (proposed)"
+	}
 	if sn := ev.Snapshot; sn != nil && sn.Scope != "" {
 		origin.Scope = sn.Scope
 		if !sn.Taken.IsZero() {
 			origin.Seen = sn.Taken
 		}
+	} else if ev.PartialOf != "" {
+		origin.Scope = PartialScope(ev.PartialOf)
 	}
 	if ow, ok := s.(OriginWriter); ok {
 		return ow.UpsertBatchFrom(ctx, origin, nodes, edges)

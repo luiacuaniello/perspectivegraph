@@ -64,6 +64,16 @@ func (s *Store) upsertBatch(ctx context.Context, nodes []ontology.Node, edges []
 
 	var waiting []ontology.Edge
 	err = s.write(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if origin != nil {
+			late, swept, err := s.late(ctx, tx, *origin, nodes, edges)
+			if err != nil || swept {
+				return err
+			}
+			if writes, err = s.fill(ctx, tx, late, nodes, writes); err != nil {
+				return err
+			}
+			held = slices.DeleteFunc(held, func(c edgeCopy) bool { return late[elemOf(c.edge)] })
+		}
 		changed, err := s.writeNodes(ctx, tx, writes)
 		if err != nil {
 			return err
@@ -583,8 +593,96 @@ func (s *Store) park(ctx context.Context, tx *sql.Tx, waiting []edgeCopy) error 
 
 // ── provenance ───────────────────────────────────────────────────────
 
-// elemKey names an element in the origins table: (n, id) or (e, type, from, to).
+// elemKey names an element in the origins table: (n, id), (e, type, from, to), or for a claim
+// (graph.ClaimKeys) of a node (c, id, property).
 type elemKey struct{ kind, a, b, c string }
+
+func claimOf(id, key string) elemKey { return elemKey{kind: "c", a: id, b: key} }
+
+func elemOf(e ontology.Edge) elemKey {
+	return elemKey{kind: "e", a: string(e.Type), b: e.From, c: e.To}
+}
+
+// sweptKind is the kind of the row that is no element's: when the last snapshot applied to
+// a scope was taken.
+const sweptKind = "s"
+
+// late reports which elements of a write o's source has asserted since o, and whether a
+// newer snapshot of o's scope has been swept: what graph.OriginWriter asks of a write that
+// comes late. One that does not costs a look at the latest origins.
+func (s *Store) late(ctx context.Context, tx *sql.Tx, o graph.Origin, nodes []ontology.Node, edges []ontology.Edge) (map[elemKey]bool, bool, error) {
+	newest := time.Now().Add(graph.ClockSlack)
+	var some, swept bool
+	if err := tx.QueryRowContext(ctx, s.sql(`SELECT
+			EXISTS (SELECT 1 FROM {g}.origins WHERE source = $1 AND seen_at > $2 AND seen_at <= $3),
+			EXISTS (SELECT 1 FROM {g}.origins WHERE kind = $4 AND a = '' AND source = $1 AND scope = $5
+				AND seen_at > $2 AND seen_at <= $3)`),
+		o.Source, o.Seen, newest, sweptKind, graph.WholeScope(o.Scope)).Scan(&some, &swept); err != nil {
+		return nil, false, fmt.Errorf("read origins: %w", err)
+	}
+	if !some || swept {
+		return nil, swept, nil
+	}
+	var kinds, as, bs, cs []string
+	add := func(k elemKey) {
+		kinds, as, bs, cs = append(kinds, k.kind), append(as, k.a), append(bs, k.b), append(cs, k.c)
+	}
+	for _, n := range nodes {
+		add(elemKey{kind: "n", a: n.ID})
+		for key := range n.Properties {
+			if graph.IsClaim(key) {
+				add(claimOf(n.ID, key))
+			}
+		}
+	}
+	for _, e := range edges {
+		add(elemOf(e))
+	}
+	rows, err := tx.QueryContext(ctx, s.sql(`SELECT o.kind, o.a, o.b, o.c
+		FROM unnest($1::text[], $2::text[], $3::text[], $4::text[]) AS u(kind, a, b, c)
+		JOIN {g}.origins o ON o.kind = u.kind AND o.a = u.a AND o.b = u.b AND o.c = u.c
+		WHERE o.source = $5 AND o.seen_at > $6 AND o.seen_at <= $7`),
+		pq.Array(kinds), pq.Array(as), pq.Array(bs), pq.Array(cs), o.Source, o.Seen, newest)
+	if err != nil {
+		return nil, false, fmt.Errorf("read origins: %w", err)
+	}
+	defer rows.Close()
+	late := map[elemKey]bool{}
+	for rows.Next() {
+		var k elemKey
+		if err := rows.Scan(&k.kind, &k.a, &k.b, &k.c); err != nil {
+			return nil, false, err
+		}
+		late[k] = true
+	}
+	return late, false, rows.Err()
+}
+
+// fill is what is left of a batch's writes when some of its nodes came late, or have to be seen
+// beside what is stored (graph.Fill). The others cost nothing here.
+func (s *Store) fill(ctx context.Context, tx *sql.Tx, late map[elemKey]bool, nodes []ontology.Node, writes []*nodeWrite) ([]*nodeWrite, error) {
+	var ids []string
+	for _, n := range nodes {
+		if late[elemKey{kind: "n", a: n.ID}] || graph.NeedsStored(n.Properties) {
+			ids = append(ids, n.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return writes, nil
+	}
+	stored, err := s.nodes(ctx, tx, `SELECT id, label, name, props, last_seen FROM {g}.nodes WHERE id = ANY($1)`, pq.Array(ids))
+	if err != nil {
+		return nil, err
+	}
+	byID := graph.Snapshot{Nodes: stored}.NodeByID()
+	left := slices.Clone(nodes)
+	for i, n := range left {
+		if st, ok := byID[n.ID]; ok {
+			left[i] = graph.Fill(st, n, late[elemKey{kind: "n", a: n.ID}], func(key string) bool { return late[claimOf(n.ID, key)] })
+		}
+	}
+	return nodeWrites(left)
+}
 
 // recordOrigins records o on every node and edge of a write, keeping the latest time on
 // conflict. Keys are deduplicated first: ON CONFLICT DO UPDATE refuses to touch a row twice
@@ -600,9 +698,12 @@ func (s *Store) recordOrigins(ctx context.Context, tx *sql.Tx, o graph.Origin, n
 	}
 	for _, n := range nodes {
 		add(elemKey{kind: "n", a: n.ID})
+		for _, key := range graph.ClaimKeys(n.Properties) {
+			add(claimOf(n.ID, key))
+		}
 	}
 	for _, e := range edges {
-		add(elemKey{kind: "e", a: string(e.Type), b: e.From, c: e.To})
+		add(elemOf(e))
 	}
 	if len(kinds) == 0 {
 		return nil
@@ -618,8 +719,8 @@ func (s *Store) recordOrigins(ctx context.Context, tx *sql.Tx, o graph.Origin, n
 	return nil
 }
 
-// forgetOrigins drops every record of who asserted these elements: they left the graph by
-// another way than a sweep.
+// forgetOrigins drops every record of who asserted these elements, and of who answered for these
+// nodes: they left the graph by another way than a sweep.
 func (s *Store) forgetOrigins(ctx context.Context, tx *sql.Tx, keys []elemKey) error {
 	if len(keys) == 0 {
 		return nil
@@ -633,6 +734,11 @@ func (s *Store) forgetOrigins(ctx context.Context, tx *sql.Tx, keys []elemKey) e
 		WHERE o.kind = u.kind AND o.a = u.a AND o.b = u.b AND o.c = u.c`),
 		pq.Array(kinds), pq.Array(as), pq.Array(bs), pq.Array(cs)); err != nil {
 		return fmt.Errorf("forget origins: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, s.sql(`DELETE FROM {g}.origins o
+		USING unnest($1::text[], $2::text[]) AS u(kind, a) WHERE u.kind = 'n' AND o.kind = 'c' AND o.a = u.a`),
+		pq.Array(kinds), pq.Array(as)); err != nil {
+		return fmt.Errorf("forget claims: %w", err)
 	}
 	return nil
 }

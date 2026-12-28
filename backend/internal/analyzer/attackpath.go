@@ -15,10 +15,12 @@
 package analyzer
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"runtime"
 	"slices"
@@ -27,6 +29,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/graph"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
@@ -68,7 +71,8 @@ type AttackPath struct {
 	Nodes []ontology.Node `json:"nodes"`
 	Steps []Step          `json:"steps"`
 	// RuntimeConfirmed is true when some node on the path carries a live Falco
-	// runtime alert - the path isn't just reachable, it's being exercised.
+	// runtime alert (graph.SetAlertWindow) - the path isn't just reachable, it's being
+	// exercised.
 	RuntimeConfirmed bool `json:"runtime_confirmed"`
 	// Confidence is how much to trust this path's Score given how its edge weights
 	// were derived: the mean of the hops' WeightConfidence, in [0,1]. ConfidenceLabel
@@ -138,6 +142,11 @@ type AttackPath struct {
 	// listed so the path list agrees with the risk simulation, which counts such a jewel
 	// as compromised in every trial.
 	DirectAccess bool `json:"direct_access,omitempty"`
+	// Beside is the id of the route this one stands behind, when that is the only reason it is
+	// listed: the two join the same entry and asset, that one is the likelier, and somebody
+	// suppressed or refuted it. The merge gate and the commit statuses, which take no
+	// notice of such decisions, take none of these routes.
+	Beside string `json:"beside,omitempty"`
 }
 
 // Seed and target node of the path, for convenience.
@@ -208,10 +217,12 @@ func resolvedWorkers(seeds int) int {
 // adjacency, so they fan out across a bounded worker pool (see pathWorkers). The
 // result is assembled in seed order before the final sort, so the output is
 // byte-for-byte identical to a sequential run regardless of how many workers ran
-// - parallelism is a speedup, never a behavior change.
+// - parallelism is a speedup, never a behavior change. Nor does it depend on the order
+// the store lists the graph in: the seeds and the jewels are taken by id, and where two
+// routes are as likely the search has a rule (see dijkstra).
 func FindCriticalPaths(snap graph.Snapshot) []AttackPath {
-	nodes := snap.NodeByID()
-	adj := buildAdjacency(snap.Edges, nodes)
+	g := searched(snap)
+	nodes := g.nodes
 
 	var seeds, jewels []string
 	listed := make(map[string]bool, len(snap.Nodes))
@@ -233,6 +244,8 @@ func FindCriticalPaths(snap graph.Snapshot) []AttackPath {
 			jewels = append(jewels, n.ID)
 		}
 	}
+	slices.Sort(seeds)
+	slices.Sort(jewels)
 	direct := directAccessPaths(snap)
 	if len(seeds) == 0 || len(jewels) == 0 {
 		return direct
@@ -242,7 +255,7 @@ func FindCriticalPaths(snap graph.Snapshot) []AttackPath {
 	// the original sequential nested loop (and thus the post-sort output) exactly.
 	perSeed := make([][]AttackPath, len(seeds))
 	eachOf(len(seeds), func(i int, sc *scratch) {
-		perSeed[i] = pathsFromSeed(seeds[i], jewels, adj, nodes, sc)
+		perSeed[i] = pathsFromSeed(seeds[i], jewels, g, sc)
 	})
 
 	paths := direct
@@ -250,14 +263,34 @@ func FindCriticalPaths(snap graph.Snapshot) []AttackPath {
 		paths = append(paths, ps...)
 	}
 
-	// Runtime-confirmed paths first, then by score descending.
+	sortFound(paths)
+	return paths
+}
+
+// sortFound puts the runtime-confirmed paths first, then the likelier, then by id: the same
+// paths are always in the same order. Two paths of one id - the same route through two
+// replicas (ontology.RouteKey) - stay in the order they were found in.
+func sortFound(paths []AttackPath) {
 	sort.SliceStable(paths, func(i, j int) bool {
 		if paths[i].RuntimeConfirmed != paths[j].RuntimeConfirmed {
 			return paths[i].RuntimeConfirmed
 		}
-		return paths[i].Score > paths[j].Score
+		if paths[i].Score != paths[j].Score {
+			return paths[i].Score > paths[j].Score
+		}
+		return paths[i].ID < paths[j].ID
 	})
-	return paths
+}
+
+// oncePerID keeps the first path of each id. Two paths of one id are one finding, seen
+// through two replicas of a workload.
+func oncePerID(paths []AttackPath) []AttackPath {
+	had := make(map[string]bool, len(paths))
+	return slices.DeleteFunc(paths, func(p AttackPath) bool {
+		repeated := had[p.ID]
+		had[p.ID] = true
+		return repeated
+	})
 }
 
 // eachOf runs do for every index below n over the pool of workers, each with a scratch of
@@ -295,18 +328,18 @@ func eachOf(n int, do func(i int, sc *scratch)) {
 // pathsFromSeed runs one seed's Dijkstra and reconstructs the best route to every
 // reachable jewel. It owns its dist/prev maps and only reads the shared adjacency
 // and node index, so many of these run concurrently without coordination.
-func pathsFromSeed(seed string, jewels []string, adj map[string][]outEdge, nodes map[string]ontology.Node, sc *scratch) []AttackPath {
-	dist, prev := dijkstra(seed, adj, sc)
+func pathsFromSeed(seed string, jewels []string, g searchable, sc *scratch) []AttackPath {
+	dist, prev := dijkstra(seed, g, sc)
 	var out []AttackPath
 	for _, jewel := range jewels {
 		if seed == jewel {
 			continue
 		}
-		d, ok := dist[jewel]
-		if !ok || math.IsInf(d, 1) {
+		at, ok := dist[jewel]
+		if !ok || math.IsInf(at.d, 1) {
 			continue // unreachable
 		}
-		out = append(out, reconstruct(seed, jewel, prev, nodes))
+		out = append(out, reconstruct(seed, jewel, prev, g))
 	}
 	return out
 }
@@ -338,9 +371,9 @@ func CriticalPathsVia(ctx context.Context, store graph.Store, snap graph.Snapsho
 }
 
 // rankRawPaths scores raw DB paths, keeps the highest-probability one per
-// (source, target), and sorts them like FindCriticalPaths (runtime-confirmed
-// first, then score descending). The direct-access paths, which have no edge for
-// a database match to find, are ranked in with them.
+// (source, target) - of several as likely, the one the in-process search takes -
+// and sorts them like FindCriticalPaths. The direct-access paths, which have no edge
+// for a database match to find, are ranked in with them.
 func rankRawPaths(raws []graph.RawPath, direct []AttackPath) []AttackPath {
 	best := map[string]AttackPath{}
 	for _, ap := range direct {
@@ -352,24 +385,35 @@ func rankRawPaths(raws []graph.RawPath, direct []AttackPath) []AttackPath {
 			continue
 		}
 		key := ap.Source().ID + "\x00" + ap.Target().ID
-		if cur, exists := best[key]; !exists || ap.Score > cur.Score {
+		if cur, exists := best[key]; !exists || goesFirst(ap, cur) {
 			best[key] = ap
 		}
 	}
 	out := make([]AttackPath, 0, len(best))
-	for _, ap := range best {
-		out = append(out, ap)
+	for _, key := range slices.Sorted(maps.Keys(best)) {
+		out = append(out, best[key])
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].RuntimeConfirmed != out[j].RuntimeConfirmed {
-			return out[i].RuntimeConfirmed
-		}
-		if out[i].Score != out[j].Score {
-			return out[i].Score > out[j].Score
-		}
-		return out[i].ID < out[j].ID
-	})
+	sortFound(out)
 	return out
+}
+
+// goesFirst is the in-process search's choice between two routes that join the same two
+// assets, both at hand: the likelier, then the one of the lower rank (hopRank), then, from
+// the asset back to the entry, the one that comes from the smaller route key, the smaller
+// id and over the smaller type of relationship.
+func goesFirst(a, b AttackPath) bool {
+	rank := func(p AttackPath) (r int64) {
+		for _, n := range p.Nodes[1:] {
+			r += hopRank(n)
+		}
+		return r
+	}
+	c := cmp.Or(cmp.Compare(b.Score, a.Score), cmp.Compare(rank(a), rank(b)))
+	for i := len(a.Steps) - 1; c == 0 && i >= 0; i-- { // the same rank, so the same number of hops
+		c = cmp.Or(cmp.Compare(ontology.RouteKey(a.Nodes[i]), ontology.RouteKey(b.Nodes[i])),
+			cmp.Compare(a.Nodes[i].ID, b.Nodes[i].ID), cmp.Compare(a.Steps[i].EdgeType, b.Steps[i].EdgeType))
+	}
+	return c < 0
 }
 
 func attackPathFromRaw(rp graph.RawPath) (AttackPath, bool) {
@@ -377,13 +421,17 @@ func attackPathFromRaw(rp graph.RawPath) (AttackPath, bool) {
 		return AttackPath{}, false
 	}
 	steps := make([]Step, 0, len(rp.Edges))
+	nodes := slices.Clone(rp.Nodes)
 	for i, e := range rp.Edges {
+		if e.Type == ontology.EdgeAffects {
+			nodes[i+1], _ = asReported(e, nodes[i+1])
+		}
 		p := graph.ClampProbability(e.ExploitProbability)
 		method, conf := resolutionOf(e.Properties)
 		basis, basisConf, evid := weightBasisOf(e, rp.Nodes[i], rp.Nodes[i+1])
 		steps = append(steps, Step{EdgeType: e.Type, From: e.From, To: e.To, Probability: p, ResolutionMethod: method, ResolutionConfidence: conf, WeightBasis: basis, WeightConfidence: basisConf, EvidenceCount: evid, WeightCause: weightCauseOf(e, rp.Nodes[i+1])})
 	}
-	return assembleAttackPath(rp.Nodes, steps), true
+	return assembleAttackPath(nodes, steps), true
 }
 
 // directAccessConfidence is how much to trust a direct-access path: the grant that makes
@@ -401,7 +449,7 @@ func directAccessPath(jewel ontology.Node) AttackPath {
 }
 
 // directAccessPaths lists the direct-access path of every crown jewel the attacker holds,
-// each once however many times the snapshot lists it.
+// each once however many times the snapshot lists it, by the jewel's id.
 func directAccessPaths(snap graph.Snapshot) []AttackPath {
 	var out []AttackPath
 	var index map[string]ontology.Node
@@ -418,6 +466,7 @@ func directAccessPaths(snap graph.Snapshot) []AttackPath {
 			out = append(out, directAccessPath(n))
 		}
 	}
+	slices.SortFunc(out, func(a, b AttackPath) int { return cmp.Compare(a.Source().ID, b.Source().ID) })
 	return out
 }
 
@@ -448,11 +497,7 @@ func assembleAttackPath(nodes []ontology.Node, steps []Step) AttackPath {
 		}
 	}
 	conf, label := pathConfidence(steps)
-	seq := make([]string, len(nodes))
-	for i, n := range nodes {
-		seq[i] = n.ID
-	}
-	id := pathID(seq)
+	id := pathID(nodes)
 	postMean, ciLo, ciHi := unifiedScorePosterior(id, steps, currentProfiles(), score)
 	mix, profs := attackerMixture(steps)
 	return AttackPath{
@@ -548,6 +593,7 @@ type outEdge struct {
 	to        string
 	typ       ontology.EdgeType
 	weight    float64 // -ln(p)
+	rank      int64   // hopRank of the asset it leads to
 	prob      float64
 	resMethod string
 	resConf   float64
@@ -599,7 +645,7 @@ func weightBasisOf(e ontology.Edge, from, to ontology.Node) (string, float64, in
 	}
 	switch e.Type {
 	case ontology.EdgeAffects, ontology.EdgeExploits:
-		if to.Properties[ontology.PropCVSS] != nil || from.Properties[ontology.PropCVSS] != nil {
+		if to.CVSS() > 0 || from.CVSS() > 0 {
 			return "cvss", basisConfidence("cvss"), n
 		}
 		return "severity", basisConfidence("severity"), n
@@ -684,18 +730,20 @@ func buildAdjacency(edges []ontology.Edge, nodes map[string]ontology.Node) map[s
 	for _, e := range edges {
 		p := graph.ClampProbability(e.ExploitProbability)
 		method, conf := resolutionOf(e.Properties)
-		basis, basisConf, evid := weightBasisOf(e, nodes[e.From], nodes[e.To])
+		to := nodes[e.To]
+		basis, basisConf, evid := weightBasisOf(e, nodes[e.From], to)
 		adj[e.From] = append(adj[e.From], outEdge{
 			to:        e.To,
 			typ:       e.Type,
 			weight:    -math.Log(p),
+			rank:      hopRank(to),
 			prob:      p,
 			resMethod: method,
 			resConf:   conf,
 			basis:     basis,
 			basisConf: basisConf,
 			evid:      evid,
-			cause:     weightCauseOf(e, nodes[e.To]),
+			cause:     weightCauseOf(e, to),
 		})
 	}
 	return adj
@@ -734,7 +782,7 @@ func resolutionOf(props map[string]any) (method string, confidence float64) {
 // and a shared scratch would be a data race and, worse, would silently mix two seeds'
 // shortest-path trees.
 type scratch struct {
-	dist map[string]float64
+	dist map[string]reach
 	prev map[string]Step
 	pq   minHeap
 }
@@ -746,7 +794,7 @@ type scratch struct {
 // to buy 6% on the 64-seed one. Most estates are the small case.
 func newScratch() *scratch {
 	return &scratch{
-		dist: map[string]float64{},
+		dist: map[string]reach{},
 		prev: map[string]Step{},
 		pq:   minHeap{},
 	}
@@ -780,27 +828,98 @@ func getScratch() *scratch { return scratchPool.Get().(*scratch) }
 // emptied by reset() on the next use.
 func putScratch(s *scratch) { scratchPool.Put(s) }
 
-func dijkstra(src string, adj map[string][]outEdge, sc *scratch) (dist map[string]float64, prev map[string]Step) {
+// reach is how a route gets to an asset: how likely it is, as the sum d of -ln(p) over its
+// hops, and, between routes exactly as likely, its rank.
+type reach struct {
+	d    float64
+	rank int64
+}
+
+func (r reach) before(o reach) bool { return r.d < o.d || r.d == o.d && r.rank < o.rank }
+
+func (r reach) over(e outEdge) reach { return reach{r.d + e.weight, r.rank + e.rank} }
+
+// hopRank is what a hop into an asset adds to a route's rank: of two routes as likely, the
+// one with fewer hops goes first. It is never 0, and that is what keeps a route from going
+// round for ever over hops that cost nothing (p = 1). A hop into an asset a runtime alert
+// fired on adds a little less, so that of two routes as likely and as long the one that is
+// being walked goes first: the replicas of a workload differ in nothing else, and behind a
+// quiet one the alert would never be seen.
+func hopRank(to ontology.Node) int64 {
+	const hop = 1 << 20
+	if to.Bool(ontology.PropRuntimeAlert) {
+		return hop - 1
+	}
+	return hop
+}
+
+// routeKeys are the names assets go by inside a route's id (ontology.RouteKey), for those
+// that do not go by their own id.
+type routeKeys map[string]string
+
+func routeKeysOf(nodes map[string]ontology.Node) routeKeys {
+	keys := routeKeys{}
+	for id, n := range nodes {
+		if k := ontology.RouteKey(n); k != id {
+			keys[id] = k
+		}
+	}
+	return keys
+}
+
+func (k routeKeys) of(id string) string {
+	if key, ok := k[id]; ok {
+		return key
+	}
+	return id
+}
+
+// compare orders two assets by key, and by id where they share one. By key first: a rollout
+// gives every pod a new id, and must not move a choice to another workload.
+func (k routeKeys) compare(a, b string) int {
+	if a == b {
+		return 0
+	}
+	return cmp.Or(cmp.Compare(k.of(a), k.of(b)), cmp.Compare(a, b))
+}
+
+// hopFirst says whether, of two hops into one asset, the one that comes from `from` over a
+// relationship of type typ goes before the other.
+func (k routeKeys) hopFirst(from string, typ ontology.EdgeType, other Step) bool {
+	return cmp.Or(k.compare(from, other.From), cmp.Compare(typ, other.EdgeType)) < 0
+}
+
+// dijkstra finds the likeliest route from src to every asset it reaches. Of several exactly
+// as likely it takes the one of the lowest rank, and then, at each asset, the one that comes
+// from the asset that goes first (routeKeys.compare), over the smaller type of relationship.
+// Each asset's reach and the hop into it are then the one minimum over the assets before it,
+// whatever order they are met in, so the result does not depend on the order of the edges.
+func dijkstra(src string, g searchable, sc *scratch) (dist map[string]reach, prev map[string]Step) {
 	if sc == nil {
 		sc = newScratch()
 	}
 	sc.reset()
 	dist, prev = sc.dist, sc.prev
-	dist[src] = 0
+	dist[src] = reach{}
 	pq := &sc.pq
-	pq.push(heapItem{node: src, d: 0})
+	pq.push(heapItem{node: src})
 
 	for pq.Len() > 0 {
 		cur := pq.pop()
-		if cur.d > dist[cur.node] {
+		if cur.at != dist[cur.node] {
 			continue // stale entry
 		}
-		for _, e := range adj[cur.node] {
-			nd := cur.d + e.weight
-			if old, ok := dist[e.to]; !ok || nd < old {
-				dist[e.to] = nd
-				prev[e.to] = Step{EdgeType: e.typ, From: cur.node, To: e.to, Probability: e.prob, ResolutionMethod: e.resMethod, ResolutionConfidence: e.resConf, WeightBasis: e.basis, WeightConfidence: e.basisConf, EvidenceCount: e.evid, WeightCause: e.cause}
-				pq.push(heapItem{node: e.to, d: nd})
+		for _, e := range g.adj[cur.node] {
+			next := cur.at.over(e)
+			old, seen := dist[e.to]
+			better := !seen || next.before(old)
+			if !better && (next != old || !g.keys.hopFirst(cur.node, e.typ, prev[e.to])) {
+				continue
+			}
+			prev[e.to] = Step{EdgeType: e.typ, From: cur.node, To: e.to, Probability: e.prob, ResolutionMethod: e.resMethod, ResolutionConfidence: e.resConf, WeightBasis: e.basis, WeightConfidence: e.basisConf, EvidenceCount: e.evid, WeightCause: e.cause}
+			if better {
+				dist[e.to] = next
+				pq.push(heapItem{node: e.to, at: next})
 			}
 		}
 	}
@@ -819,14 +938,65 @@ func stepsTo(steps []Step, seed, node string, prev map[string]Step) []Step {
 	return steps
 }
 
-func reconstruct(seed, jewel string, prev map[string]Step, nodes map[string]ontology.Node) AttackPath {
+func reconstruct(seed, jewel string, prev map[string]Step, g searchable) AttackPath {
 	steps := stepsTo(nil, seed, jewel, prev)
-	pathNodes := make([]ontology.Node, 0, len(steps)+1)
-	pathNodes = append(pathNodes, nodes[seed])
+	seq := make([]string, 0, len(steps)+1)
+	seq = append(seq, seed)
 	for _, st := range steps {
-		pathNodes = append(pathNodes, nodes[st.To])
+		seq = append(seq, st.To)
 	}
-	return assembleAttackPath(pathNodes, steps)
+	return assembleAttackPath(g.reported.along(seq, g.nodes), steps)
+}
+
+// reported holds the findings that the asset with them has otherwise than their node says, by
+// the edge from the one to the other. A CVE is one node whatever packages have it, and each of
+// them has a fix, and may have a severity, of its own. On a route those of the package it goes
+// through count: another package's fix is not one.
+type reported map[[2]string]ontology.Node
+
+func reportedOver(edges []ontology.Edge, nodes map[string]ontology.Node) reported {
+	r := reported{}
+	for _, e := range edges {
+		if e.Type != ontology.EdgeAffects {
+			continue
+		}
+		if n, otherwise := asReported(e, nodes[e.To]); otherwise {
+			r[[2]string{e.From, e.To}] = n
+		}
+	}
+	return r
+}
+
+// along gives the assets of a route.
+func (r reported) along(seq []string, nodes map[string]ontology.Node) []ontology.Node {
+	out := make([]ontology.Node, len(seq))
+	for i, id := range seq {
+		out[i] = nodes[id]
+		if i > 0 {
+			if n, otherwise := r[[2]string{seq[i-1], id}]; otherwise {
+				out[i] = n
+			}
+		}
+	}
+	return out
+}
+
+// asReported is a finding with what the edge into it says of it, and whether its node says
+// otherwise.
+func asReported(e ontology.Edge, finding ontology.Node) (n ontology.Node, otherwise bool) {
+	n = finding
+	for _, k := range []string{ontology.PropSeverity, ontology.PropFixedVersion} {
+		here, said := e.Properties[k].(string)
+		if there, _ := finding.Properties[k].(string); !said || here == there {
+			continue
+		}
+		if !otherwise {
+			n.Properties, otherwise = map[string]any{}, true
+			maps.Copy(n.Properties, finding.Properties)
+		}
+		n.Properties[k] = here
+	}
+	return n, otherwise
 }
 
 // shortID shortens a node id for the human-readable part of a path id. Two things it
@@ -893,34 +1063,58 @@ func stem(id string) string {
 //
 // Both builders call this, so the two cannot drift apart again - which is how they
 // diverged in the first place, one carrying a hash and one not.
-func pathID(seq []string) string {
-	if len(seq) == 0 {
+//
+// The assets are named by their route keys (ontology.RouteKey), so the id lasts as long as the
+// workloads the route goes through: it used to change with every pod a rollout replaced, and
+// what had been decided about the route was lost with it.
+func pathID(nodes []ontology.Node) string {
+	if len(nodes) == 0 {
 		return "ap-empty"
 	}
-	return fmt.Sprintf("ap-%s-%s-%s", stem(seq[0]), stem(seq[len(seq)-1]), shortHash(pathKey(seq)))
+	keys := make([]string, len(nodes))
+	for i, n := range nodes {
+		keys[i] = ontology.RouteKey(n)
+	}
+	return fmt.Sprintf("ap-%s-%s-%s", readableEnd(nodes[0]), readableEnd(nodes[len(nodes)-1]), shortHash(pathKey(keys)))
+}
+
+// readableEnd is an endpoint's half of a path id: the stem of its id or, where the asset goes
+// by its workload, of the workload's name - "api" for prod/Deployment/api. The id goes into the
+// generated detection rules as it is, so what a name may hold and a tag may not is left out.
+func readableEnd(n ontology.Node) string {
+	key := ontology.RouteKey(n)
+	if key == n.ID {
+		return stem(key)
+	}
+	return stem(strings.Map(func(r rune) rune {
+		if r < 0x80 && (r == '-' || r == '.' || r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)) {
+			return r
+		}
+		return '-'
+	}, key[strings.LastIndex(key, "/")+1:]))
 }
 
 // ── priority queue ──────────────────────────────────────────────────
 
+// heapItem is an asset reached, in the order of its reach: rank and all. By distance alone an
+// asset behind hops that cost nothing (p = 1) would be gone on from again for each better rank.
 type heapItem struct {
 	node string
-	d    float64
+	at   reach
 }
 
 // minHeap is a hand-rolled binary heap rather than a container/heap.Interface, and the
 // reason is measured rather than stylistic. container/heap's Push and Pop take and
-// return `any`; a heapItem is 24 bytes, too wide to travel inside an interface's pointer
+// return `any`; a heapItem is 32 bytes, too wide to travel inside an interface's pointer
 // word, so EVERY push and pop copied one onto the heap purely to satisfy the interface.
 // In the alloc_objects profile of the 64-seed benchmark that boxing was 4.22M of 4.88M
 // allocations - 86% of everything this package allocated was the cost of the abstraction,
 // not of the search. (The push half is billed to dijkstra, since boxing happens at the
 // call site, which is why that function looked like the culprit.)
 //
-// The sift loops below mirror container/heap's `up` and `down` EXACTLY: same strict `<`,
-// same choice of child when two compare equal. That is load-bearing, not incidental.
-// Equal distances are common here - edge probabilities repeat - and a different tie-break
-// would silently select a different shortest path, changing path ids and the generated
-// remediation for reasons no reader could ever trace back to a data-structure swap.
+// The sift loops below mirror container/heap's `up` and `down` EXACTLY: same strict order,
+// same choice of child when two compare equal. Which of two routes as likely is taken does
+// not rest on that choice: dijkstra has its own rule for it.
 // Identity is by construction, and heap_test.go pins it against container/heap on
 // randomised input.
 type minHeap []heapItem
@@ -934,7 +1128,7 @@ func (h *minHeap) push(it heapItem) {
 	j := len(a) - 1
 	for {
 		i := (j - 1) / 2 // parent
-		if i == j || !(a[j].d < a[i].d) {
+		if i == j || !a[j].at.before(a[i].at) {
 			break
 		}
 		a[i], a[j] = a[j], a[i]
@@ -957,10 +1151,10 @@ func (h *minHeap) pop() heapItem {
 			break
 		}
 		j := j1
-		if j2 := j1 + 1; j2 < n && a[j2].d < a[j1].d {
+		if j2 := j1 + 1; j2 < n && a[j2].at.before(a[j1].at) {
 			j = j2
 		}
-		if !(a[j].d < a[i].d) {
+		if !a[j].at.before(a[i].at) {
 			break
 		}
 		a[i], a[j] = a[j], a[i]

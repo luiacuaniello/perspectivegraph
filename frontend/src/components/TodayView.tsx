@@ -58,10 +58,10 @@ export default function TodayView({
   const live = paths.filter((p) => p.runtimeConfirmed);
   // The previous analysis pass, so the briefing can say which way the number moved.
   // The old KPI tile showed this as "+0 since last analysis"; a direction is worth
-  // more than a delta of zero dressed as news.
-  const prevOpen = history?.trend?.length && history.trend.length > 1
-    ? history.trend[history.trend.length - 2].criticalPaths
-    : undefined;
+  // more than a delta of zero dressed as news. Both numbers are the trend's: the open
+  // routes above leave out the suppressed ones, and a decision is no change of the estate.
+  const [prev, last] = (history?.trend ?? []).slice(-2);
+  const delta = last ? last.criticalPaths - prev.criticalPaths : 0;
 
   // The scroll container is the wrapper App renders around this view (it also holds
   // the intro banner); repeating `overflow-y-auto h-full` here nested a second
@@ -81,7 +81,7 @@ export default function TodayView({
             fixes={topFixes.length}
             closes={pathsCovered}
             removable={removable}
-            prevOpen={prevOpen}
+            delta={delta}
             calibration={calibration}
             risk={risk}
             onOpenPath={onOpenPath}
@@ -153,15 +153,15 @@ export default function TodayView({
 // see. A path-finding engine fed by incomplete scanners produces false negatives, and
 // those are invisible - nobody chases a route they were never shown - so "0 open routes"
 // has to be readable as "none in what I was given", with the given part stated. It gets
-// louder when the board is empty AND a source has gone quiet, because that is exactly
-// when a reader would otherwise relax.
+// louder when the board is empty AND a source has gone quiet, or a connector could not read,
+// because that is exactly when a reader would otherwise relax.
 function CoverageStrip({ coverage, openRoutes }: { coverage?: IngestSource[] | null; openRoutes: number }) {
   if (!coverage || coverage.length === 0) return null;
-  const stale = coverage.filter((c) => c.stale);
-  const alarming = openRoutes === 0 && stale.length > 0;
+  const missing = coverage.filter((c) => c.stale || c.failing);
+  const alarming = openRoutes === 0 && missing.length > 0;
   // All current: one line, the names on hover. Twelve chips each saying "current" were a row
   // of noise the eye learned to skip - and then skipped the day one of them said "silent".
-  if (stale.length === 0) {
+  if (missing.length === 0) {
     return (
       <p className="text-[12px] text-muted" title={coverage.map((c) => c.source).join(", ")}>
         Built from {coverage.length} source{coverage.length === 1 ? "" : "s"}, all reporting.
@@ -176,14 +176,14 @@ function CoverageStrip({ coverage, openRoutes }: { coverage?: IngestSource[] | n
     >
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <span className={alarming ? "font-semibold text-slate-900" : "text-muted"}>
-          {alarming ? "Nothing found - but some sources have gone quiet" : "Built from"}
+          {alarming ? "Nothing found - but some sources are not reporting" : "Built from"}
         </span>
         {coverage.map((c) => (
-          <span key={c.source} className={c.stale ? "font-medium text-slate-900" : "text-slate-600"}>
+          <span key={c.source} className={missing.includes(c) ? "font-medium text-slate-900" : "text-slate-600"}>
             {c.source}
-            <span className={c.stale ? "text-slate-600" : "text-slate-500"}>
+            <span className={missing.includes(c) ? "text-slate-600" : "text-slate-500"} title={c.lastError || undefined}>
               {" "}
-              {c.stale ? `silent ${c.silentFor}` : "current"}
+              {[c.stale && `silent ${c.silentFor}`, c.failing && "last run failed"].filter(Boolean).join(", ") || "current"}
             </span>
           </span>
         ))}
@@ -191,7 +191,7 @@ function CoverageStrip({ coverage, openRoutes }: { coverage?: IngestSource[] | n
       {alarming && (
         <p className="mt-1 text-[12px] leading-relaxed text-slate-700">
           An empty board only means "no reachable path" for the parts of the estate that were actually
-          reported. A source that stopped reporting cannot show you a route it never sent.
+          reported. A source that is not reporting cannot show you a route it never sent.
         </p>
       )}
     </div>
@@ -216,7 +216,7 @@ function Briefing({
   fixes,
   closes,
   removable,
-  prevOpen,
+  delta,
   calibration,
   risk,
   onOpenPath,
@@ -229,13 +229,12 @@ function Briefing({
   fixes: number;
   closes: number;
   removable: number;
-  prevOpen?: number;
+  delta: number;
   calibration?: Calibration;
   risk: RiskSimulation;
   onOpenPath: (id: string) => void;
   onOpenAccuracy: () => void;
 }) {
-  const delta = prevOpen === undefined ? 0 : openRoutes - prevOpen;
   // Who, if anyone, has a recorded verdict on the routes that runtime says are live.
   //
   // "2 routes are being walked right now" reads as an intrusion, and the reader has no

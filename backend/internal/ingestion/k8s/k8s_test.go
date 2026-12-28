@@ -1,6 +1,8 @@
 package k8s
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
@@ -313,6 +315,47 @@ func TestDiscoversExposureTopology(t *testing.T) {
 	}
 }
 
+// A pod runs every one of its containers, and each brings the CVEs of its own image: which
+// one the list starts with is often an injector's choice. With the digest that runs, where
+// the cluster says it, a scan by digest meets a pod that names a tag.
+func TestAPodNamesTheImageOfEveryContainerThatRuns(t *testing.T) {
+	const digest = "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+	for _, tc := range []struct{ name, spec, status, want string }{
+		{"two containers", `"containers":[{"name":"proxy","image":"envoy:1.30"},{"name":"web","image":"ghcr.io/acme/web:2.0"}]`, "",
+			"envoy:1.30,ghcr.io/acme/web:2.0"},
+		{"one image twice", `"containers":[{"name":"a","image":"web:2.0"},{"name":"b","image":"web:2.0"}]`, "", "web:2.0"},
+		{"a sidecar, and an init container that ends", `"containers":[{"name":"web","image":"web:2.0"}],
+			"initContainers":[{"name":"migrate","image":"migrate:1"},{"name":"logs","image":"fluent-bit:3","restartPolicy":"Always"}]`, "",
+			"web:2.0,fluent-bit:3"},
+		{"a debug container, and one that has ended", `"containers":[{"name":"web","image":"web:2.0"}],
+			"ephemeralContainers":[{"name":"old","image":"busybox:1"},{"name":"now","image":"netshoot:1"}]`,
+			`"ephemeralContainerStatuses":[{"name":"old","state":{"terminated":{"exitCode":0}}},{"name":"now","state":{"running":{}}}]`,
+			"web:2.0,netshoot:1"},
+		{"the digest, as containerd gives it", `"containers":[{"name":"web","image":"web:2.0"}]`,
+			`"containerStatuses":[{"name":"web","imageID":"docker.io/library/web@` + digest + `"}]`, "web:2.0@" + digest},
+		{"as Docker did", `"containers":[{"name":"web","image":"registry:5000/web"}]`,
+			`"containerStatuses":[{"name":"web","imageID":"docker-pullable://registry:5000/web@` + digest + `"}]`, "registry:5000/web:latest@" + digest},
+		{"each container its own", `"containers":[{"name":"a","image":"a:1"},{"name":"b","image":"b:1"}],"initContainers":[{"name":"c","image":"c:1","restartPolicy":"Always"}]`,
+			`"containerStatuses":[{"name":"b","imageID":"b@` + digest + `"}],"initContainerStatuses":[{"name":"c","imageID":"c@` + digest + `"}]`,
+			"a:1,b:1@" + digest + ",c:1@" + digest},
+		{"an id on the node is no digest", `"containers":[{"name":"web","image":"web:2.0"}]`,
+			`"containerStatuses":[{"name":"web","imageID":"docker://` + digest + `"}]`, "web:2.0"},
+		{"not started yet", `"containers":[{"name":"web","image":"web:2.0"}]`, `"containerStatuses":[{"name":"web","imageID":""}]`, "web:2.0"},
+		{"pinned in the pod", `"containers":[{"name":"web","image":"web:2.0@sha256:aa"}]`,
+			`"containerStatuses":[{"name":"web","imageID":"web@` + digest + `"}]`, "web:2.0@sha256:aa"},
+	} {
+		evs, err := New().Parse(strings.NewReader(`{"items":[{"kind":"Pod","metadata":{"name":"web"},"spec":{`+tc.spec+`},"status":{`+tc.status+`}}]}`), ingestion.Options{})
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		for _, n := range evs[0].Nodes {
+			if n.Label == ontology.LabelContainer && n.Properties[ontology.PropImageRefs] != tc.want {
+				t.Errorf("%s: image_refs = %v, want %s", tc.name, n.Properties[ontology.PropImageRefs], tc.want)
+			}
+		}
+	}
+}
+
 // A ClusterRoleBinding whose subject is a GROUP (not a ServiceAccount) still
 // grants the role to every workload the group covers. system:serviceaccounts:<ns>
 // expands to that namespace's SAs, so the pod that mounts one reaches the role -
@@ -440,6 +483,82 @@ func TestAbsentSpecIsNotAnError(t *testing.T) {
 	const dump = `{"items":[{"kind":"Pod","metadata":{"name":"bare","namespace":"prod"}}]}`
 	if _, err := New().Parse(strings.NewReader(dump), ingestion.Options{}); err != nil {
 		t.Fatalf("a pod with no spec was rejected: %v", err)
+	}
+}
+
+// kubectl prints the kinds it could read and leaves out the others, so a dump sent as the
+// whole of a cluster is held against what every cluster has. The whole dump here is a real
+// cluster's; it has no Ingress, which a cluster may lack.
+func TestADumpSentAsAWholeClusterHasWhatEveryClusterHas(t *testing.T) {
+	raw, err := os.ReadFile("../../../testdata/kubehound/cluster.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var whole struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &whole); err != nil {
+		t.Fatal(err)
+	}
+	parse := func(items []map[string]any, scope string) (string, int, error) {
+		dump, err := json.Marshal(map[string]any{"kind": "List", "items": items})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var notes ingestion.Notes
+		events, err := New().Parse(bytes.NewReader(dump), ingestion.Options{Snapshot: scope, Notes: &notes})
+		if err != nil {
+			return "", 0, err
+		}
+		return notes.Incomplete, len(events[0].Nodes), nil
+	}
+	for _, tc := range []struct {
+		name, scope string
+		without     func(kind, name string) bool
+		want        string // "" = it can be the whole of it
+	}{
+		{"as kubectl read it", "cluster:prod", func(kind, _ string) bool { return false }, ""},
+		{"no node, which the recipes may leave out", "cluster:prod", func(kind, _ string) bool { return kind == "Node" }, ""},
+		{"no pods", "cluster:prod", func(kind, _ string) bool { return kind == "Pod" }, "it has no Pod, and"},
+		{"no services", "cluster:prod", func(kind, _ string) bool { return kind == "Service" }, "it has no Service, and"},
+		{"no service accounts", "cluster:prod", func(kind, _ string) bool { return kind == "ServiceAccount" }, "it has no ServiceAccount, and"},
+		{"no role bindings", "cluster:prod", func(kind, _ string) bool { return kind == "RoleBinding" }, "it has no RoleBinding, and"},
+		{"no bindings", "cluster:prod", func(kind, _ string) bool { return strings.HasSuffix(kind, "Binding") }, "it has no ClusterRoleBinding, no RoleBinding, and"},
+		{"no roles", "cluster:prod", func(kind, _ string) bool { return strings.HasSuffix(kind, "Role") }, "it has no ClusterRole, and"},
+		{"nothing says the API server made roles in a namespace", "cluster:prod", func(kind, name string) bool {
+			return kind == "Role" || kind == "RoleBinding" || name == "cluster-admin" && kind == "ClusterRole"
+		}, ""},
+		{"a scope that is not a cluster's is believed", "namespace:vault", func(kind, _ string) bool { return strings.HasPrefix(kind, "Cluster") }, ""},
+		{"nothing is declared", "", func(kind, _ string) bool { return kind != "Pod" }, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var items []map[string]any
+			for _, it := range whole.Items {
+				if name, _ := it["metadata"].(map[string]any)["name"].(string); !tc.without(it["kind"].(string), name) {
+					items = append(items, it)
+				}
+			}
+			got, nodes, err := parse(items, tc.scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.want == "" && got != "" || !strings.Contains(got, tc.want) {
+				t.Errorf("incomplete = %q, want %q in it", got, tc.want)
+			}
+			if nodes == 0 {
+				t.Error("what the dump holds was not taken")
+			}
+		})
+	}
+
+	// kubectl prints an empty list when the API server refuses it or is down.
+	for _, scope := range []string{"cluster:prod", "namespace:vault"} {
+		if _, _, err := parse(nil, scope); err == nil || !strings.Contains(err.Error(), "holds no object") {
+			t.Errorf("an empty list sent as the whole of %s: err = %v, want a refusal", scope, err)
+		}
+	}
+	if _, _, err := parse([]map[string]any{}, ""); err != nil {
+		t.Errorf("an empty list that declares nothing takes nothing away: %v", err)
 	}
 }
 
@@ -576,6 +695,58 @@ func TestClusterScopesEveryObjectButPeople(t *testing.T) {
 	admin := eu[ontology.NewID(ontology.LabelIAMRole, "cluster=eu", "perspectivegraph:cluster-admin")]
 	if admin.Name != "cluster-admin (effective, eu)" {
 		t.Errorf("synthetic cluster-admin = %q, want it to name its cluster", admin.Name)
+	}
+}
+
+// A pod says which workload replaces it, so that a route through it can outlive it: the
+// controller behind its ReplicaSet or its Job, whose names change with every roll-out and
+// every run, and nothing at all for a pod that nothing replaces.
+func TestPodsNameTheWorkloadThatReplacesThem(t *testing.T) {
+	const controller = `"controller":true`
+	pod := func(name, labels, owners string) string {
+		return `{"kind":"Pod","metadata":{"name":"` + name + `","namespace":"prod","labels":{` + labels + `},"ownerReferences":[` + owners + `]}}`
+	}
+	owned := func(kind, name, more string) string {
+		return `{"kind":"` + kind + `","name":"` + name + `",` + more + `}`
+	}
+	cases := []struct{ name, dump, cluster, want string }{
+		{"the Deployment behind a ReplicaSet", pod("p", `"app":"api","pod-template-hash":"7d9fb8c6d5"`, owned("ReplicaSet", "api-7d9fb8c6d5", controller)), "", "prod/Deployment/api"},
+		{"another roll-out of it", pod("p", `"pod-template-hash":"5c4d8f7b9"`, owned("ReplicaSet", "api-5c4d8f7b9", controller)), "", "prod/Deployment/api"},
+		{"a roll-out controller with a label of its own", pod("p", `"rollouts-pod-template-hash":"59dc64f8b8"`, owned("ReplicaSet", "web-59dc64f8b8", controller)), "", "prod/Deployment/web"},
+		{"a ReplicaSet nobody rolls out", pod("p", `"app":"api"`, owned("ReplicaSet", "api-7d9f", controller)), "", "prod/ReplicaSet/api-7d9f"},
+		{"a StatefulSet", pod("db-0", ``, owned("StatefulSet", "db", controller)), "", "prod/StatefulSet/db"},
+		{"a DaemonSet", pod("p", `"pod-template-generation":"3"`, owned("DaemonSet", "agent", controller)), "", "prod/DaemonSet/agent"},
+		{"a run of a CronJob", pod("p", ``, owned("Job", "backup-28954380", controller)), "", "prod/CronJob/backup"},
+		{"a Job of its own", pod("p", ``, owned("Job", "migrate-v2", controller)), "", "prod/Job/migrate-v2"},
+		{"a Job whose owner the dump holds", pod("p", ``, owned("Job", "nightly-1", controller)) +
+			`,{"kind":"Job","metadata":{"name":"nightly-1","namespace":"prod","ownerReferences":[` + owned("CronJob", "nightly", controller) + `]}}`, "", "prod/CronJob/nightly"},
+		{"a Job the dump holds, that nothing owns", pod("p", ``, owned("Job", "load-20261228", controller)) +
+			`,{"kind":"Job","metadata":{"name":"load-20261228","namespace":"prod"}}`, "", "prod/Job/load-20261228"},
+		{"the only owner, not marked as the controller", pod("p", ``, owned("StatefulSet", "db", `"controller":false`)), "", "prod/StatefulSet/db"},
+		{"the controller among several owners", pod("p", ``, owned("ConfigMap", "x", `"uid":"1"`)+","+owned("StatefulSet", "db", controller)), "", "prod/StatefulSet/db"},
+		{"several owners, none the controller", pod("p", ``, owned("ConfigMap", "x", `"uid":"1"`)+","+owned("ConfigMap", "y", `"uid":"2"`)), "", ""},
+		{"a static pod, which its node owns", pod("kube-proxy-n1", ``, owned("Node", "n1", controller)), "", ""},
+		{"a pod created by hand", pod("p", ``, ``), "", ""},
+		{"scoped by the cluster, as its id is", pod("db-0", ``, owned("StatefulSet", "db", controller)), "EU", "cluster=eu/prod/StatefulSet/db"},
+	}
+	for _, tc := range cases {
+		events, err := New().Parse(strings.NewReader("["+tc.dump+"]"), ingestion.Options{Cluster: tc.cluster})
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		found := false
+		for _, n := range events[0].Nodes {
+			if n.Label != ontology.LabelContainer {
+				continue
+			}
+			found = true
+			if got, _ := n.Properties[ontology.PropWorkload].(string); got != tc.want {
+				t.Errorf("%s: workload = %q, want %q", tc.name, got, tc.want)
+			}
+		}
+		if !found {
+			t.Errorf("%s: no pod in the graph", tc.name)
+		}
 	}
 }
 

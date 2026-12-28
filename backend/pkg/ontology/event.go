@@ -6,6 +6,7 @@ package ontology
 import (
 	"crypto/sha1" // #nosec G505 -- sha1 for content-addressed node IDs (git-style), not a security primitive
 	"encoding/hex"
+	"slices"
 	"strings"
 	"time"
 )
@@ -57,6 +58,19 @@ type Event struct {
 	// longer lists is retracted once the whole ingest has reached the graph. Nil is a
 	// partial observation - it adds and updates, and never takes anything away.
 	Snapshot *Snapshot `json:"snapshot,omitempty"`
+	// PartialOf names the scope this event is a part of, when the source set out to
+	// describe it in full and could not: one of its reads failed. Like any partial
+	// observation it takes nothing away. The next complete snapshot of the scope also
+	// retracts what this event alone said - without the name, nothing ever would.
+	PartialOf string `json:"partial_of,omitempty"`
+	// Received is when the event reached the engine's bus. It stays the same however often
+	// the event is delivered, so it tells which of two reports came first. The bus sets it
+	// on delivery; it is no part of the message, and a sender cannot give it.
+	Received time.Time `json:"-"`
+	// Merged reads the report of a change as if the change were merged: what it takes away
+	// counts too. The merge gate sets it for the copy of the graph it judges by; to the graph
+	// itself such a report only adds. It is no part of the message.
+	Merged bool `json:"-"`
 }
 
 // Snapshot is a source's declaration that it has described Scope in full.
@@ -109,6 +123,15 @@ func (ev Event) CompleteSnapshot() *Snapshot {
 		return nil
 	}
 	return ev.Snapshot
+}
+
+// PartialScope is the scope the event describes in part, "" when it names none that
+// stands. The rules are CompleteSnapshot's, whose scope it is to belong to.
+func (ev Event) PartialScope() string {
+	if ev.Snapshot != nil || !ValidScope(ev.PartialOf) || ev.CarriesPRContext() {
+		return ""
+	}
+	return ev.PartialOf
 }
 
 // CarriesPRContext reports whether any node of the event is stamped with a pull
@@ -170,10 +193,58 @@ func ScopedID(label Label, account string, keyParts ...string) string {
 	return NewID(label, append([]string{"account=" + account}, keyParts...)...)
 }
 
+// RouteKey names n inside a route's id, under which every decision about the route is kept.
+// An asset that something replaces by another of its kind - a pod by the next one of its
+// Deployment - is named by what replaces it (PropWorkload): a rollout, a restart or one
+// replica more leaves the route the same route. Any other asset is named by its own id.
+func RouteKey(n Node) string {
+	if w, _ := n.Properties[PropWorkload].(string); w != "" {
+		return string(n.Label) + ":" + w
+	}
+	return n.ID
+}
+
 // Bool reads a boolean node property, defaulting to false.
+//
+// Everybody asks here whether an asset is sensitive (PropCrownJewel), so its owner is heard
+// here: a mark that is only a guess from the name does not count where the tags say no.
 func (n Node) Bool(key string) bool {
 	v, ok := n.Properties[key].(bool)
-	return ok && v
+	return ok && v && (key != PropCrownJewel || !n.guessDenied())
+}
+
+// CVSS is the base score of a vulnerability, 0 when none is known - which a graph can also hold
+// as a score of 0, for it was written so once.
+func (n Node) CVSS() float64 {
+	score, _ := n.Properties[PropCVSS].(float64)
+	return score
+}
+
+// guessDenied reports whether nothing but the name says that n is sensitive, and its tags say
+// that it is not. What a tag, a classifier or a privilege established is not denied. The basis
+// alone does not tell: a feed that sees only the name writes its guess over a classifier's.
+func (n Node) guessDenied() bool {
+	basis, _ := n.Properties[PropCrownJewelBasis].(string)
+	class, _ := n.Properties[PropClassification].(string)
+	return n.Bool(PropTaggedNotSensitive) && strings.HasPrefix(basis, CrownJewelBasisInferred) && !SensitiveClass(class)
+}
+
+// PublicClass reports whether a data classification says of an asset that its data is not
+// sensitive. Of a word that is neither this nor a SensitiveClass nobody knows.
+func PublicClass(class string) bool {
+	class = strings.ToLower(strings.TrimSpace(class))
+	return class == "public" || class == "internal"
+}
+
+// SensitiveClasses are the words of a data classification that make an asset a crown jewel.
+var SensitiveClasses = []string{"pii", "phi", "pci", "financial", "cardholder", "personal",
+	"secret", "credential", "sensitive", "confidential", "restricted"}
+
+// SensitiveClass reports whether a data classification makes an asset a crown jewel on its
+// own, by one of SensitiveClasses or its plural: it is evidence from a real classifier
+// (Macie/DLP/tag policy), not a guess from a name.
+func SensitiveClass(class string) bool {
+	return slices.Contains(SensitiveClasses, strings.TrimSuffix(strings.ToLower(strings.TrimSpace(class)), "s"))
 }
 
 // IsSeed reports whether an attack may start at n: it is reachable from the internet,

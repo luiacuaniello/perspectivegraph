@@ -84,12 +84,9 @@ the rate limit does not count, because its sender has to try again.
 `PerspectiveGraphPendingEdgesStay`, at severity `info`, is about edges that have waited for a day for
 an asset no feed describes.
 
-Two alerts wait for a second failure, so their times follow your schedule. If your
-`CONNECTOR_INTERVAL` is longer than 15 minutes, the default, set `[30m]` and `for: 30m` in
-`PerspectiveGraphConnectorFailing` to twice your interval, and `[30m]` in the dashboard's panel on
-connector runs. If a source comes less often than every 30 minutes - one you send, or a connector
-with a longer interval - set `[1h]` and `for: 1h` in `PerspectiveGraphDeadLettering` to twice its
-interval.
+`PerspectiveGraphConnectorFailing` waits for a second failure, so its times follow your schedule.
+If your `CONNECTOR_INTERVAL` is longer than 15 minutes, the default, set `[30m]` and `for: 30m` to
+twice your interval, and `[30m]` in the dashboard's panel on connector runs.
 
 Two of the alerts without a panel need a word. Audit records that
 were not written whole (`perspectivegraph_audit_write_failures_total`) are an action the trail

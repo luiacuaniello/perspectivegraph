@@ -12,7 +12,7 @@ import (
 type refHeap []heapItem
 
 func (h refHeap) Len() int           { return len(h) }
-func (h refHeap) Less(i, j int) bool { return h[i].d < h[j].d }
+func (h refHeap) Less(i, j int) bool { return h[i].at.before(h[j].at) }
 func (h refHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
 func (h *refHeap) Push(x any)        { *h = append(*h, x.(heapItem)) }
 func (h *refHeap) Pop() any {
@@ -23,11 +23,9 @@ func (h *refHeap) Pop() any {
 	return it
 }
 
-// The hand-rolled heap replaced container/heap to stop boxing a 24-byte heapItem on
-// every push and pop. Dropping the interface is only safe if the ORDER is unchanged:
-// dijkstra pops the frontier, so a different choice between two equal-distance entries
-// selects a different shortest path, which changes path ids and every artifact generated
-// from them. Agreeing on the minimum is not enough - the tie-break has to match too.
+// The hand-rolled heap replaced container/heap to stop boxing a 32-byte heapItem on
+// every push and pop. It is the same heap without the interface, so it is held to the same
+// ORDER, down to the choice between two entries that compare equal.
 func TestMinHeapMatchesContainerHeapExactly(t *testing.T) {
 	rng := rand.New(rand.NewSource(7))
 
@@ -50,7 +48,7 @@ func TestMinHeapMatchesContainerHeapExactly(t *testing.T) {
 			}
 			it := heapItem{
 				node: string(rune('a' + rng.Intn(6))),
-				d:    float64(rng.Intn(5)), // few distinct values ⇒ many ties
+				at:   reach{float64(rng.Intn(5)), int64(rng.Intn(3))}, // few distinct values ⇒ many ties
 			}
 			mine.push(it)
 			heap.Push(&ref, it)
@@ -76,11 +74,11 @@ func TestMinHeapPopsInNonDecreasingOrder(t *testing.T) {
 	rng := rand.New(rand.NewSource(11))
 	var h minHeap
 	for i := 0; i < 5000; i++ {
-		h.push(heapItem{node: "n", d: rng.Float64() * 100})
+		h.push(heapItem{node: "n", at: reach{d: rng.Float64() * 100}})
 	}
 	last := -1.0
 	for h.Len() > 0 {
-		d := h.pop().d
+		d := h.pop().at.d
 		if d < last {
 			t.Fatalf("popped %v after %v - heap order violated", d, last)
 		}
@@ -92,8 +90,8 @@ func TestMinHeapPopsInNonDecreasingOrder(t *testing.T) {
 // index 0 with itself and then sifts over zero remaining elements.
 func TestMinHeapSingleElement(t *testing.T) {
 	var h minHeap
-	h.push(heapItem{node: "only", d: 3})
-	if got := h.pop(); got.node != "only" || got.d != 3 {
+	h.push(heapItem{node: "only", at: reach{d: 3}})
+	if got := h.pop(); got.node != "only" || got.at.d != 3 {
 		t.Fatalf("pop = %+v", got)
 	}
 	if h.Len() != 0 {
@@ -108,7 +106,7 @@ func TestMinHeapPushDoesNotAllocate(t *testing.T) {
 	got := testing.AllocsPerRun(200, func() {
 		h = h[:0]
 		for i := 0; i < 512; i++ {
-			h.push(heapItem{node: "n", d: float64(512 - i)})
+			h.push(heapItem{node: "n", at: reach{d: float64(512 - i)}})
 		}
 		for h.Len() > 0 {
 			_ = h.pop()

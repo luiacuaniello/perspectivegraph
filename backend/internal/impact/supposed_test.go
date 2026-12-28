@@ -149,6 +149,33 @@ func TestAnAssetMadeAnewIsTheOneItReplaces(t *testing.T) {
 	}
 }
 
+// Another replica of a workload is no more news than the one it takes the place of: neither a
+// link to something nobody describes, which the estate's replica has too, nor a guess about
+// a route that is counted already.
+func TestAnotherReplicaIsNoNewsOfWhatIsSupposed(t *testing.T) {
+	const old, next, role = "Container:web-1", "Container:web-2", "IAM_Role:shared"
+	admin := node("admin", ontology.LabelIAMRole, map[string]any{ontology.PropCrownJewel: true})
+	dump := func(nodes []ontology.Node, edges ...ontology.Edge) []ontology.Event {
+		return []ontology.Event{{Source: "k8s", Kind: ontology.KindAsset, Nodes: append(nodes, node("vpc", ontology.LabelVPC, stamp)), Edges: edges}}
+	}
+	hidden := edge(old, role, ontology.EdgeAssumes, 0.9)
+	rollout := dump([]ontology.Node{replica(next, nil)}, edge(next, role, ontology.EdgeAssumes, 0.9))
+
+	res := judge(t, Input{Base: graph.Snapshot{Nodes: []ontology.Node{replica(old, nil)}}, BasePending: []ontology.Edge{hidden}, Change: rollout})
+	if len(res.Undescribed) != 0 || res.Incomplete != "" {
+		t.Errorf("the next replica of a workload with a role nobody describes: %q, want nothing listed", res.Incomplete)
+	}
+	if res = judge(t, Input{Base: graph.Snapshot{Nodes: []ontology.Node{replica(old, nil)}}, Change: rollout}); len(res.Undescribed) != 1 {
+		t.Errorf("a role that no replica had before: %q, want it listed", res.Incomplete)
+	}
+
+	guess := []ingestion.Supposition{{Why: "its policy is not in the report", After: ingestion.Part{Edges: []ontology.Edge{edge(next, "admin", ontology.EdgeAssumes, 0.9)}}}}
+	opened := dump([]ontology.Node{replica(old, nil), replica(next, nil), admin}, edge(old, "admin", ontology.EdgeAssumes, 0.5))
+	if res = judge(t, Input{Change: opened, Supposed: guess}); len(res.Blocking) != 1 || res.Incomplete != "" {
+		t.Errorf("a guess about a route that is counted: %d blocking, %q, want the one route and nothing listed", len(res.Blocking), res.Incomplete)
+	}
+}
+
 // A link to an asset no feed describes may hide where a route goes on, or comes from: the
 // answer is not clean where the change is what makes it matter, and says which link it is, as
 // far as whoever sent the change knows its other end.

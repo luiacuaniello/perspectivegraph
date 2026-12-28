@@ -82,6 +82,25 @@ func BenchmarkFindCriticalPaths(b *testing.B) {
 	}
 }
 
+// BenchmarkBesideDecided measures what decisions add to a pass: the search behind each route
+// somebody suppressed or refuted, for a growing share of the routes listed. Run:
+// go test ./internal/analyzer -run '^$' -bench BenchmarkBesideDecided
+func BenchmarkBesideDecided(b *testing.B) {
+	snap := genLayeredGraph(64, 32, 10, 1000, 5, 42)
+	found := FindCriticalPaths(snap)
+	for _, n := range []int{1, 50, 500} {
+		decided := map[string]bool{}
+		for _, p := range found[:n] {
+			decided[p.ID] = true
+		}
+		b.Run(fmt.Sprintf("%d_decided", n), func(b *testing.B) {
+			for i := 0; i < b.N; i++ {
+				_ = besideDecided(context.Background(), snap, found, decided)
+			}
+		})
+	}
+}
+
 // BenchmarkPathfindWorkers isolates the parallelism speedup: the same graph, the
 // same result, run with a growing worker count. Run:
 // go test ./internal/analyzer -bench BenchmarkPathfindWorkers

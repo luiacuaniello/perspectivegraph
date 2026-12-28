@@ -106,6 +106,25 @@ func TestBackoffNeverShrinks(t *testing.T) {
 	}
 }
 
+// An event must outlast a database that is away for an hour, and be tried within a minute of
+// its return. Its batch must be remembered for longer than that, or it never completes.
+func TestAFailingEventIsTriedForAnHour(t *testing.T) {
+	var all, last time.Duration
+	for attempt := uint64(1); attempt < maxDeliver; attempt++ {
+		last, _ = retryOrDeadLetter(attempt)
+		all += last
+	}
+	if all < time.Hour {
+		t.Errorf("the tries of an event last %s, want an hour", all)
+	}
+	if last > time.Minute {
+		t.Errorf("the last tries are %s apart, want a minute at most", last)
+	}
+	if batchTTL < all+time.Hour {
+		t.Errorf("a batch is forgotten after %s, with its last message still tried for %s", batchTTL, all)
+	}
+}
+
 // The dead-letter subject must sit OUTSIDE the stream the consumer reads, or a poisoned
 // message is republished into the very stream it was removed from and loops for ever.
 func TestDeadLetterSubjectIsOutsideTheEventStream(t *testing.T) {

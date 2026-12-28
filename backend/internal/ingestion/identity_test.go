@@ -739,10 +739,18 @@ func TestTrivyAndTheSBOMDescribeOneLibrary(t *testing.T) {
 	const scan = `{"ArtifactName":"payments-api:1.4.2","ArtifactType":"container_image","Results":[
 	 {"Target":"Java","Class":"lang-pkgs","Type":"jar","Vulnerabilities":[
 	  {"VulnerabilityID":"CVE-2021-44228","PkgName":"org.apache.logging.log4j:log4j-core",
-	   "InstalledVersion":"2.14.1","Severity":"CRITICAL"}]}]}`
+	   "InstalledVersion":"2.14.1","Severity":"CRITICAL"}]},
+	 {"Target":"Python","Class":"lang-pkgs","Type":"python-pkg","Vulnerabilities":[
+	  {"VulnerabilityID":"CVE-2026-0001","PkgName":"jaraco.context","PkgIdentifier":{"PURL":"pkg:pypi/jaraco.context@5.3.0"},
+	   "InstalledVersion":"5.3.0","Severity":"HIGH"}]},
+	 {"Target":"app","Class":"lang-pkgs","Type":"gobinary","Vulnerabilities":[
+	  {"VulnerabilityID":"CVE-2023-39325","PkgName":"stdlib","PkgIdentifier":{"PURL":"pkg:golang/stdlib@v1.21.0"},
+	   "InstalledVersion":"v1.21.0","Severity":"HIGH"}]}]}`
 	const sbom = `{"image":"payments-api:1.4.2","sbom":{"bomFormat":"CycloneDX","components":[
 	 {"type":"library","group":"org.apache.logging.log4j","name":"log4j-core","version":"2.14.1",
 	  "purl":"pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1"},
+	 {"type":"library","name":"jaraco-context","version":"5.3.0","purl":"pkg:pypi/jaraco-context@5.3.0"},
+	 {"type":"library","name":"stdlib","version":"go1.21.0","purl":"pkg:golang/stdlib@1.21.0"},
 	 {"type":"library","group":"org.slf4j","name":"slf4j-api","version":"1.7.36",
 	  "purl":"pkg:maven/org.slf4j/slf4j-api@1.7.36"}]}}`
 	for _, sbomLast := range []bool{false, true} {
@@ -762,8 +770,11 @@ func TestTrivyAndTheSBOMDescribeOneLibrary(t *testing.T) {
 			t.Fatal(err)
 		}
 		var log4j []ontology.Node
-		slf4j := 0
+		slf4j, libraries := 0, 0
 		for _, n := range snap.Nodes {
+			if n.Label == ontology.LabelLibrary {
+				libraries++
+			}
 			switch {
 			case n.Label == ontology.LabelLibrary && strings.Contains(n.Name, "log4j-core"):
 				log4j = append(log4j, n)
@@ -776,6 +787,9 @@ func TestTrivyAndTheSBOMDescribeOneLibrary(t *testing.T) {
 		}
 		if slf4j != 1 {
 			t.Errorf("SBOM last=%v: the component with no CVE must still complete the bill", sbomLast)
+		}
+		if libraries != 4 {
+			t.Errorf("SBOM last=%v: the 4 packages are %d nodes", sbomLast, libraries)
 		}
 		var affects, depends []ontology.Edge
 		for _, e := range snap.Edges {

@@ -48,7 +48,7 @@ groups:
           severity: warning
         annotations:
           summary: Analyzer p95 pass time is above 60s
-          description: Compare perspectivegraph_analyzer_risk_seconds (the simulation, most of a pass on a large graph) and perspectivegraph_analyzer_pathfind_seconds with the pass time - more cores for the backend (ANALYZER_WORKERS spreads both), ANALYZER_INCREMENTAL if the graph fetch dominates, or a longer ANALYZER_INTERVAL. See docs/SCALE.md.
+          description: Compare perspectivegraph_analyzer_risk_seconds (the simulation, most of a pass on a large graph) and perspectivegraph_analyzer_pathfind_seconds with the pass time - more cores for the backend (ANALYZER_WORKERS spreads both), the graph in plain tables rather than Apache AGE if the graph fetch dominates (perspectivegraph_analyzer_snapshot_seconds), or a longer ANALYZER_INTERVAL. See docs/SCALE.md.
 
       - alert: PerspectiveGraphConnectorFailing
         # An agentless pull source erroring means its slice of the graph is not refreshed. A
@@ -120,7 +120,7 @@ groups:
           severity: critical
         annotations:
           summary: Backend {{ $labels.instance }} has had no event-bus connection for 5m
-          description: perspectivegraph_broker_connected is 0; check NATS and the network path to it. Scans and connector passes are being refused meanwhile.
+          description: perspectivegraph_broker_connected is 0; check NATS and the network path to it, or, where the bus runs inside the backend (NATS_EMBEDDED_DIR), that its disk has room. Scans and connector passes are being refused meanwhile.
 
       - alert: PerspectiveGraphPendingEdgesGrowing
         # Edges wait (up to 7 days) for an endpoint no feed has sent. A count that keeps
@@ -147,18 +147,15 @@ groups:
           description: perspectivegraph_graph_pending_edges has not been 0 for a day. Find the feed that names the missing assets, or add the scan that describes them.
 
       - alert: PerspectiveGraphDeadLettering
-        # Poison events dropped after the redelivery cap point at a persistent bad feed. As
-        # above, both times are twice as long as the wait between two of them, here for a
-        # cluster's dump sent every 30 minutes (docs/manual/connect-your-own.md). If a source
-        # comes less often, sent by you or read by a connector, set [1h] and for: 1h to twice
-        # its interval. Any replica may drop the next one, so they are added up.
+        # An event is given up after an hour of tries, so each one is a part of a report that is
+        # missing from the graph: the first one fires this. Any replica may give it up, so they
+        # are added up.
         expr: sum(increase(perspectivegraph_broker_dead_lettered_total[1h])) > 0
-        for: 1h
         labels:
           severity: warning
         annotations:
-          summary: Events are being dead-lettered
-          description: perspectivegraph_broker_dead_lettered_total is increasing; a source keeps emitting events that never land.
+          summary: Accepted reports did not reach the graph
+          description: perspectivegraph_broker_dead_lettered_total has increased in the last hour. The backend's log has a line for each event, "giving up after max deliveries", with its source and the reason. Once the reason is gone, send that source's report again.
 
       - alert: PerspectiveGraphAuditWriteFailures
         # An audit record not written whole is an action the trail does not hold. A tombstone

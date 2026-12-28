@@ -22,7 +22,7 @@ func (c *countingIntel) Scores(_ context.Context, cves []string) map[string]thre
 	c.passes++
 	out := make(map[string]threatintel.Intel, len(cves))
 	for _, cve := range cves {
-		out[cve] = threatintel.Intel{EPSS: 0.2}
+		out[cve] = threatintel.Intel{EPSS: 0.2, EPSSRead: true, KEVRead: true}
 	}
 	return out
 }

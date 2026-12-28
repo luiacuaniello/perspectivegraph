@@ -433,12 +433,14 @@ export interface History {
 export interface IngestSource {
   source: string;
   firstSeen: string;
-  lastSeen: string;
+  lastSeen?: string | null; // null for a connector that has not read anything yet
   events: number;
   nodes: number;
   edges: number;
   stale?: boolean | null;
   silentFor?: string | null;
+  failing?: boolean | null; // a connector whose last run failed, or read only a part
+  lastError?: string | null;
 }
 
 export interface Dashboard {
@@ -571,7 +573,7 @@ const dashboardQuery = (app?: string) => {
       edge { samples brier ece meanPredicted observedRate verdict hasData
              bins { low high count meanPredicted observedRate } }
     }
-    ingestCoverage { source lastSeen events nodes edges stale silentFor }
+    ingestCoverage { source lastSeen events nodes edges stale silentFor failing lastError }
     calibrationTrend { at brier ece samples }
   }
 `;

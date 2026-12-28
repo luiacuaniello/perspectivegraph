@@ -121,11 +121,16 @@ func newSDK(ctx context.Context, cfg Config) (transport, error) {
 			arn: cfg.RoleARN, assumed: sessionOf(aws.NewCredentialsCache(role)), engine: awsCfg.Credentials, sts: client,
 		}
 	}
+	// Lambda answers a fixed number of these calls a second and refuses the rest. Functions
+	// are read several at a time (fetchLambda), so its client slows down to what Lambda
+	// takes, and tries a refused call more often than the other clients do.
+	paced := awsCfg.Copy()
+	paced.RetryMode, paced.RetryMaxAttempts = aws.RetryModeAdaptive, max(awsCfg.RetryMaxAttempts, 10)
 	return &sdkTransport{
 		ec2:     ec2.NewFromConfig(awsCfg),
 		iam:     iam.NewFromConfig(awsCfg),
 		eks:     eks.NewFromConfig(awsCfg),
-		lambda:  lambda.NewFromConfig(awsCfg),
+		lambda:  lambda.NewFromConfig(paced),
 		ecs:     ecs.NewFromConfig(awsCfg),
 		elb:     elb.NewFromConfig(awsCfg),
 		apigw:   apigw.NewFromConfig(awsCfg),

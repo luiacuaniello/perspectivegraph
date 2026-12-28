@@ -65,10 +65,7 @@ func (c *Collector) Parse(r io.Reader, _ ingestion.Options) ([]ontology.Event, e
 		internetLogin := d.InternetLogin == nil || *d.InternetLogin // default: SSO is internet-facing
 
 		idpID := ontology.NewID(ontology.LabelIdentityProvider, d.Provider)
-		idpProps := map[string]any{"idp": d.Provider}
-		if internetLogin {
-			idpProps[ontology.PropInternetExposed] = true
-		}
+		idpProps := map[string]any{"idp": d.Provider, ontology.PropInternetExposed: internetLogin}
 		nodes = append(nodes, ontology.Node{
 			ID: idpID, Label: ontology.LabelIdentityProvider, Name: d.Provider + " (SSO)", Properties: idpProps,
 		})

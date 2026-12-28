@@ -524,7 +524,8 @@ or alone (`@sha256:<digest>`), and the same for `frontend.image.tag` and `postgr
   that served the request, so during a rollout two refreshes can disagree.
 - `GET /metrics` - Prometheus metrics: `perspectivegraph_connector_*`,
   `perspectivegraph_analyzer_*`, ingest and auth counters, and
-  `perspectivegraph_broker_connected` (0 while the bus is reconnecting).
+  `perspectivegraph_broker_connected` (0 while the bus is reconnecting, and while the disk of
+  an embedded bus is full).
   `perspectivegraph_auth_denied_total{surface,reason}` counts refused credentials where
   they are refused (API and ingest), and three refusals that turn no credential away:
   `write_forbidden` is a change asked for without the admin role, `anonymous_ai` and
@@ -545,8 +546,8 @@ or alone (`@sha256:<digest>`), and the same for `frontend.image.tag` and `postgr
   one refused or failed is a line in the log, `ingest: report not accepted`, with the sender's
   address and the reason.
   `perspectivegraph_graph_sweeps_total{source,result}` counts complete snapshots applied
-  and `perspectivegraph_graph_swept_total{kind}` what they removed (`node`, `edge`) or set
-  waiting (`parked`); a jump in removals for one source is the thing to look at when an
+  and `perspectivegraph_graph_swept_total{kind}` what they removed (`node`, `edge`, and `claim` for
+  what a source had said of an asset that stays) or set waiting (`parked`); a jump in removals for one source is the thing to look at when an
   asset disappears unexpectedly - the log line names the scope.
   `perspectivegraph_audit_write_failures_total{backend,outcome}` counts audit records not
   written as they were: `tombstoned` (a stand-in kept who did what in the chain) or `lost`
@@ -609,6 +610,20 @@ other ways instead:
   restarts it. It used to log once and keep running without that part of itself - and
   the liveness probe, which only checks that the API port accepts connections, saw
   nothing wrong.
+
+**A full disk under the bus.** After one write that its disk refuses, NATS takes no more
+events until it is started again, also when there is room again. With the embedded bus
+(`NATS_EMBEDDED_DIR`) the backend stays up while the disk is full, because the API needs no
+bus: reports are refused with a 502, `perspectivegraph_broker_connected` is 0, and a line of
+the log names the directory. When the disk takes writes again, the process ends within half a
+minute, and Kubernetes or Compose starts it again. Started on a disk with no space at all, it
+ends at once, and the last line of the log names the disk. A NATS server of your own has to be
+restarted by you, once its disk has room. Then send the refused reports again.
+
+**A database that is away.** An accepted report outlasts it for an hour: its events are tried
+again, about once a minute. After an hour they go to the dead-letter stream, and
+`perspectivegraph_broker_dead_lettered_total` counts them. After a longer outage, send the
+reports of that time again. Connectors read again by themselves.
 
 ### Logs
 
@@ -683,11 +698,12 @@ to your clouds.
 
 Both **fail over on their own**. When a replica dies its connection drops, its locks are
 released server-side, and the others take its tenants, or the leadership, at their next
-check: the next analyzer tick, 30 s at the default. A replica that vanishes without closing
-its connection - its node lost, the network cut - is noticed by the server within about
-half a minute, because the lock sessions ask for TCP keepalives. No external coordinator,
-and no operator action. The locks are session-scoped, so the backend needs a connection in
-session mode: not through a PgBouncer in transaction mode.
+check: the next analyzer tick, 30 s at the default. For the connectors the next check is ten
+seconds away at most, and the replica that takes them over reads at once. A replica that
+vanishes without closing its connection - its node lost, the network cut - is noticed by the
+server within about half a minute, because the lock sessions ask for TCP keepalives. No
+external coordinator, and no operator action. The locks are session-scoped, so the backend
+needs a connection in session mode: not through a PgBouncer in transaction mode.
 
 Size each replica for the largest tenant it may hold: after a failure, any replica may take
 any tenant ([SCALE.md](SCALE.md#scaling-out-replicas)). In PostgreSQL, in plain tables or

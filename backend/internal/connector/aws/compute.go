@@ -1,10 +1,12 @@
 package aws
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync/atomic"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
@@ -54,14 +56,17 @@ type lambdaURL struct {
 // every principal invoke it, so a function with none is not open.
 const noPolicy = `{"Statement":[]}`
 
+// functionsAtOnce is how many functions are read at the same time. Each takes three calls,
+// so a thousand of them, one after the other, took all the time a pass has.
+const functionsAtOnce = 4
+
 // fetchLambda reads every function in the region with its URL, its resource policy and
 // its tags.
 func (t *sdkTransport) fetchLambda(ctx context.Context) ([]byte, error) {
 	if t.lambda == nil {
 		return nil, nil
 	}
-	var b lambdaBundle
-	var untagged error // the first refusal to read a function's tags, which can mark it as a crown jewel
+	b := lambdaBundle{Functions: []lambdaFunction{}}
 	var marker *string
 	for {
 		out, err := t.lambda.ListFunctions(ctx, &lambda.ListFunctionsInput{Marker: marker})
@@ -69,45 +74,62 @@ func (t *sdkTransport) fetchLambda(ctx context.Context) ([]byte, error) {
 			return nil, fmt.Errorf("list lambda functions: %w", err)
 		}
 		for _, fn := range out.Functions {
-			f := lambdaFunction{FunctionName: aws.ToString(fn.FunctionName), FunctionArn: aws.ToString(fn.FunctionArn),
-				Role: aws.ToString(fn.Role), Policy: noPolicy}
-			url, err := t.lambda.GetFunctionUrlConfig(ctx, &lambda.GetFunctionUrlConfigInput{FunctionName: fn.FunctionArn})
-			switch {
-			case err == nil:
-				f.URL = &lambdaURL{AuthType: string(url.AuthType), FunctionURL: aws.ToString(url.FunctionUrl),
-					CreationTime: aws.ToString(url.CreationTime)}
-			case !notFound(err):
-				return nil, fmt.Errorf("function url of %s: %w", f.FunctionName, err)
-			}
-			pol, err := t.lambda.GetPolicy(ctx, &lambda.GetPolicyInput{FunctionName: fn.FunctionArn})
-			switch {
-			case err == nil:
-				f.Policy = aws.ToString(pol.Policy)
-			case !notFound(err):
-				return nil, fmt.Errorf("policy of %s: %w", f.FunctionName, err)
-			}
-			tags, err := t.lambda.ListTags(ctx, &lambda.ListTagsInput{Resource: fn.FunctionArn})
-			switch {
-			case err == nil:
-				f.Tags = tags.Tags
-			case !notFound(err) && untagged == nil:
-				untagged = fmt.Errorf("tags of %s not read: %w", f.FunctionName, err)
-			}
-			b.Functions = append(b.Functions, f)
+			b.Functions = append(b.Functions, lambdaFunction{FunctionName: aws.ToString(fn.FunctionName),
+				FunctionArn: aws.ToString(fn.FunctionArn), Role: aws.ToString(fn.Role), Policy: noPolicy})
 		}
 		if out.NextMarker == nil {
 			break
 		}
 		marker = out.NextMarker
 	}
-	if len(b.Functions) == 0 {
-		return nil, nil
+	failed, untagged := make([]error, len(b.Functions)), make([]error, len(b.Functions))
+	var stop atomic.Bool
+	atOnce(functionsAtOnce, len(b.Functions), func(i int) {
+		if stop.Load() {
+			return
+		}
+		untagged[i], failed[i] = t.readFunction(ctx, &b.Functions[i])
+		if failed[i] != nil {
+			stop.Store(true)
+		}
+	})
+	if err := cmp.Or(failed...); err != nil {
+		return nil, err
 	}
 	raw, err := json.Marshal(b)
 	if err != nil {
 		return nil, err
 	}
-	return raw, untagged
+	return raw, cmp.Or(untagged...)
+}
+
+// readFunction completes a listed function with its URL, its resource policy and its tags. A
+// refusal of its tags, which can mark it as a crown jewel, costs those alone.
+func (t *sdkTransport) readFunction(ctx context.Context, f *lambdaFunction) (untagged, err error) {
+	arn := aws.String(f.FunctionArn)
+	url, err := t.lambda.GetFunctionUrlConfig(ctx, &lambda.GetFunctionUrlConfigInput{FunctionName: arn})
+	switch {
+	case err == nil:
+		f.URL = &lambdaURL{AuthType: string(url.AuthType), FunctionURL: aws.ToString(url.FunctionUrl),
+			CreationTime: aws.ToString(url.CreationTime)}
+	case !notFound(err):
+		return nil, fmt.Errorf("function url of %s: %w", f.FunctionName, err)
+	}
+	pol, err := t.lambda.GetPolicy(ctx, &lambda.GetPolicyInput{FunctionName: arn})
+	switch {
+	case err == nil:
+		f.Policy = aws.ToString(pol.Policy)
+	case !notFound(err):
+		return nil, fmt.Errorf("policy of %s: %w", f.FunctionName, err)
+	}
+	tags, err := t.lambda.ListTags(ctx, &lambda.ListTagsInput{Resource: arn})
+	switch {
+	case err == nil:
+		f.Tags = tags.Tags
+	case !notFound(err):
+		untagged = fmt.Errorf("tags of %s not read: %w", f.FunctionName, err)
+	}
+	return untagged, nil
 }
 
 // notFound reports Lambda's "this function has no such thing": no URL, no policy.

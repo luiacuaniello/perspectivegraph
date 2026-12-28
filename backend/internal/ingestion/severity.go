@@ -93,6 +93,25 @@ func CrownJewelFromTags(tags map[string]string) bool {
 	return false
 }
 
+// NotSensitiveFromTags reports whether a store's owner says that it is not sensitive:
+// crown-jewel=false, or one of the CrownJewelTagKeys set to "public", and no tag that says yes.
+// Any other value is no answer: whoever writes sensitivity=high does not say no.
+func NotSensitiveFromTags(tags map[string]string) bool {
+	if CrownJewelFromTags(tags) {
+		return false
+	}
+	for k, v := range tags {
+		no := "public"
+		if strings.EqualFold(k, "crown-jewel") {
+			no = "false"
+		}
+		if IsCrownJewelTagKey(k) && strings.EqualFold(v, no) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsCrownJewelTagKey reports whether a tag of this key can make a resource a crown jewel
 // (CrownJewelFromTags): one whose value a reader does not know may.
 func IsCrownJewelTagKey(key string) bool {

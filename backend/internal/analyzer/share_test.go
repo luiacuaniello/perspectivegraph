@@ -3,6 +3,7 @@ package analyzer
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/graph"
@@ -245,10 +247,14 @@ func jsonOf(t *testing.T, v any) string {
 // fingerprint included - and performs none of its side effects.
 func TestAReplicaServesThePassesTheHolderShares(t *testing.T) {
 	ctx := context.Background()
-	shared, passes := memory.New(), newMemPasses()
+	shared, passes := &sharedVersionStore{Store: memory.New(), version: 1}, newMemPasses()
 	a := newReplica(t, shared, passes, "acme")
 	b := newReplica(t, shared, passes)
 	seedCommitPath(t, a.store)
+	if err := a.store.UpsertNode(ctx, ontology.Node{ID: "svc", Label: ontology.LabelLoadBalancer, Properties: map[string]any{
+		ontology.PropRuntimeAlert: true, ontology.PropRuntimeAlertAt: time.Now().UTC().Format(time.RFC3339)}}); err != nil {
+		t.Fatal(err)
+	}
 
 	a.svc.runOnce(ctx)
 	b.svc.runOnce(ctx)
@@ -291,6 +297,101 @@ func TestAReplicaServesThePassesTheHolderShares(t *testing.T) {
 	b.svc.followOnce(ctx)
 	if passes.loads != loads || len(b.observer.resumed) != 1 {
 		t.Fatalf("a look with nothing new loaded %d pass(es) and resumed %v", passes.loads-loads, b.observer.resumed)
+	}
+}
+
+// The routes listed because of a decision are shared with the pass they belong to: every
+// replica serves the same list under the same fingerprint, and the merge gate, on every one of
+// them, the list without. One that takes the tenant over goes on from there: it runs no pass
+// for a decision the last holder took in, and announces none of these routes as new.
+func TestTheRoutesListedBecauseOfADecisionAreShared(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		shared, passes := &scriptedStore{sharedVersionStore: sharedVersionStore{Store: memory.New()}}, newMemPasses()
+		shared.set(ways(map[string]float64{"a": 0.9, "b": 0.8, "c": 0.7}))
+		a, b := newReplica(t, shared, passes, "acme"), newReplica(t, shared, passes)
+		for _, r := range []*replica{a, b} {
+			r.svc.WithDecisions(func(context.Context, string) (map[string]bool, error) {
+				return map[string]bool{wayID("a"): true}, nil
+			})
+		}
+		a.svc.runOnce(ctx)
+		b.svc.followOnce(ctx)
+		for name, r := range map[string]*replica{"the holder": a, "the other": b} {
+			if got, gate := waysOf(r.svc.Latest("acme")), waysOf(r.svc.Pass("acme").Paths); got != "a b" || gate != "a" {
+				t.Errorf("%s lists the routes over %q and gives the merge gate %q, want \"a b\" and \"a\"", name, got, gate)
+			}
+		}
+		if jsonOf(t, a.svc.Latest("acme")) != jsonOf(t, b.svc.Latest("acme")) {
+			t.Error("the two replicas serve the same routes differently")
+		}
+		if fa, fb := a.svc.Status("acme").Fingerprint, b.svc.Status("acme").Fingerprint; fa != fb || fa == "1" {
+			t.Errorf("fingerprints %q and %q, want one, that says a decision counted", fa, fb)
+		}
+
+		a.part.set()
+		b.part.set("acme")
+		time.Sleep(time.Minute)
+		b.svc.runOnce(ctx) // a taken-over tenant is analysed whatever the version says
+		b.svc.runOnce(ctx)
+		synctest.Wait()
+		if st := b.svc.Status("acme"); st.Passes != 2 || waysOf(b.svc.Latest("acme")) != "a b" {
+			t.Errorf("the replica that took over serves %q after %d passes, want \"a b\" after the last holder's and one of its own",
+				waysOf(b.svc.Latest("acme")), st.Passes)
+		}
+		if told := b.drift.all(); len(told) != 0 {
+			t.Errorf("the replica that took over announced %+v, and nothing changed", told)
+		}
+	})
+}
+
+// The list holds a route once, through the replica of a workload that ranks first. The merge
+// gate and the commit statuses ask about the assets a commit touched, and that replica need not
+// be one of them: they get the route once more for each commit that only another one carries,
+// or the commit would pass with its route open.
+func TestTheGateSeesTheCommitOnAnyReplica(t *testing.T) {
+	ctx := context.Background()
+	snap := graph.Snapshot{Nodes: []ontology.Node{
+		{ID: "role", Label: ontology.LabelIAMRole, Name: "admin", Properties: map[string]any{ontology.PropCrownJewel: true}},
+	}}
+	for i, commit := range []string{"", "", "c1", "c1", "c2"} {
+		id := fmt.Sprintf("i-%d", i)
+		props := map[string]any{ontology.PropInternetExposed: true, ontology.PropWorkload: "AutoScalingGroup/web"}
+		if commit != "" {
+			props[ontology.PropRepoSlug], props[ontology.PropCommitSHA] = "acme/web", commit
+		}
+		snap.Nodes = append(snap.Nodes, ontology.Node{ID: id, Label: ontology.LabelVirtualMachine, Name: id, Properties: props})
+		snap.Edges = append(snap.Edges, ontology.Edge{Type: ontology.EdgeAssumes, From: id, To: "role", ExploitProbability: 0.9})
+	}
+	shared, passes := &scriptedStore{sharedVersionStore: sharedVersionStore{Store: memory.New()}}, newMemPasses()
+	shared.set(snap)
+	a, b := newReplica(t, shared, passes, "acme"), newReplica(t, shared, passes)
+	entries := func(paths []AttackPath) string {
+		var names []string
+		for _, p := range paths {
+			names = append(names, p.Source().Name)
+		}
+		return strings.Join(names, " ")
+	}
+	var told string
+	a.svc.sink = sinkFunc(func(_ string, paths []AttackPath) { told = entries(paths) })
+	a.svc.runOnce(ctx)
+	b.svc.followOnce(ctx)
+
+	const want = "i-0 i-2 i-4" // the first of all, of c1 and of c2
+	if told != want {
+		t.Errorf("the commit statuses are given the routes from %q, want %q", told, want)
+	}
+	if got := entries(a.observer.paths); got != want {
+		t.Errorf("the ledger is given the routes from %q, want %q", got, want)
+	}
+	for name, r := range map[string]*replica{"the holder": a, "the other": b} {
+		if got := entries(r.svc.Pass("acme").Paths); got != want {
+			t.Errorf("%s gives the merge gate the routes from %q, want %q", name, got, want)
+		}
+		if got := entries(r.svc.Latest("acme")); got != "i-0" {
+			t.Errorf("%s lists the routes from %q, want the one route once", name, got)
+		}
 	}
 }
 

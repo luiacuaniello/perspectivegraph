@@ -354,6 +354,8 @@ func newAnalyzer(cfg config.Config, manager *graph.Manager, sinks action.MultiSi
 	threatintel.SetTraversalGamma(cfg.EPSSTraversalGamma)
 	// Opt-in credential-origin seeds: treat IAM users as leakable-credential seeds.
 	iam.SetSeedIAMUsers(cfg.SeedIAMUsers)
+	// How long a Falco alert counts as live, for every read of the graph.
+	graph.SetAlertWindow(cfg.AlertWindow)
 
 	analyzerSvc := analyzer.NewService(manager, cfg.AnalyzerInterval, sinks).
 		WithPolicy(policy.NewEngine(policy.Builtins()...)).
@@ -362,7 +364,6 @@ func newAnalyzer(cfg config.Config, manager *graph.Manager, sinks action.MultiSi
 		WithMaxHops(cfg.AnalyzerMaxHops).
 		WithDBPaths(cfg.AnalyzerDBPaths).
 		WithWorkers(cfg.AnalyzerWorkers).
-		WithIncremental(cfg.AnalyzerIncremental).
 		WithTTL(cfg.GraphTTL).
 		WithHistory(historyStore)
 	if attribution != nil {
@@ -373,7 +374,7 @@ func newAnalyzer(cfg config.Config, manager *graph.Manager, sinks action.MultiSi
 		slog.Info("staleness pruning enabled - assets not re-observed within the TTL are removed", "ttl", cfg.GraphTTL)
 	}
 	if cfg.AnalyzerIncremental {
-		slog.Info("incremental analysis enabled - patching a resident snapshot with per-pass deltas instead of re-reading the whole graph")
+		slog.Warn("ANALYZER_INCREMENTAL is ignored: every pass reads the whole graph. With it a pass read only what was observed since the last pass, and a route that a scan of an earlier date brought in was not listed. Remove the setting.")
 	}
 	if cfg.AnalyzerWorkers > 0 {
 		slog.Info("analyzer pathfinding parallelism pinned", "workers", cfg.AnalyzerWorkers)
@@ -710,6 +711,32 @@ func openGovernanceStores(cfg config.Config, govDB *sql.DB, sealer cryptostore.S
 		slog.Warn("validation store: in-memory only - red-team/BAS verdicts (and the calibration dataset built from them) reset on restart; set VALIDATIONS_PATH to persist for a real calibration program")
 	}
 	return suppressStore, ticketStore, validationStore, nil
+}
+
+// decidedRoutes tells the analyzer which routes somebody has decided on: the ones a
+// suppression in force covers, and those whose latest verdict refutes them. The analyzer lists
+// what is open behind them.
+func decidedRoutes(suppressions suppress.Suppressions, verdicts validation.Verdicts) func(context.Context, string) (map[string]bool, error) {
+	return func(ctx context.Context, tenant string) (map[string]bool, error) {
+		suppressed, err := suppressions.ActiveSet(ctx, tenant)
+		if err != nil {
+			return nil, err
+		}
+		records, err := verdicts.List(ctx, tenant)
+		if err != nil {
+			return nil, err
+		}
+		decided := make(map[string]bool, len(suppressed))
+		for id := range suppressed {
+			decided[id] = true
+		}
+		for id, v := range validation.Current(records) {
+			if v.Outcome == validation.Refuted {
+				decided[id] = true
+			}
+		}
+		return decided, nil
+	}
 }
 
 // startKEVHoldout starts the KEV holdout when it is enabled: a calibration dataset that

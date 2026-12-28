@@ -519,7 +519,8 @@ for the gates built on it.
 When a scan is fed with PR context (the `make seed` demo passes
 `?slug=acme/payments-api&pr=42`), the action layer comments on the originating
 pull request - but **only** for findings on a verified attack path, with the
-path diagram and a remediation hint. It upserts a single comment per path
+path diagram and a remediation hint, which for a CVE names the package and the
+version that fixes it there. It upserts a single comment per path
 (idempotent across the analyzer's repeated passes). Without a `GITHUB_TOKEN` it
 runs in **dry-run**, logging exactly what it would post. Set the token *and* the
 allowlist that bounds where it may write (see above) to go live:

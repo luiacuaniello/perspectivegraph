@@ -29,9 +29,16 @@ func TestMemoryStoreContract(t *testing.T) {
 	runStoreContract(t, memory.New())
 	assertDeltaHoldsWhatWasSeenSince(t, memory.New())
 	assertSweepContract(t, memory.New())
+	assertAnOlderReportComesSecond(t, memory.New())
+	assertAPartialReadIsRetractedByTheNextFullOne(t, memory.New())
+	assertASourceTakesBackOnlyWhatItSaid(t, memory.New())
+	assertAClaimLastsAsLongAsItsSourceStandsByIt(t, memory.New())
+	assertAFlagIsWhatTheRulesSay(t, memory.New(), 1500)
+	assertAnAlertCountsForAWhile(t, memory.New())
 	assertAGuessNeverReplacesAFact(t, memory.New())
 	assertValuesComeBackAsWritten(t, memory.New())
 	assertEveryShapeOfNodeLands(t, memory.New())
+	assertAmendCorrectsWhatIsThere(t, memory.New())
 }
 
 func TestAGEStoreContract(t *testing.T) {
@@ -99,11 +106,18 @@ func TestAGEStoreContract(t *testing.T) {
 	assertAGuessNeverReplacesAFact(t, store) // early: it needs an edge type the graph has never seen
 	runStoreContract(t, store)
 	assertDeltaHoldsWhatWasSeenSince(t, store)
-	assertPathfinderEquivalence(t, store)
 	assertConcurrentWritersDoNotDuplicate(t, store)
+	assertPathfinderEquivalence(t, store)
 	assertSweepContract(t, store)
+	assertAnOlderReportComesSecond(t, store)
+	assertAPartialReadIsRetractedByTheNextFullOne(t, store)
+	assertASourceTakesBackOnlyWhatItSaid(t, store)
+	assertAClaimLastsAsLongAsItsSourceStandsByIt(t, store)
+	assertAFlagIsWhatTheRulesSay(t, store, 12)
+	assertAnAlertCountsForAWhile(t, store)
 	assertValuesComeBackAsWritten(t, store)
 	assertEveryShapeOfNodeLands(t, store)
+	assertAmendCorrectsWhatIsThere(t, store)
 	assertAParkedEdgeLandsWithoutItsTable(t, store, conn, testGraph)
 	assertWritesKeepTheVersion(t, store)
 
@@ -299,8 +313,8 @@ func toFloat(v any) any {
 // that each look for a vertex, find none and create one leave two. Measured before the
 // write lock, eight writers of the same fifty nodes left ten to twenty-four duplicates,
 // and the first write of a label failed with "relation already exists" when two raced to
-// create its table. Bucket is used by nothing else in this suite, so its table is
-// created here, under the race.
+// create its table. Nothing before this writes a Bucket, so its table is created here,
+// under the race.
 func assertConcurrentWritersDoNotDuplicate(t *testing.T, store graph.Store) {
 	t.Helper()
 	ctx := context.Background()
@@ -369,6 +383,11 @@ func assertPathfinderEquivalence(t *testing.T, store graph.Store) {
 		// verdict decides, in the database's path finder as in the in-process one.
 		{ID: "pf-cleared", Label: ontology.LabelVirtualMachine, Name: "pf-cleared", Properties: map[string]any{
 			ontology.PropInternetExposed: true, ontology.PropNetworkExposed: false}},
+		// The owner's tags deny a guess from the name, and not what a classifier found.
+		{ID: "pf-denied", Label: ontology.LabelBucket, Name: "pf-customer-logos", Properties: map[string]any{ontology.PropCrownJewel: true,
+			ontology.PropCrownJewelBasis: "inferred:customer", ontology.PropTaggedNotSensitive: true}},
+		{ID: "pf-found", Label: ontology.LabelBucket, Name: "pf-customer-files", Properties: map[string]any{ontology.PropCrownJewel: true,
+			ontology.PropCrownJewelBasis: "inferred:customer", ontology.PropTaggedNotSensitive: true, ontology.PropClassification: "PII"}},
 	} {
 		must(store.UpsertNode(ctx, n))
 	}
@@ -378,6 +397,8 @@ func assertPathfinderEquivalence(t *testing.T, store graph.Store) {
 		{Type: ontology.EdgeExploits, From: "pf-v", To: "pf-j", ExploitProbability: 0.8},
 		{Type: ontology.EdgeAssumes, From: "pf-c", To: "pf-j", ExploitProbability: 0.2},
 		{Type: ontology.EdgeConnectsTo, From: "pf-cleared", To: "pf-j", ExploitProbability: 0.9},
+		{Type: ontology.EdgeHasPermission, From: "pf-c", To: "pf-denied", ExploitProbability: 0.9},
+		{Type: ontology.EdgeHasPermission, From: "pf-c", To: "pf-found", ExploitProbability: 0.9},
 	} {
 		must(store.UpsertEdge(ctx, e))
 	}
@@ -407,6 +428,10 @@ func assertPathfinderEquivalence(t *testing.T, store graph.Store) {
 	}
 	if _, ok := db["pf-cleared→pf-j"]; ok {
 		t.Error("the DB pathfinder started from an asset the network source found unexposed")
+	}
+	_, denied := db["pf-lb→pf-denied"]
+	if _, found := db["pf-lb→pf-found"]; denied || !found {
+		t.Errorf("the DB pathfinder ended at a store its owner calls not sensitive: %v, at one a classifier found sensitive: %v", denied, found)
 	}
 	if got := db["pf-lb→pf-j"]; got < 0.36-1e-9 || got > 0.36+1e-9 {
 		t.Errorf("best path score = %.4f, want 0.36", got)
@@ -522,6 +547,32 @@ func TestApplyEventStampsLastSeen(t *testing.T) {
 	for _, e := range snap.Edges {
 		if ls, ok := graph.LastSeen(e.Properties); !ok || ls != 1_700_000_000 {
 			t.Errorf("edge %s last_seen = %d ok=%v, want 1700000000", e.Type, ls, ok)
+		}
+	}
+}
+
+// An element seen in 2099 is as fresh as can be until then, and would never be pruned. So a
+// time still to come counts as the time the event was received; a clock a little ahead does
+// not matter.
+func TestATimeStillToComeCountsAsTheTimeOfReceipt(t *testing.T) {
+	received := time.Unix(1_700_000_000, 0)
+	for _, c := range []struct {
+		name           string
+		observed, want time.Time
+	}{
+		{"before it was received", received.Add(-time.Hour), received.Add(-time.Hour)},
+		{"by a clock a little ahead", received.Add(30 * time.Second), received.Add(30 * time.Second)},
+		{"in the future", received.AddDate(75, 0, 0), received},
+		{"not said", time.Time{}, received},
+	} {
+		s := memory.New()
+		if err := graph.ApplyEvent(context.Background(), s, ontology.Event{ObservedAt: c.observed, Received: received,
+			Nodes: []ontology.Node{{ID: "n1", Label: ontology.LabelContainer}}}); err != nil {
+			t.Fatal(err)
+		}
+		snap, _ := s.Snapshot(context.Background())
+		if ls, _ := graph.LastSeen(snap.Nodes[0].Properties); ls != c.want.Unix() {
+			t.Errorf("observed %s: last_seen = %s, want %s", c.name, time.Unix(ls, 0).UTC(), c.want.UTC())
 		}
 	}
 }

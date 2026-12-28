@@ -224,6 +224,22 @@ type Verdicts interface {
 	Persistent() bool
 }
 
+// Current returns the verdict in force on each path, which is its latest. recs are a tenant's
+// verdicts as List gives them, newest first. A missed path is not one of the engine's: it has
+// no verdict here.
+func Current(recs []Record) map[string]Record {
+	current := make(map[string]Record, len(recs))
+	for _, r := range recs {
+		if r.PathID == "" || r.Outcome == Missed {
+			continue
+		}
+		if _, newer := current[r.PathID]; !newer {
+			current[r.PathID] = r
+		}
+	}
+	return current
+}
+
 // normalize validates a verdict and puts it in canonical form. Shared by both backends,
 // so evidence one accepts cannot be evidence the other would have refused - a difference
 // there would change the dataset a calibration is computed from, invisibly.

@@ -25,11 +25,14 @@ func (a *API) graphTypes(t *schemaTypes) {
 			"crownJewelBasis":        &graphql.Field{Type: graphql.String, Description: "Why this node is a crown jewel: \"tagged\" (explicit), \"classified:<source>:<kind>\" (a real classifier - Macie/DLP), or \"inferred:<signal>\" (guessed from a sensitive-data signal).", Resolve: field[ontology.Node](func(n ontology.Node) any { return n.Properties[ontology.PropCrownJewelBasis] })},
 			"classification":         &graphql.Field{Type: graphql.String, Description: "Data classification from a real classifier (Macie/DLP/tag policy): pii|phi|pci|financial|secret|…", Resolve: field[ontology.Node](func(n ontology.Node) any { return n.Properties[ontology.PropClassification] })},
 			"secretsScrubbed":        &graphql.Field{Type: graphql.Boolean, Description: "True when a secret-looking value (token, key, password) was redacted out of this node's properties at ingest. The finding is kept; the credential is not - so the attack map never hands out a live secret.", Resolve: field[ontology.Node](func(n ontology.Node) any { return n.Bool(ontology.PropSecretsScrubbed) })},
-			"runtimeAlert":           &graphql.Field{Type: graphql.Boolean, Resolve: field[ontology.Node](func(n ontology.Node) any { return n.Bool(ontology.PropRuntimeAlert) })},
+			"runtimeAlert":           &graphql.Field{Type: graphql.Boolean, Description: "True while the latest Falco alert on this asset counts as live: for FALCO_ALERT_WINDOW (24 hours unless set) from the time it fired.", Resolve: field[ontology.Node](func(n ontology.Node) any { return n.Bool(ontology.PropRuntimeAlert) })},
+			"runtimeAlertAt":         &graphql.Field{Type: graphql.String, Description: "When the latest Falco alert on this asset fired (RFC 3339, UTC). It stays, with runtimeRule and runtimePriority, after the alert stops counting as live. Null when there was none, or when it came before the engine kept the time.", Resolve: field[ontology.Node](func(n ontology.Node) any { return n.Properties[ontology.PropRuntimeAlertAt] })},
+			"runtimeRule":            &graphql.Field{Type: graphql.String, Description: "The Falco rule of that alert.", Resolve: field[ontology.Node](func(n ontology.Node) any { return n.Properties[ontology.PropRuntimeRule] })},
+			"runtimePriority":        &graphql.Field{Type: graphql.String, Description: "Falco's priority of that alert, e.g. Critical or Warning.", Resolve: field[ontology.Node](func(n ontology.Node) any { return n.Properties[ontology.PropRuntimePriority] })},
 			"severity":               &graphql.Field{Type: graphql.String, Resolve: field[ontology.Node](func(n ontology.Node) any { return n.Properties[ontology.PropSeverity] })},
-			"cvss":                   &graphql.Field{Type: graphql.Float, Resolve: field[ontology.Node](func(n ontology.Node) any { return n.Properties[ontology.PropCVSS] })},
+			"cvss":                   &graphql.Field{Type: graphql.Float, Description: "CVSS base score of a vulnerability. Null when no source gives one.", Resolve: field[ontology.Node](cvssOf)},
 			"kev":                    &graphql.Field{Type: graphql.Boolean, Description: "In CISA's Known Exploited Vulnerabilities catalog (exploited in the wild).", Resolve: field[ontology.Node](func(n ontology.Node) any { return n.Bool(ontology.PropKEV) })},
-			"epss":                   &graphql.Field{Type: graphql.Float, Description: "FIRST EPSS probability of exploitation within 30 days, [0,1].", Resolve: field[ontology.Node](func(n ontology.Node) any { return n.Properties[ontology.PropEPSS] })},
+			"epss":                   &graphql.Field{Type: graphql.Float, Description: "FIRST EPSS probability of exploitation within 30 days, [0,1]. Null for a CVE that EPSS does not score.", Resolve: field[ontology.Node](func(n ontology.Node) any { return n.Properties[ontology.PropEPSS] })},
 			"resolutionMethod":       &graphql.Field{Type: graphql.String, Description: "How this node's identity was inferred by the resolver (digest|tag|name). Absent when the identity was asserted by a tool, not inferred.", Resolve: field[ontology.Node](func(n ontology.Node) any { return n.Properties[ontology.PropResolutionMethod] })},
 			"resolutionConfidence":   &graphql.Field{Type: graphql.Float, Description: "How confident the inferred identity/join is, [0,1]. <1 means a heuristic correlation an analyst should verify.", Resolve: field[ontology.Node](func(n ontology.Node) any { return n.Properties[ontology.PropResolutionConfidence] })},
 			"resolutionAlias":        &graphql.Field{Type: graphql.String, Description: "The raw reference that was matched to produce this inferred identity.", Resolve: field[ontology.Node](func(n ontology.Node) any { return n.Properties[ontology.PropResolutionAlias] })},
@@ -187,4 +190,11 @@ func (a *API) estateQueries(t *schemaTypes) graphql.Fields {
 			},
 		},
 	}
+}
+
+func cvssOf(n ontology.Node) any {
+	if score := n.CVSS(); score > 0 {
+		return score
+	}
+	return nil
 }

@@ -341,6 +341,43 @@ func TestABucketPolicyOpenToAnyone(t *testing.T) {
 	}
 }
 
+// A store that only its name makes sensitive blocks no plan where its owner's tags say no: the
+// tags in the plan, or, for a store the plan opens and does not hold, the estate's record of
+// them, which the plan does not take back.
+func TestAGuessFromTheNameYieldsToTheOwnersTags(t *testing.T) {
+	policy := creates("aws_s3_bucket_policy.logos", vals{"bucket": "customer-logos",
+		"policy": `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::customer-logos/*"}]}`},
+		vals{"id": true}, nil)
+	for _, c := range []struct {
+		tags  vals
+		route bool
+	}{
+		{vals{}, true},
+		{vals{"crown-jewel": "false"}, false},
+		{vals{"data-classification": "public"}, false},
+		{vals{"classification": "internal"}, true},
+		{vals{"crown-jewel": "false", "data": "pii"}, true},
+	} {
+		bucket := creates("aws_s3_bucket.logos", vals{"bucket": "customer-logos", "tags": c.tags}, vals{"arn": true, "id": true}, nil)
+		if r := verdict(t, planOf(t, nil, []res{bucket, policy})); (len(r.Blocking) != 0) != c.route || r.Incomplete != "" {
+			t.Errorf("a public bucket tagged %v: routes %v, incomplete %q, want a route %v", c.tags, routes(r), r.Incomplete, c.route)
+		}
+	}
+
+	ch, err := terraform.New().ParseChange(strings.NewReader(planOf(t, nil, []res{policy})), ingestion.Options{RepoSlug: "acme/infra", CommitSHA: "c0ffee"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, denied := range []bool{false, true} {
+		estate := graph.Snapshot{Nodes: []ontology.Node{{ID: ontology.NewID(ontology.LabelBucket, "customer-logos"), Label: ontology.LabelBucket, Name: "customer-logos",
+			Properties: map[string]any{ontology.PropNetworkExposed: false, ontology.PropCrownJewel: true,
+				ontology.PropCrownJewelBasis: "inferred:customer", ontology.PropTaggedNotSensitive: denied}}}}
+		if r := judged(t, estate, ch); (len(r.Blocking) != 0) == denied {
+			t.Errorf("a bucket of the estate its owner calls not sensitive (%v), opened to anyone: routes %v", denied, routes(r))
+		}
+	}
+}
+
 // A policy built from a resource the same plan creates is known only once that resource
 // exists. No route found through it is not a clean answer.
 func TestAPolicyKnownOnlyAfterApplyLeavesTheVerdictIncomplete(t *testing.T) {

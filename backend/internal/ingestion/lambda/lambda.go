@@ -15,7 +15,6 @@
 package lambda
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
@@ -71,7 +70,7 @@ func (*Collector) Source() string { return "lambda" }
 
 func (c *Collector) Parse(r io.Reader, _ ingestion.Options) ([]ontology.Event, error) {
 	var b bundle
-	if err := json.NewDecoder(r).Decode(&b); err != nil {
+	if err := ingestion.Decode(r, ingestion.Document(&b, "functions")); err != nil {
 		return nil, fmt.Errorf("decode lambda bundle: %w", err)
 	}
 	nodes := map[string]ontology.Node{}

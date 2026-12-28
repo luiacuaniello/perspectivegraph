@@ -207,14 +207,15 @@ Suppressions, tickets, red-team verdicts and posture history. Each lives in memo
 | Setting | What it does |
 |---|---|
 | `ANALYZER_INTERVAL`<br>Default: `30s`<br>Helm: `backend.analyzerInterval` | How often the attack paths are recomputed. |
-| `ANALYZER_MAX_HOPS`<br>Default: `12`<br>Helm: `backend.analyzerMaxHops` | The longest path searched for. |
+| `ANALYZER_MAX_HOPS`<br>Default: `12`<br>Helm: `backend.analyzerMaxHops` | The longest path that the search in the database looks for (`ANALYZER_DB_PATHS`). The search in process, which is the default, finds paths of any length. |
 | `ANALYZER_WORKERS`<br>Default: `0` (one per CPU)<br>Helm: `backend.analyzerWorkers` | How many cores a pass spreads over: the path searches and the risk simulation. The result is the same either way; only the time changes. Lower it to leave cores to the API while a pass runs. |
-| `ANALYZER_INCREMENTAL`<br>Default: `false`<br>Helm: `backend.analyzerIncremental` | Keeps the graph in memory and reads only what changed each pass: less database load on a large graph, more memory. |
+| `ANALYZER_INCREMENTAL`<br>Default: `false`<br>Helm: `backend.analyzerIncremental` | Ignored: every pass reads the whole graph. A start with it set to `true` logs a warning. |
 | `ANALYZER_DB_PATHS`<br>Default: `false`<br>Helm: `backend.analyzerDbPaths` | Computes paths in the database with Cypher instead of in process. Only for graphs known to be small: it enumerates paths. Apache AGE only, and deprecated with it: with the graph in plain tables the backend refuses to start with it set. |
 | `GRAPH_SWEEP`<br>Default: `true`<br>Helm: `graph.sweep` | A source that describes a scope in full retracts what it no longer lists: a fixed CVE or a terminated instance leaves the graph at the next scan. |
 | `GRAPH_TTL`<br>Default: `0` (off)<br>Helm: `graph.ttl` | Removes what no source has reported within this window, e.g. `168h`. Set it to a few scan cycles. |
-| `COVERAGE_STALE_AFTER`<br>Default: `24h`<br>Helm: `backend.coverageStaleAfter` | How long a source may stay silent before the dashboard reports it as stale, so an empty board is not mistaken for a safe one. |
+| `COVERAGE_STALE_AFTER`<br>Default: `24h`<br>Helm: `backend.coverageStaleAfter` | How long a source may stay silent before the dashboard reports it as stale, so an empty board is not mistaken for a safe one. Falco is never stale: it is silent while nothing happens. |
 | `SEED_IAM_USERS`<br>Default: `false`<br>Helm: `backend.seedIamUsers` | Also starts paths from IAM users, as if their keys had leaked, beside the paths from the internet. |
+| `FALCO_ALERT_WINDOW`<br>Default: `24h`<br>Helm: `graph.alertWindow` | How long a Falco alert counts as live, from the time it fired. After that its routes go back to their own priority, and the asset keeps the rule and the time ([Falco](onboarding.md#falco-runtime-confirmation)). |
 | `ATTACKER_PROFILE_PRIORS`<br>Default: `0.5` / `0.35` / `0.15`<br>Helm: `backend.attackerProfilePriors` | The weights of the commodity, criminal and APT attacker profiles that each path's score is averaged over ([scoring](scoring.md)), as `commodity:0.5,criminal:0.35,apt:0.15`. An entry that cannot be used - an unknown name, a value that is not a finite number of zero or more - is named in a warning at startup and left out. |
 | `EPSS_TRAVERSAL_GAMMA`<br>Default: `1.0`<br>Helm: `backend.epssTraversalGamma` | Maps EPSS to the probability of crossing a hop as EPSS to this power; below 1 raises it. |
 
@@ -225,8 +226,8 @@ Suppressions, tickets, red-team verdicts and posture history. Each lives in memo
 | Setting | What it does |
 |---|---|
 | `CONNECTORS_ENABLED`<br>Default: none<br>Helm: `connectors.enabled` | `aws`, `azure`, `kubernetes`, comma-separated. Empty: data arrives only by ingestion. One that cannot start does not stop the backend: `GET /connectors` lists it with its error. |
-| `CONNECTOR_INTERVAL`<br>Default: `15m`<br>Helm: `connectors.interval` | How often each connector reads. |
-| `CONNECTOR_TIMEOUT`<br>Default: `2m`<br>Helm: `connectors.timeout` | The longest one read may take. |
+| `CONNECTOR_INTERVAL`<br>Default: `15m`<br>Helm: `connectors.interval` | How often each connector reads. It also reads when the backend starts, and when one replica takes over from another. |
+| `CONNECTOR_TIMEOUT`<br>Default: `2m`<br>Helm: `connectors.timeout` | The longest one read may take: the whole of it, with every account and every function. Where a read runs out of time, `GET /connectors` says so, and names this setting. |
 | `CONNECTOR_TENANT`<br>Default: the default tenant<br>Helm: `connectors.tenant` | The tenant whose graph the connectors feed. |
 | `AWS_CONNECTOR_MODE`<br>Default: `fixtures`<br>Helm: `connectors.aws.mode` | `sdk` reads the live account. `fixtures` reads files you put in `AWS_FIXTURES_DIR`, with no credentials; without them each run is an error. |
 | `AWS_REGION`<br>Default: none<br>Helm: `connectors.aws.region` | The Region the connector reads: one, not a list. What runs in another Region is not in the graph until you [send it](connect-your-own.md#more-clusters-and-more-accounts). |
@@ -244,7 +245,7 @@ Suppressions, tickets, red-team verdicts and posture history. Each lives in memo
 
 | Setting | What it does |
 |---|---|
-| `THREATINTEL`<br>Default: off<br>Helm: `threatIntel.enabled` | Adds CISA KEV (exploited in the wild) and FIRST EPSS (likely to be) to every CVE, and weighs the paths through them accordingly. |
+| `THREATINTEL`<br>Default: off<br>Helm: `threatIntel.enabled` | Adds CISA KEV (exploited in the wild) and FIRST EPSS (likely to be) to every CVE, and weighs the paths through them accordingly. The feeds are read again about every 6 hours, also for the CVEs already in the graph. |
 | `KEV_FEED_URL`<br>Default: the CISA feed<br>Helm: `threatIntel.kevFeedUrl` | A mirror, for an installation without internet access. |
 | `EPSS_API_URL`<br>Default: the FIRST API<br>Helm: `threatIntel.epssApiUrl` | Likewise. |
 | `KEV_HOLDOUT`<br>Default: off<br>Helm: `kevHoldout.enabled` | Needs `THREATINTEL`. Records a forecast for each CVE not yet exploited and grades it a window later against KEV: a calibration measure the engine cannot mark itself on. |

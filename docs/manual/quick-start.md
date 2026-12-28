@@ -60,6 +60,6 @@ multiple ranked attack paths to sensitive assets, for example:
 - **Custodian** → `public ALB → EC2 → assumes admin role → S3 PII bucket`
 
 The **Falco** alert on the payments container flips the paths through it to
-⚡ *runtime-confirmed* (actively exploited, ranked first). The **policy engine**
+⚡ *runtime-confirmed* (actively exploited, ranked first) for 24 hours. The **policy engine**
 flags forbidden shapes (e.g. *internet → sensitive asset*), and each path carries
 generated **remediation** (a K8s NetworkPolicy or Terraform that cuts one edge).

@@ -458,6 +458,9 @@ func (p *Plan) finish(out []ontology.Event, b bundles, opts ingestion.Options, c
 	for i := range out {
 		for j := range out[i].Nodes {
 			nd := &out[i].Nodes[j]
+			if b.partial[nd.ID] {
+				delete(nd.Properties, ontology.PropTaggedNotSensitive) // the plan does not hold its tags
+			}
 			open, _ := nd.Properties[ontology.PropNetworkExposed].(bool)
 			if b.partial[nd.ID] && !open {
 				for _, k := range ingestion.ReachProps {

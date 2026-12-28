@@ -35,8 +35,10 @@ package k8s
 import (
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -59,12 +61,20 @@ type meta struct {
 	Namespace   string            `json:"namespace"`
 	Labels      map[string]string `json:"labels"`
 	Annotations map[string]string `json:"annotations"`
+	Owners      []owner           `json:"ownerReferences"`
+}
+
+type owner struct {
+	Kind       string `json:"kind"`
+	Name       string `json:"name"`
+	Controller bool   `json:"controller"`
 }
 
 type item struct {
 	Kind     string            `json:"kind"`
 	Metadata meta              `json:"metadata"`
 	Spec     json.RawMessage   `json:"spec"`
+	Status   json.RawMessage   `json:"status"`
 	Data     map[string]string `json:"data"` // a ConfigMap's: aws-auth's mapRoles and mapUsers
 	Subjects []struct {
 		Kind      string `json:"kind"`
@@ -87,11 +97,19 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 	if err != nil {
 		return nil, err
 	}
+	if opts.Snapshot != "" && len(items) == 0 {
+		return nil, fmt.Errorf("the dump sent as the whole of %s holds no object: kubectl prints an empty list when "+
+			"the API server refuses it or does not answer. Nothing was taken from it", opts.Snapshot)
+	}
+	if opts.Notes != nil {
+		opts.Notes.Incomplete = incomplete(items, opts.Snapshot)
+	}
 
 	// The PR context, when CI sends one. It is carried onto the objects this dump
 	// CONTAINS - see builder.stamp for why not onto the ones it merely mentions.
 	g := &builder{nodes: map[string]ontology.Node{}, stamp: opts.PRProps(), cluster: opts.Cluster}
 	var pods, services, ingresses, sas, bindings []item
+	jobs := map[string]meta{} // namespace/name -> the Job, when the dump holds it
 	var awsAuth *item
 	nodeInstance := map[string]string{} // Kubernetes node name -> the EC2 instance it runs on
 	adminRoles := map[string]bool{}     // role name -> wildcard-admin
@@ -116,6 +134,8 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 			ingresses = append(ingresses, it)
 		case "serviceaccount":
 			sas = append(sas, it)
+		case "job":
+			jobs[nsOf(it.Metadata)+"/"+it.Metadata.Name] = it.Metadata
 		case "rolebinding", "clusterrolebinding":
 			bindings = append(bindings, it)
 		case "node":
@@ -163,12 +183,24 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 		ns := nsOf(p.Metadata)
 		id := g.id(ontology.LabelContainer, ns+"/"+p.Metadata.Name)
 		props := map[string]any{"k8s_ns": ns, "k8s_pod": p.Metadata.Name}
+		if w := workloadOf(p.Metadata, jobs); w != "" {
+			props[ontology.PropWorkload] = g.scoped(ns + "/" + w)
+		}
 		if len(spec.Containers) > 0 {
 			props[ontology.PropImageRef] = spec.Containers[0].Image // normalizer infers HOSTS→Image
 		}
 		escape := escapeReason(spec)
 		if escape != "" {
 			props["k8s_escape"] = escape
+		}
+		var status podStatus
+		if len(p.Status) > 0 {
+			if err := json.Unmarshal(p.Status, &status); err != nil {
+				return nil, fmt.Errorf("decode Pod %s/%s status: %w", ns, p.Metadata.Name, err)
+			}
+		}
+		if images := runningImages(spec, status); len(images) > 0 {
+			props[ontology.PropImageRefs] = strings.Join(images, ",")
 		}
 		g.own(ontology.Node{ID: id, Label: ontology.LabelContainer, Name: p.Metadata.Name, Properties: props})
 		podsByNS[ns] = append(podsByNS[ns], podRef{id: id, labels: p.Metadata.Labels})
@@ -205,8 +237,9 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 		key := ns + "/" + s.Metadata.Name
 		id := g.id(ontology.LabelLoadBalancer, "svc/"+key)
 		props := map[string]any{"k8s_ns": ns, "k8s_kind": "Service", "k8s_service_type": spec.Type}
-		if spec.Type == "LoadBalancer" || spec.Type == "NodePort" {
-			props[ontology.PropInternetExposed] = true
+		if len(s.Spec) > 0 {
+			// Written either way, so a Service made internal is taken off the internet.
+			props[ontology.PropInternetExposed] = spec.Type == "LoadBalancer" || spec.Type == "NodePort"
 		}
 		g.own(ontology.Node{ID: id, Label: ontology.LabelLoadBalancer, Name: s.Metadata.Name, Properties: props})
 		svcID[key] = id
@@ -291,10 +324,11 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 			escalation = clusterEscalation[key]
 		}
 		props := map[string]any{"k8s_kind": b.RoleRef.Kind}
-		if isAdmin {
-			props[ontology.PropCrownJewel] = true
-			props["admin"] = true
-		} else if escalation != "" {
+		if isAdmin || definedRoles[key] { // of a role that is only named, its name is all there is
+			props[ontology.PropCrownJewel] = isAdmin
+			props["admin"] = isAdmin
+		}
+		if !isAdmin && escalation != "" {
 			props["k8s_escalation"] = escalation
 		}
 		roleID := g.id(ontology.LabelIAMRole, key)
@@ -373,6 +407,79 @@ type podSpec struct {
 			} `json:"capabilities"`
 		} `json:"securityContext"`
 	} `json:"containers"`
+	InitContainers []struct {
+		Name          string `json:"name"`
+		Image         string `json:"image"`
+		RestartPolicy string `json:"restartPolicy"`
+	} `json:"initContainers"`
+	EphemeralContainers []struct {
+		Name  string `json:"name"`
+		Image string `json:"image"`
+	} `json:"ephemeralContainers"`
+}
+
+// podStatus is what the cluster says of the containers of a pod. No two of them share a
+// name, whichever list they are in.
+type podStatus struct {
+	Containers          []containerStatus `json:"containerStatuses"`
+	InitContainers      []containerStatus `json:"initContainerStatuses"`
+	EphemeralContainers []containerStatus `json:"ephemeralContainerStatuses"`
+}
+
+type containerStatus struct {
+	Name    string `json:"name"`
+	ImageID string `json:"imageID"`
+	State   struct {
+		Terminated *struct{} `json:"terminated"`
+	} `json:"state"`
+}
+
+// runningImages are the images an attacker finds in a pod, each once: those of its containers,
+// of its sidecars - the init containers that go on running - and of the debug containers
+// attached to it. An init container that ends before the pod's own start is not among them,
+// nor a debug container that has ended: neither ever runs again in this pod.
+func runningImages(spec podSpec, status podStatus) []string {
+	said := map[string]containerStatus{}
+	for _, list := range [][]containerStatus{status.Containers, status.InitContainers, status.EphemeralContainers} {
+		for _, c := range list {
+			said[c.Name] = c
+		}
+	}
+	var images []string
+	add := func(name, image string) {
+		if image = withDigest(image, said[name].ImageID); image != "" && !contains(images, image) {
+			images = append(images, image)
+		}
+	}
+	for _, c := range spec.Containers {
+		add(c.Name, c.Image)
+	}
+	for _, c := range spec.InitContainers {
+		if c.RestartPolicy == "Always" {
+			add(c.Name, c.Image)
+		}
+	}
+	for _, c := range spec.EphemeralContainers {
+		if said[c.Name].State.Terminated == nil {
+			add(c.Name, c.Image)
+		}
+	}
+	return images
+}
+
+// withDigest is a container's image with the digest that runs, where the cluster says it and
+// the image does not, so that a scan of either name meets the pod. Each container runtime
+// spells imageID its own way: docker.io/library/nginx@sha256:…, docker-pullable://nginx@sha256:….
+// Without an "@" it is the image's id on that node, which no scan goes by.
+func withDigest(image, imageID string) string {
+	_, digest, ok := strings.Cut(imageID, "@")
+	if !ok || image == "" || strings.Contains(image, "@") {
+		return image
+	}
+	if !strings.Contains(image[strings.LastIndex(image, "/")+1:], ":") {
+		image += ":latest" // what no tag means, which the digest would hide
+	}
+	return image + "@" + digest
 }
 
 // dangerousCaps are Linux capabilities that, added to a container, let it break
@@ -497,6 +604,15 @@ func (b *builder) id(label ontology.Label, key string) string {
 	return ingestion.KubeID(label, b.cluster, key)
 }
 
+// scoped is a key as a person reads it, qualified as id qualifies it. The cluster is
+// lower-cased, as an id is: ?cluster=EU and ?cluster=eu are one cluster.
+func (b *builder) scoped(key string) string {
+	if b.cluster == "" {
+		return key
+	}
+	return "cluster=" + strings.ToLower(b.cluster) + "/" + key
+}
+
 // own records a node this dump actually contains, stamped with the pull request that
 // rendered it when there is one.
 func (b *builder) own(n ontology.Node) {
@@ -583,6 +699,42 @@ func (b *builder) nodeSlice() []ontology.Node {
 	return out
 }
 
+// incomplete says why a dump sent as the whole of a cluster cannot be that, or "" when it can.
+//
+// kubectl goes on without a kind it was refused: it prints the others and ends with an error,
+// which a pipe hides. What a whole dump omits leaves the graph, so without this check the
+// refusal of one kind took every route through it off the board. Only a scope named
+// "cluster:<name>" is checked: a sender who names another, for one namespace say, is believed.
+func incomplete(items []item, scope string) string {
+	if !strings.HasPrefix(scope, "cluster:") {
+		return ""
+	}
+	has, bootstrapped := map[string]bool{}, false
+	for _, it := range items {
+		kind := strings.ToLower(it.Kind)
+		has[kind] = true
+		bootstrapped = bootstrapped || kind == "clusterrole" && it.Metadata.Name == "cluster-admin"
+	}
+	always := []string{"Pod", "Service", "ServiceAccount", "ClusterRole", "ClusterRoleBinding"}
+	if bootstrapped {
+		// With this role the API server makes roles and bindings of its own in kube-system
+		// and kube-public.
+		always = append(always, "Role", "RoleBinding")
+	}
+	var none []string
+	for _, kind := range always {
+		if !has[strings.ToLower(kind)] {
+			none = append(none, "no "+kind)
+		}
+	}
+	if len(none) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("this dump is not the whole of %s: it has %s, and every cluster has some. "+
+		"What it holds was taken, and nothing was removed from the graph. Either the kubectl command "+
+		"does not name these kinds, or kubectl could not read them and said so in its errors", scope, strings.Join(none, ", "))
+}
+
 // decode accepts a List ({"items":[...]}) or a bare array of resources.
 func decode(r io.Reader) ([]item, error) {
 	data, err := io.ReadAll(r)
@@ -591,22 +743,31 @@ func decode(r io.Reader) ([]item, error) {
 	}
 	trimmed := strings.TrimSpace(string(data))
 	if trimmed == "" {
-		return nil, nil
+		return nil, errors.New("decode k8s list: it is empty")
 	}
+	var items []item
 	if trimmed[0] == '[' {
-		var arr []item
-		if err := json.Unmarshal([]byte(trimmed), &arr); err != nil {
+		if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
 			return nil, fmt.Errorf("decode k8s array: %w", err)
 		}
-		return arr, nil
+	} else {
+		var list struct {
+			Items []item `json:"items"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), ingestion.Document(&list, "items")); err != nil {
+			return nil, fmt.Errorf("decode k8s list: %w", err)
+		}
+		items = list.Items
 	}
-	var list struct {
-		Items []item `json:"items"`
+	for _, it := range items {
+		if it.Kind != "" {
+			return items, nil
+		}
 	}
-	if err := json.Unmarshal([]byte(trimmed), &list); err != nil {
-		return nil, fmt.Errorf("decode k8s list: %w", err)
+	if len(items) > 0 {
+		return nil, errors.New("decode k8s list: none of its objects has a kind, so it is another document; nothing of it was taken")
 	}
-	return list.Items, nil
+	return nil, nil
 }
 
 // selectorMatches reports whether labels is a superset of selector (and the
@@ -811,6 +972,53 @@ func roleKey(kind, namespace, name string) string {
 		return nsOrDefault(namespace) + "/" + name
 	}
 	return name
+}
+
+// workloadOf names, as "<Kind>/<name>", what puts a new pod in the place of this one: its
+// controller, or what stands behind it - each roll-out of a Deployment has a ReplicaSet of
+// its own, and each run of a CronJob a Job. Empty for a pod nothing replaces: one created by
+// hand, or a static pod, which its node owns.
+func workloadOf(pod meta, jobs map[string]meta) string {
+	c := controllerOf(pod)
+	switch c.Kind {
+	case "", "Node":
+		return ""
+	case "ReplicaSet":
+		// The ReplicaSet is named after the hash of the pod template, which the pod carries as
+		// a label: pod-template-hash for a Deployment, and a longer key that ends the same for
+		// the controllers that roll out in its place.
+		for k, hash := range pod.Labels {
+			if name, ok := strings.CutSuffix(c.Name, "-"+hash); ok && hash != "" && name != "" && strings.HasSuffix(k, "pod-template-hash") {
+				return "Deployment/" + name
+			}
+		}
+	case "Job":
+		if job, held := jobs[nsOf(pod)+"/"+c.Name]; held {
+			if by := controllerOf(job); by.Kind != "" {
+				return by.Kind + "/" + by.Name
+			}
+		} else if name := cronJobRun.FindStringSubmatch(c.Name); name != nil {
+			return "CronJob/" + name[1]
+		}
+	}
+	return c.Kind + "/" + c.Name
+}
+
+// cronJobRun is the name a CronJob gives its Jobs: its own, and the time of the run.
+var cronJobRun = regexp.MustCompile(`^(.+)-[0-9]{8,}$`)
+
+// controllerOf is the owner that manages an object: the one marked as its controller, or the
+// only one it has.
+func controllerOf(m meta) owner {
+	for _, o := range m.Owners {
+		if o.Controller {
+			return o
+		}
+	}
+	if len(m.Owners) == 1 {
+		return m.Owners[0]
+	}
+	return owner{}
 }
 
 func nsOf(m meta) string { return nsOrDefault(m.Namespace) }

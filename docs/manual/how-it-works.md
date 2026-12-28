@@ -76,8 +76,9 @@ normalized events → graph → attack paths → actions.
    the [ontology](#the-ontology), and they go on the same bus.
 2. **Normalization and identity resolution.** What several tools say of one asset meets on one node.
    Images are matched by name and tag, whatever registry each tool names: Trivy's `image:tag`, an ECR
-   reference and a pod's spec with the same tag are one image. A workload pinned by digest is
-   matched only with a scan of that same reference. Credentials that a scanner copied are masked
+   reference and a pod's spec with the same tag are one image, so give different builds different
+   names or tags. No tag means `latest`. A digest is joined to a tag when a scan of the tag, a pod's
+   status or a workload's reference names both. Credentials that a scanner copied are masked
    before they reach the graph, as far as they can be recognized.
 3. **Graph core.** The directed graph `G = (V, E)`, one per tenant, in PostgreSQL: in plain tables,
    or in Apache AGE (deprecated).
@@ -200,7 +201,7 @@ PostgreSQL has a licence of its own, permissive too.
 - **Frontend:** React + TailwindCSS + [Cytoscape.js](https://js.cytoscape.org/)
 - **Sensors:** Trivy, Semgrep, Cloud Custodian, Falco, CI build-provenance (`/ingest/build`), supply-chain cosign/SLSA/SBOM (`/ingest/supplychain`)
 - **Discovery:** Kubernetes (`/ingest/k8s`, incl. **container-escape** detection → ATT&CK T1611), cloud-network (`/ingest/cloudnet`), IAM privilege-escalation graph (`/ingest/iam`), and SSO/IdP federation (`/ingest/sso`)
-- **Data classification:** Macie/DLP findings (`/ingest/dataclass`) mark assets as sensitive assets with an authoritative `classified:<source>:<kind>` basis
+- **Data classification:** Macie/DLP findings (`/ingest/dataclass`) mark assets as sensitive assets with an authoritative `classified:<source>:<kind>` basis ([how to send them](onboarding.md#data-classification-macie-or-a-dlp-tool))
 - **Agentless connectors:** scheduled, leader-only **PULL** sources that reach out to a cloud account or a cluster instead of waiting for an upload (`CONNECTORS_ENABLED`, health at `GET /connectors`). Connectors: **AWS** (`aws`), live through the AWS SDK with read-only credentials; **Kubernetes** (`kubernetes`), live on the cluster the engine runs in; and **Azure** (`azure`), which so far reads only the project's own sample file: with `AZURE_CONNECTOR_MODE=sdk` the connector stays off
 - **Multi-tenant + SSO:** per-tenant isolated graphs (proven by test), bearer/OIDC auth with per-tenant/per-app/role RBAC, and a runtime login gate (`GET /auth/config` → token or "Sign in with SSO")
 - **Dev workflow:** GitHub PR comment + a **PR merge-gate status** (red when the change opens an internet→sensitive-asset path; the CI gate compares the change with the estate; its Details link opens the commit's page in the dashboard), and **remediation-as-PR** (`POST /remediation/pr` opens a branch+commit+PR with the fix)

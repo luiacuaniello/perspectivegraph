@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"time"
 
@@ -21,7 +23,11 @@ import (
 // An element is a node (kind 'n', a = id) or an edge (kind 'e', a = type, b = from,
 // c = to). Nodes and edges are keyed apart rather than by one encoded string, because an
 // id arriving through /ingest/events may contain any character a separator would use.
+// A row of kind 'c' is a claim's (graph.ClaimKeys): a = the node's id, b = the property. One
+// of kind 's' is no element's: it holds when the last snapshot applied to its scope was taken.
 const provenanceTable = "_pg_provenance"
+
+const sweptKind = "s"
 
 // removalsTable holds the graph's removal epoch (graph.RemovalEpocher): one row, moved by
 // every prune and sweep that took something out, whichever replica ran it.
@@ -33,6 +39,8 @@ const removalsTable = "_pg_removals"
 const legacySource = ""
 
 type elemKey struct{ kind, a, b, c string }
+
+func claimOf(id, key string) elemKey { return elemKey{kind: "c", a: id, b: key} }
 
 func nodeKey(id string) elemKey { return elemKey{kind: "n", a: id} }
 
@@ -160,6 +168,9 @@ func (s *Store) recordOrigins(ctx context.Context, tx *sql.Tx, o graph.Origin, n
 	keys := make([]elemKey, 0, len(nodes)+len(edges))
 	for _, n := range nodes {
 		keys = append(keys, nodeKey(n.ID))
+		for _, key := range graph.ClaimKeys(n.Properties) {
+			keys = append(keys, claimOf(n.ID, key))
+		}
 	}
 	for _, e := range edges {
 		keys = append(keys, edgeKey(e))
@@ -195,6 +206,59 @@ func (s *Store) insertOrigins(ctx context.Context, tx *sql.Tx, keys []elemKey, o
 		return fmt.Errorf("record origins: %w", err)
 	}
 	return nil
+}
+
+// late reports which elements of a write o's source has asserted since o, and whether a
+// newer snapshot of o's scope has been swept: what graph.OriginWriter asks of a write that
+// comes late. One that does not costs a look at the latest rows.
+func (s *Store) late(ctx context.Context, tx *sql.Tx, o graph.Origin, nodes []ontology.Node, edges []ontology.Edge) (map[elemKey]bool, bool, error) {
+	t, newest := s.provRef(), time.Now().Add(graph.ClockSlack)
+	var some, swept bool
+	// #nosec G202 -- t is two quoted identifiers built from a validated graph name
+	if err := tx.QueryRowContext(ctx, `SELECT
+			EXISTS (SELECT 1 FROM `+t+` WHERE source = $1 AND seen_at > $2 AND seen_at <= $3),
+			EXISTS (SELECT 1 FROM `+t+` WHERE kind = $4 AND a = '' AND source = $1 AND scope = $5
+				AND seen_at > $2 AND seen_at <= $3)`,
+		o.Source, o.Seen, newest, sweptKind, graph.WholeScope(o.Scope)).Scan(&some, &swept); err != nil {
+		return nil, false, fmt.Errorf("read origins: %w", err)
+	}
+	if !some || swept {
+		return nil, swept, nil
+	}
+	var kinds, as, bs, cs []string
+	add := func(k elemKey) {
+		kinds, as, bs, cs = append(kinds, k.kind), append(as, k.a), append(bs, k.b), append(cs, k.c)
+	}
+	for _, n := range nodes {
+		add(nodeKey(n.ID))
+		for key := range n.Properties {
+			if graph.IsClaim(key) {
+				add(claimOf(n.ID, key))
+			}
+		}
+	}
+	for _, e := range edges {
+		add(edgeKey(e))
+	}
+	// #nosec G202 -- t is two quoted identifiers built from a validated graph name
+	rows, err := tx.QueryContext(ctx, `SELECT o.kind, o.a, o.b, o.c
+		FROM unnest($1::text[], $2::text[], $3::text[], $4::text[]) AS u(kind, a, b, c)
+		JOIN `+t+` o ON o.kind = u.kind AND o.a = u.a AND o.b = u.b AND o.c = u.c
+		WHERE o.source = $5 AND o.seen_at > $6 AND o.seen_at <= $7`,
+		pq.Array(kinds), pq.Array(as), pq.Array(bs), pq.Array(cs), o.Source, o.Seen, newest)
+	if err != nil {
+		return nil, false, fmt.Errorf("read origins: %w", err)
+	}
+	defer rows.Close()
+	late := map[elemKey]bool{}
+	for rows.Next() {
+		var k elemKey
+		if err := rows.Scan(&k.kind, &k.a, &k.b, &k.c); err != nil {
+			return nil, false, err
+		}
+		late[k] = true
+	}
+	return late, false, rows.Err()
 }
 
 // forgetOrigins drops every provenance row of these elements - they left the graph by
@@ -258,6 +322,7 @@ func (s *Store) Sweep(ctx context.Context, source, scope string, taken time.Time
 		return graph.SweepStats{}, err
 	}
 	var stats graph.SweepStats
+	scopes := pq.Array(graph.SweptScopes(scope))
 	err := s.withAGE(ctx, func(tx *sql.Tx) error {
 		if err := s.lockForWrite(ctx, tx); err != nil {
 			return err
@@ -268,28 +333,37 @@ func (s *Store) Sweep(ctx context.Context, source, scope string, taken time.Time
 		if _, err := tx.ExecContext(ctx, `SET LOCAL enable_hashjoin = off`); err != nil {
 			return err
 		}
+		claims, err := s.unclaimed(ctx, tx, `p.source = $1 AND p.scope = ANY($2) AND p.seen_at < $3`,
+			`o.source = $1 AND o.scope = ANY($2) AND o.seen_at < $3`, source, scopes, taken)
+		if err != nil {
+			return err
+		}
 		t := s.provRef()
 		// #nosec G202 -- t is two quoted identifiers built from a validated graph name
 		rows, err := tx.QueryContext(ctx, `DELETE FROM `+t+` p
-			WHERE p.source = $1 AND p.scope = $2 AND p.seen_at < $3
+			WHERE p.source = $1 AND p.scope = ANY($2) AND p.seen_at < $3 AND p.kind IN ('n', 'e')
 			AND NOT EXISTS (SELECT 1 FROM `+t+` o WHERE o.kind = p.kind AND o.a = p.a AND o.b = p.b AND o.c = p.c
-				AND NOT (o.source = $1 AND o.scope = $2))
-			RETURNING p.kind, p.a, p.b, p.c`, source, scope, taken)
+				AND NOT (o.source = $1 AND o.scope = ANY($2) AND o.seen_at < $3))
+			RETURNING p.kind, p.a, p.b, p.c`, source, scopes, taken)
 		if err != nil {
 			return fmt.Errorf("sweep: %w", err)
 		}
 		var nodes, edges []elemKey
+		listed := map[elemKey]bool{} // one the scope's partial reads asserted too comes twice
 		for rows.Next() {
 			var k elemKey
 			if err := rows.Scan(&k.kind, &k.a, &k.b, &k.c); err != nil {
 				rows.Close()
 				return err
 			}
-			if k.kind == "n" {
+			switch {
+			case listed[k]:
+			case k.kind == "n":
 				nodes = append(nodes, k)
-			} else {
+			default:
 				edges = append(edges, k)
 			}
+			listed[k] = true
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
@@ -297,9 +371,12 @@ func (s *Store) Sweep(ctx context.Context, source, scope string, taken time.Time
 		}
 		// Rows of elements someone else still asserts: only this origin's claim goes.
 		// #nosec G202 -- t is two quoted identifiers built from a validated graph name
-		if _, err := tx.ExecContext(ctx, `DELETE FROM `+t+` WHERE source = $1 AND scope = $2 AND seen_at < $3`,
-			source, scope, taken); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+t+` WHERE source = $1 AND scope = ANY($2) AND seen_at < $3`,
+			source, scopes, taken); err != nil {
 			return fmt.Errorf("sweep: %w", err)
+		}
+		if err := s.insertOrigins(ctx, tx, []elemKey{{kind: sweptKind}}, graph.Origin{Source: source, Scope: scope, Seen: taken}); err != nil {
+			return err
 		}
 
 		gone := make(map[elemKey]bool, len(edges))
@@ -314,8 +391,8 @@ func (s *Store) Sweep(ctx context.Context, source, scope string, taken time.Time
 		if err := s.removeNodes(ctx, tx, nodes, gone, &stats); err != nil {
 			return err
 		}
-		if !stats.Removed() {
-			return nil
+		if stats.Claims, err = s.withdraw(ctx, tx, claims); err != nil || !stats.Removed() {
+			return err
 		}
 		if err := s.bumpRemovals(ctx, tx); err != nil {
 			return err
@@ -326,6 +403,81 @@ func (s *Store) Sweep(ctx context.Context, source, scope string, taken time.Time
 		return graph.SweepStats{}, err
 	}
 	return stats, nil
+}
+
+// unclaimed lists the claims (graph.ClaimKeys) that no origin upholds any more once the ones
+// that match are gone, by node id: p are the origins that go, o the same condition on any other.
+func (s *Store) unclaimed(ctx context.Context, tx *sql.Tx, p, o string, args ...any) (map[string][]string, error) {
+	t := s.provRef()
+	// #nosec G202 -- t is two quoted identifiers built from a validated graph name, p and o are written above
+	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT p.a, p.b FROM `+t+` p WHERE p.kind = 'c' AND `+p+`
+		AND NOT EXISTS (SELECT 1 FROM `+t+` o WHERE o.kind = 'c' AND o.a = p.a AND o.b = p.b AND NOT (`+o+`))`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("read claims: %w", err)
+	}
+	defer rows.Close()
+	claims := map[string][]string{}
+	for rows.Next() {
+		var id, key string
+		if err := rows.Scan(&id, &key); err != nil {
+			return nil, err
+		}
+		claims[id] = append(claims[id], key)
+	}
+	return claims, rows.Err()
+}
+
+// withdraw takes claims off the nodes that are still there, by node id, and returns how many it
+// took. Their origins are gone already. It writes through the table every label inherits from.
+func (s *Store) withdraw(ctx context.Context, tx *sql.Tx, claims map[string][]string) (int, error) {
+	if len(claims) == 0 {
+		return 0, nil
+	}
+	at, err := s.vertexIDs(ctx, tx, slices.Collect(maps.Keys(claims)))
+	if err != nil {
+		return 0, fmt.Errorf("withdraw claims: %w", err)
+	}
+	var gids []string
+	of := map[string][]string{} // the claims, by the vertex's own id
+	for id, found := range at {
+		for _, gid := range found {
+			gids, of[gid] = append(gids, gid), claims[id]
+		}
+	}
+	table := s.labelRef("_ag_label_vertex")
+	// #nosec G202 -- the table reference is two quoted identifiers built from a validated graph name
+	rows, err := tx.QueryContext(ctx, `SELECT v.id::text, v.properties::text
+		FROM unnest($1::text[]) AS u(id) JOIN `+table+` v ON v.id = u.id::graphid`, pq.Array(gids))
+	if err != nil {
+		return 0, fmt.Errorf("withdraw claims: %w", err)
+	}
+	defer rows.Close()
+	var u rowUpdates
+	taken := 0
+	for rows.Next() {
+		var gid, raw string
+		if err := rows.Scan(&gid, &raw); err != nil {
+			return 0, err
+		}
+		old, ok := decodeStored(raw)
+		if !ok {
+			continue // what it says cannot be read, and stays
+		}
+		changes, n := graph.Withdraw(old, of[gid])
+		p, err := renderProps(changes)
+		if err != nil {
+			return 0, err
+		}
+		u.add(gid, raw, p)
+		taken += n
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	if err := u.write(ctx, tx, table); err != nil {
+		return 0, fmt.Errorf("withdraw claims: %w", err)
+	}
+	return taken, nil
 }
 
 // The removals below are SQL, for the reason Prune's are: a Cypher DELETE scans the label

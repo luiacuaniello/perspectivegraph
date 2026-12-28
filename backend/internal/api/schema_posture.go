@@ -123,10 +123,10 @@ func (a *API) postureTypes(t *schemaTypes) {
 	postureType := graphql.NewObject(graphql.ObjectConfig{
 		Name: "Posture",
 		Fields: graphql.Fields{
-			"criticalPaths":    &graphql.Field{Type: graphql.Int, Description: "All critical paths found this pass (active + suppressed)."},
+			"criticalPaths":    &graphql.Field{Type: graphql.Int, Description: "All critical paths listed this pass (active + suppressed): the likeliest from each entry to each crown jewel and, after one that is suppressed or refuted, the next likeliest between the two."},
 			"activePaths":      &graphql.Field{Type: graphql.Int, Description: "Critical paths on the active board (not suppressed)."},
 			"suppressedPaths":  &graphql.Field{Type: graphql.Int, Description: "Critical paths an analyst has triaged off the board (accept-risk / false-positive / …)."},
-			"runtimeConfirmed": &graphql.Field{Type: graphql.Int},
+			"runtimeConfirmed": &graphql.Field{Type: graphql.Int, Description: "Active paths with a live runtime alert on them (see AttackPath.runtimeConfirmed)."},
 			"kevOnPaths":       &graphql.Field{Type: graphql.Int, Description: "Distinct KEV-listed CVEs sitting on a critical attack path."},
 			"policyViolations": &graphql.Field{Type: graphql.Int},
 			"nodes":            &graphql.Field{Type: graphql.Int},
@@ -194,7 +194,7 @@ func (a *API) postureTypes(t *schemaTypes) {
 		Fields: graphql.Fields{
 			"version":     &graphql.Field{Type: graphql.String, Description: "The graph write version the latest complete pass read: it moves when a pass over a changed graph is served, with its paths, risk and violations.", Resolve: field[analyzer.Status](func(s analyzer.Status) any { return strconv.FormatInt(s.Version, 10) })},
 			"passes":      &graphql.Field{Type: graphql.Int, Description: "The passes this replica has published: one replica's count, never comparable across replicas.", Resolve: field[analyzer.Status](func(s analyzer.Status) any { return int(s.Passes) })},
-			"fingerprint": &graphql.Field{Type: graphql.String, Description: "Poll this and refetch when it changes. It moves when the served pass changes, and on a database-backed graph it is the graph version that pass read - the same on every replica serving it, so a dashboard behind a load balancer does not refetch on every poll. Empty before the first pass.", Resolve: field[analyzer.Status](func(s analyzer.Status) any { return s.Fingerprint })},
+			"fingerprint": &graphql.Field{Type: graphql.String, Description: "Poll this and refetch when it changes. It moves when the served pass changes, and on a database-backed graph it is the graph version that pass read, followed by when the next live runtime alert stops counting and by a hash of the listed paths that are suppressed or refuted, if there are any - the same on every replica serving it, so a dashboard behind a load balancer does not refetch on every poll. Empty before the first pass.", Resolve: field[analyzer.Status](func(s analyzer.Status) any { return s.Fingerprint })},
 			"paths":       &graphql.Field{Type: graphql.Int, Resolve: field[analyzer.Status](func(s analyzer.Status) any { return s.Paths })},
 			"analyzedAt":  &graphql.Field{Type: graphql.String, Description: "When the latest complete pass read the graph (RFC 3339). prVerdict gets each pass before its risk simulation, so its analysedAt can be one pass ahead.", Resolve: field[analyzer.Status](func(s analyzer.Status) any { return s.AnalyzedAt.UTC().Format(time.RFC3339) })},
 			"prunedNodes": &graphql.Field{Type: graphql.Int, Description: "Lifetime stale nodes removed by the TTL pruner (0 when pruning is off).", Resolve: field[analyzer.Status](func(s analyzer.Status) any { return s.PrunedNodes })},
@@ -227,7 +227,7 @@ func (a *API) postureTypes(t *schemaTypes) {
 		Description: "One sample of the exposure trend over time.",
 		Fields: graphql.Fields{
 			"at":            &graphql.Field{Type: graphql.String, Resolve: field[history.PosturePoint](func(p history.PosturePoint) any { return p.At.UTC().Format(time.RFC3339) })},
-			"criticalPaths": &graphql.Field{Type: graphql.Int, Resolve: field[history.PosturePoint](func(p history.PosturePoint) any { return p.CriticalPaths })},
+			"criticalPaths": &graphql.Field{Type: graphql.Int, Description: "Critical paths at that time, one from each entry to each crown jewel: suppressing or refuting a path does not move it.", Resolve: field[history.PosturePoint](func(p history.PosturePoint) any { return p.CriticalPaths })},
 			"riskPct":       &graphql.Field{Type: graphql.Float, Description: "P(any crown jewel compromised) × 100 at that time.", Resolve: field[history.PosturePoint](func(p history.PosturePoint) any { return p.RiskPct })},
 		},
 	})
@@ -237,15 +237,15 @@ func (a *API) postureTypes(t *schemaTypes) {
 		Description: "The temporal view: the exposure trend plus MTTR and open-path aging - what a point-in-time scanner can't tell you.",
 		Fields: graphql.Fields{
 			"trend":         &graphql.Field{Type: graphql.NewList(posturePointType), Resolve: field[historyView](func(h historyView) any { return h.Trend })},
-			"openPaths":     &graphql.Field{Type: graphql.Int, Resolve: field[historyView](func(h historyView) any { return h.Stats.OpenPaths })},
-			"resolvedPaths": &graphql.Field{Type: graphql.Int, Resolve: field[historyView](func(h historyView) any { return h.Stats.ResolvedPaths })},
-			"mttrSeconds": &graphql.Field{Type: graphql.Float, Description: "Mean time-to-remediate: average seconds a resolved path stayed open. Null when nothing has resolved yet.", Resolve: field[historyView](func(h historyView) any {
+			"openPaths":     &graphql.Field{Type: graphql.Int, Description: "The paths the last recorded pass listed. A path that a likelier one between the same two assets hides is open too, and keeps its age; it is not counted here.", Resolve: field[historyView](func(h historyView) any { return h.Stats.OpenPaths })},
+			"resolvedPaths": &graphql.Field{Type: graphql.Int, Description: "How often a path was resolved. One that came back and was resolved again counts twice.", Resolve: field[historyView](func(h historyView) any { return h.Stats.ResolvedPaths })},
+			"mttrSeconds": &graphql.Field{Type: graphql.Float, Description: "Mean time-to-remediate: the seconds a path stayed open until it was resolved, averaged over every time that happened. Null when nothing has resolved yet.", Resolve: field[historyView](func(h historyView) any {
 				if h.Stats.MTTRCount == 0 {
 					return nil
 				}
 				return h.Stats.MTTRSeconds
 			})},
-			"oldestOpenSince": &graphql.Field{Type: graphql.String, Description: "first_seen of the longest-open path (RFC3339); null when nothing is open.", Resolve: field[historyView](func(h historyView) any {
+			"oldestOpenSince": &graphql.Field{Type: graphql.String, Description: "first_seen of the longest-open path, listed or hidden (RFC3339); null when nothing is open.", Resolve: field[historyView](func(h historyView) any {
 				if h.Stats.OldestOpenSince == nil {
 					return nil
 				}
@@ -375,7 +375,7 @@ func (a *API) postureQueries(t *schemaTypes) graphql.Fields {
 		},
 		"ingestCoverage": &graphql.Field{
 			Type:        graphql.NewList(ingestSourceType),
-			Description: "What this engine has actually been fed, per collector, most recent first. Read it beside an empty board: 'no attack path' means none in what was ingested, and this says what that was - and which sources have gone quiet.",
+			Description: "What this engine has been fed since it started, per collector and per connector, most recent first. Read it beside an empty board: 'no attack path' means none in what was ingested, and this says what that was - which sources have gone quiet, and which connectors fail. The list starts empty with the engine: after a restart a source is in it again from its next report or run. With several replicas it is the list of the one that answers: each has the reports it received itself, and the one that runs the connectors has those.",
 			Resolve: func(p graphql.ResolveParams) (any, error) {
 				return a.view(p.Context).feeds(), nil
 			},

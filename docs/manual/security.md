@@ -456,7 +456,8 @@ Beyond the container surface, the backend itself is built defensively:
   than any application and name nothing.
 - **Fail-loud persistence.** `GRAPH_STRICT=true` refuses to start if the graph's
   PostgreSQL is unreachable instead of silently falling back to the non-persistent in-memory
-  store. Events that exhaust redelivery go to a **dead-letter stream**, not the void.
+  store. An event that cannot be written is tried again for an hour, and then goes to a
+  **dead-letter stream**, not the void.
 - **Large estates arrive whole.** An event over the bus's message limit (1 MiB on a
   default NATS) is split into chunks, nodes first; a large cluster or account used to be
   refused at ingest with a 502. The ingest response names the request's batch, and

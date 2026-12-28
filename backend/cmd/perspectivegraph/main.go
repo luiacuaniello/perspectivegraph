@@ -471,7 +471,11 @@ func run(parent context.Context, cfg config.Config) error {
 	// ── Agentless connectors (optional; PULL from external systems) ──
 	// Leader-only, so replicas don't multiply API calls. Feeds the same bus as the
 	// push webhooks, so the whole downstream pipeline is reused.
-	connSched := buildConnectors(ctx, cfg, bus, elector)
+	// One store shared by the ingest path and the connectors (which record what arrived)
+	// and the API (which reports it), so an empty board can say what it was actually built
+	// from.
+	coverageStore := coverage.New().WithStaleAfter(cfg.CoverageStaleAfter)
+	connSched := buildConnectors(ctx, cfg, bus, elector, coverageStore)
 	if connSched.Enabled() {
 		slog.Info("agentless connectors enabled", "interval", cfg.ConnectorInterval)
 	}
@@ -500,6 +504,9 @@ func run(parent context.Context, cfg config.Config) error {
 	if err := startKEVHoldout(ctx, cfg, intel, govDB, validationStore, manager, analyzerSvc.Holds); err != nil {
 		return err
 	}
+	if intel.Enabled() {
+		go refreshIntel(ctx, normalizer, manager, analyzerSvc.Holds)
+	}
 	// Sample the calibration trend each analyzer pass, so the dashboard can show the
 	// evidence accumulating over a calibration program (Brier/ECE/samples over time).
 	analyzerSvc.WithCalibrator(func(tenant string) (float64, float64, int) {
@@ -510,10 +517,7 @@ func run(parent context.Context, cfg config.Config) error {
 		}
 		return c.Brier, c.ECE, c.Samples
 	})
-
-	// One store shared by the ingest path (which records what arrived) and the API
-	// (which reports it), so an empty board can say what it was actually built from.
-	coverageStore := coverage.New().WithStaleAfter(cfg.CoverageStaleAfter)
+	analyzerSvc.WithDecisions(decidedRoutes(suppressStore, validationStore))
 
 	// The bus is a GatePublisher: a report naming a commit takes the gate lane.
 	var _ ingestion.GatePublisher = bus
@@ -644,7 +648,7 @@ func auditAnchors(ctx context.Context, log *audit.PGLog, every time.Duration, el
 // a name that is none, stays in the scheduler and fails every run with the reason, so that
 // GET /connectors, the metrics and the shipped alert say that it reads nothing. The
 // scheduler is a no-op when nothing is enabled.
-func buildConnectors(ctx context.Context, cfg config.Config, pub connector.Publisher, elector connector.Leader) *connector.Scheduler {
+func buildConnectors(ctx context.Context, cfg config.Config, pub connector.Publisher, elector connector.Leader, cov *coverage.Store) *connector.Scheduler {
 	var conns []connector.Connector
 	failing := func(name string, err error) {
 		slog.Error("connector cannot start, so it reads nothing", "connector", name, "err", err)
@@ -696,6 +700,7 @@ func buildConnectors(ctx context.Context, cfg config.Config, pub connector.Publi
 	return connector.NewScheduler(pub, cfg.ConnectorInterval, conns...).
 		WithLeader(elector).
 		WithTenant(cfg.ConnectorTenant).
+		WithCoverage(cov).
 		WithTimeout(cfg.ConnectorTimeout)
 }
 

@@ -150,18 +150,10 @@ func (v view) shownPaths() []analyzer.AttackPath {
 		slog.Warn("attack paths shown without their test verdicts", "err", err)
 		return paths
 	}
-	latest := make(map[string]analyzer.Verdict, len(records))
-	for _, r := range records { // newest first: the first verdict per path is its current one
-		if r.PathID == "" || r.Outcome == validation.Missed {
-			continue
-		}
-		if _, seen := latest[r.PathID]; !seen {
-			latest[r.PathID] = analyzer.Verdict{Outcome: string(r.Outcome), Source: r.Source}
-		}
-	}
+	current := validation.Current(records)
 	return analyzer.ApplyVerdicts(paths, func(id string) (analyzer.Verdict, bool) {
-		v, ok := latest[id]
-		return v, ok
+		r, ok := current[id]
+		return analyzer.Verdict{Outcome: string(r.Outcome), Source: r.Source}, ok
 	})
 }
 
@@ -328,7 +320,17 @@ func (v view) attribution() string {
 // nothing, so it is the tenant's whatever the caller's applications.
 func (v view) violationCount() int { return len(v.a.analyzer.Violations(v.tenant)) }
 
-func (v view) feeds() []coverage.Source { return v.a.coverage.Snapshot(v.tenant) }
+// feeds is what the tenant's graph was built from. Why a connector fails can name accounts
+// and roles, so a caller limited to some applications learns only that it does.
+func (v view) feeds() []coverage.Source {
+	out := v.a.coverage.Snapshot(v.tenant)
+	if v.restricted() {
+		for i := range out {
+			out[i].Error = ""
+		}
+	}
+	return out
+}
 
 // batch is the progress of an ingest batch the caller's tenant sent. Another tenant's, like
 // an unknown id, is not there: the caller learns nothing about it.

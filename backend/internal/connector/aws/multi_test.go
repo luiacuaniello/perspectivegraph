@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 
@@ -126,6 +128,7 @@ func TestOneBadAccountDoesNotSinkTheOthers(t *testing.T) {
 		!strings.Contains(err.Error(), roleOne) || !strings.Contains(err.Error(), roleThree) || strings.Contains(err.Error(), roleTwo) {
 		t.Errorf("err = %v, want the failing accounts reported, by their roles", err)
 	}
+	slices.Sort(told) // the accounts are read at the same time
 	if want := []string{"222222222222", "333333333333"}; !slices.Equal(told, want) {
 		t.Errorf("the feeds handed over are of the accounts %q, want %q", told, want)
 	}
@@ -140,6 +143,45 @@ func TestOneBadAccountDoesNotSinkTheOthers(t *testing.T) {
 	if machines != 2 {
 		t.Errorf("got %d machines, want the healthy account's and the one of the account read in part", machines)
 	}
+}
+
+// slowTransport is an account that has not answered when the time of a pass is over.
+type slowTransport struct{ stubTransport }
+
+func (slowTransport) Fetch(ctx context.Context, _ Feed) ([]byte, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// An account that takes all the time a pass has costs the others nothing. Where there are too
+// many of them, the next pass begins with the accounts this one did not get to.
+func TestASlowAccountDoesNotKeepTheOthersFromBeingRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pass := func(m *multiConnector) (read bool, late string) {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+			defer cancel()
+			evs, err := m.Collect(ctx)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("err = %v, want the time to be over", err)
+			}
+			return len(evs) > 0, err.Error()
+		}
+		quick := New(stubTransport{account: "222222222222", network: oneInstance})
+		quick.role = roleTwo
+		slow := New(slowTransport{stubTransport{account: "111111111111"}})
+		slow.role = roleOne
+
+		if read, late := pass(&multiConnector{accounts: []*Connector{slow, quick}}); !read || !strings.Contains(late, roleOne) || strings.Contains(late, roleTwo) {
+			t.Errorf("the account after a slow one read = %v, late: %s", read, late)
+		}
+
+		m := &multiConnector{accounts: append(slices.Repeat([]*Connector{slow}, accountsAtOnce), quick)}
+		for n, want := range []bool{false, true} {
+			if read, late := pass(m); read != want || strings.Contains(late, roleTwo) == want {
+				t.Errorf("pass %d: the account after %d slow ones read = %v, want %v; late: %s", n+1, accountsAtOnce, read, want, late)
+			}
+		}
+	})
 }
 
 // Mode is what an operator reads in GET /connectors. "sdk" alone would not tell them

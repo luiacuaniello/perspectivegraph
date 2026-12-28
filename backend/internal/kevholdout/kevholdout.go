@@ -199,7 +199,7 @@ func NewRunner(intel threatintel.Source, store Holdout, sink Sink, window time.D
 type Result struct {
 	Sealed    int // new forecasts opened
 	Graded    int // forecasts that came due and were filed as verdicts
-	Exploited int // of those, how many had entered KEV
+	Exploited int // of those, how many had entered KEV within the window
 }
 
 // Run performs one pass over cves: grade whatever has matured, then seal new forecasts.
@@ -232,10 +232,20 @@ func (r *Runner) Run(ctx context.Context, tenant string, cves []string) (Result,
 	// ── grade what has come due ───────────────────────────────────────────────
 	for cve, snap := range due {
 		in := intel[cve]
-		outcome := validation.Refuted
+		if !in.KEVRead {
+			continue // nobody knows yet: the forecast waits for a pass that can read KEV
+		}
+		// The question is whether it entered KEV within the window, and a pass may come long
+		// after its end: the engine was off, or KEV could not be read.
+		outcome, found := validation.Refuted, "not in KEV"
 		if in.KEV {
-			outcome = validation.Confirmed
-			res.Exploited++
+			outcome, found = validation.Confirmed, "in KEV"
+			if day := in.KEVAdded; !day.IsZero() {
+				found += " since " + day.Format(time.DateOnly)
+				if day.After(snap.SealedAt.Add(r.window)) {
+					outcome, found = validation.Refuted, found+", after the window"
+				}
+			}
 		}
 		rec := validation.Record{
 			ID:             verdictID(tenant, snap),
@@ -247,8 +257,8 @@ func (r *Runner) Run(ctx context.Context, tenant string, cves []string) (Result,
 			PredictedScore: snap.Predicted,
 			WeightBasis:    snap.Basis,
 			TestedAt:       now,
-			Evidence: fmt.Sprintf("sealed %s, graded after %s: %s KEV at grading time",
-				snap.SealedAt.UTC().Format(time.RFC3339), r.window, boolWord(in.KEV)),
+			Evidence: fmt.Sprintf("sealed %s, graded after %s: %s",
+				snap.SealedAt.UTC().Format(time.RFC3339), r.window, found),
 		}
 		if _, err := r.sink.Put(ctx, rec); err != nil {
 			// A failed file must not drop the forecast: leaving it pending means the
@@ -258,13 +268,16 @@ func (r *Runner) Run(ctx context.Context, tenant string, cves []string) (Result,
 		}
 		r.store.drop(tenant, cve)
 		res.Graded++
+		if outcome == validation.Confirmed {
+			res.Exploited++
+		}
 	}
 
 	// ── seal new forecasts ────────────────────────────────────────────────────
 	for _, cve := range cves {
-		in, ok := intel[cve]
-		if !ok {
-			continue // no intel: nothing to forecast from
+		in := intel[cve]
+		if !in.KEVRead {
+			continue // it may be in KEV already
 		}
 		// A CVE already in KEV has no forecast left to make - the event has happened.
 		// Sealing it would re-import the circularity this package exists to avoid.
@@ -298,13 +311,6 @@ func (r *Runner) Run(ctx context.Context, tenant string, cves []string) (Result,
 func verdictID(tenant string, snap Snapshot) string {
 	sum := sha256.Sum256([]byte(tenant + "\x00" + snap.CVE + "\x00" + snap.SealedAt.UTC().Format(time.RFC3339Nano)))
 	return "vd-" + hex.EncodeToString(sum[:6])
-}
-
-func boolWord(b bool) string {
-	if b {
-		return "in"
-	}
-	return "not in"
 }
 
 func dedupe(in []string) []string {

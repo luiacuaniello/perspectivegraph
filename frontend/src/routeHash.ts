@@ -5,9 +5,9 @@ import type { View } from "./components/Navigation";
 // a chat, and "open the dashboard and find the third route to payments-admin" is not a
 // link anyone follows.
 //
-// Path ids are stable: the engine derives them from the route itself, so the same route
-// keeps its id across analyses and restarts, and a link stays good for as long as the
-// route stays open.
+// Path ids are stable: the engine derives them from the assets on the route, a pod by the
+// workload that runs it, so the same route keeps its id across analyses, restarts and
+// rollouts, and a link stays good for as long as the route is listed.
 //
 // The verdict page names a commit instead: #verdict/<owner>/<repo>/<sha>, the link a
 // merge-gate commit status carries. A GitLab project path has more segments than two;
