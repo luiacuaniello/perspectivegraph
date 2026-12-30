@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/impact"
@@ -61,29 +60,24 @@ func (g *gitlabPoster) notesURL(ref prRef) string {
 		g.cfg.BaseURL, url.PathEscape(ref.slug), ref.number)
 }
 
-// find pages through every note on the MR looking for the marker (same
-// rationale as the GitHub poster: the marker may sit beyond the first page).
-func (g *gitlabPoster) find(ctx context.Context, ref prRef, marker string) (string, error) {
-	for page := 1; page <= maxCommentPages; page++ {
-		pageURL := fmt.Sprintf("%s?per_page=100&page=%d", g.notesURL(ref), page)
-		var notes []glNote
-		if err := requestJSON(ctx, g.http, http.MethodGet, pageURL, g.headers(), nil, &notes); err != nil {
-			return "", err
-		}
-		for _, n := range notes {
-			if strings.Contains(n.Body, marker) {
-				return strconv.FormatInt(n.ID, 10), nil
+// list pages through every comment on the MR (same rationale as the GitHub poster: the marker may
+// sit beyond the first page), the oldest first, as GitHub gives them. What GitLab notes by itself,
+// such as a new commit, stays out: it takes any number of those.
+func (g *gitlabPoster) list(ctx context.Context, ref prRef, each func(commentID, body string)) error {
+	return pages(ctx, g.http, g.notesURL(ref)+"?sort=asc&activity_filter=only_comments&per_page=100", g.headers(),
+		func(h http.Header, notes int) bool {
+			if next := h.Values("X-Next-Page"); len(next) > 0 {
+				return next[0] != ""
 			}
-		}
-		if len(notes) < 100 {
-			break // last page
-		}
-	}
-	return "", nil
+			return notes > 0
+		},
+		func(n glNote) { each(strconv.FormatInt(n.ID, 10), n.Body) })
 }
 
-func (g *gitlabPoster) create(ctx context.Context, ref prRef, body string) error {
-	return requestJSON(ctx, g.http, http.MethodPost, g.notesURL(ref), g.headers(), map[string]string{"body": body}, nil)
+func (g *gitlabPoster) create(ctx context.Context, ref prRef, body string) (string, error) {
+	var made glNote
+	err := requestJSON(ctx, g.http, http.MethodPost, g.notesURL(ref), g.headers(), map[string]string{"body": body}, &made)
+	return strconv.FormatInt(made.ID, 10), err
 }
 
 func (g *gitlabPoster) update(ctx context.Context, ref prRef, commentID, body string) error {

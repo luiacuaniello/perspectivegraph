@@ -153,6 +153,9 @@ func TestPolicyEvaluationEndToEnd(t *testing.T) {
 		if e.Properties["resource_scoped"] != true {
 			t.Error("resource-scoped grant must carry resource_scoped=true")
 		}
+		if got, _ := e.Properties[ontology.PropUnverified].(string); !strings.HasPrefix(got, "it is allowed on some resources only") {
+			t.Errorf("what is open about the edge reads %q", got)
+		}
 	})
 
 	t.Run("resource-scoped deny is ignored (over-report, never miss)", func(t *testing.T) {
@@ -219,6 +222,9 @@ func TestPolicyShapesTheReaderUsedToMisread(t *testing.T) {
 		}
 		if got, _ := e.Properties[propDenyConditional].(bool); got != c.conditional {
 			t.Errorf("%s: %s = %v, want %v", c.name, propDenyConditional, got, c.conditional)
+		}
+		if got, _ := e.Properties[ontology.PropUnverified].(string); strings.HasPrefix(got, "a Deny blocks it under a condition") != c.conditional {
+			t.Errorf("%s: what is open about the edge reads %q", c.name, got)
 		}
 	}
 }

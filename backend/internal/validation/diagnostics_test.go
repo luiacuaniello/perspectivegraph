@@ -2,7 +2,10 @@ package validation
 
 import (
 	"context"
+	"fmt"
 	"math"
+	"math/rand/v2"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -44,6 +47,55 @@ func TestRecalibrateOnFewPointsPromisesNothingItCannotKeep(t *testing.T) {
 	}
 }
 
+// Weights repeat, so scores do. Of ten routes at 0.72, half of them real, the published map
+// said 0.72 → 0 and 0.72 → 1, or 0.72 → 0.5, by which had been tested first, and the recalibrated
+// Brier was 0.50 or 0.31.
+func TestTheReportDoesNotDependOnTheOrderOfTheTests(t *testing.T) {
+	rng := rand.New(rand.NewPCG(7, 7))
+	report := func(recs []Record) Calibration {
+		t.Helper()
+		cal := calibrationOf(recs, true)
+		for i, pt := range cal.RecalibrationMap {
+			if i > 0 && pt.Score-cal.RecalibrationMap[i-1].Score < sameScore {
+				t.Fatalf("%d outcomes: the map gives the score %v twice: %v", len(recs), pt.Score, cal.RecalibrationMap)
+			}
+		}
+		return cal
+	}
+	routes := func(n int, of func(i int) Record) []Record {
+		recs := make([]Record, n)
+		for i := range recs {
+			recs[i] = of(i)
+			recs[i].PathID, recs[i].Source = fmt.Sprintf("ap-%d", i), "t"
+		}
+		return recs
+	}
+	twins := routes(10, func(i int) Record { return Record{PredictedScore: 0.72, Outcome: []Outcome{Refuted, Confirmed}[i/5]} })
+	if m := report(twins).RecalibrationMap; len(m) != 1 || math.Abs(m[0].Score-0.72) > 1e-9 || m[0].Calibrated != 0.5 {
+		t.Errorf("ten routes at 0.72, five of them real: %v, want 0.72 → 0.5", m)
+	}
+	hops := []float64{0.9, 0.8, 0.7, 0.6}
+	blocks, _ := fitIsotonic([]calSample{{p: 0.72, y: 0}, {p: 0.95, y: 1}})
+	if p := hops[0] * hops[1]; p == 0.72 || predictIsotonic(blocks, p) != 0 {
+		t.Errorf("a score of %v is predicted at %v, want the 0 of 0.72", p, predictIsotonic(blocks, p))
+	}
+	for range 50 {
+		recs := routes(30, func(int) Record {
+			score := 1.0
+			for _, i := range rng.Perm(len(hops))[:2+rng.IntN(2)] { // the same product, in any order
+				score *= hops[i]
+			}
+			return Record{PredictedScore: score, Outcome: []Outcome{Refuted, Partial, Confirmed}[rng.IntN(3)], Hops: 2 + rng.IntN(4),
+				WeightBasis: []string{"kev", "epss", "heuristic"}[rng.IntN(3)], CorrelatedHops: rng.IntN(2) == 0}
+		})
+		want := report(recs)
+		rng.Shuffle(len(recs), func(i, j int) { recs[i], recs[j] = recs[j], recs[i] })
+		if got := report(recs); !reflect.DeepEqual(got, want) {
+			t.Fatalf("the same tests in another order:\n%+v\nfirst\n%+v", got, want)
+		}
+	}
+}
+
 func TestRecalibrateCVNotFooledByNoise(t *testing.T) {
 	// Outcomes are a hash bit of the index, uncorrelated with the predicted score:
 	// there is no learnable signal, so an HONEST recalibrated Brier must stay near the
@@ -64,6 +116,45 @@ func TestRecalibrateCVNotFooledByNoise(t *testing.T) {
 	brier2, _ := recalibrate(samples)
 	if brier != brier2 {
 		t.Errorf("recalibrate not deterministic: %.6f vs %.6f", brier, brier2)
+	}
+}
+
+// A correction per evidence basis is measured like the one for all: on outcomes it has not
+// seen. Here each basis has one outcome, so without that outcome nothing is known of the basis,
+// and the raw score stands.
+func TestTheBasisCorrectionIsNotMeasuredOnItsOwnOutcomes(t *testing.T) {
+	samples := []calSample{{p: 0.2, y: 0, basis: "kev"}, {p: 0.4, y: 1, basis: "epss"}, {p: 0.6, y: 0, basis: "cvss"}, {p: 0.8, y: 1, basis: "heuristic"}}
+	raw := calibrationStats(samples).brier
+	if byBasis, _, _ := recalibrateByBasis(samples); math.Abs(byBasis-raw) > 1e-12 {
+		t.Errorf("a curve per basis reaches Brier %.4f on four outcomes, want the raw %.4f: nothing was learned about any of them", byBasis, raw)
+	}
+}
+
+// These outcomes are drawn from the scores themselves and the bases by lot, so there is nothing
+// to correct. By chance each basis still looks a little off, and the report named the basis as the
+// cause in nine sets of ten with a dozen outcomes, and in two of three with thirty.
+func TestABasisThatMeansNothingIsNotBlamed(t *testing.T) {
+	const sets = 300
+	bases := []string{"epss", "cvss", "heuristic"}
+	for _, tc := range []struct{ outcomes, atMost int }{{8, 0}, {12, 0}, {20, 0}, {29, 0}, {30, sets / 10}, {50, sets / 20}} {
+		rng := rand.New(rand.NewPCG(1, uint64(tc.outcomes)))
+		blamed := 0
+		for range sets {
+			samples := make([]calSample, tc.outcomes)
+			for i := range samples {
+				samples[i] = calSample{p: 0.05 + 0.9*rng.Float64(), basis: bases[rng.IntN(len(bases))]}
+				if rng.Float64() < samples[i].p {
+					samples[i].y = 1
+				}
+			}
+			if strings.HasPrefix(computeCalibration(samples, nil, true).Diagnosis, "per-basis") {
+				blamed++
+			}
+		}
+		if blamed > tc.atMost {
+			t.Errorf("%d outcomes: a correction per basis is advised in %d of %d sets that need none, want at most %d", tc.outcomes, blamed, sets, tc.atMost)
+		}
+		t.Logf("%d outcomes: advised in %d of %d", tc.outcomes, blamed, sets)
 	}
 }
 

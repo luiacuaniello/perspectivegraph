@@ -129,12 +129,13 @@ func TestSDKReadsLambdaAndECS(t *testing.T) {
 	}
 }
 
-// busyLambda has forty functions, over two pages, and gives no URL before answer is closed.
+// busyLambda has forty functions, over two pages. It gives no URL before answer is closed, and
+// that of the function whose policy it refuses before refusal is.
 type busyLambda struct {
 	fakeLambda
-	asked  atomic.Int32
-	answer chan struct{}
-	refuse string // the function whose policy is refused
+	asked           atomic.Int32
+	refusal, answer chan struct{}
+	refuse          string // the function whose policy is refused
 }
 
 func (*busyLambda) ListFunctions(_ context.Context, in *lambda.ListFunctionsInput, _ ...func(*lambda.Options)) (*lambda.ListFunctionsOutput, error) {
@@ -151,7 +152,11 @@ func (*busyLambda) ListFunctions(_ context.Context, in *lambda.ListFunctionsInpu
 
 func (b *busyLambda) GetFunctionUrlConfig(_ context.Context, in *lambda.GetFunctionUrlConfigInput, _ ...func(*lambda.Options)) (*lambda.GetFunctionUrlConfigOutput, error) {
 	b.asked.Add(1)
-	<-b.answer
+	if aws.ToString(in.FunctionName) == fnArn+b.refuse {
+		<-b.refusal
+	} else {
+		<-b.answer
+	}
 	return &lambda.GetFunctionUrlConfigOutput{AuthType: lambdatypes.FunctionUrlAuthTypeNone, FunctionUrl: aws.String("https://" + aws.ToString(in.FunctionName))}, nil
 }
 
@@ -167,7 +172,7 @@ func (b *busyLambda) GetPolicy(_ context.Context, in *lambda.GetPolicyInput, _ .
 func TestFunctionsAreReadAFewAtATime(t *testing.T) {
 	read := func(b *busyLambda) (raw []byte, err error) {
 		synctest.Test(t, func(t *testing.T) {
-			b.answer = make(chan struct{})
+			b.refusal, b.answer = make(chan struct{}), make(chan struct{})
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
@@ -177,6 +182,8 @@ func TestFunctionsAreReadAFewAtATime(t *testing.T) {
 			if n := b.asked.Load(); n != functionsAtOnce {
 				t.Errorf("%d functions are read at the same time, want %d", n, functionsAtOnce)
 			}
+			close(b.refusal)
+			synctest.Wait() // for what comes after the one that is refused
 			close(b.answer)
 			<-done
 		})
@@ -199,13 +206,13 @@ func TestFunctionsAreReadAFewAtATime(t *testing.T) {
 		}
 	}
 
-	b := &busyLambda{refuse: "f05"}
+	b := &busyLambda{refuse: "f00"}
 	raw, err = read(b)
-	if !errors.Is(err, errRefused) || !strings.Contains(err.Error(), "policy of f05") || raw != nil {
+	if !errors.Is(err, errRefused) || !strings.Contains(err.Error(), "policy of f00") || raw != nil {
 		t.Errorf("a function whose policy is refused: %d bytes, err = %v", len(raw), err)
 	}
-	if asked := b.asked.Load(); asked == 40 {
-		t.Error("the other functions were all read after the one that failed")
+	if n := b.asked.Load(); n != functionsAtOnce {
+		t.Errorf("%d functions were read, want %d: none after the one that failed", n, functionsAtOnce)
 	}
 }
 

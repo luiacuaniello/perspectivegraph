@@ -125,7 +125,8 @@ func TestAReadWithAnythingDifferentIsRecordedAtOnce(t *testing.T) {
 	}
 }
 
-// Only the actions given are folded: a write, an export, a denial is one record per event.
+// Only the actions given are folded: a write, an export, a credential turned away is one record
+// per event.
 func TestOnlyTheReadsAreFolded(t *testing.T) {
 	r, next, _ := folding(t)
 	for i := 0; i < 3; i++ {
@@ -134,6 +135,30 @@ func TestOnlyTheReadsAreFolded(t *testing.T) {
 	}
 	if got := next.all(); len(got) != 6 {
 		t.Fatalf("%d of 6 records went through", len(got))
+	}
+}
+
+// A write refused for the caller's role is folded like a read: a script that goes on asking
+// would otherwise add a record each time, as fast as the rate limit lets it. Another path, or
+// another caller, is another refusal.
+func TestTheSameRefusedWriteIsOneRecordAWindow(t *testing.T) {
+	r, next, _ := folding(t)
+	refused := func(subject, path string) {
+		r.Record(context.Background(), "auth.deny", subject, "viewer", "acme",
+			map[string]any{"reason": "write_forbidden", "method": "POST", "path": path, "remote": "203.0.113.9"})
+	}
+	for i := 0; i < 5; i++ {
+		refused("token:ab12", "/suppressions")
+	}
+	refused("token:ab12", "/tickets")
+	refused("token:cd34", "/suppressions")
+	if got := next.all(); len(got) != 3 {
+		t.Fatalf("%d records, want one for each of the 3 refusals that differ", len(got))
+	}
+	r.flush(false)
+	got := next.all()
+	if len(got) != 4 || got[3].action != "auth.deny" || got[3].fields["repeats"] != 4 || got[3].fields["path"] != "/suppressions" {
+		t.Fatalf("after the window %+v, want one more record that counts the 4 repeats", got[3:])
 	}
 }
 

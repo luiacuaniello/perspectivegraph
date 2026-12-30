@@ -100,6 +100,9 @@ func openIn(snap graph.Snapshot, routes map[string]string) map[string]bool {
 		}
 	}
 	for _, e := range snap.Edges {
+		if !e.Type.Walkable() {
+			continue
+		}
 		leg := hopLeg(keys.of(e.From), keys.of(e.To))
 		if there, ok := hops[leg]; ok {
 			hops[leg] = append(there, hop{e.From, e.To})

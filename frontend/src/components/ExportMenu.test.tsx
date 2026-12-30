@@ -19,6 +19,12 @@ describe("ExportMenu", () => {
     ]);
   });
 
+  it("says that the files do not follow the Scope menu beside it", () => {
+    render(<ExportMenu canExport showPlayground={false} />);
+    fireEvent.click(screen.getByRole("button", { name: "Export" }));
+    expect(screen.getByRole("menu")).toHaveTextContent("Both files have every path you can see, whatever Scope is chosen.");
+  });
+
   it("saves the one that is chosen, then closes", async () => {
     const download = vi.spyOn(client, "downloadExport").mockResolvedValue();
     render(<ExportMenu canExport showPlayground={false} />);
@@ -37,6 +43,16 @@ describe("ExportMenu", () => {
     fireEvent.click(screen.getByRole("button", { name: "Export" }));
     fireEvent.click(screen.getByRole("button", { name: "Export" }));
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("gives the engine's reason when there is nothing to export yet", async () => {
+    const why = 'nothing has been analysed yet for tenant "default"';
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: why, code: "not_analysed" }), { status: 503 })));
+    render(<ExportMenu canExport showPlayground={false} />);
+    fireEvent.click(screen.getByRole("button", { name: "Export" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /OSCAL/ }));
+    expect((await screen.findByRole("alert")).textContent).toBe(`Not saved: ${why}`);
+    vi.unstubAllGlobals();
   });
 
   it("prepares one file at a time, and says that it does", async () => {

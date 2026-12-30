@@ -12,7 +12,8 @@ import {
 } from "../api/client";
 import { beginSignIn, finishSignIn } from "../auth/signIn";
 import { AlertTriangleIcon, InfoIcon } from "./icons";
-import { ReadOnlyContext, writeRestriction } from "../auth/readOnly";
+import { AppsContext, EVERY_APP } from "../auth/apps";
+import { OpenApiContext, ReadOnlyContext, writeRestriction } from "../auth/readOnly";
 
 // OpenInstanceBanner is the only place an unauthenticated instance says so to a human.
 // The backend logs a warning at startup and /auth/config reports authRequired: false, but
@@ -196,7 +197,11 @@ export default function LoginGate({ children }: { children: ReactNode }) {
         <div className="flex h-full flex-col">
           {open && !published && <OpenInstanceBanner />}
           {published && <ReadOnlyNotice />}
-          <div className="min-h-0 flex-1">{children}</div>
+          <div className="min-h-0 flex-1">
+            <OpenApiContext.Provider value={open && !published}>
+              <AppsContext.Provider value={me?.apps ?? EVERY_APP}>{children}</AppsContext.Provider>
+            </OpenApiContext.Provider>
+          </div>
         </div>
       </ReadOnlyContext.Provider>
     );

@@ -260,6 +260,14 @@ var (
 		Help: "Events emitted by agentless connectors, by source.",
 	}, []string{"source"})
 
+	// OutboundFailures counts what another system did not take, by kind: a drift alert, a
+	// ticket, a comment on a pull or merge request, a commit status. The finding is on the
+	// board all the same; that nobody was told of it showed in the log alone.
+	OutboundFailures = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "perspectivegraph_outbound_failures_total",
+		Help: "Attempts to tell another system something that failed, by kind: alert (a drift alert), ticket, comment (on a pull or merge request) or status (of a commit).",
+	}, []string{"kind"})
+
 	// TracingSpans counts the sampled spans the tracer handled, when tracing is on: a
 	// trace viewer cannot show what it never received, so the losses are counted here.
 	TracingSpans = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -280,7 +288,7 @@ func init() {
 		AnalyzerSnapshotSeconds, AnalyzerSnapshots, AnalyzerTenants, AnalyzerChecks, AnalyzerPassesLoaded,
 		GraphPrunedNodes, GraphPrunedEdges, GraphPendingEdges, GraphSwept, GraphSweeps, AuditPrunedRecords,
 		AuditWriteFailures, HTTPRequests, APIHeavyRefused, APISnapshotReads, AuthDenied, IngestSignatures,
-		ConnectorRuns, ConnectorEvents, TracingSpans,
+		ConnectorRuns, ConnectorEvents, OutboundFailures, TracingSpans,
 	)
 	// Both results exist from the first scrape, so a panel or a ratio reads 0 rather than
 	// "no data" on an instance that has not failed yet.
@@ -290,6 +298,9 @@ func init() {
 	APISnapshotReads.WithLabelValues("shared")
 	AnalyzerPassesLoaded.WithLabelValues("gate")
 	AnalyzerPassesLoaded.WithLabelValues("complete")
+	for _, kind := range []string{"alert", "ticket", "comment", "status"} {
+		OutboundFailures.WithLabelValues(kind)
+	}
 	for _, outcome := range []string{"exported", "dropped", "failed"} {
 		TracingSpans.WithLabelValues(outcome)
 	}

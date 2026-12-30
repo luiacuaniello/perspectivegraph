@@ -1,4 +1,6 @@
-import { useEffect, useRef, type KeyboardEvent } from "react";
+import { useState } from "react";
+import { setSingleKeys, singleKeysOn } from "../keyboard";
+import Modal from "./ui/Modal";
 
 // What the keyboard does, opened with "?". The keys are few on purpose: moving through the
 // route queue and acting on a route are the jobs done thirty times in a row, and the rest
@@ -20,60 +22,47 @@ const ON_THE_LIST: [string[], string][] = [
 ];
 
 export default function ShortcutsDialog({ onClose }: { onClose: () => void }) {
-  const dialog = useRef<HTMLDivElement>(null);
-  const closeButton = useRef<HTMLButtonElement>(null);
-
-  // Focus moves into the window, and back to where it was when the window closes.
-  useEffect(() => {
-    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    dialog.current?.focus();
-    return () => previous?.focus();
-  }, []);
-
-  const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.key === "Escape" || e.key === "?") {
-      e.preventDefault();
-      onClose();
-    } else if (e.key === "Tab") {
-      // One control inside: Tab stays on it rather than wandering off behind the backdrop.
-      e.preventDefault();
-      closeButton.current?.focus();
-    }
-  };
+  const [on, setOn] = useState(singleKeysOn);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 px-4 pt-[12vh]" onClick={onClose}>
-      <div
-        ref={dialog}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="shortcuts-title"
-        tabIndex={-1}
-        onClick={(e) => e.stopPropagation()}
-        onKeyDown={onKeyDown}
-        className="w-full max-w-md rounded-2xl border border-edge bg-panel p-5 shadow-lift outline-hidden"
-      >
-        <div className="mb-3 flex items-center justify-between gap-3">
-          <h2 id="shortcuts-title" className="text-[15px] font-semibold text-slate-900">
-            Keyboard shortcuts
-          </h2>
-          <button
-            ref={closeButton}
-            type="button"
-            onClick={onClose}
-            aria-label="Close the keyboard shortcuts"
-            className="rounded border border-edge px-1.5 py-0.5 text-[12px] text-slate-500 transition hover:border-accent hover:text-accent"
-          >
-            esc
-          </button>
-        </div>
-        <Keys title="Anywhere" rows={ANYWHERE} />
-        <Keys title="On the attack paths list" rows={ON_THE_LIST} />
-        <p className="mt-3 text-[12px] leading-snug text-muted">
-          Triage and Assign still take a second step: the key shows the options, and nothing is saved until you choose one.
-        </p>
+    <Modal labelledBy="shortcuts-title" className="max-w-md p-5" closeKey="?" onClose={onClose}>
+      <div className="mb-3 flex items-center justify-between gap-3">
+        <h2 id="shortcuts-title" className="text-[15px] font-semibold text-slate-900">
+          Keyboard shortcuts
+        </h2>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Close the keyboard shortcuts"
+          className="rounded border border-edge px-1.5 py-0.5 text-[12px] text-slate-500 transition hover:border-accent hover:text-accent"
+        >
+          esc
+        </button>
       </div>
-    </div>
+      <Keys title="Anywhere" rows={ANYWHERE} />
+      <Keys title="On the attack paths list" rows={ON_THE_LIST} />
+      <p className="mt-3 text-[12px] leading-snug text-muted">
+        Triage and Assign still take a second step: the key shows the options, and nothing is saved until you choose one.
+      </p>
+      <label className="mt-3 flex cursor-pointer items-start gap-2 border-t border-edge pt-3 text-[13px] text-slate-700">
+        <input
+          type="checkbox"
+          checked={on}
+          onChange={(e) => {
+            setSingleKeys(e.target.checked);
+            setOn(e.target.checked);
+          }}
+          className="mt-0.5 accent-slate-600"
+        />
+        <span>
+          Use the keys j, k, t, a and ?
+          <span className="block text-[12px] text-muted">
+            Switch them off if you speak to the computer, or press keys by mistake. This window then opens from the
+            link above the list of routes.
+          </span>
+        </span>
+      </label>
+    </Modal>
   );
 }
 

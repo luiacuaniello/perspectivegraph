@@ -1,7 +1,8 @@
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import TodayView from "./TodayView";
-import type { AttackPath, Dashboard, Fix, RiskSimulation } from "../api/client";
+import type { AttackPath, Calibration, Dashboard, Fix, RiskSimulation, Violation } from "../api/client";
+import { asset } from "../test/asset";
 
 // Today exists to answer "what do I do now". These tests pin the decisions that
 // make it that, rather than another inventory: fixes lead, the headline numbers
@@ -49,8 +50,8 @@ const path = (id: string, runtimeConfirmed = false): AttackPath => ({
   score: 0.55,
   runtimeConfirmed,
   nodes: [
-    { id: "n1", label: "LoadBalancer", name: "edge-alb", properties: {} },
-    { id: "n2", label: "IAM_Role", name: "payments-admin", properties: {} },
+    asset({ id: "n1", label: "LoadBalancer", name: "edge-alb" }),
+    asset({ id: "a", label: "IAM_Role", name: "account-admin" }),
   ],
   steps: [],
   remediations: [],
@@ -84,9 +85,40 @@ describe("TodayView", () => {
     // The sentence interleaves <span>s around the numbers, so match on the briefing's
     // full text rather than on a single text node.
     const briefing = screen.getByRole("heading", { level: 1 }).parentElement;
-    expect(briefing?.textContent).toMatch(/close 10 of your 14 open routes/);
-    expect(briefing?.textContent).toMatch(/62% of reachable risk/);
-    expect(screen.getByText(/across 10 of your 14 routes/)).toBeInTheDocument();
+    expect(briefing?.textContent).toMatch(/The 3 changes below are on 10 of your 14 open routes\. The routes they cut have 62% of reachable risk\./);
+    expect(screen.getByText(/They are on 10 of your 14 open routes, with/)).toBeInTheDocument();
+  });
+
+  // It said "5 more cover the rest" over a plan that left a route out, and "Do these one thing".
+  it("says how much of the plan is not shown, and how many routes no fix is for", () => {
+    const four = [fix("A", 0.3, 4), fix("B", 0.2, 4), fix("C", 0.2, 3), fix("D", 0.1, 2)];
+    const { unmount } = renderToday({ plan: four });
+    expect(screen.getByText("Do these 3 things").nextElementSibling).toHaveTextContent(/^1 more in the plan; 1 route has no generated fix$/);
+    unmount();
+    const { unmount: gone } = renderToday({ plan: [...four, fix("E", 0.1, 1)] });
+    expect(screen.getByText("Do these 3 things").nextElementSibling).toHaveTextContent(/^2 more in the plan$/);
+    gone();
+
+    renderToday({ plan: [fix("A", 1, 1)], paths: [path("p1")], posture: { ...posture, activePaths: 1 } });
+    expect(screen.getByText("Do this one thing")).toBeInTheDocument();
+    expect(screen.getByText(/It is on your only open route, with/)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 1 }).parentElement).toHaveTextContent(
+      "The change below is on your only open route. Worst reachable:",
+    );
+  });
+
+  it("counts every violation, listed or not", () => {
+    const violation = (invariantId: string, total?: number) => ({ invariantId, description: "", severity: "HIGH", nodes: [], total });
+    const count = () => screen.getByText("Policy invariants broken").nextElementSibling?.textContent;
+    const secret = violation("no-internet-to-secret", 1);
+    const { unmount } = renderToday({
+      violations: [secret, violation("no-internet-to-unsigned-image", 3000), violation("no-internet-to-unsigned-image", 3000)],
+    });
+    expect(count()).toBe("3001");
+    unmount();
+    // An engine older than total lists them all.
+    renderToday({ violations: [violation("no-internet-to-secret"), violation("no-internet-to-secret")] });
+    expect(count()).toBe("2");
   });
 
   it("counts only the sensitive assets actually reachable", () => {
@@ -98,51 +130,160 @@ describe("TodayView", () => {
     expect(screen.getByText(/Worst reachable: account-admin at 97%/)).toBeInTheDocument();
   });
 
-  it("interrupts for routes that are being exercised right now", () => {
-    renderToday({ paths: [path("p1", true), path("p2", true), path("p3")] });
-    // The headline IS the interruption now: no separate red banner above it.
-    expect(screen.getByRole("heading", { name: /2 routes are being walked/ })).toBeInTheDocument();
+  // 2,000 simulated attacks can all miss a route that is open.
+  it("prints no open route as impossible", () => {
+    const unlikely = { ...risk, crownJewels: [{ ...risk.crownJewels[0], compromiseProbability: 0, ciLow: 0, ciHigh: 0.002 }] };
+    renderToday({ risk: unlikely, paths: [{ ...path("p1"), score: 0.003 }], posture: { ...posture, activePaths: 1 } });
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("1 sensitive asset is reachable today.");
+    expect(screen.getByText(/Worst reachable: account-admin at under 1%/)).toBeInTheDocument();
+    expect(screen.getByTitle("Exploit score")).toHaveTextContent("under 1%"); // an older engine gives no priority
   });
 
-  it("names the asset being walked into, without its access qualifier", () => {
-    // The engine appends "(AdministratorAccess)" to the node name. A headline names the
-    // thing; the qualifier is detail and belongs in the path view.
-    const qualified = path("p1", true);
-    qualified.nodes = [
-      qualified.nodes[0],
-      { ...qualified.nodes[1], name: "payments-admin (AdministratorAccess)" },
-    ];
-    renderToday({ paths: [qualified] });
-    const head = screen.getByRole("heading", { name: /being walked/ });
-    expect(head.textContent).toContain("payments-admin");
-    expect(head.textContent).not.toContain("AdministratorAccess");
+  it("leads to the manual when there was nothing to look for, and offers nothing to do", () => {
+    renderToday({
+      posture: { ...posture, activePaths: 0, entryPoints: 3, crownJewels: 0 },
+      risk: { ...risk, crownJewels: [] },
+      paths: [],
+      plan: [],
+    });
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("No answer yet: no asset is marked sensitive.");
+    expect(screen.getByRole("link", { name: "How to mark an asset sensitive" }).getAttribute("href")).toMatch(/onboarding\/#3-/);
+    expect(screen.queryByText(/routes? (is|are) open/)).toBeNull();
+    expect(screen.getAllByRole("heading")).toHaveLength(1);
   });
 
-  it("names every asset being walked into, not just the first", () => {
-    // It said "2 routes are being walked into payments-admin" when the second route led
-    // to a customer database.
+  it("names what breaks the worst invariants, and lists them all", () => {
+    const violation = (invariantId: string, severity: string, name: string, total = 1) =>
+      ({ invariantId, severity, description: `about ${invariantId}`, nodes: [{ id: name, name, label: "Database" }], total }) as unknown as Violation;
+    const exposed = "no-internet-exposed-sensitive-asset";
+    renderToday({
+      violations: [
+        violation("no-public-data-store", "HIGH", "exports"),
+        violation(exposed, "CRITICAL", "billing", 5),
+        violation(exposed, "CRITICAL", "customers", 5),
+        violation("no-internet-to-secret", "CRITICAL", "billing"),
+      ],
+    });
+    const card = screen.getByText("Policy invariants broken").parentElement!;
+    expect(card).toHaveTextContent(/^Policy invariants broken7Critical: billing, customers and 3 more/);
+    expect(within(card).getByText("about no-public-data-store")).toBeInTheDocument();
+    expect(within(card).getByText("The first 2 are listed. The API has them all.")).toBeInTheDocument();
+  });
+
+  it("interrupts for a runtime alert, and opens the route it is on", () => {
+    const onOpenPath = vi.fn();
     const to = (id: string, name: string): AttackPath => {
       const p = path(id, true);
-      p.nodes = [p.nodes[0], { ...p.nodes[1], id: `t-${id}`, name }];
+      p.nodes = [{ ...p.nodes[0], runtimeAlert: true }, { ...p.nodes[1], id: `t-${id}`, name }] as AttackPath["nodes"];
       return p;
     };
-    const { unmount } = renderToday({ paths: [to("p1", "payments-admin"), to("p2", "customers-db (PII)")] });
-    expect(screen.getByRole("heading", { name: /being walked/ }).textContent).toMatch(
-      /2 routes are being walked into payments-admin and customers-db right now/,
-    );
-    unmount();
+    // The headline IS the interruption: there is no banner above it.
+    renderToday({ paths: [to("p1", "payments-admin (AdministratorAccess)"), to("p2", "customers-db"), path("p3")], onOpenPath });
+    const head = screen.getByRole("heading", { level: 1 });
+    expect(head).toHaveTextContent("A runtime alert fired on 2 routes into payments-admin and customers-db.");
+    fireEvent.click(within(head).getByRole("button", { name: "customers-db" }));
+    expect(onOpenPath).toHaveBeenCalledWith("p2");
+    expect(screen.getByText(/No test verdict is recorded against them/)).toHaveClass("text-flag");
+    // The rows below say which routes, to a reader who hears them too.
+    expect(screen.getAllByRole("img", { name: "runtime alert on this route" }).map((mark) => mark.closest("li")!.textContent)).toEqual([
+      expect.stringContaining("payments-admin"),
+      expect.stringContaining("customers-db"),
+    ]);
+  });
 
-    renderToday({
-      paths: [to("p1", "payments-admin"), to("p2", "customers-db"), to("p3", "exports-bucket"), to("p4", "payments-admin")],
-    });
-    expect(screen.getByRole("heading", { name: /being walked/ }).textContent).toMatch(
-      /4 routes are being walked into payments-admin and 2 other assets right now/,
-    );
+  // "99 of 100 were caught by detection - so a route like this one is likely to run unseen".
+  it("gives how often detection caught a test, and draws no conclusion from it", () => {
+    const detection = { tested: 100, detected: 99, detectionRate: 0.99, highScoreTested: 0, highScoreDetectionRate: 0 };
+    const onOpenAccuracy = vi.fn();
+    renderToday({ paths: [path("p1", true)], calibration: { detection } as Calibration, onOpenAccuracy });
+    const line = screen.getByText(/Of the routes tested end to end/);
+    expect(line).toHaveTextContent(/^Of the routes tested end to end, 99 of 100 were caught by detection\.$/);
+    fireEvent.click(within(line).getByRole("button", { name: "99 of 100" }));
+    expect(onOpenAccuracy).toHaveBeenCalled();
+  });
+
+  it("names a suppressed route that a runtime alert fired on, and opens it", () => {
+    const onOpenPath = vi.fn();
+    const suppressed = [{ ...path("p9", true), suppressed: true, suppression: { reason: "accept-risk", owner: "ana", createdAt: "" } }] as AttackPath[];
+    renderToday({ paths: [], suppressed, posture: { ...posture, activePaths: 0, suppressedPaths: 1 }, plan: [], onOpenPath });
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("No route is open: the only one found is suppressed.");
+    expect(screen.getByText(/fired on a suppressed route/)).toHaveTextContent(/account-admin \(accept risk, ana\)\.$/);
+    fireEvent.click(screen.getByRole("button", { name: "account-admin" }));
+    expect(onOpenPath).toHaveBeenCalledWith("p9");
   });
 
   it("stays quiet when nothing is runtime-confirmed", () => {
     renderToday();
-    expect(screen.queryByText(/being walked/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/runtime alert/i)).not.toBeInTheDocument();
+  });
+
+  // With acme/pay chosen: "The change below closes 2 of your 14 open routes - 100% of reachable
+  // risk. Worst reachable: account-admin", an asset that none of its routes leads to.
+  it("sets one application's figures beside its own, and names the whole environment's", () => {
+    const to = (id: string, name: string) => {
+      const p = path(id);
+      p.nodes[1] = { ...p.nodes[1], id: "b", name };
+      return p;
+    };
+    const violation = { invariantId: "no-public-data-store", severity: "HIGH", description: "", nodes: [], total: 1 } as unknown as Violation;
+    const detection = { tested: 4, detected: 1, detectionRate: 0.25, highScoreTested: 0, highScoreDetectionRate: 0 };
+    const over = {
+      app: "acme/pay",
+      paths: [to("p1", "customer-db"), to("p2", "customer-db")],
+      suppressed: [to("p3", "customer-db")],
+      plan: [fix("Deny ingress", 1, 2)],
+      violations: [violation],
+      calibration: { detection } as Calibration,
+    };
+    const { unmount } = renderToday(over);
+    const briefing = screen.getByRole("heading", { level: 1 }).parentElement!;
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("1 sensitive asset is reachable through acme/pay today.");
+    expect(briefing).toHaveTextContent(
+      /Whole environment: 2 sensitive assets are reachable today\. A runtime alert fired on 2 other open routes\. Worst reachable: account-admin at 97%\./,
+    );
+    expect(briefing).toHaveTextContent(
+      /The change below is on 2 of the 2 open routes through acme\/pay\. The routes it cuts have 100% of its reachable risk\.$/,
+    );
+    expect(screen.getByText(/^It is on/)).toHaveTextContent("It is on 2 of the 2 open routes through acme/pay, with 100% of its reachable risk.");
+    expect(screen.getByRole("button", { name: "inspect all (2) →" })).toBeInTheDocument();
+    const labels = ["How accurate are the scores?", "What detection caught", "Policy invariants broken"];
+    for (const label of labels) expect(screen.getByText(`${label} · whole environment`)).toBeInTheDocument();
+    unmount();
+
+    // As many arrived as were asked for, so there can be more.
+    const { unmount: gone } = renderToday({ ...over, paths: Array.from({ length: 99 }, (_, i) => to(`p${i + 10}`, "customer-db")), capped: { open: true, decided: false } });
+    expect(screen.getByText(/^It is on/)).toHaveTextContent("2 of the 99 or more open routes through acme/pay");
+    expect(screen.getByRole("button", { name: "inspect all (99 or more) →" })).toBeInTheDocument();
+    expect(screen.queryByText(/no generated fix/)).toBeNull();
+    gone();
+
+    // The access is limited too: the whole is what this reader sees of it.
+    const { unmount: closed } = renderToday({ ...over, apps: ["acme/pay", "acme/web"] });
+    expect(screen.getByText("All that you can see:")).toBeInTheDocument();
+    expect(screen.getByText("Policy invariants broken · all that you can see")).toBeInTheDocument();
+    expect(screen.getByText("What detection caught · whole environment")).toBeInTheDocument();
+    closed();
+
+    // The engine's counts did not arrive: the routes of one application say nothing of the rest.
+    renderToday({ ...over, posture: null, paths: [], suppressed: [], risk: { ...risk, crownJewels: risk.crownJewels.map((j) => ({ ...j, compromiseProbability: 0 })) } });
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("No route through acme/pay is open today.");
+    expect(screen.queryByText("Whole environment:")).toBeNull();
+  });
+
+  it("tells a reader whose access is limited what the page is about", () => {
+    renderToday({ apps: ["acme/pay"], coverage: [{ source: "trivy", firstSeen: "", events: 1, nodes: 1, edges: 1 }] });
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("2 sensitive assets are reachable today.");
+    expect(screen.getByText("The whole environment is built from 1 source, all reporting.")).toBeInTheDocument();
+    expect(screen.getByText(/^Your access is limited to acme\/pay\. This page is about the part of the environment that belongs to it/)).toBeInTheDocument();
+    expect(screen.getByText("How accurate are the scores? · whole environment")).toBeInTheDocument();
+    expect(screen.queryByText(/Whole environment:/)).toBeNull();
+  });
+
+  it("says when a route starts from credentials that are only supposed to have leaked", () => {
+    renderToday({ paths: [{ ...path("p1"), entry: "credential" }, path("p2")] });
+    const [first, second] = screen.getAllByText(/^from/);
+    expect(first).toHaveTextContent("from edge-alb, if its credentials leak");
+    expect(second).toHaveTextContent(/^from edge-alb$/);
   });
 
   it("surfaces the accuracy verdict instead of hiding it in diagnostics", () => {
@@ -193,10 +334,39 @@ describe("TodayView", () => {
     expect(screen.queryByText(/leaning/)).toBeNull();
   });
 
-  it("degrades honestly when no remediation was generated", () => {
-    renderToday({ plan: [] });
-    expect(screen.getByText("Nothing to fix")).toBeInTheDocument();
-    expect(screen.getByText(/No remediation was generated/)).toBeInTheDocument();
+  // Its hover text said "The ranking holds" whatever the outcomes said of it, on a single one too.
+  it("says of the order what its own grade says", () => {
+    const graded = { positives: 12, negatives: 12, aucLow: 0, aucHigh: 0.1, hasData: true };
+    const provisional = {
+      samples: 24, brier: 0.4, logLoss: 0, ece: 0.5, meanPredicted: 0.5, observedRate: 0.5,
+      verdict: "calibrated-on-average", hasData: true, bins: [], persistent: false,
+    };
+    const { unmount } = renderToday({ calibration: { ...provisional, discrimination: { ...graded, auc: 0, verdict: "inverted" } } });
+    expect(screen.getByRole("button", { name: "(provisional)" }).title).toMatch(/order is the wrong way round.*Do not work down the list by score/);
+    unmount();
+    renderToday({ calibration: { ...provisional, samples: 1 } });
+    expect(screen.getByRole("button", { name: "(provisional)" }).title).toMatch(/measured on 1 recorded outcome: .*order of the routes has not been graded yet/);
+  });
+
+  it("gives no verdict on outcomes that came with their own predictions", () => {
+    renderToday({
+      calibration: {
+        samples: 500, brier: 0.1, logLoss: 0, ece: 0.02, meanPredicted: 0.5, observedRate: 0.5,
+        verdict: "well-calibrated", hasData: true, bins: [], persistent: false,
+      },
+      validation: { confirmed: 250, refuted: 250, partial: 0, missed: 0, tested: 500, unlisted: 500, unlistedCounted: true },
+    });
+    expect(screen.getByText("not measured")).toBeInTheDocument();
+    expect(screen.getByText("no outcomes recorded on routes this engine lists · see how →")).toBeInTheDocument();
+  });
+
+  it("does not say that there is nothing to fix when no fix was generated", () => {
+    const { unmount } = renderToday({ plan: [] });
+    expect(screen.getByText("No fix was generated")).toBeInTheDocument();
+    expect(screen.getByText(/14 routes are open and no fix was generated for them/)).toBeInTheDocument();
+    unmount();
+    renderToday({ plan: [], posture: { ...posture, activePaths: 1 } });
+    expect(screen.getByText(/1 route is open and no fix was generated for it/)).toBeInTheDocument();
   });
 });
 
@@ -211,7 +381,7 @@ describe("TodayView numbers", () => {
   it("prints fix shares that add up to the total beside them", () => {
     // Rounded one by one, 30.7 + 19.7 + 10.6 read 31 + 20 + 11 = 62 beside a total of 61.
     renderToday({ plan: [fix("A", 0.307, 4), fix("B", 0.197, 4), fix("C", 0.106, 2)] });
-    expect(screen.getByText(/They cut/)).toHaveTextContent("They cut 61% of");
+    expect(screen.getByText(/They are on 10 of/)).toHaveTextContent("with 61% of reachable risk");
     const list = screen.getByText("A").closest("ol")!;
     const shares = within(list).getAllByText(/^\d+%$/).map((e) => Number(e.textContent!.replace("%", "")));
     expect(shares.reduce((a, v) => a + v, 0)).toBe(61);
@@ -226,14 +396,21 @@ describe("TodayView numbers", () => {
     });
     for (const activePaths of [12, 14, 15]) {
       const { unmount } = renderToday({ posture: { ...posture, activePaths }, history: history(9, 14, 14) });
-      expect(screen.queryByText(/than the last analysis/)).toBeNull();
+      expect(screen.queryByText(/in the previous analysis/)).toBeNull();
       unmount();
     }
-    const first = renderToday({ history: history(14) });
-    expect(screen.queryByText(/than the last analysis/)).toBeNull();
-    first.unmount();
-    renderToday({ history: history(14, 12) });
-    expect(screen.getByText(/2 fewer than the last analysis/)).toBeInTheDocument();
+    const says = (...over: Parameters<typeof renderToday>) => {
+      const { unmount } = renderToday(...over);
+      const said = screen.queryByText(/in the previous analysis/)?.textContent?.match(/ There (.*)/)?.[1];
+      unmount();
+      return said;
+    };
+    expect(says({ history: history(14) })).toBeUndefined();
+    expect(says({ history: history(14, 12) })).toBe("are 2 routes fewer than in the previous analysis.");
+    expect(says({ history: history(11, 12) })).toBe("is 1 route more than in the previous analysis.");
+    // The trend is the whole environment's.
+    expect(says({ history: history(14, 12), app: "acme/pay" })).toBeUndefined();
+    expect(says({ history: history(14, 12), apps: ["acme/pay"] })).toBeUndefined();
   });
 
   it("reports what detection caught as a fact about the estate", () => {
@@ -249,6 +426,14 @@ describe("TodayView numbers", () => {
     expect(screen.getByText("3 walked unseen")).toBeInTheDocument();
   });
 });
+
+// The engine looked, and found nothing.
+const empty = {
+  posture: { ...posture, activePaths: 0, criticalPaths: 0, runtimeConfirmed: 0 },
+  risk: { ...risk, crownJewels: risk.crownJewels.slice(2) },
+  paths: [],
+  plan: [],
+};
 
 describe("ingest coverage", () => {
   it("says in one line that every source is reporting, and names them on hover", () => {
@@ -269,8 +454,8 @@ describe("ingest coverage", () => {
   // A connector that fails from its first run is not silent for a day, and has read nothing.
   it("does not count a connector whose last run failed as reporting", () => {
     renderToday({
+      ...empty,
       coverage: [{ source: "aws", firstSeen: "", lastSeen: null, events: 0, nodes: 0, edges: 0, stale: false, silentFor: "", failing: true, lastError: "no credentials" }],
-      posture: { ...posture, activePaths: 0, criticalPaths: 0 },
     });
     expect(screen.queryByText(/all reporting/)).not.toBeInTheDocument();
     expect(screen.getByText(/some sources are not reporting/i)).toBeInTheDocument();
@@ -281,14 +466,13 @@ describe("ingest coverage", () => {
   // board over a region no collector reached is not good news, and saying so is the only
   // defence against a false negative, which is otherwise invisible.
   it("warns when an empty board rests on a source that stopped reporting", () => {
-    renderToday({
-      coverage: sources(true),
-      posture: { ...posture, activePaths: 0, criticalPaths: 0 },
-      paths: [],
-      plan: [],
-    });
+    const { unmount } = renderToday({ ...empty, coverage: sources(true) });
     expect(screen.getByText(/some sources are not reporting/i)).toBeInTheDocument();
     expect(screen.getByText(/cannot show you a route it never sent/i)).toBeInTheDocument();
+    unmount();
+    // "Nothing found" is not so when an asset is exposed itself, or every route is suppressed.
+    renderToday({ ...empty, posture: { ...empty.posture, suppressedPaths: 2 }, coverage: sources(true) });
+    expect(screen.queryByText(/some sources are not reporting/i)).toBeNull();
   });
 
   // With routes on the board the strip stays informational: the warning is about a

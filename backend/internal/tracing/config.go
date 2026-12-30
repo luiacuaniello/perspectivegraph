@@ -9,6 +9,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/luiacuaniello/perspectivegraph/internal/httpx"
 )
 
 // Config is the OpenTelemetry SDK's own environment, the subset this engine reads - so a
@@ -60,7 +62,7 @@ func New(c Config) (*Tracer, error) {
 	}
 	for k := range headers {
 		if !validHeaderName(k) {
-			return nil, fmt.Errorf("OTEL_EXPORTER_OTLP_HEADERS: %q is not a valid header name", k)
+			return nil, errors.New("OTEL_EXPORTER_OTLP_HEADERS: a key in it is not a valid header name")
 		}
 	}
 	smp, err := newSampler(c.Sampler, c.SamplerArg)
@@ -81,9 +83,9 @@ func tracesURL(c Config) (string, error) {
 	if raw == "" {
 		raw, name = strings.TrimSpace(c.Endpoint), "OTEL_EXPORTER_OTLP_ENDPOINT"
 	}
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return "", fmt.Errorf("%s=%q is not an http(s) URL", name, raw)
+	u, err := httpx.Address(raw)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", name, err)
 	}
 	if u.User != nil {
 		return "", fmt.Errorf("%s carries credentials in the URL, where every log of it would show them: put them in OTEL_EXPORTER_OTLP_HEADERS", name)
@@ -95,7 +97,8 @@ func tracesURL(c Config) (string, error) {
 }
 
 // parsePairs reads the OpenTelemetry key=value list: comma-separated, whitespace around
-// each part dropped, values percent-decoded.
+// each part dropped, values percent-decoded. Its error does not repeat a part that is wrong: that
+// can be the token itself.
 func parsePairs(name, raw string) (map[string]string, error) {
 	out := map[string]string{}
 	for _, part := range strings.Split(raw, ",") {
@@ -105,7 +108,7 @@ func parsePairs(name, raw string) (map[string]string, error) {
 		k, v, ok := strings.Cut(part, "=")
 		k = strings.TrimSpace(k)
 		if !ok || k == "" {
-			return nil, fmt.Errorf("%s: %q is not key=value", name, strings.TrimSpace(part))
+			return nil, fmt.Errorf("%s: a part of it is not key=value", name)
 		}
 		decoded, err := url.PathUnescape(strings.TrimSpace(v))
 		if err != nil {

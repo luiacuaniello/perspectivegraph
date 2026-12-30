@@ -91,7 +91,7 @@ func (c *Collector) Parse(r io.Reader, _ ingestion.Options) ([]ontology.Event, e
 			sa := ingestion.KubeID(ontology.LabelServiceAccount, cl.Name, key)
 			g.add(ontology.Node{ID: sa, Label: ontology.LabelServiceAccount, Name: key, Properties: map[string]any{
 				"k8s_ns": a.Namespace, "k8s_cluster": cl.Name, "pod_identity_role": a.RoleArn}})
-			g.edge(ontology.EdgeAssumes, sa, g.principal(a.RoleArn), podIdentityAssumeProb)
+			g.edge(ontology.EdgeAssumes, sa, g.principal(a.RoleArn), podIdentityAssumeProb, nil)
 		}
 		for _, e := range cl.AccessEntries {
 			if e.PrincipalArn == "" {
@@ -99,18 +99,20 @@ func (c *Collector) Parse(r io.Reader, _ ingestion.Options) ([]ontology.Event, e
 			}
 			principal := g.principal(e.PrincipalArn)
 			for _, p := range e.AccessPolicies {
+				given := map[string]any{ontology.PropAccessPolicy: p.PolicyArn}
 				policy := p.PolicyArn[strings.LastIndex(p.PolicyArn, "/")+1:]
 				switch {
 				case policy == "AmazonEKSClusterAdminPolicy":
-					g.edge(ontology.EdgeAssumes, principal, g.clusterAdmin(cl.Name), accessEntryAssumeProb)
+					g.edge(ontology.EdgeAssumes, principal, g.clusterAdmin(cl.Name), accessEntryAssumeProb, given)
 				case writingPolicies[policy]:
 					scope := cmp.Or(strings.ToLower(p.AccessScope.Type), "cluster")
 					key := "eks-access-policy/" + policy + "/" + scope
 					access := ingestion.KubeID(ontology.LabelIAMRole, cl.Name, key)
 					g.add(ontology.Node{ID: access, Label: ontology.LabelIAMRole, Name: policy + " (" + scope + ")",
-						Properties: map[string]any{"k8s_cluster": cl.Name, "k8s_escalation": "secrets/read"}})
-					g.edge(ontology.EdgeAssumes, principal, access, accessEntryAssumeProb)
-					g.edge(ontology.EdgeCanEscalateTo, access, g.clusterAdmin(cl.Name), k8s.EscalationProb("secrets/read"))
+						Properties: map[string]any{"k8s_cluster": cl.Name, "k8s_kind": "AccessPolicy", ontology.PropK8sEscalation: "secrets/read"}})
+					g.edge(ontology.EdgeAssumes, principal, access, accessEntryAssumeProb, given)
+					g.edge(ontology.EdgeCanEscalateTo, access, g.clusterAdmin(cl.Name), k8s.EscalationProb("secrets/read"),
+						map[string]any{ontology.PropK8sEscalation: "secrets/read"})
 				}
 			}
 		}
@@ -140,8 +142,8 @@ func (g *graph) add(n ontology.Node) {
 	g.nodes[n.ID] = n
 }
 
-func (g *graph) edge(t ontology.EdgeType, from, to string, p float64) {
-	g.edges = append(g.edges, ontology.Edge{Type: t, From: from, To: to, ExploitProbability: p})
+func (g *graph) edge(t ontology.EdgeType, from, to string, p float64, props map[string]any) {
+	g.edges = append(g.edges, ontology.Edge{Type: t, From: from, To: to, ExploitProbability: p, Properties: props})
 }
 
 // principal is the IAM role or user with this ARN, keyed as the iam collector keys it.
@@ -161,7 +163,7 @@ func (g *graph) principal(arn string) string {
 func (g *graph) clusterAdmin(name string) string {
 	id := ingestion.KubeID(ontology.LabelIAMRole, name, "perspectivegraph:cluster-admin")
 	g.add(ontology.Node{ID: id, Label: ontology.LabelIAMRole, Name: "cluster-admin (effective, " + name + ")",
-		Properties: map[string]any{ontology.PropCrownJewel: true, "admin": true, "k8s_synthetic": true, "k8s_cluster": name}})
+		Properties: map[string]any{ontology.PropCrownJewel: true, "admin": true, "k8s_synthetic": true, "k8s_kind": "ClusterRole", "k8s_cluster": name}})
 	return id
 }
 

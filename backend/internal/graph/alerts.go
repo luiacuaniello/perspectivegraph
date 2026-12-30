@@ -2,7 +2,6 @@ package graph
 
 import (
 	"slices"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -106,9 +105,7 @@ func Outdated(stored, written map[string]any, late bool, lateClaim func(key stri
 				out = append(out, k)
 			}
 		} else if IsClaim(k) {
-			// The next report of the same change leaves no origin where it says no.
-			_, number, mark := marked(k, strings.SplitN(k, ":", 3)[1])
-			if late && (lateClaim(k) || mark && number == changeNumber(stored)) {
+			if late && lateClaim(k) {
 				out = append(out, k)
 			}
 		} else if late && has {

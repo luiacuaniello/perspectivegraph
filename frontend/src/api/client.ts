@@ -7,10 +7,15 @@ export interface Node {
   id: string;
   label: string;
   name: string;
+  // What it is in its cluster, where the label is wider: ClusterRole or Role for an IAM_Role.
+  // A role without one is a cloud account's, or comes from an engine that does not say.
+  k8sKind?: string | null;
   internetExposed: boolean;
   // What the internet reaches, port by port ("tcp/22, tcp/443"), and the part of it that
   // is a remote shell, a control plane or a database. Absent when no source says.
   exposedPorts?: string | null;
+  // What that was decided on: "security groups, address, route, network ACL", or fewer.
+  exposureBasis?: string | null;
   exposedManagementPorts?: string | null;
   crownJewel: boolean;
   crownJewelBasis?: string | null;
@@ -19,10 +24,15 @@ export interface Node {
   // native identifiers (i-…, sg-…) are unique only within an account, so this is what
   // tells two same-named assets apart on a multi-account estate.
   account?: string | null;
+  // Where it is, for a reader of two names alike: "namespace payments, cluster prod". Absent
+  // when no source says.
+  place?: string | null;
   // True when a secret value was redacted out of this node's properties at ingest
   // (data hygiene - the attack map keeps the finding, not the credential).
   secretsScrubbed?: boolean | null;
   runtimeAlert: boolean;
+  // When it fired. An older engine does not say.
+  runtimeAlertAt?: string | null;
   severity?: string | null;
   cvss?: number | null;
   kev?: boolean | null;
@@ -72,6 +82,9 @@ export interface Step {
   weightConfidence?: number | null;
   // MITRE ATT&CK technique this hop corresponds to (null for structural hops).
   attack?: AttackTechnique | null;
+  // What gives this hop, as its source found it, and what the source could not settle about it.
+  reason?: string | null;
+  unverified?: string | null;
 }
 
 // CutEdge is the edge of a path a fix severs - where the kill chain is cut.
@@ -88,6 +101,10 @@ export interface Remediation {
   rationale: string;
   content: string;
   cut?: CutEdge | null;
+  // Whether the file does what the title says as it stands and, for a draft, what to fill in
+  // first. An engine older than the two does not say.
+  complete?: boolean | null;
+  toFill?: string[] | null;
 }
 
 export interface Detection {
@@ -132,7 +149,10 @@ export interface Ticket {
   title?: string;
   status: "open" | "closed";
   externalUrl?: string | null;
+  // Why the tracker in TICKET_WEBHOOK_URL does not have it, when that is known.
+  sendError?: string | null;
   createdAt?: string;
+  closedAt?: string | null;
 }
 
 export type ValidationOutcome = "confirmed" | "refuted" | "partial" | "missed";
@@ -152,6 +172,10 @@ export interface ValidationMetrics {
   tested: number;
   precision?: number | null; // null until any confirmed/refuted
   recall?: number | null; // null until any confirmed/missed
+  // Outcomes on routes the engine did not list when they were recorded: no figure counts them,
+  // unless there are no others (unlistedCounted). Absent from an engine older than the fields.
+  unlisted?: number;
+  unlistedCounted?: boolean;
 }
 
 // One bucket of the reliability diagram: of tested paths predicted in [low,high),
@@ -292,6 +316,10 @@ export interface AttackPath {
   // A crown jewel open to anyone (public-read bucket, role any principal may assume):
   // its path is the jewel alone, no steps, score 1.
   directAccess?: boolean | null;
+  // How an attack gets in at the first asset: "internet", "public" - anyone may use it - or
+  // "credential": its credentials may have leaked, a premise and no finding. An older engine
+  // does not say.
+  entry?: string | null;
   // How much to trust `score` given how its edge weights were derived, and the
   // qualitative band (high|medium|low) - honesty about probability provenance.
   confidence?: number | null;
@@ -304,8 +332,8 @@ export interface AttackPath {
   correlatedHops?: boolean | null;
   // Bayesian credible interval on `score` (90%): each hop's probability is a Beta
   // posterior whose width reflects how much evidence backs it, propagated through
-  // the product. Epistemic uncertainty (how well we know the inputs), distinct from
-  // scoreUpperBound's correlation band. The point score always sits inside.
+  // the mixture of attackers below. Distinct from scoreUpperBound's correlation band.
+  // The mean of that mixture sits inside; the point score need not.
   scoreCiLow?: number | null;
   scoreCiHigh?: number | null;
   // Attacker-profile mixture: `score` marginalized over a latent attacker-capability
@@ -333,6 +361,13 @@ export interface AttackPath {
   // Triage: set when an analyst has taken this path off the active board.
   suppressed?: boolean;
   suppression?: Suppression | null;
+  // What was decided on the path and holds no longer: a decision whose time has run out, the
+  // last ticket when it is closed. Absent from an older engine.
+  lapsedSuppression?: Suppression | null;
+  closedTicket?: Ticket | null;
+  // Where "Open fix PR" would open one, and why it cannot when it cannot. An older engine
+  // answers after the click.
+  fixPullRequest?: { repository?: string | null; blocked?: string | null } | null;
   // Temporal (from the history store): how long this path has been open and
   // whether it's a regression (resolved then came back). Null until history has
   // recorded a pass.
@@ -350,6 +385,10 @@ export interface Posture {
   policyViolations: number;
   nodes: number;
   edges: number;
+  // How many assets a route can start from, and how many are sensitive. An older engine does
+  // not say.
+  entryPoints?: number;
+  crownJewels?: number;
 }
 
 export interface CrownJewelRisk {
@@ -376,8 +415,9 @@ export interface RiskSimulation {
   anyCiHigh: number;
   // Credible band: any-compromise probability when each edge is resampled from its
   // Beta posterior - reflects model/input uncertainty, not sampling.
-  sensitivityLow: number;
-  sensitivityHigh: number;
+  // Null for a reader limited to some applications: its simulation stops at the estimates above.
+  sensitivityLow?: number | null;
+  sensitivityHigh?: number | null;
   expectedCompromised: number;
   // Correlation-aware headline: Σ P(c)·R_c over attacker profiles, so it's consistent
   // with the per-path mixture score (anyCompromiseProbability is the independent baseline).
@@ -391,6 +431,16 @@ export interface Violation {
   description: string;
   severity: string;
   nodes: Node[];
+  // How many violations its invariant has: the dashboard asks for the first VIOLATION_LIMIT of
+  // each. An older engine does not say, and lists them all.
+  total?: number;
+}
+
+// violationTotals is how many violations each broken invariant has, listed or not.
+export function violationTotals(violations: Violation[]): Map<string, number> {
+  const totals = new Map<string, number>();
+  for (const v of violations) totals.set(v.invariantId, v.total ?? (totals.get(v.invariantId) ?? 0) + 1);
+  return totals;
 }
 
 export interface SearchHit {
@@ -409,6 +459,9 @@ export interface Fix {
   pathCount: number;
   riskCovered: number;
   coveragePct: number;
+  // How many routes are open once this fix and every one above it are made. Null when it was not
+  // counted; see fetchOpenAfter.
+  openAfter?: number | null;
   // Independently simulated proof the fix works (what-if).
   verification?: RemediationEffect | null;
 }
@@ -443,19 +496,25 @@ export interface IngestSource {
   lastError?: string | null;
 }
 
+// A part that the engine could not read is null, and missing names them all (see fetchDashboard).
 export interface Dashboard {
-  posture: Posture;
-  riskSimulation: RiskSimulation;
+  missing?: string;
+  posture: Posture | null;
+  riskSimulation: RiskSimulation | null;
   searchEnabled: boolean;
   aiEnabled: boolean;
-  applications: string[];
+  // The model that answers in the assistant. An older engine does not say.
+  aiModel?: string | null;
+  applications: string[] | null;
   attackPaths: AttackPath[];
-  remediationPlan: Fix[];
-  invariantViolations: Violation[];
-  validation: ValidationMetrics;
-  calibration: Calibration;
+  // The open ones stop at the limit asked for: there can be more below.
+  pathsCut?: boolean;
+  remediationPlan: Fix[] | null;
+  invariantViolations: Violation[] | null;
+  validation: ValidationMetrics | null;
+  calibration: Calibration | null;
   ingestCoverage?: IngestSource[] | null;
-  calibrationTrend: CalibrationTrendPoint[];
+  calibrationTrend: CalibrationTrendPoint[] | null;
 }
 
 // GraphData is the full environment map, fetched separately via fetchGraph so the
@@ -480,18 +539,30 @@ export interface WhatIfResult {
   expectedReduction?: number | null;
   beforeRisk: { anyCompromiseProbability: number };
   afterRisk: { anyCompromiseProbability: number };
-  after: { id: string }[];
+  after: { id: string; suppressed?: boolean | null }[]; // a cut takes no decision back
 }
 
 const NODE_FIELDS = `id label name account internetExposed exposedPorts exposedManagementPorts crownJewel crownJewelBasis classification secretsScrubbed runtimeAlert severity cvss kev epss resolutionMethod resolutionConfidence resolutionAlias signed slsaLevel sbomComponents`;
 
 // Everything a route carries, for the list and the detail. The commit page asks for the same,
 // so a route opened from it is the route the paths view shows.
+const FIX_FIELDS = "complete toFill"; // see ADDED
+const KIND_FIELD = "k8sKind";
+const REACH_FIELDS = "exposureBasis";
+const PLACE_FIELD = "place";
+const UNLISTED_FIELDS = "unlisted unlistedCounted";
+const SEND_ERROR = "sendError";
+const PAST_FIELDS = "lapsedSuppression { reason owner note createdAt expiresAt } closedTicket { id owner status closedAt }";
+const WHY_FIELDS = "reason unverified";
+const PR_FIELDS = "fixPullRequest { repository blocked }";
+const ALERT_FIELD = "runtimeAlertAt";
+const ENDS_FIELDS = "entryPoints crownJewels";
+const SOURCE_FIELDS = "failing lastError";
 const PATH_FIELDS = `
       id
       score
       runtimeConfirmed
-      directAccess
+      directAccess entry
       confidence
       confidenceLabel
       scoreUpperBound
@@ -507,39 +578,42 @@ const PATH_FIELDS = `
       suppressed
       suppression { reason owner note createdAt expiresAt }
       firstSeen openForSeconds reopens
-      ticket { id owner status externalUrl }
+      ticket { id owner status externalUrl ${SEND_ERROR} } ${PAST_FIELDS}
       validation { outcome source evidence testedAt }
-      nodes { ${NODE_FIELDS} }
-      steps { edgeType from to probability resolutionMethod resolutionConfidence weightBasis weightConfidence attack { id name tactic tacticId url } }
-      remediations { title kind filename rationale content cut { from to type } }
+      nodes { ${NODE_FIELDS} ${KIND_FIELD} ${REACH_FIELDS} ${PLACE_FIELD} ${ALERT_FIELD} }
+      steps { edgeType from to probability resolutionMethod resolutionConfidence weightBasis weightConfidence ${WHY_FIELDS} attack { id name tactic tacticId url } }
+      remediations { title kind filename rationale content cut { from to type } ${FIX_FIELDS} } ${PR_FIELDS}
       detections { kind title filename rationale content }
 `;
 
-// PATH_LIMIT bounds how many attack paths the dashboard pulls per refresh. The
-// analyzer returns them priority-first, so this is the Top-N a human can actually
-// work through - not a truncation of the answer. Everything that must reflect the
-// FULL environment (counts, risk, the remediation plan) is computed server-side and
-// arrives whole, so the bound never distorts a headline number.
+// PATH_LIMIT is how many open attack paths the dashboard pulls per refresh, and how many more
+// each time the reader asks the list for more. The analyzer returns them priority-first. A
+// larger estate has routes below them, so the list says where it stops, and a route that a
+// link names is asked for on its own (fetchPath). What reflects the FULL environment (counts,
+// risk, the remediation plan) is computed server-side and arrives whole.
 export const PATH_LIMIT = 100;
+
+// The same for the violations of each policy invariant. Every image that is not signed can be
+// one: a thousand are 3 MB.
+const VIOLATION_LIMIT = 50;
+const VIOLATIONS = `invariantViolations(limit: ${VIOLATION_LIMIT}) { total`; // see ADDED
 
 // The graph is environment-wide; passing an app scopes attack paths and the
 // graph view to one application (repo slug or cloud `app` tag). Posture and
 // violations stay global on purpose - they are the whole-environment summary.
-const dashboardQuery = (app?: string) => {
+const dashboardQuery = (app: string | undefined, limit: number, apart: boolean) => {
   const scope = app ? `(app: ${JSON.stringify(app)})` : "";
   // Attack paths are the one unbounded collection here, and each carries a deep
   // object graph (nodes, steps with ATT&CK enrichment, remediations, detections).
   // Fetching every one is what made a real environment collapse the dashboard: a
   // thousand paths is ~3.6 MB and times the proxy out, so the UI renders nothing at
-  // all. The analyzer already returns them priority-first, so a bounded Top-N is the
-  // same answer for a third of a percent of the payload. `pathLimit` is the ceiling
-  // the UI works with; the total still comes from posture.criticalPaths.
-  const pathScope = app
-    ? `(app: ${JSON.stringify(app)}, limit: ${PATH_LIMIT})`
-    : `(limit: ${PATH_LIMIT})`;
+  // all. The analyzer already returns them priority-first, so the page takes the first
+  // ones; the total still comes from posture. The suppressed ones are asked for apart: they
+  // are the ones at the top, and each took the place of an open route.
+  const paths = (which: string) => `attackPaths(${app ? `app: ${JSON.stringify(app)}, ` : ""}${which}limit: ${limit}) { ...Route }`;
   return `
   query Dashboard {
-    posture { criticalPaths activePaths suppressedPaths runtimeConfirmed kevOnPaths policyViolations nodes edges }
+    posture { criticalPaths activePaths suppressedPaths runtimeConfirmed kevOnPaths policyViolations nodes edges ${ENDS_FIELDS} }
     riskSimulation {
       iterations anyCompromiseProbability anyCiLow anyCiHigh
       sensitivityLow sensitivityHigh expectedCompromised
@@ -548,19 +622,19 @@ const dashboardQuery = (app?: string) => {
       crownJewels { id name label compromiseProbability ciLow ciHigh }
     }
     searchEnabled
-    aiEnabled
+    aiEnabled aiModel
     applications
-    attackPaths${pathScope} { ${PATH_FIELDS} }
+    ${apart ? `${paths("suppressed: false, ")}\n    suppressedRoutes: ${paths("suppressed: true, ")}` : paths("")}
     remediationPlan${scope} {
       title kind filename rationale content pathCount riskCovered coveragePct
     }
-    invariantViolations {
+    ${VIOLATIONS}
       invariantId
       description
       severity
       nodes { ${NODE_FIELDS} }
     }
-    validation { precision recall confirmed refuted partial missed tested }
+    validation { precision recall confirmed refuted partial missed tested ${UNLISTED_FIELDS} }
     calibration {
       samples brier logLoss ece meanPredicted observedRate
       recommendedScale verdict hasData
@@ -571,11 +645,13 @@ const dashboardQuery = (app?: string) => {
       discrimination { positives negatives auc aucLow aucHigh verdict hasData }
       priorityDiscrimination { positives negatives auc aucLow aucHigh verdict hasData }
       edge { samples brier ece meanPredicted observedRate verdict hasData
+             discrimination { positives negatives auc aucLow aucHigh verdict hasData }
              bins { low high count meanPredicted observedRate } }
     }
-    ingestCoverage { source lastSeen events nodes edges stale silentFor failing lastError }
+    ingestCoverage { source lastSeen events nodes edges stale silentFor ${SOURCE_FIELDS} }
     calibrationTrend { at brier ece samples }
   }
+  fragment Route on AttackPath { ${PATH_FIELDS} }
 `;
 };
 
@@ -707,10 +783,13 @@ export interface Me {
 export class ApiError extends Error {
   readonly status: number;
   readonly code?: string;
-  constructor(message: string, status: number, code?: string) {
+  // What arrived all the same, when a query failed in part. Only fetchDashboard makes use of it.
+  readonly rest?: { data: unknown; errors: { message: string; path?: (string | number)[] }[] };
+  constructor(message: string, status: number, code?: string, rest?: ApiError["rest"]) {
     super(message);
     this.status = status;
     this.code = code;
+    this.rest = rest;
   }
 }
 
@@ -748,10 +827,11 @@ async function ask(path: string, init: RequestInit = {}, name = "HTTP"): Promise
   // The sign-in's refusals and GraphQL's have one shape, the REST endpoints' another.
   const body = (await res.json().catch(() => null)) as {
     error?: string;
+    code?: string;
     errors?: { message?: string; extensions?: { code?: string } }[];
   } | null;
   const first = body?.errors?.[0];
-  const no = new ApiError(first?.message ?? body?.error ?? `${name} ${res.status}`, res.status, first?.extensions?.code);
+  const no = new ApiError(first?.message ?? body?.error ?? `${name} ${res.status}`, res.status, first?.extensions?.code ?? body?.code);
   // A 401 in another shape is not the API's: it comes from something in front of it, whose
   // session this token is not. A 403 with a code is about who is asking; without one, about
   // what they asked for.
@@ -801,7 +881,18 @@ export async function signOut(): Promise<void> {
   window.location.reload();
 }
 
-async function gql<T>(query: string, variables?: Record<string, unknown>): Promise<T> {
+// An asset is named by an image, a package or a bucket, so by somebody else at times. With a
+// character that turns the direction of the text round, "app-", RLO and "deifirev" reads
+// "app-verified": such a character is shown by its number. Ids and the names of applications are
+// sent back, so they stay, and the page spells the second out where it prints them.
+const TURNS = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
+export const spelled = (text: string) => text.replace(TURNS, (c) => `⟨U+${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}⟩`);
+const showTurns = (key: string, value: unknown) => ((key === "name" || key === "title") && typeof value === "string" ? spelled(value) : value);
+
+// enough is the part of an answer that will do when the engine could not read the rest. A store in
+// trouble costs the fields that come from it, which are null then, and not the whole answer; the
+// line at the top of the page, from the dashboard's own query, says which they are.
+async function gql<T>(query: string, variables?: Record<string, unknown>, enough?: keyof T): Promise<T> {
   const res = await ask(
     ENDPOINT,
     {
@@ -811,8 +902,11 @@ async function gql<T>(query: string, variables?: Record<string, unknown>): Promi
     },
     "GraphQL HTTP",
   );
-  const body = await res.json();
-  if (body.errors?.length) throw new ApiError(body.errors[0].message, res.status);
+  const text = await res.text();
+  const body = JSON.parse(text, text.search(TURNS) < 0 ? undefined : showTurns);
+  if (body.errors?.length && !(enough && body.data?.[enough])) {
+    throw new ApiError(body.errors[0].message, res.status, undefined, body.data ? body : undefined);
+  }
   return body.data as T;
 }
 
@@ -861,13 +955,136 @@ export const runWhatIf = (cuts: EdgeCut[]) =>
          removedEdges riskReduction expectedReduction
          beforeRisk { anyCompromiseProbability }
          afterRisk { anyCompromiseProbability }
-         after { id }
+         after { id suppressed }
        }
      }`,
     { cuts },
   ).then((d) => d.whatIf);
 
-export const fetchDashboard = (app?: string) => gql<Dashboard>(dashboardQuery(app));
+// What this release added to the queries that show routes, and what stood there before. An engine
+// refuses the whole query for one name it does not know, so an older one is asked again without.
+const ADDED: { names: string[]; now: string; before: string }[] = [
+  { names: [KIND_FIELD], now: ` ${KIND_FIELD}`, before: "" },
+  { names: [ALERT_FIELD], now: ` ${ALERT_FIELD}`, before: "" },
+  { names: FIX_FIELDS.split(" "), now: ` ${FIX_FIELDS}`, before: "" },
+  { names: ["entry"], now: "directAccess entry", before: "directAccess" },
+  { names: ["limit", "total"], now: VIOLATIONS, before: "invariantViolations {" },
+  { names: ["aiModel"], now: "aiEnabled aiModel", before: "aiEnabled" },
+  { names: UNLISTED_FIELDS.split(" "), now: ` ${UNLISTED_FIELDS}`, before: "" },
+  { names: [SEND_ERROR], now: ` ${SEND_ERROR}`, before: "" },
+  { names: ["lapsedSuppression", "closedTicket"], now: ` ${PAST_FIELDS}`, before: "" },
+  { names: ["fixPullRequest"], now: ` ${PR_FIELDS}`, before: "" },
+  { names: ["unverified"], now: ` ${WHY_FIELDS}`, before: "" },
+  { names: [REACH_FIELDS], now: ` ${REACH_FIELDS}`, before: "" },
+  { names: [PLACE_FIELD], now: ` ${PLACE_FIELD}`, before: "" },
+  { names: ["suppressed"], now: "suppressed: false, ", before: "" },
+  { names: ["suppressed"], now: "suppressed: true, ", before: "" },
+  { names: ENDS_FIELDS.split(" "), now: ` ${ENDS_FIELDS}`, before: "" },
+  { names: SOURCE_FIELDS.split(" "), now: ` ${SOURCE_FIELDS}`, before: "" },
+];
+
+// askPaths sends the dashboard's query or one with PATH_FIELDS in it.
+const askPaths = <T>(query: string, variables?: Record<string, unknown>, enough?: keyof T) =>
+  orOlderEngine(
+    ADDED.flatMap((a) => a.names),
+    () => gql<T>(query, variables, enough),
+    () => gql<T>(ADDED.reduce((q, a) => q.split(a.now).join(a.before), query), variables, enough),
+  );
+
+// What a part of the dashboard's answer is called when it is missing.
+const PARTS: Record<string, string> = {
+  posture: "the counts",
+  riskSimulation: "the simulated attacks",
+  remediationPlan: "the plan",
+  invariantViolations: "the policy invariants",
+  applications: "the applications",
+  ingestCoverage: "the sources",
+  validation: "how accurate the scores are",
+  calibration: "how accurate the scores are",
+  suppressed: "which routes are suppressed",
+  suppression: "which routes are suppressed",
+  lapsedSuppression: "which routes are suppressed",
+  ticket: "the tickets of the routes",
+  closedTicket: "the tickets of the routes",
+  firstSeen: "how long the routes have been open",
+  openForSeconds: "how long the routes have been open",
+  reopens: "how long the routes have been open",
+  "attackPaths validation": "the test results of the routes",
+  "suppressedRoutes validation": "the test results of the routes",
+};
+
+type Answer = Dashboard & { suppressedRoutes?: AttackPath[] | null };
+
+// arrived is what came of an answer with errors in it, or nothing where no route came.
+const arrived = (e: unknown): Answer | undefined => {
+  const rest = e instanceof ApiError ? e.rest : undefined;
+  const data = rest?.data as Answer | undefined;
+  if (!rest || !data?.attackPaths) return undefined;
+  const names = rest.errors.map(({ path = [] }) => {
+    const last = String(path[path.length - 1]);
+    return PARTS[path.length > 1 ? `${path[0]} ${last}` : last] ?? PARTS[last] ?? last;
+  });
+  return { ...data, missing: `Missing here: ${[...new Set(names)].join(", ")}. The engine says: ${rest.errors[0].message}` };
+};
+
+// fetchDashboard gives what arrived. One store in trouble, the verdicts' or the tickets', blanked
+// the whole page, though the routes were in the same answer. Now its parts are null and are named.
+// Without the routes there is nothing to show, and it is an error.
+//
+// The open routes and the suppressed ones, limit of each, come as one list. The sort is by what
+// the engine ranks by, and stable, so the open ones keep its order. An engine too old to tell
+// them apart sends the same mixed routes twice, and each is taken once. One that cannot read the
+// decisions refuses to tell them apart: it is asked again for the routes as they rank.
+export const fetchDashboard = (app?: string, limit = PATH_LIMIT): Promise<Dashboard> => {
+  const ask = (apart: boolean) =>
+    askPaths<Answer>(dashboardQuery(app, limit, apart)).catch((e: unknown) => {
+      const some = arrived(e);
+      if (some) return some;
+      throw e;
+    });
+  return ask(true)
+    .catch((e: unknown) => {
+      if (e instanceof ApiError && e.rest) return ask(false);
+      throw e;
+    })
+    .then(({ suppressedRoutes, ...d }): Dashboard => {
+      const ids = new Set(d.attackPaths.map((p) => p.id));
+      return {
+        ...d,
+        attackPaths: [...d.attackPaths, ...(suppressedRoutes ?? []).filter((p) => !ids.has(p.id))].sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0)),
+        pathsCut: d.attackPaths.length >= limit || undefined,
+      };
+    });
+};
+
+// fetchPath is one route by its id, wherever it ranks; null when the engine lists none with it.
+// An engine older than the argument is asked where the route is in the whole list, and then for
+// the one at that place.
+export const fetchPath = (id: string): Promise<AttackPath | null> =>
+  orOlderEngine(
+    ["id"],
+    () => askPaths<{ attackPaths: AttackPath[] }>(`query Route($id: String!) { attackPaths(id: $id) { ${PATH_FIELDS} } }`, { id }, "attackPaths"),
+    async () => {
+      const all = await gql<{ attackPaths: { id: string }[] }>(`query Places { attackPaths { id } }`);
+      const at = all.attackPaths.findIndex((p) => p.id === id);
+      if (at < 0) return { attackPaths: [] };
+      const there = await askPaths<{ attackPaths: AttackPath[] }>(`query Route { attackPaths(limit: 1, offset: ${at}) { ${PATH_FIELDS} } }`, undefined, "attackPaths");
+      if (there.attackPaths[0]?.id !== id) throw new Error("the list moved while it was read");
+      return there;
+    },
+  ).then((d) => d.attackPaths[0] ?? null);
+
+// fetchOpenAfter is the plan with what its changes leave open. Asked after the dashboard's own
+// query, which does not wait for it: the engine counts by a search of the graph, seconds of work
+// on a large one. The plan comes back as it was when the counts are of another one, because a
+// pass came in between. An older engine answers with an error.
+export const fetchOpenAfter = (plan: Fix[]) =>
+  gql<{ remediationPlan: Pick<Fix, "title" | "openAfter">[] }>(`query OpenAfter { remediationPlan { title openAfter } }`).then(
+    ({ remediationPlan: counted }) =>
+      plan.length === counted.length && plan.every((f, i) => f.title === counted[i].title)
+        ? plan.map((f, i) => ({ ...f, openAfter: counted[i].openAfter }))
+        : plan,
+  );
 
 export const fetchLabRuns = () =>
   gql<{ labRuns: LabRun[] | null }>(
@@ -883,6 +1100,8 @@ export interface Status {
   fingerprint?: string | null;
   paths: number;
   analyzedAt: string;
+  // The next analysis is overdue. An older engine does not say.
+  stale?: boolean | null;
   // Staleness pruning (zero / null when GRAPH_TTL pruning is off).
   prunedNodes: number;
   prunedEdges: number;
@@ -896,11 +1115,12 @@ export interface Status {
 // An engine older than the fingerprint is asked without it, and the poll compares
 // version:passes for that answer.
 const STATUS_FIELDS = "version passes paths analyzedAt prunedNodes prunedEdges lastPrunedAt";
+const askStatus = (added: string) => gql<{ status: Status }>(`query Status { status { ${added}${STATUS_FIELDS} } }`, undefined, "status");
 export const fetchStatus = () =>
   orOlderEngine(
     ["fingerprint"],
-    () => gql<{ status: Status }>(`query Status { status { fingerprint ${STATUS_FIELDS} } }`),
-    () => gql<{ status: Status }>(`query Status { status { ${STATUS_FIELDS} } }`),
+    () => orOlderEngine(["stale"], () => askStatus("fingerprint stale "), () => askStatus("fingerprint ")),
+    () => askStatus(""),
   ).then((d) => d.status);
 
 // statusFingerprint is what the poll compares. The engine's fingerprint is the graph
@@ -914,8 +1134,12 @@ export const statusFingerprint = (s: Status) => s.fingerprint || `${s.version}:$
 export interface RouteSketch {
   id: string;
   score: number;
+  // Only a route that the list has too is in a band.
+  priorityLabel?: string | null;
   suppressed?: boolean | null;
-  nodes: { id: string; name: string; label: string }[];
+  directAccess?: boolean | null;
+  entry?: AttackPath["entry"];
+  nodes: Pick<Node, "id" | "name" | "label" | "k8sKind" | "account" | "place">[];
   steps: { edgeType: string }[];
 }
 
@@ -924,11 +1148,15 @@ export interface RouteSketch {
 // else can an attacker get there", which a list of open findings does not. A heavy query
 // on the server, so the dashboard asks only when someone asks for it.
 export const fetchOtherRoutes = (target: string, k = 6) =>
-  gql<{ kShortestPaths: RouteSketch[] | null }>(
+  askPaths<{ kShortestPaths: RouteSketch[] | null }>(
     `query OtherRoutes($target: String!, $k: Int) {
-       kShortestPaths(target: $target, k: $k) { id score suppressed nodes { id name label } steps { edgeType } }
+       kShortestPaths(target: $target, k: $k) {
+         id score priorityLabel suppressed directAccess entry
+         nodes { id name label account ${KIND_FIELD} ${PLACE_FIELD} } steps { edgeType }
+       }
      }`,
     { target, k },
+    "kShortestPaths",
   ).then((d) => d.kShortestPaths ?? []);
 
 // How one route stands with one commit, under the rule the engine's own commit status
@@ -962,7 +1190,7 @@ export interface CommitVerdict {
 // Variables, not interpolation: the repository and the commit arrive in a link anyone can
 // send.
 export const fetchVerdict = (slug: string, sha: string) =>
-  gql<{ prVerdict: CommitVerdict | null }>(
+  askPaths<{ prVerdict: CommitVerdict | null }>(
     `query Verdict($slug: String!, $sha: String!) {
        prVerdict(slug: $slug, sha: $sha) {
          slug sha analysed analysedAt attribution
@@ -971,6 +1199,7 @@ export const fetchVerdict = (slug: string, sha: string) =>
        }
      }`,
     { slug, sha },
+    "prVerdict",
   ).then((d) => d.prVerdict);
 
 export interface Engine {
@@ -1049,9 +1278,10 @@ export const createTicket = (input: TicketInput) =>
   rest<Ticket>("/tickets", { method: "POST", body: JSON.stringify(input) });
 
 // openRemediationPR opens a pull request with this path's generated fix (branch +
-// commit + PR). Requires GITHUB_TOKEN on the backend; admin role when auth is on.
+// commit + PR), or gives the one that is open already: then existing is true. Requires
+// GITHUB_TOKEN on the backend; admin role when auth is on.
 export const openRemediationPR = (pathId: string) =>
-  rest<{ url: string; files: number }>("/remediation/pr", {
+  rest<{ url: string; files: number; existing?: boolean }>("/remediation/pr", {
     method: "POST",
     body: JSON.stringify({ pathId }),
   });
@@ -1062,23 +1292,54 @@ export const openRemediationPR = (pathId: string) =>
 // interchangeable - the free path can be a small self-hosted model writing a risk
 // briefing - and prose reads with the same authority either way, so the reader is shown
 // which one they are reading rather than left to assume.
-export type AIAnswer = { answer: string; provider: string; model: string };
+// truncated: a length limit cut the answer, so its end is missing. An older engine does not say.
+export type AIAnswer = { answer: string; truncated?: boolean; provider: string; model: string };
 
-export const aiSummary = () => rest<AIAnswer>("/ai/summary");
+// The names of assets are in the text, so it is spelled out like them.
+const askAI = async (path: string, init?: RequestInit): Promise<AIAnswer> => {
+  const a = await rest<AIAnswer>(path, init);
+  return { ...a, answer: spelled(a.answer) };
+};
 
-export const aiQuery = (question: string) =>
-  rest<AIAnswer>("/ai/query", { method: "POST", body: JSON.stringify({ question }) });
+export const aiSummary = () => askAI("/ai/summary");
 
-export const aiExplain = (pathId: string) =>
-  rest<AIAnswer>("/ai/explain", { method: "POST", body: JSON.stringify({ pathId }) });
+export const aiQuery = (question: string) => askAI("/ai/query", { method: "POST", body: JSON.stringify({ question }) });
+
+export const aiExplain = (pathId: string) => askAI("/ai/explain", { method: "POST", body: JSON.stringify({ pathId }) });
 
 export const closeTicket = (id: string) =>
   rest<Ticket>(`/tickets/${encodeURIComponent(id)}/close`, { method: "POST" });
 
+// ListedTicket is a ticket of the board. An open one has the state of its route: resolved, or
+// unlisted when it is no attack path now and no history says why. An older engine gives none, and
+// neither does one that cannot read its history.
+export interface ListedTicket extends Ticket {
+  pathId: string;
+  route?: string;
+  routeState?: "open" | "resolved" | "unlisted";
+  routeResolvedAt?: string;
+}
+
 export const fetchTickets = () =>
-  rest<{ tickets: (Ticket & { pathId: string })[] | null; persistent: boolean; dispatches: boolean }>(
-    "/tickets",
-  ).then((b) => ({ tickets: b.tickets ?? [], persistent: b.persistent, dispatches: b.dispatches }));
+  rest<{ tickets: Record<string, string>[] | null; persistent: boolean; dispatches: boolean }>("/tickets").then((b) => ({
+    tickets: (b.tickets ?? []).map(
+      (t): ListedTicket => ({
+        id: t.id,
+        pathId: t.path_id,
+        title: t.title && spelled(t.title),
+        route: t.route && spelled(t.route),
+        owner: t.owner,
+        status: t.status as Ticket["status"],
+        externalUrl: t.external_url,
+        sendError: t.send_error,
+        createdAt: t.created_at,
+        routeState: t.route_state as ListedTicket["routeState"],
+        routeResolvedAt: t.route_resolved_at,
+      }),
+    ),
+    persistent: b.persistent,
+    dispatches: b.dispatches,
+  }));
 
 // ── Red-team / BAS validation (REST) ────────────────────────────────
 
@@ -1093,7 +1354,30 @@ export interface ValidationInput {
 export const createValidation = (input: ValidationInput) =>
   rest<Validation & { id: string }>("/validations", { method: "POST", body: JSON.stringify(input) });
 
+// An outcome as REST gives it, in the store's own snake_case and not the camelCase of GraphQL.
+export interface VerdictRecord {
+  id: string;
+  outcome: string;
+  source?: string;
+  evidence?: string;
+  route?: string;
+  path_id?: string;
+  tested_at?: string;
+  scope?: string;
+  // A later verdict on the same route took its place: the list keeps it, and no figure counts it.
+  replaced?: boolean;
+  // "sender" for a route the engine did not list: the prediction, if any, came with the outcome.
+  predicted_by?: string;
+  // The route's nodes by name, entry first, as they were when the outcome was recorded.
+  route_names?: string[];
+}
+
 export const fetchValidations = () =>
-  rest<{ validations: (Validation & { id: string; pathId?: string })[] | null; metrics: ValidationMetrics; calibration: Calibration; persistent: boolean }>(
+  rest<{ validations: VerdictRecord[] | null; metrics: ValidationMetrics; calibration: Calibration; persistent: boolean }>(
     "/validations",
-  ).then((b) => ({ validations: b.validations ?? [], metrics: b.metrics, calibration: b.calibration, persistent: b.persistent }));
+  ).then((b) => ({
+    validations: (b.validations ?? []).map((r): VerdictRecord => ({ ...r, route: r.route && spelled(r.route), route_names: r.route_names?.map(spelled) })),
+    metrics: b.metrics,
+    calibration: b.calibration,
+    persistent: b.persistent,
+  }));

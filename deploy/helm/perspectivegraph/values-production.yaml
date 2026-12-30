@@ -171,6 +171,9 @@ ingress:
   className: "" # e.g. nginx
   annotations:
     cert-manager.io/cluster-issuer: letsencrypt-prod
+    # For the AI assistant with a slow model: ingress-nginx waits 60 seconds for an answer,
+    # and the engine 90 for the model.
+    # nginx.ingress.kubernetes.io/proxy-read-timeout: "100"
   host: perspectivegraph.example.com # REQUIRED: your public host
   tls:
     enabled: true

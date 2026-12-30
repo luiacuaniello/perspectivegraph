@@ -3,6 +3,7 @@ package analyzer
 import (
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -33,14 +34,7 @@ import (
 // a live alert it is not a prediction but a present fact, the data is readable now. The
 // two do not add up; one path is either, and the total is capped at 1 regardless.
 func Prioritize(paths []AttackPath) {
-	reaches := make(map[string]map[string]bool, len(paths))
-	for i := range paths {
-		entry := ontology.RouteKey(paths[i].Source())
-		if reaches[entry] == nil {
-			reaches[entry] = map[string]bool{}
-		}
-		reaches[entry][ontology.RouteKey(paths[i].Target())] = true
-	}
+	reaches := reachesOf(paths)
 	for i := range paths {
 		paths[i].setPriority(len(reaches[ontology.RouteKey(paths[i].Source())]))
 	}
@@ -55,6 +49,47 @@ func Prioritize(paths []AttackPath) {
 	})
 }
 
+// reachesOf is the sensitive assets that each entry of the paths reaches.
+func reachesOf(paths []AttackPath) map[string]map[string]bool {
+	reaches := make(map[string]map[string]bool, len(paths))
+	for i := range paths {
+		entry := ontology.RouteKey(paths[i].Source())
+		if reaches[entry] == nil {
+			reaches[entry] = map[string]bool{}
+		}
+		reaches[entry][ontology.RouteKey(paths[i].Target())] = true
+	}
+	return reaches
+}
+
+// BeforeAlert returns p as it ranks without the runtime alerts on it. all are the paths of the
+// analysis that p is from.
+//
+// A verdict is graded against this (validation.Record.PredictedPriority). A test that works sets
+// the sensor off, and the alert lifts the path into P1 before its result is recorded: the order
+// would be graded on the answer, by another door than the one ApplyVerdicts keeps shut. Nothing
+// says whether the test raised an alert or it was there before, so none counts.
+func BeforeAlert(p AttackPath, all []AttackPath) AttackPath {
+	if !p.RuntimeConfirmed {
+		return p
+	}
+	p.RuntimeConfirmed = false
+	if len(p.Steps) > 0 { // a direct-access path has a confidence of its own
+		p.Steps = slices.Clone(p.Steps)
+		for i := range p.Steps {
+			st, from, to := &p.Steps[i], p.Nodes[i], p.Nodes[i+1]
+			if st.WeightBasis == "runtime" && (from.Bool(ontology.PropRuntimeAlert) || to.Bool(ontology.PropRuntimeAlert)) {
+				st.WeightBasis = unalertedBasis(st.EdgeType, from, to)
+				st.WeightConfidence = basisConfidence(st.WeightBasis)
+			}
+		}
+		p.Confidence, p.ConfidenceLabel = pathConfidence(p.Steps)
+		p.CorrelatedHops = hopsCorrelated(p.Steps)
+	}
+	p.setPriority(len(reachesOf(all)[ontology.RouteKey(p.Source())]))
+	return p
+}
+
 func (p *AttackPath) setPriority(blast int) {
 	score := 0.35*p.Score + 0.15*p.Confidence
 	var factors []string
@@ -65,7 +100,11 @@ func (p *AttackPath) setPriority(blast int) {
 		factors = append(factors, "runtime-confirmed (active)")
 	case p.DirectAccess:
 		score += 0.22
-		factors = append(factors, "open to anyone (no exploit needed)")
+		if p.Entry() == EntryCredential {
+			factors = append(factors, "reached with its own credentials (no exploit needed)")
+		} else {
+			factors = append(factors, "open to anyone (no exploit needed)")
+		}
 	}
 	if p.kevOnPath() {
 		score += 0.10
@@ -131,10 +170,11 @@ func bandOf(priority float64) string {
 // not an estimate, and each one alone is what a team drops everything for:
 //
 //   - a runtime sensor fired on it, and the alert is recent: observed, not predicted;
-//   - the asset is open to anyone: nothing needs exploiting;
+//   - the asset is open to anyone, or to whoever has its credentials: nothing needs exploiting;
 //   - a known-exploited (KEV) weakness sits on a route an attacker is likely to walk;
-//   - the route is likely (≥80%), the evidence behind that is not merely assumed, and
-//     what it reaches is worth reaching - not a sensitive asset guessed from its name.
+//   - the route is likely (≥80%), more than default weights are behind that (a CVSS score
+//     is enough), and what it reaches is worth reaching - not a sensitive asset guessed
+//     from its name.
 //
 // The last keeps the rule the blend was built on: a high score that rests on assumed
 // weights, into an inferred target, is not by itself a reason to drop everything.
@@ -142,6 +182,8 @@ func (p *AttackPath) p1Fact() string {
 	switch {
 	case p.RuntimeConfirmed:
 		return "a runtime alert fired on this route" + p.alertedAt() + ": observed, not predicted"
+	case p.DirectAccess && p.Entry() == EntryCredential:
+		return "whoever gets its credentials has the asset: there is nothing to exploit"
 	case p.DirectAccess:
 		return "the asset is open to anyone: there is nothing to exploit"
 	case p.kevOnPath() && p.Score >= 0.5:
@@ -149,24 +191,28 @@ func (p *AttackPath) p1Fact() string {
 	}
 	if jw, _ := jewelWeight(p.Target()); p.Score >= 0.8 && jw >= 0.6 &&
 		(p.ConfidenceLabel == "medium" || p.ConfidenceLabel == "high") {
-		return fmt.Sprintf("an attacker is likely (%.0f%%) to complete this route, on evidence rather than assumption, into a high-value asset", p.Score*100)
+		return fmt.Sprintf("an attacker is likely (%.0f%%) to complete this route into a high-value asset, and that rests on more than default weights", p.Score*100)
 	}
 	return ""
 }
 
-// alertedAt says when the latest live alert on the route fired, " (2026-12-28 14:05 UTC)", or
-// nothing when no alert says when.
-func (p *AttackPath) alertedAt() string {
-	var last time.Time
+// LastAlert is when the latest live alert on the route fired, and zero when none says when.
+func (p *AttackPath) LastAlert() (last time.Time) {
 	for _, n := range p.Nodes {
 		if at, ok := graph.AlertTime(n.Properties); ok && n.Bool(ontology.PropRuntimeAlert) && at.After(last) {
 			last = at
 		}
 	}
+	return last.UTC()
+}
+
+// alertedAt says it, " (2026-12-28 14:05 UTC)", or nothing.
+func (p *AttackPath) alertedAt() string {
+	last := p.LastAlert()
 	if last.IsZero() {
 		return ""
 	}
-	return last.UTC().Format(" (2006-01-02 15:04 UTC)")
+	return last.Format(" (2006-01-02 15:04 UTC)")
 }
 
 // Verdict is a red-team or BAS test result on a path, as ApplyVerdicts reads it.
@@ -209,9 +255,12 @@ func ApplyVerdicts(paths []AttackPath, verdictOf func(pathID string) (Verdict, b
 			if p.RuntimeConfirmed || p.DirectAccess {
 				p.PriorityFactors = append(append([]string(nil), p.PriorityFactors...),
 					"evidence conflict: refuted by "+src)
-				if p.RuntimeConfirmed {
+				switch {
+				case p.RuntimeConfirmed:
 					p.PriorityReason = "the evidence conflicts - a runtime alert fired on this route" + p.alertedAt() + ", but " + src + " could not walk it"
-				} else {
+				case p.Entry() == EntryCredential:
+					p.PriorityReason = "the evidence conflicts - its credentials alone open the asset, but " + src + " could not reach it"
+				default:
 					p.PriorityReason = "the evidence conflicts - the asset is open to anyone, but " + src + " could not reach it"
 				}
 				continue

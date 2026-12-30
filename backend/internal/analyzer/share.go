@@ -102,6 +102,20 @@ func (s *Service) Holds(ctx context.Context, tenant string) bool {
 	return s.partition().Holds(ctx, tenant)
 }
 
+// HoldsForSink is Holds for what the sink still has to say of a pass, and drops on a no: another
+// pass runs then, even if nothing was written, and hands it over again.
+func (s *Service) HoldsForSink(ctx context.Context, tenant string) bool {
+	if s.Holds(ctx, tenant) {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if st := s.states[tenant]; st != nil {
+		st.dropped()
+	}
+	return false
+}
+
 // assign asks the partition for the tenants to analyse until the next tick, and readies the
 // tenants that changed hands: those taken over, and those let go.
 func (s *Service) assign(ctx context.Context) []string {
@@ -142,6 +156,7 @@ func (s *Service) takeOver(ctx context.Context, tenant string) {
 	s.mu.Lock()
 	if st := s.states[tenant]; st != nil {
 		st.hasRun, st.skips = false, 0
+		st.again, st.owed = false, time.Time{} // the history says what was told since
 		st.cacheNodes, st.cacheEdges, st.cacheValid = nil, nil, false
 	}
 	s.mu.Unlock()
@@ -182,13 +197,16 @@ type savedCommits struct {
 }
 
 // restPayload is a pass's second step: the rest of what the API serves. An earlier release
-// that reads it does not know Beside and Decided, and serves the pass without.
+// that reads it does not know Beside, Decided, Took and DueBy, and serves the pass without.
 type restPayload struct {
 	Violations   []policy.Violation `json:"violations"`
 	Risk         RiskSimulation     `json:"risk"`
 	Shared       bool               `json:"shared"`
 	Passes       int64              `json:"passes"`
+	Assets       *int               `json:"assets"` // nil from an earlier release: it does not say
 	AlertEnd     time.Time          `json:"alert_end"`
+	Took         time.Duration      `json:"took"`
+	DueBy        time.Time          `json:"due_by"`
 	PrunedNodes  int                `json:"pruned_nodes"`
 	PrunedEdges  int                `json:"pruned_edges"`
 	LastPrunedAt time.Time          `json:"last_pruned_at"`
@@ -257,8 +275,8 @@ func (s *Service) saveGate(ctx context.Context, tenant string, version int64, p 
 	return 0
 }
 
-// saveComplete shares a pass's second step.
-func (s *Service) saveComplete(ctx context.Context, tenant string, seq int64, rest restPayload) {
+// saveComplete shares a pass's second step, and reports whether it did.
+func (s *Service) saveComplete(ctx context.Context, tenant string, seq int64, rest restPayload) bool {
 	b, err := encodePayload(rest)
 	if err == nil {
 		err = s.passes.Complete(ctx, tenant, seq, b)
@@ -266,6 +284,7 @@ func (s *Service) saveComplete(ctx context.Context, tenant string, seq int64, re
 	if err != nil {
 		slog.Warn("analyzer: the pass's risk was not shared; the other replicas serve the complete pass before it", "tenant", tenant, "err", err)
 	}
+	return err == nil
 }
 
 // followEvery is how often a replica looks for the passes the others published. It bounds
@@ -373,8 +392,11 @@ func (s *Service) followTenant(ctx context.Context, tenant string, h PassHeads) 
 		for _, id := range r.Decided {
 			st.decided[id] = true
 		}
-		st.analyzedAt, st.version, st.shared, st.passes = api.analyzedAt, api.version, r.Shared, r.Passes
-		st.alertEnd = r.AlertEnd
+		st.analyzedAt, st.version, st.shared, st.passes, st.assets = api.analyzedAt, api.version, r.Shared, r.Passes, -1
+		if r.Assets != nil {
+			st.assets = *r.Assets
+		}
+		st.alertEnd, st.took, st.dueBy = r.AlertEnd, r.Took, r.DueBy
 		st.prunedNodes, st.prunedEdges, st.lastPrunedAt = r.PrunedNodes, r.PrunedEdges, r.LastPrunedAt
 		st.apiSeq, movedAPI = api.seq, true
 	}

@@ -36,6 +36,66 @@ func TestTheCommentCannotBeShapedByAnAssetName(t *testing.T) {
 	}
 }
 
+// A path from an IAM user (SEED_IAM_USERS) supposes that its credentials leaked. The comment
+// called every entry internet-exposed, this one too.
+func TestTheCommentSaysHowAnAttackGetsIn(t *testing.T) {
+	for prop, want := range map[string]string{
+		ontology.PropInternetExposed:   "from an internet-exposed entry point to a sensitive asset (`orders`)",
+		ontology.PropCredentialExposed: "from an identity, if its credentials leak, to a sensitive asset (`orders`)",
+	} {
+		body := commentBody(analyzer.AttackPath{ID: "ap-1", Score: 0.9, Nodes: []ontology.Node{
+			{ID: "a", Label: ontology.LabelUser, Name: "ci-bot", Properties: map[string]any{prop: true}},
+			{ID: "b", Label: ontology.LabelDatabase, Name: "orders"},
+		}, Steps: []analyzer.Step{{EdgeType: ontology.EdgeHasPermission, From: "a", To: "b", Probability: 0.9}}}, impact.Verdict{})
+		if !strings.Contains(body, want) {
+			t.Errorf("%s: want %q in\n%s", prop, want, body)
+		}
+	}
+}
+
+// The comment is often the only page of the product a developer sees. It called every route
+// verified, also one that nobody tested and that rests on assumed weights, and exploited, when
+// a sensor had fired on it. It says that the likelihood is an estimate and how good a one, and
+// of an alert that there was one, and when.
+func TestTheCommentClaimsNoMoreThanIsKnown(t *testing.T) {
+	comment := func(alert map[string]any) string {
+		p := analyzer.AttackPath{ID: "ap-1", Score: 0.2, ConfidenceLabel: "low", Nodes: []ontology.Node{
+			{ID: "a", Label: ontology.LabelContainer, Name: "web", Properties: map[string]any{ontology.PropInternetExposed: true}},
+			{ID: "b", Label: ontology.LabelDatabase, Name: "orders"},
+		}, Steps: []analyzer.Step{{EdgeType: ontology.EdgeConnectsTo, From: "a", To: "b", Probability: 0.2}}}
+		if alert != nil {
+			p.RuntimeConfirmed = true
+			p.Nodes[1].Properties = alert
+		}
+		return commentBody(p, impact.Verdict{})
+	}
+	alertAt := func(at string) map[string]any {
+		return map[string]any{ontology.PropRuntimeAlert: true, ontology.PropRuntimeAlertAt: at}
+	}
+	quiet, fired := comment(nil), comment(alertAt("2026-12-28T23:05:00+01:00"))
+	for _, tc := range []struct{ body, want string }{
+		{quiet, "sits on an **open attack path** (estimated exploit likelihood **20%**, with low confidence) from"},
+		{fired, "fired on an asset of this path, the last time on 2026-12-28 between 22:00 and 23:00 UTC. It can be"},
+		{comment(map[string]any{ontology.PropRuntimeAlert: true}), "fired on an asset of this path. It can be"},
+	} {
+		if !strings.Contains(tc.body, tc.want) {
+			t.Errorf("want %q in\n%s", tc.want, tc.body)
+		}
+		for _, claim := range []string{"verified", "xploited"} {
+			if strings.Contains(tc.body, claim) {
+				t.Errorf("the comment says %q of a route that nobody tested:\n%s", claim, tc.body)
+			}
+		}
+	}
+	if strings.Contains(quiet, "sensor") {
+		t.Errorf("the comment speaks of an alert, and there is none:\n%s", quiet)
+	}
+	// A sensor can fire every few seconds, and a forge limits what it takes in an hour.
+	if again := comment(alertAt("2026-12-28T22:59:59Z")); again != fired {
+		t.Errorf("one more alert in the same hour changes the comment:\n%s\nand then\n%s", fired, again)
+	}
+}
+
 // commentFor is the comment for a route that a change opens, from an entry point to a
 // public role, both named name - the role so the remediation hint carries the name too.
 func commentFor(name string) string {

@@ -81,10 +81,10 @@ interface Item {
   // The phone tab bar has a quarter of 375px per entry; the desktop label does not fit.
   short: string;
   Icon: (p: IconProps) => ReactNode;
-  count?: number;
+  count?: number | string;
 }
 
-function sections(pathCount: number, aiEnabled: boolean): Item[] {
+function sections(pathCount: number | string, aiEnabled: boolean): Item[] {
   return [
     { view: "today", label: "Today", short: "Today", Icon: TodayIcon },
     { view: "paths", label: "Attack paths", short: "Paths", Icon: PathsIcon, count: pathCount },
@@ -93,10 +93,12 @@ function sections(pathCount: number, aiEnabled: boolean): Item[] {
   ];
 }
 
+const LATE = "the next analysis is overdue";
+
 // "analyzed 12s ago" - a coarse relative time so a tester can see the data is fresh (and
 // how stale it is if the analyzer stalls).
 function ago(iso?: string | null): string | null {
-  if (!iso) return null;
+  if (!iso || iso.startsWith("0001-")) return null; // the engine's zero time: no analysis yet
   const secs = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
   if (!Number.isFinite(secs)) return null;
   if (secs < 60) return `analyzed ${secs}s ago`;
@@ -107,10 +109,12 @@ function ago(iso?: string | null): string | null {
 interface TopBarProps {
   view: View;
   onNavigate: (v: View) => void;
-  pathCount: number;
+  pathCount: number | string; // "100+" when there can be more than were counted
   aiEnabled?: boolean;
   live: boolean;
   analyzedAt?: string | null;
+  // The engine says that the next analysis is overdue.
+  stale?: boolean;
   // Staleness pruning totals (omitted/zero when GRAPH_TTL pruning is off).
   pruned?: { nodes: number; edges: number } | null;
   // Opens the command palette; absent when full-text search is off.
@@ -126,14 +130,18 @@ export function TopBar({
   aiEnabled = false,
   live,
   analyzedAt,
+  stale = false,
   pruned,
   onOpenSearch,
   children,
 }: TopBarProps) {
   const analyzed = live ? ago(analyzedAt) : null;
   const prunedTotal = pruned ? pruned.nodes + pruned.edges : 0;
+  const overdue = live && stale;
   const status = live
-    ? [analyzed ?? "live", prunedTotal > 0 ? `pruned ${prunedTotal} stale` : null].filter(Boolean).join(" · ")
+    ? [analyzed ?? "live", overdue ? LATE : null, prunedTotal > 0 ? `pruned ${prunedTotal} stale` : null]
+        .filter(Boolean)
+        .join(" · ")
     : "backend unreachable";
 
   return (
@@ -172,7 +180,7 @@ export function TopBar({
               >
                 <span className="lg:hidden">{short}</span>
                 <span className="hidden lg:inline">{label}</span>
-                {count !== undefined && count > 0 && (
+                {!!count && (
                   <span className="rounded-full bg-panel-2 px-2 py-0.5 text-[12px] font-semibold tabular-nums text-slate-700">
                     {count}
                   </span>
@@ -184,15 +192,22 @@ export function TopBar({
 
         <div className="ml-auto flex min-w-0 items-center gap-2">
           {/* Freshness, next to the data it describes. A dot alone below xl, with the
-              full sentence in its tooltip, so a narrow bar keeps room for the controls. */}
-          <span className="flex shrink-0 items-center gap-2 text-[12px] text-muted" title={status} role="status">
+              full sentence in its tooltip, so a narrow bar keeps room for the controls -
+              unless the data is old: then its age shows at every width. */}
+          <span className="flex shrink-0 items-center gap-2 text-[12px] text-muted" title={status}>
             <span className="relative flex h-2 w-2">
-              {live && (
+              {live && !overdue && (
                 <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-60" />
               )}
-              <span className={`relative inline-flex h-2 w-2 rounded-full ${live ? "bg-emerald-400" : "bg-amber-400"}`} />
+              <span className={`relative inline-flex h-2 w-2 rounded-full ${live && !overdue ? "bg-emerald-400" : "bg-amber-400"}`} />
             </span>
-            <span className="hidden xl:inline">{status}</span>
+            {/* Announced when it changes: whether the engine answers, and whether the next analysis
+                is overdue. Not the age of the data: a screen reader spoke every five seconds. */}
+            <span role="status" className={live ? "sr-only" : "sr-only xl:not-sr-only"}>
+              {!live ? status : overdue ? LATE : "live"}
+            </span>
+            {live && <span className="hidden xl:inline">{status}</span>}
+            {overdue && <span className="font-medium text-amber-800 xl:hidden">{analyzed}</span>}
           </span>
           {onOpenSearch && (
             // Search is a verb, not a place: it belongs next to whatever you are already
@@ -219,7 +234,7 @@ export function TopBar({
 interface BottomBarProps {
   view: View;
   onNavigate: (v: View) => void;
-  pathCount: number;
+  pathCount: number | string;
   aiEnabled?: boolean;
 }
 
@@ -247,7 +262,7 @@ export function BottomBar({ view, onNavigate, pathCount, aiEnabled = false }: Bo
           >
             <Icon className="h-5 w-5" />
             {short}
-            {count !== undefined && count > 0 && (
+            {!!count && (
               <span className="absolute left-1/2 top-2 ml-2 rounded-full bg-slate-700 px-1.5 text-[12px] font-semibold leading-4 tabular-nums text-panel">
                 {count}
               </span>

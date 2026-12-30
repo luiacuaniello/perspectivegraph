@@ -97,7 +97,7 @@
      Colour encodes WHERE A ROUTE IS in its lifecycle - not how bad it is. Those
      were the same hue before, which is why nothing could be read at a glance. */
   --c-status-new: 149 93 10; /* #955d0a untriaged - 4.5:1 on every light surface; #b4700c was 3.3-4.0 */
-  --c-status-triaged: 47 111 208; /* #2f6fd0 seen, decided */
+  --c-status-triaged: 40 100 195; /* #2864c3 seen, decided - #2f6fd0 was 4.4 on a chosen line */
   --c-status-fixing: 107 70 193; /* #6b46c1 a fix is open */
   --c-status-verified: 23 121 94; /* #17795e proven cut */
 
@@ -343,8 +343,12 @@ input,
 }
 
 @media (prefers-reduced-motion: reduce) {
-  * {
+  /* Once, not at every frame. And ::after, which the skeleton moves, is not in *. */
+  *,
+  ::before,
+  ::after {
     animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
     transition-duration: 0.001ms !important;
   }
 }

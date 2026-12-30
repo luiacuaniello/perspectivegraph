@@ -1,6 +1,7 @@
-import type { AttackPath } from "../api/client";
+import type { AttackPath, RouteSketch } from "../api/client";
 import { category, CATEGORY_STYLE } from "./graphColors";
-import { STATUS_META, type RouteStatus } from "./routeChannels";
+import { whichOne } from "./pathLanguage";
+import { nothingBetween, STATUS_META, type RouteStatus } from "./routeChannels";
 
 // The three channels as components. The logic and the constants live in
 // routeChannels.ts next door - split so the module exports only components, which is
@@ -77,11 +78,17 @@ export function TargetIcon({ path, className = "" }: { path: AttackPath; classNa
 // red that means "right now"), and this is emphasis, not a new category.
 export function NodeName({ name, className = "" }: { name?: string; className?: string }) {
   if (!name) return <span className={className}>?</span>;
-  const m = name.match(/^(.*?)\s*\(([^)]*)\)\s*$/);
-  if (!m) return <span className={className}>{name}</span>;
+  // A name of thousands of characters would fill the list. It is cut in the middle, because two
+  // names often differ at the end, and the tooltip has the whole of it.
+  const long = name.length > 160;
+  const shown = long ? `${name.slice(0, 100)} … ${name.slice(-50)}` : name;
+  const title = long ? name : undefined;
+  const m = shown.match(/^(.*?)\s*\(([^)]*)\)\s*$/);
+  // <bdi>: a name in a right-to-left script does not move the words around it.
+  if (!m) return <bdi className={className} title={title}>{shown}</bdi>;
   const [, base, qualifier] = m;
   return (
-    <span className={className}>
+    <bdi className={className} title={title}>
       {base}{" "}
       <span
         className={ALARMING.test(qualifier) ? "font-semibold text-slate-900" : "text-muted"}
@@ -89,7 +96,29 @@ export function NodeName({ name, className = "" }: { name?: string; className?: 
       >
         ({qualifier})
       </span>
-    </span>
+    </bdi>
+  );
+}
+
+// An asset's name in a list of routes and, where the list has another asset of that name, which
+// one it is.
+export function AssetName({ asset, among }: { asset?: RouteSketch["nodes"][number]; among: Set<string> }) {
+  return (
+    <>
+      <NodeName name={asset?.name} />
+      {asset && among.has(asset.name) && <span className="text-muted"> ({whichOne(asset)})</span>}
+    </>
+  );
+}
+
+// Where a route starts and how long it is, as every list of routes says it.
+export function RouteStart({ route: r, among }: { route: Pick<RouteSketch, "nodes" | "steps" | "directAccess" | "entry">; among: Set<string> }) {
+  if (r.directAccess) return <>{nothingBetween(r)} · direct access</>;
+  return (
+    <>
+      from <AssetName asset={r.nodes[0]} among={among} />
+      {r.entry === "credential" && ", if its credentials leak"} · {r.steps.length} {r.steps.length === 1 ? "hop" : "hops"}
+    </>
   );
 }
 

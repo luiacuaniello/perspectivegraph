@@ -2,6 +2,7 @@ import { type Calibration, type CalibrationTrendPoint } from "../api/client";
 import InfoTip from "./InfoTip";
 import { DiscriminationRow } from "./DiscriminationRow";
 import { isProvisional, wilson } from "./accuracyVerdict";
+import { clock } from "./todayHeadline";
 
 // Sparkline draws a tiny trend line for a numeric series. It is normalised to its own range
 // so a change reads at a glance - which is also why it never stands alone: the caller prints
@@ -193,7 +194,7 @@ export function CalibrationPanel({
                 <Sparkline values={brierSeries} tone="rgb(var(--c-slate-600))" />
               </div>
               <span className="shrink-0 text-[12px] tabular-nums text-muted">
-                {brierSeries[0].toFixed(3)} → {brierSeries[brierSeries.length - 1].toFixed(3)} over {brierSeries.length} passes
+                {brierSeries[0].toFixed(3)} → {brierSeries[brierSeries.length - 1].toFixed(3)} since {clock(trend![0].at)}
               </span>
             </div>
           )}

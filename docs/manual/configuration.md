@@ -88,7 +88,7 @@ with a private CA, `postgres.caSecret` does the same.
 | `POSTGRES_PASSWORD`<br>Default: `perspective`<br>Helm: `postgres.auth.password` | *Secret.* Change it beyond a demo. The chart generates one for its own Postgres and keeps it across upgrades. |
 | `POSTGRES_DB`<br>Default: `perspectivegraph`<br>Helm: `postgres.auth.database` | The database name. |
 | `POSTGRES_SSLMODE`<br>Default: `disable`<br>Helm: `postgres.sslMode` | libpq `sslmode`. The bundled Postgres has no TLS; for an external one use `require`, or `verify-full` to check the server's certificate too. |
-| `POSTGRES_DSN`<br>Default: built from the keys above<br>Helm: `postgres.dsn` | *Secret.* A full libpq connection string. When set, the six keys above are ignored; use it for what they cannot say, such as `sslrootcert`. |
+| `POSTGRES_DSN`<br>Default: built from the keys above<br>Helm: `postgres.dsn` | *Secret.* A full libpq connection string. When set, the six keys above are ignored; use it for what they cannot say, such as `sslrootcert`. In the form `postgres://user:password@host:5432/database` the password is percent-encoded: `%2F` for a `/`. |
 | `GRAPH_STORE`<br>Default: `auto`<br>Helm: `graph.store` | Where the graph is kept: `tables`, `age` (deprecated: 2.0.0 removes it), or `auto`, which goes by where the install's graphs are - in Apache AGE while AGE holds any of them and the plain tables none, in plain tables otherwise, a new install's included, even where AGE is installed. It decides for the whole install, not tenant by tenant, and refuses to start when both stores hold graphs of it: name the store. The backend refuses to open a tenant's graph in one store while the other holds it: copy it over first, with `perspectivegraph copy-graph`. |
 | `AGE_GRAPH_NAME`<br>Default: `perspective`<br>Helm: `postgres.graph` | The graph's name: the schema `tables_<name>` for plain tables, or the AGE graph; either is created on startup. Another tenant's graph is `<name>_<tenant>`. |
 | `GRAPH_STRICT`<br>Default: `false`<br>Helm: `backend.graphStrict` | Refuse to start when the graph store cannot be opened, instead of falling back to an in-memory graph that a restart loses. `PG_ENV=production` does the same, and `docker-compose.yml` sets this to `true`: that stack always has its database. |
@@ -175,7 +175,7 @@ spans nobody sees. [Running it](running.md#tracing) says what a trace holds.
 | `INGEST_HMAC_SECRETS`<br>Default: none<br>Helm: `ingest.hmacSecrets` | *Secret.* One secret per tenant, `tenant-a:secretA,tenant-b:secretB`; the `X-Tenant` header picks it, however it spells the tenant. Tenant names are normalized to `[a-z0-9_]`, so the engine refuses to start on two names that become one (`acme-corp` and `acme.corp`), here or across `API_TOKENS` and `CONNECTOR_TENANT`. |
 | `INGEST_HMAC_ACCEPT_V1`<br>Default: `false`<br>Helm: `ingest.hmacAcceptV1` | Whether the older signature over the body alone is accepted. It can be replayed, so it is refused unless set to `true` for a sender that cannot sign v2 yet; `perspectivegraph_ingest_signatures_total{version="v1"}` shows what still sends it. |
 | `INGEST_RATE_RPS`<br>Default: `30`<br>Helm: `auth.ingestRateRps` | Requests per second per client IP on ingestion. `0` disables the limit. |
-| `SCRUB_INGEST`<br>Default: `true`<br>Helm: `scrubIngest` | Redacts credentials that scanner output carries by accident (cloud keys, tokens, private keys) before they reach the graph. |
+| `SCRUB_INGEST`<br>Default: `true`<br>Helm: `scrubIngest` | Redacts credentials that scanner output carries by accident (cloud keys, tokens, passwords, private keys) before they reach the graph. Best-effort: it masks [the forms it knows](security.md#data-hygiene-a-map-of-the-attack-surface-never-a-vault-of-secrets). |
 
 ## Data protection and audit
 
@@ -186,7 +186,7 @@ spans nobody sees. [Running it](running.md#tracing) says what a trace holds.
 | `EXPORT_SIGNING_KEY`<br>Default: none<br>Helm: `crypto.exportSigningKey` | *Secret.* Signs the OSCAL and SIEM exports (Ed25519); the public key is at `GET /export/pubkey`. |
 | `AUDIT_LOG_PATH`<br>Default: none<br>Helm: `persistence.enabled` | The tamper-evident audit log: who changed, viewed or exported which attack paths. Not used with `GOVERNANCE_BACKEND=postgres`, which keeps the log in the database. With neither, nothing is recorded, and the backend says so in its log at the start. |
 | `AUDIT_RETENTION`<br>Default: kept forever<br>Helm: `auditRetention` | How long audit records are kept, e.g. `2160h` (90 days). Applies with `GOVERNANCE_BACKEND=postgres`; a file-backed log is rotated instead. |
-| `AUDIT_READS_WINDOW`<br>Default: `1m`<br>Helm: `auditReadsWindow` | Repeated reads. The first read of the attack map, the graph or the API by a principal is recorded at once; the same read made again within the window is counted, and the window ends with one record carrying `repeats`, `first` and `last`. Writes, exports and denials are always one record each. `0` records every read. |
+| `AUDIT_READS_WINDOW`<br>Default: `1m`<br>Helm: `auditReadsWindow` | Repeated reads. The first read of the attack map, the graph or the API by a principal is recorded at once; the same read made again within the window is counted, and the window ends with one record carrying `repeats`, `first` and `last`. A write refused for the caller's role is counted in the same way. A write that happened, an export and a credential turned away are always one record each. `0` counts nothing: every request is a record. |
 | `EXFIL_ALERT_THRESHOLD`<br>Default: `0` (off)<br>Helm: `backend.exfilAlertThreshold` | Attack-path views or exports by one user within 5 minutes before an exfiltration alert. |
 
 ## Governance state
@@ -200,7 +200,7 @@ Suppressions, tickets, red-team verdicts and posture history. Each lives in memo
 | `TICKETS_PATH`<br>Default: none<br>Helm: `persistence.enabled` | Remediation tickets, one open per path. |
 | `VALIDATIONS_PATH`<br>Default: none<br>Helm: `persistence.enabled` | Red-team and BAS verdicts, the evidence behind the precision and recall the dashboard reports. |
 | `HISTORY_PATH`<br>Default: none<br>Helm: `persistence.enabled` | Per-path first and last seen, MTTR and the posture trend. Without it, path ages start over on every restart. |
-| `TICKET_WEBHOOK_URL`<br>Default: none<br>Helm: `ticket.webhookUrl` | *Secret.* Also posts each new ticket to a tracker (Jira, GitHub, a SOAR). |
+| `TICKET_WEBHOOK_URL`<br>Default: none<br>Helm: `ticket.webhookUrl` | *Secret.* Also posts each new ticket to this address, as [the engine's own JSON](working-the-findings.md#what-becomes-of-a-ticket): to a SOAR or an automation hook, or to a relay in front of Jira or GitHub. |
 
 ## The graph and the analyzer
 
@@ -256,9 +256,9 @@ Suppressions, tickets, red-team verdicts and posture history. Each lives in memo
 
 | Setting | What it does |
 |---|---|
-| `GITHUB_TOKEN`<br>Default: none<br>Helm: `github.token` | *Secret.* Pull request comments, the merge-gate commit status and fix pull requests. Empty: logged, not posted. |
+| `GITHUB_TOKEN`<br>Default: none<br>Helm: `github.token` | *Secret.* Pull request comments, the merge-gate commit status and fix pull requests. Empty: the comments and the status are logged, not posted, and a fix pull request is refused (503). |
 | `GITHUB_API_URL`<br>Default: `https://api.github.com`<br>Helm: `github.apiUrl` | For GitHub Enterprise Server. |
-| `GITHUB_DRY_RUN`<br>Default: `false`<br>Helm: `github.dryRun` | Logs instead of posting, even with a token. |
+| `GITHUB_DRY_RUN`<br>Default: `false`<br>Helm: `github.dryRun` | The same as without a token, even with one. |
 | `DASHBOARD_URL`<br>Default: none<br>Helm: `github.dashboardUrl` | The dashboard's address. A commit status's Details link opens that commit's page there (`#verdict/<owner>/<repo>/<sha>`): its verdict, and the routes it opened or made likelier. |
 | `GITLAB_TOKEN`<br>Default: none<br>Helm: `gitlab.token` | *Secret.* Merge request comments. Empty: logged, not posted. |
 | `GITLAB_API_URL`<br>Default: `https://gitlab.com/api/v4`<br>Helm: `gitlab.apiUrl` | For a self-managed GitLab. |
@@ -271,8 +271,8 @@ Suppressions, tickets, red-team verdicts and posture history. Each lives in memo
 | Setting | What it does |
 |---|---|
 | `ALERT_WEBHOOK_URL`<br>Default: none<br>Helm: `alert.webhookUrl` | *Secret.* Posts an alert when a new attack path appears. |
-| `ALERT_WEBHOOK_FORMAT`<br>Default: `slack`<br>Helm: `alert.webhookFormat` | `slack` (Slack, Mattermost) or `generic` (the raw JSON). |
-| `OPENSEARCH_URL`<br>Default: none<br>Helm: `opensearch.url` | Full-text search over the graph. |
+| `ALERT_WEBHOOK_FORMAT`<br>Default: `slack`<br>Helm: `alert.webhookFormat` | `slack` (Slack, Mattermost) or `generic`, a JSON with `tenant`, the lists `appeared` and `resolved`, and their lengths `appeared_total` and `resolved_total`. Where the receiver refused the names, the lists are null and the lengths are not. |
+| `OPENSEARCH_URL`<br>Default: none<br>Helm: `opensearch.url` | Full-text search over the graph. An asset is in the index from its first report after this is set. The index is only added to: a search leaves out what has left the graph, and to free the space, delete the tenant's index (`perspective-nodes-<tenant>`) and ingest again. For an OpenSearch that asks for a user: `https://user:password@host:9200`, with the password percent-encoded (`%2F` for a `/`). |
 
 ## AI assistant
 
@@ -284,8 +284,8 @@ recorded in the audit log ([AI assistant and MCP](ai-and-mcp.md)).
 | `ANTHROPIC_API_KEY`<br>Default: none<br>Helm: `ai.apiKey` | *Secret.* Turns the assistant on with Claude. |
 | `ANTHROPIC_MODEL`<br>Default: `claude-opus-5`<br>Helm: `ai.model` | The Claude model. |
 | `ANTHROPIC_BASE_URL`<br>Default: `https://api.anthropic.com`<br>Helm: `ai.baseUrl` | For a proxy. |
-| `AI_MAX_TOKENS`<br>Default: `4096`<br>Helm: `ai.maxTokens` | The longest answer, in tokens. |
-| `AI_RATE_PER_MIN`<br>Default: `10`<br>Helm: `ai.ratePerMin` | Calls per minute per client, on top of `API_RATE_RPS`: each one is paid for. |
+| `AI_MAX_TOKENS`<br>Default: `4096`<br>Helm: `ai.maxTokens` | The longest answer, in tokens, with what the model thinks before it. One that reaches it is cut, and says so (`truncated`). If nothing was written by then, the error says to raise this. |
+| `AI_RATE_PER_MIN`<br>Default: `10`<br>Helm: `ai.ratePerMin` | Calls per minute per client, on top of `API_RATE_RPS`: each one is paid for. A client may make a minute's calls one after the other. |
 | `HF_TOKEN`<br>Default: none<br>Helm: `ai.hf.token` | *Secret.* Any OpenAI-compatible provider instead, used only without `ANTHROPIC_API_KEY`. `HUGGINGFACE_API_KEY` is accepted as an alias. |
 | `HF_MODEL`<br>Default: `meta-llama/Llama-3.1-8B-Instruct`<br>Helm: `ai.hf.model` | A chat model the token can reach. |
 | `HF_BASE_URL`<br>Default: `https://router.huggingface.co/v1`<br>Helm: `ai.hf.baseUrl` | Any OpenAI-compatible API: Together, Groq, a local Ollama. |

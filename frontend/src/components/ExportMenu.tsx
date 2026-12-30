@@ -81,6 +81,8 @@ export default function ExportMenu({ canExport, showPlayground }: { canExport: b
                 <span className="text-[13px] font-medium text-slate-800">SIEM enrichment</span>
                 <span className="text-[12px] text-muted">Per-asset risk for Splunk, Elastic, Sentinel · NDJSON</span>
               </button>
+              {/* The menu stands beside the Scope one, which narrows everything else on the page. */}
+              <p className="px-3 pb-2 pt-1 text-[12px] text-muted">Both files have every path you can see, whatever Scope is chosen.</p>
               {saving && (
                 <p role="status" className="px-3 py-2 text-[12px] text-muted">
                   Preparing the file…

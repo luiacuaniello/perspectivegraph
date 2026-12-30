@@ -1,6 +1,9 @@
 package api
 
 import (
+	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/analyzer"
@@ -27,20 +30,17 @@ func TestResolveNodeRefPrefersIDThenName(t *testing.T) {
 		node("Container:def456", "billing", nil),
 	}, nil)
 
-	if got := resolveNodeRef(snap, "Container:abc123"); got != "Container:abc123" {
-		t.Errorf("an existing id was rewritten to %q", got)
+	for ref, want := range map[string]string{
+		"Container:abc123": "Container:abc123", // an existing id is not rewritten
+		"billing":          "Container:def456",
+		"":                 "",
+	} {
+		if got, err := resolveNodeRef(snap, ref); got != want || err != nil {
+			t.Errorf("%q resolved to %q (%v), want %q", ref, got, err, want)
+		}
 	}
-	if got := resolveNodeRef(snap, "billing"); got != "Container:def456" {
-		t.Errorf("name lookup returned %q, want the node's id", got)
-	}
-	if got := resolveNodeRef(snap, ""); got != "" {
-		t.Errorf("empty ref returned %q", got)
-	}
-	// An unknown ref is passed through rather than dropped: the analyzer then simply
-	// finds no such edge, which is a truthful "that cut changes nothing" instead of a
-	// silently different query.
-	if got := resolveNodeRef(snap, "not-in-the-graph"); got != "not-in-the-graph" {
-		t.Errorf("unknown ref became %q", got)
+	if got, err := resolveNodeRef(snap, "not-in-the-graph"); got != "" || !errors.Is(err, errNoAsset) || !strings.Contains(err.Error(), "not-in-the-graph") {
+		t.Errorf("a name that no asset has resolved to %q (%v), want an error that names it", got, err)
 	}
 }
 
@@ -48,29 +48,58 @@ func TestResolveNodeRefPrefersIDThenName(t *testing.T) {
 // exact match wins, or a cut could be silently retargeted at a different asset.
 func TestResolveNodeRefIDWinsOverANameCollision(t *testing.T) {
 	snap := snapOf([]ontology.Node{
+		node("Container:abc", "payments", nil),
 		node("payments", "something-else", nil),
 		node("Container:xyz", "payments", nil),
 	}, nil)
-	if got := resolveNodeRef(snap, "payments"); got != "payments" {
-		t.Errorf("resolved to %q; the exact id match must win", got)
+	if got, err := resolveNodeRef(snap, "payments"); got != "payments" || err != nil {
+		t.Errorf("resolved to %q (%v); the exact id match must win", got, err)
+	}
+}
+
+// A name that several assets have is refused, with what tells them apart: an id is a hash. The
+// replicas of a workload have one name for one asset.
+func TestResolveNodeRefRefusesANameThatSeveralHave(t *testing.T) {
+	snap := snapOf([]ontology.Node{
+		node("IAM_Role:b", "admin", map[string]any{ontology.PropARN: "arn:aws:iam::222222222222:role/admin", ontology.PropAccount: "222222222222"}),
+		node("IAM_Role:a", "admin", map[string]any{ontology.PropAccount: "111111111111"}),
+		node("Service_Account:c", "admin", map[string]any{"k8s_cluster": "prod", "k8s_ns": "web"}),
+		node("Virtual_Machine:2", "web", map[string]any{ontology.PropWorkload: "asg/web"}),
+		node("Virtual_Machine:1", "web", map[string]any{ontology.PropWorkload: "asg/web"}),
+	}, nil)
+	const want = `3 assets have the name "admin": give the id of the one you mean: IAM_Role:a (account 111111111111), ` +
+		`IAM_Role:b (arn:aws:iam::222222222222:role/admin), Service_Account:c (cluster prod, ns web)`
+	if got, err := resolveNodeRef(snap, "admin"); got != "" || err == nil || err.Error() != want {
+		t.Errorf("resolved to %q, and the error is\n%v\nwant\n%s", got, err, want)
+	}
+	if got, err := resolveNodeRef(snap, "web"); got != "Virtual_Machine:1" || err != nil {
+		t.Errorf("the name of two replicas of one workload resolved to %q (%v), want the first of them", got, err)
+	}
+
+	many := graph.Snapshot{}
+	for i := range 13 {
+		many.Nodes = append(many.Nodes, node(fmt.Sprintf("Service_Account:%02d", i), "default", nil))
+	}
+	if _, err := resolveNodeRef(many, "default"); err == nil || !strings.HasSuffix(err.Error(), "Service_Account:09 and 3 more") {
+		t.Errorf("a name that 13 assets have: %v, want the first ten ids and how many more there are", err)
 	}
 }
 
 // ── parseCuts ───────────────────────────────────────────────────────────────
 
 func TestParseCutsResolvesEachEndpoint(t *testing.T) {
-	resolve := func(s string) string {
+	resolve := func(s string) (string, error) {
 		if s == "edge-alb" {
-			return "LoadBalancer:1"
+			return "LoadBalancer:1", nil
 		}
-		return s
+		return "", errNoAsset // stays as it was written
 	}
 	raw := []any{
 		map[string]any{"from": "edge-alb", "to": "payments", "type": "CONNECTS_TO"},
 	}
-	cuts := parseCuts(raw, resolve)
-	if len(cuts) != 1 {
-		t.Fatalf("parsed %d cuts, want 1", len(cuts))
+	cuts, err := parseCuts(raw, resolve)
+	if len(cuts) != 1 || err != nil {
+		t.Fatalf("parsed %d cuts (%v), want 1", len(cuts), err)
 	}
 	if cuts[0].From != "LoadBalancer:1" || cuts[0].To != "payments" {
 		t.Errorf("endpoints not resolved: %+v", cuts[0])
@@ -83,16 +112,16 @@ func TestParseCutsResolvesEachEndpoint(t *testing.T) {
 // GraphQL hands the resolver `any`; anything that is not the expected shape has to be
 // skipped rather than panic the query.
 func TestParseCutsSurvivesJunkInput(t *testing.T) {
-	id := func(s string) string { return s }
+	id := func(s string) (string, error) { return s, nil }
 	for _, raw := range []any{nil, "a string", 42, []any{"not a map", 7, nil}} {
-		if got := parseCuts(raw, id); len(got) != 0 {
-			t.Errorf("input %v produced %d cuts, want 0", raw, len(got))
+		if got, err := parseCuts(raw, id); len(got) != 0 || err != nil {
+			t.Errorf("input %v produced %d cuts (%v), want 0", raw, len(got), err)
 		}
 	}
 	// A partially-formed cut yields zero-valued fields rather than being dropped, so
 	// the caller sees a cut that matches nothing instead of silently fewer cuts.
-	got := parseCuts([]any{map[string]any{"from": "a"}}, id)
-	if len(got) != 1 || got[0].From != "a" || got[0].To != "" {
+	got, err := parseCuts([]any{map[string]any{"from": "a"}}, id)
+	if err != nil || len(got) != 1 || got[0].From != "a" || got[0].To != "" {
 		t.Errorf("partial cut parsed as %+v", got)
 	}
 }

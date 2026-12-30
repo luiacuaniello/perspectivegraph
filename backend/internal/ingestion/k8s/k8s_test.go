@@ -209,6 +209,22 @@ func TestContainerEscape(t *testing.T) {
 	}
 }
 
+// Most network policies do not hold a pod that uses the network of its node, so the pod says
+// whether it does - either way, for the one before it may have.
+func TestAPodSaysWhetherItUsesTheNetworkOfItsNode(t *testing.T) {
+	for pod, want := range map[string]any{`"spec":{"hostNetwork":true}`: true, `"spec":{"hostPID":true}`: false, `"status":{}`: nil} {
+		events, err := New().Parse(strings.NewReader(`[{"kind":"Pod","metadata":{"name":"p","namespace":"prod"},`+pod+`}]`), ingestion.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range events[0].Nodes {
+			if got := n.Properties["k8s_host_network"]; n.Label == ontology.LabelContainer && got != want {
+				t.Errorf("%s: k8s_host_network = %v, want %v", pod, got, want)
+			}
+		}
+	}
+}
+
 // A container that adds a host-boundary-breaking Linux capability (CAP_SYS_ADMIN
 // and friends, or ALL) is effectively privileged and can escape to the host even
 // without privileged:true - the capabilities-blind view used to miss it. The
@@ -746,6 +762,35 @@ func TestPodsNameTheWorkloadThatReplacesThem(t *testing.T) {
 		}
 		if !found {
 			t.Errorf("%s: no pod in the graph", tc.name)
+		}
+	}
+}
+
+// A pod keeps the labels that select its workload, and none that the next pod of the same
+// workload has with another value: a generated network policy goes by them.
+func TestPodsKeepTheLabelsThatSelectTheirWorkload(t *testing.T) {
+	cases := []struct{ name, labels, want string }{
+		{"in one order", `"tier":"web","app.kubernetes.io/name":"api","app":"api"`, "app.kubernetes.io/name=api,app=api,tier=web"},
+		{"an empty value", `"app":"api","public":""`, "app=api,public="},
+		{"what a roll-out changes", `"app":"api","pod-template-hash":"7d9fb8c6d5","rollouts-pod-template-hash":"59dc64f8b8",` +
+			`"controller-revision-hash":"api-5c4","pod-template-generation":"3"`, "app=api"},
+		{"what each replica has", `"app":"db","statefulset.kubernetes.io/pod-name":"db-0","apps.kubernetes.io/pod-index":"0"`, "app=db"},
+		{"what each run of a job has", `"app":"backup","job-name":"backup-28954380","controller-uid":"1","batch.kubernetes.io/job-name":"backup-28954380",` +
+			`"batch.kubernetes.io/controller-uid":"1","batch.kubernetes.io/job-completion-index":"0"`, "app=backup"},
+		{"what a new version changes", `"app":"api","version":"v2","app.kubernetes.io/version":"2.1.0","helm.sh/chart":"api-2.1.0",` +
+			`"istio.io/rev":"1-27","service.istio.io/canonical-revision":"v2"`, "app=api"},
+		{"only labels that change", `"pod-template-hash":"7d9fb8c6d5"`, ""},
+		{"no label", ``, ""},
+	}
+	for _, tc := range cases {
+		events, err := New().Parse(strings.NewReader(`[{"kind":"Pod","metadata":{"name":"p","namespace":"prod","labels":{`+tc.labels+`}}}]`), ingestion.Options{})
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		for _, n := range events[0].Nodes {
+			if got, written := n.Properties["k8s_labels"]; n.Label == ontology.LabelContainer && (got != tc.want || !written) {
+				t.Errorf("%s: labels = %q, want %q", tc.name, got, tc.want)
+			}
 		}
 	}
 }

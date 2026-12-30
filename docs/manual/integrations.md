@@ -353,7 +353,7 @@ its version. What the two tools write in two ways is read as one: a Python name 
 `_`, `.` or `-`, and the version of Go's standard library, `v1.21.0` or `go1.21.0`.
 Crucially, an **unsigned image is
 treated as a tampering vector**: the built-in invariant
-**`no-internet-to-unsigned-image`** fires when one is reachable from the internet,
+**`no-internet-to-unsigned-image`** fires for every one that is reachable from the internet,
 and the routes through it mark the image *unsigned* - so "this prod image isn't
 signed *and* sits on a path to the sensitive asset" surfaces as a policy violation,
 not a footnote. `sbom` accepts a plain component list or a CycloneDX document

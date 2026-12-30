@@ -530,6 +530,12 @@ func TestJWTGroupRoleMapping(t *testing.T) {
 		// mapping is unusable exactly where it is most needed.
 		{"a custom groups claim name", JWTConfig{GroupsClaim: "https://acme/groups", GroupRoles: mapping},
 			jwt.MapClaims{"https://acme/groups": []any{"pg-admins"}}, RoleAdmin},
+		// Entra sends the app roles of a user as a list in "roles". The manual has them read as
+		// groups: a list in the claim of the role is no role.
+		{"an app role, read as a group", JWTConfig{GroupsClaim: "roles", GroupRoles: mapping},
+			jwt.MapClaims{"roles": []any{"pg-admins"}}, RoleAdmin},
+		{"an app role, read as the role", JWTConfig{RoleClaim: "roles"},
+			jwt.MapClaims{"roles": []any{"admin"}}, RoleNone},
 		{"a custom role claim name", JWTConfig{RoleClaim: "pg_role"},
 			jwt.MapClaims{"pg_role": "operator"}, RoleOperator},
 		// Both sources come from the same signed token, so the higher grant is the

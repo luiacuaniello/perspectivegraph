@@ -53,6 +53,9 @@ func TestRouteAndNaclGateInternetExposure(t *testing.T) {
 	if !exposed("i-public") {
 		t.Error("i-public (IGW route + allowing NACL) should be internet-exposed")
 	}
+	if got := byID[ontology.NewID(ontology.LabelVirtualMachine, "i-public")].Properties[ontology.PropExposureBasis]; got != "security groups, route, network ACL" {
+		t.Errorf("i-public was decided on %q", got)
+	}
 	if exposed("i-private") {
 		t.Error("i-private (no IGW route, only a NAT) must NOT be internet-exposed - the false positive this fixes")
 	}
@@ -525,6 +528,12 @@ func TestExposureByPortAndFamily(t *testing.T) {
 	node := func(name string) ontology.Node { return byID[ontology.NewID(ontology.LabelVirtualMachine, name)] }
 	ports := func(name string) string { s, _ := node(name).Properties["exposed_ports"].(string); return s }
 
+	// The verdict says what it rests on: nobody has read a subnet or an address of i-legacy.
+	for name, want := range map[string]string{"i-v6": "security groups, route", "i-legacy": "security groups"} {
+		if got := node(name).Properties[ontology.PropExposureBasis]; got != want {
+			t.Errorf("%s was decided on %q, want %q", name, got, want)
+		}
+	}
 	if ports("i-v6") != "tcp/443" || !node("i-v6").Bool(ontology.PropInternetExposed) {
 		t.Errorf("i-v6 opens 443 on ::/0 under an IPv6 route to an internet gateway; exposed on %q", ports("i-v6"))
 	}
@@ -594,6 +603,9 @@ func TestECSServicesAreWorkloads(t *testing.T) {
 	api, worker := byName["api"], byName["worker"]
 	if !api.InternetExposed() || api.Properties["exposed_ports"] != "tcp/443" {
 		t.Errorf("api has a public address in a public subnet with 443 open: exposed=%v on %v", api.InternetExposed(), api.Properties["exposed_ports"])
+	}
+	if got := api.Properties[ontology.PropExposureBasis]; got != "security groups, address, route" {
+		t.Errorf("api was decided on %q: its bundle has no network ACL, and has the others", got)
 	}
 	if worker.InternetExposed() {
 		t.Error("worker assigns no public address: the open group reaches nothing")
@@ -803,6 +815,11 @@ func TestLoadBalancersAreTheFrontDoor(t *testing.T) {
 	byName := map[string]ontology.Node{}
 	for _, n := range events[0].Nodes {
 		byName[n.Name] = n
+	}
+	for name, want := range map[string]string{"web": "listeners, security groups, address, route", "edge": "listeners, address, route"} {
+		if got := byName[name].Properties[ontology.PropExposureBasis]; got != want {
+			t.Errorf("%s was decided on %q, want %q", name, got, want)
+		}
 	}
 	for name, want := range map[string]string{"web": "tcp/80, tcp/443", "edge": "tcp/22, tcp/443", "admin": "", "back-office": "", "tls-only": "", "stranded": ""} {
 		n, ok := byName[name]

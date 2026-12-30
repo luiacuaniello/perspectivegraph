@@ -5,7 +5,9 @@
 package ratelimit
 
 import (
+	"math"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
@@ -84,7 +86,9 @@ func (l *Limiter) TrackedClients() int {
 // Enabled reports whether limiting is active.
 func (l *Limiter) Enabled() bool { return l != nil && l.rate > 0 }
 
-func (l *Limiter) allow(ip string) bool {
+// spend takes one request from ip's budget and returns 0. With none left it returns how long
+// it is until there is one again.
+func (l *Limiter) spend(ip string) time.Duration {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -110,7 +114,7 @@ func (l *Limiter) allow(ip string) bool {
 	// Sharing degrades new arrivals during an attack without ever unbounding memory,
 	// and the already-tracked clients keep their own budgets untouched.
 	if _, known := l.clients[ip]; !known && len(l.clients) >= l.maxClients {
-		return l.overflow.Allow()
+		return take(l.overflow, now)
 	}
 
 	c := l.clients[ip]
@@ -119,18 +123,28 @@ func (l *Limiter) allow(ip string) bool {
 		l.clients[ip] = c
 	}
 	c.seen = now
-	return c.lim.Allow()
+	return take(c.lim, now)
+}
+
+func take(bucket *rate.Limiter, now time.Time) time.Duration {
+	r := bucket.ReserveN(now, 1)
+	wait := r.DelayFrom(now)
+	if wait > 0 {
+		r.CancelAt(now) // a refused request costs nothing
+	}
+	return wait
 }
 
 // Middleware wraps next, rejecting requests that exceed the per-IP budget with
-// 429. When limiting is disabled it returns next unchanged.
+// 429, and says when the next one passes. When limiting is disabled it returns next unchanged.
 func (l *Limiter) Middleware(next http.Handler) http.Handler {
 	if !l.Enabled() {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !l.allow(l.ips.Of(r)) {
-			w.Header().Set("Retry-After", "1")
+		if wait := l.spend(l.ips.Of(r)); wait > 0 {
+			// Whole seconds, rounded up: a client that comes back when it is told to is served.
+			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(wait.Seconds()))))
 			http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
 			return
 		}

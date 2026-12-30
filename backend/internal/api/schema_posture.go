@@ -8,7 +8,6 @@ import (
 	"github.com/graphql-go/graphql"
 	"github.com/luiacuaniello/perspectivegraph/internal/analyzer"
 	"github.com/luiacuaniello/perspectivegraph/internal/history"
-	"github.com/luiacuaniello/perspectivegraph/internal/policy"
 	"github.com/luiacuaniello/perspectivegraph/internal/search"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
@@ -21,10 +20,11 @@ func (a *API) postureTypes(t *schemaTypes) {
 	violationType := graphql.NewObject(graphql.ObjectConfig{
 		Name: "PolicyViolation",
 		Fields: graphql.Fields{
-			"invariantId": &graphql.Field{Type: graphql.String, Resolve: field[policy.Violation](func(v policy.Violation) any { return v.InvariantID })},
-			"description": &graphql.Field{Type: graphql.String, Resolve: field[policy.Violation](func(v policy.Violation) any { return v.Description })},
-			"severity":    &graphql.Field{Type: graphql.String, Resolve: field[policy.Violation](func(v policy.Violation) any { return v.Severity })},
-			"nodes":       &graphql.Field{Type: graphql.NewList(nodeType), Resolve: field[policy.Violation](func(v policy.Violation) any { return v.Nodes })},
+			"invariantId": &graphql.Field{Type: graphql.String, Resolve: field[violationRow](func(v violationRow) any { return v.InvariantID })},
+			"description": &graphql.Field{Type: graphql.String, Resolve: field[violationRow](func(v violationRow) any { return v.Description })},
+			"severity":    &graphql.Field{Type: graphql.String, Resolve: field[violationRow](func(v violationRow) any { return v.Severity })},
+			"nodes":       &graphql.Field{Type: graphql.NewList(nodeType), Description: "The asset that breaks the invariant, last; before it the way to it from the nearest entry, when the invariant is about one.", Resolve: field[violationRow](func(v violationRow) any { return v.Nodes })},
+			"total":       &graphql.Field{Type: graphql.Int, Description: "How many violations its invariant has. The list has fewer of them when limit is set lower.", Resolve: field[violationRow](func(v violationRow) any { return v.total })},
 		},
 	})
 
@@ -128,7 +128,10 @@ func (a *API) postureTypes(t *schemaTypes) {
 			"suppressedPaths":  &graphql.Field{Type: graphql.Int, Description: "Critical paths an analyst has triaged off the board (accept-risk / false-positive / …)."},
 			"runtimeConfirmed": &graphql.Field{Type: graphql.Int, Description: "Active paths with a live runtime alert on them (see AttackPath.runtimeConfirmed)."},
 			"kevOnPaths":       &graphql.Field{Type: graphql.Int, Description: "Distinct KEV-listed CVEs sitting on a critical attack path."},
-			"policyViolations": &graphql.Field{Type: graphql.Int},
+			"policyViolations": &graphql.Field{Type: graphql.Int, Description: "Violations of the policy invariants: each asset that breaks one, once per invariant. A caller limited to some applications gets the count of those it can list."},
+			"entryPoints":      &graphql.Field{Type: graphql.Int, Description: "Assets a path can start from: exposed to the internet, open to anyone, or credentials assumed to have leaked. At 0 there is no path to look for."},
+			"crownJewels":      &graphql.Field{Type: graphql.Int, Description: "Assets marked as crown jewels, whether or not a path reaches them. At 0 there is no path to look for."},
+			"notAllClear":      &graphql.Field{Type: graphql.String, Description: "Why it is not an all-clear that activePaths is 0, as the end of a sentence: there was nothing to search a path to or nowhere to search one from, the analysis has not finished, or a sensitive asset can be reached all the same - from the internet directly, without any path, or, for a caller limited to some applications, by a path that is not listed for it. Null when it is one, and while a path is open."},
 			"nodes":            &graphql.Field{Type: graphql.Int},
 			"edges":            &graphql.Field{Type: graphql.Int},
 		},
@@ -157,6 +160,18 @@ func (a *API) postureTypes(t *schemaTypes) {
 		},
 	})
 
+	// What a limited caller's own simulation leaves out is null, and not 0 (see partRisk). The band
+	// is laid around the point estimate, so its high end is over 0 where there is one.
+	inFull := func(figure func(analyzer.RiskSimulation) any) graphql.FieldResolveFn {
+		return field[analyzer.RiskSimulation](func(s analyzer.RiskSimulation) any {
+			if s.SensitivityHigh == 0 && len(s.CrownJewels) > 0 {
+				return nil
+			}
+			return figure(s)
+		})
+	}
+	const partOnly = " Null for a caller limited to some applications, unless the query gives iterations."
+
 	riskSimulationType := graphql.NewObject(graphql.ObjectConfig{
 		Name:        "RiskSimulation",
 		Description: "Monte Carlo risk quantification: per-trial edge realization → P(crown jewel reachable). Captures path multiplicity and shared edges that the per-path product can't.",
@@ -165,11 +180,11 @@ func (a *API) postureTypes(t *schemaTypes) {
 			"anyCompromiseProbability":     &graphql.Field{Type: graphql.Float, Description: "P(at least one crown jewel is compromised), sampling edges independently at the marginal probability (the independent baseline).", Resolve: field[analyzer.RiskSimulation](func(s analyzer.RiskSimulation) any { return s.AnyCompromiseProbability })},
 			"anyCiLow":                     &graphql.Field{Type: graphql.Float, Description: "Sampling-error CI low (Wilson 95%).", Resolve: field[analyzer.RiskSimulation](func(s analyzer.RiskSimulation) any { return s.AnyCILow })},
 			"anyCiHigh":                    &graphql.Field{Type: graphql.Float, Description: "Sampling-error CI high (Wilson 95%).", Resolve: field[analyzer.RiskSimulation](func(s analyzer.RiskSimulation) any { return s.AnyCIHigh })},
-			"sensitivityLow":               &graphql.Field{Type: graphql.Float, Description: "Low end of the input-uncertainty credible band: any-compromise probability when each edge is resampled from its Beta posterior (model/input uncertainty, not sampling).", Resolve: field[analyzer.RiskSimulation](func(s analyzer.RiskSimulation) any { return s.SensitivityLow })},
-			"sensitivityHigh":              &graphql.Field{Type: graphql.Float, Description: "High end of the Beta-resampled credible band.", Resolve: field[analyzer.RiskSimulation](func(s analyzer.RiskSimulation) any { return s.SensitivityHigh })},
+			"sensitivityLow":               &graphql.Field{Type: graphql.Float, Description: "Low end of the input-uncertainty credible band: any-compromise probability when each edge is resampled from its Beta posterior (model/input uncertainty, not sampling)." + partOnly, Resolve: inFull(func(s analyzer.RiskSimulation) any { return s.SensitivityLow })},
+			"sensitivityHigh":              &graphql.Field{Type: graphql.Float, Description: "High end of the Beta-resampled credible band." + partOnly, Resolve: inFull(func(s analyzer.RiskSimulation) any { return s.SensitivityHigh })},
 			"expectedCompromised":          &graphql.Field{Type: graphql.Float, Description: "Mean number of crown jewels compromised per trial.", Resolve: field[analyzer.RiskSimulation](func(s analyzer.RiskSimulation) any { return s.ExpectedCompromised })},
-			"mixtureCompromiseProbability": &graphql.Field{Type: graphql.Float, Description: "Correlation-aware headline: P(any crown jewel reached) marginalized over the attacker-profile mixture, Σ P(c)·R_c. anyCompromiseProbability assumes independent edges; this reintroduces the same latent-capability correlation the per-path mixture score reflects, so headline and path scores are consistent.", Resolve: field[analyzer.RiskSimulation](func(s analyzer.RiskSimulation) any { return s.MixtureCompromiseProbability })},
-			"profileCompromise":            &graphql.Field{Type: graphql.NewList(profileCompromiseType), Description: "Per-attacker-profile compromise probability - \"80% vs an APT, 20% vs commodity\" at the environment level.", Resolve: field[analyzer.RiskSimulation](func(s analyzer.RiskSimulation) any { return s.ProfileCompromise })},
+			"mixtureCompromiseProbability": &graphql.Field{Type: graphql.Float, Description: "Correlation-aware headline: P(any crown jewel reached) marginalized over the attacker-profile mixture, Σ P(c)·R_c. anyCompromiseProbability assumes independent edges; this reintroduces the same latent-capability correlation the per-path mixture score reflects, so headline and path scores are consistent." + partOnly, Resolve: inFull(func(s analyzer.RiskSimulation) any { return s.MixtureCompromiseProbability })},
+			"profileCompromise":            &graphql.Field{Type: graphql.NewList(profileCompromiseType), Description: "Per-attacker-profile compromise probability - \"80% vs an APT, 20% vs commodity\" at the environment level." + partOnly, Resolve: inFull(func(s analyzer.RiskSimulation) any { return s.ProfileCompromise })},
 			"crownJewels":                  &graphql.Field{Type: graphql.NewList(crownJewelRiskType), Resolve: field[analyzer.RiskSimulation](func(s analyzer.RiskSimulation) any { return s.CrownJewels })},
 		},
 	})
@@ -178,7 +193,7 @@ func (a *API) postureTypes(t *schemaTypes) {
 		Name:        "WhatIfResult",
 		Description: "Before/after of cutting a set of edges: surviving paths and quantified risk. Both simulations run the same trials (common random numbers), so the delta is the cut's own effect, not Monte Carlo noise: never negative, and exactly 0 for an edge no route crosses.",
 		Fields: graphql.Fields{
-			"removedEdges":      &graphql.Field{Type: graphql.Int, Resolve: field[analyzer.WhatIfResult](func(r analyzer.WhatIfResult) any { return r.RemovedEdges })},
+			"removedEdges":      &graphql.Field{Type: graphql.Int, Description: "Graph edges the cuts matched. 0 means none: check the ids or the names.", Resolve: field[analyzer.WhatIfResult](func(r analyzer.WhatIfResult) any { return r.RemovedEdges })},
 			"before":            &graphql.Field{Type: graphql.NewList(pathType), Resolve: field[analyzer.WhatIfResult](func(r analyzer.WhatIfResult) any { return r.Before })},
 			"after":             &graphql.Field{Type: graphql.NewList(pathType), Resolve: field[analyzer.WhatIfResult](func(r analyzer.WhatIfResult) any { return r.After })},
 			"beforeRisk":        &graphql.Field{Type: riskSimulationType, Resolve: field[analyzer.WhatIfResult](func(r analyzer.WhatIfResult) any { return r.BeforeRisk })},
@@ -192,11 +207,14 @@ func (a *API) postureTypes(t *schemaTypes) {
 		Name:        "Status",
 		Description: "Cheap analysis fingerprint for clients that poll to decide whether to refetch the full dashboard (avoids re-sending the whole graph every few seconds).",
 		Fields: graphql.Fields{
-			"version":     &graphql.Field{Type: graphql.String, Description: "The graph write version the latest complete pass read: it moves when a pass over a changed graph is served, with its paths, risk and violations.", Resolve: field[analyzer.Status](func(s analyzer.Status) any { return strconv.FormatInt(s.Version, 10) })},
-			"passes":      &graphql.Field{Type: graphql.Int, Description: "The passes this replica has published: one replica's count, never comparable across replicas.", Resolve: field[analyzer.Status](func(s analyzer.Status) any { return int(s.Passes) })},
-			"fingerprint": &graphql.Field{Type: graphql.String, Description: "Poll this and refetch when it changes. It moves when the served pass changes, and on a database-backed graph it is the graph version that pass read, followed by when the next live runtime alert stops counting and by a hash of the listed paths that are suppressed or refuted, if there are any - the same on every replica serving it, so a dashboard behind a load balancer does not refetch on every poll. Empty before the first pass.", Resolve: field[analyzer.Status](func(s analyzer.Status) any { return s.Fingerprint })},
+			"version": &graphql.Field{Type: graphql.String, Description: "The graph write version the latest complete pass read: it moves when a pass over a changed graph is served, with its paths, risk and violations.", Resolve: field[analyzer.Status](func(s analyzer.Status) any { return strconv.FormatInt(s.Version, 10) })},
+			"passes":  &graphql.Field{Type: graphql.Int, Description: "The passes this replica has published: one replica's count, never comparable across replicas.", Resolve: field[analyzer.Status](func(s analyzer.Status) any { return int(s.Passes) })},
+			"fingerprint": &graphql.Field{Type: graphql.String, Description: "Poll this and refetch when it changes. It moves when the served pass changes, and when a suppression, a ticket or a test result is recorded, changed or taken back. On a database-backed graph it is the graph version that pass read, followed by when the next live runtime alert stops counting, by a hash of the listed paths that are suppressed or refuted and by a mark of the suppressions, the tickets and the test results, if there are any - the same on every replica serving it, so a dashboard behind a load balancer does not refetch on every poll. While one of the three cannot be read, a fixed word stands in place of the mark. Empty before the first pass.", Resolve: func(p graphql.ResolveParams) (any, error) {
+				return a.view(p.Context).fingerprint(p.Source.(analyzer.Status).Fingerprint), nil
+			}},
 			"paths":       &graphql.Field{Type: graphql.Int, Resolve: field[analyzer.Status](func(s analyzer.Status) any { return s.Paths })},
 			"analyzedAt":  &graphql.Field{Type: graphql.String, Description: "When the latest complete pass read the graph (RFC 3339). prVerdict gets each pass before its risk simulation, so its analysedAt can be one pass ahead.", Resolve: field[analyzer.Status](func(s analyzer.Status) any { return s.AnalyzedAt.UTC().Format(time.RFC3339) })},
+			"stale":       &graphql.Field{Type: graphql.Boolean, Description: "True when the next analysis is overdue: what is served is of analyzedAt, and what changed after it is not in it. While the analysis works this stays false, also on a graph that nothing changes: it is analysed again at least once an hour at the default ANALYZER_INTERVAL, and every five minutes when it is kept in memory.", Resolve: field[analyzer.Status](func(s analyzer.Status) any { return s.Stale })},
 			"prunedNodes": &graphql.Field{Type: graphql.Int, Description: "Lifetime stale nodes removed by the TTL pruner (0 when pruning is off).", Resolve: field[analyzer.Status](func(s analyzer.Status) any { return s.PrunedNodes })},
 			"prunedEdges": &graphql.Field{Type: graphql.Int, Description: "Lifetime stale edges removed by the TTL pruner.", Resolve: field[analyzer.Status](func(s analyzer.Status) any { return s.PrunedEdges })},
 			"lastPrunedAt": &graphql.Field{Type: graphql.String, Description: "When the pruner last removed something (empty when it never has).", Resolve: field[analyzer.Status](func(s analyzer.Status) any {
@@ -251,6 +269,10 @@ func (a *API) postureTypes(t *schemaTypes) {
 				}
 				return h.Stats.OldestOpenSince.UTC().Format(time.RFC3339)
 			})},
+			"activePaths": &graphql.Field{Type: graphql.Int, Description: "Of openPaths, those that no suppression takes off the board now.", Resolve: func(p graphql.ResolveParams) (any, error) {
+				off, err := a.view(p.Context).suppressedListed()
+				return max(0, p.Source.(historyView).Stats.OpenPaths-off), err
+			}},
 			"persistent": &graphql.Field{Type: graphql.Boolean, Description: "Whether history is file-backed (survives restarts).", Resolve: field[historyView](func(h historyView) any { return h.Persistent })},
 		},
 	})
@@ -304,6 +326,23 @@ func (a *API) postureQueries(t *schemaTypes) graphql.Fields {
 						}
 					}
 				}
+				why, err := v.notAllClear(paths, suppressed)
+				if err != nil {
+					return nil, err
+				}
+				var notAllClear any // null when there is nothing to say
+				if why != "" {
+					notAllClear = why
+				}
+				entries, jewels := 0, 0
+				for _, n := range snap.Nodes {
+					if n.IsSeed() {
+						entries++
+					}
+					if n.Bool(ontology.PropCrownJewel) {
+						jewels++
+					}
+				}
 				return map[string]any{
 					"criticalPaths":    len(paths),
 					"activePaths":      len(paths) - suppressedCount,
@@ -311,6 +350,9 @@ func (a *API) postureQueries(t *schemaTypes) graphql.Fields {
 					"runtimeConfirmed": runtime,
 					"kevOnPaths":       len(kevOnPaths),
 					"policyViolations": v.violationCount(),
+					"entryPoints":      entries,
+					"crownJewels":      jewels,
+					"notAllClear":      notAllClear,
 					"nodes":            len(snap.Nodes),
 					"edges":            len(snap.Edges),
 				}, nil
@@ -439,7 +481,7 @@ func (a *API) postureQueries(t *schemaTypes) graphql.Fields {
 				}
 				return map[string]any{
 					"slug": slug, "sha": sha,
-					"analysed": analysed, "criticalPaths": len(hit), "paths": hit,
+					"analysed": analysed, "criticalPaths": len(hit), "paths": v.tested(hit),
 					"analysedAt":  analysedAt,
 					"attribution": v.attribution(), "routes": routes,
 				}, nil

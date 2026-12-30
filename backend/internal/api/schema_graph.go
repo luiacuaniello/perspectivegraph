@@ -17,11 +17,14 @@ func (a *API) graphTypes(t *schemaTypes) {
 			"id":                     &graphql.Field{Type: graphql.NewNonNull(graphql.String), Resolve: field[ontology.Node](func(n ontology.Node) any { return n.ID })},
 			"label":                  &graphql.Field{Type: graphql.String, Resolve: field[ontology.Node](func(n ontology.Node) any { return string(n.Label) })},
 			"name":                   &graphql.Field{Type: graphql.String, Resolve: field[ontology.Node](func(n ontology.Node) any { return n.Name })},
+			"k8sKind":                &graphql.Field{Type: graphql.String, Description: "What a Kubernetes object is in its cluster, where the label is wider: ClusterRole or Role for an IAM_Role (AccessPolicy for an access policy of EKS), Service or Ingress for a LoadBalancer. Null for anything else, so an IAM_Role without it is a role of a cloud account.", Resolve: field[ontology.Node](func(n ontology.Node) any { return n.Properties["k8s_kind"] })},
 			"internetExposed":        &graphql.Field{Type: graphql.Boolean, Resolve: field[ontology.Node](func(n ontology.Node) any { return n.InternetExposed() })},
 			"exposedPorts":           &graphql.Field{Type: graphql.String, Description: "What the internet reaches of this asset, as its firewalls decide it port by port: \"tcp/22, tcp/443\". Absent when it is not exposed or no source says which ports.", Resolve: field[ontology.Node](func(n ontology.Node) any { return n.Properties["exposed_ports"] })},
+			"exposureBasis":          &graphql.Field{Type: graphql.String, Description: "What exposedPorts was decided on: \"security groups, address, route, network ACL\" when the feed carried them all, fewer when it did not. The security groups alone say what is open, and not that anything arrives there. Null when the source does not say.", Resolve: field[ontology.Node](func(n ontology.Node) any { return n.Properties[ontology.PropExposureBasis] })},
 			"exposedManagementPorts": &graphql.Field{Type: graphql.String, Description: "The part of exposedPorts that is a remote shell, a control plane or a database (SSH, RDP, the Kubernetes API, PostgreSQL…).", Resolve: field[ontology.Node](func(n ontology.Node) any { return n.Properties["exposed_management_ports"] })},
 			"crownJewel":             &graphql.Field{Type: graphql.Boolean, Resolve: field[ontology.Node](func(n ontology.Node) any { return n.Bool(ontology.PropCrownJewel) })},
 			"account":                &graphql.Field{Type: graphql.String, Description: "Cloud account the asset belongs to (AWS account id, subscription, project). Native identifiers like i-… are unique only within one account, so this is part of the node's identity for infrastructure and is read off the ARN for identities. Empty on a single-account estate that does not send one.", Resolve: field[ontology.Node](func(n ontology.Node) any { return n.Properties[ontology.PropAccount] })},
+			"place":                  &graphql.Field{Type: graphql.String, Description: "Where the asset is, in words that tell it from another of its name: \"namespace payments, cluster prod\", or \"i-0a1b2c3d, account 123456789012, eu-west-1\". Null when no source says.", Resolve: field[ontology.Node](placeOf)},
 			"crownJewelBasis":        &graphql.Field{Type: graphql.String, Description: "Why this node is a crown jewel: \"tagged\" (explicit), \"classified:<source>:<kind>\" (a real classifier - Macie/DLP), or \"inferred:<signal>\" (guessed from a sensitive-data signal).", Resolve: field[ontology.Node](func(n ontology.Node) any { return n.Properties[ontology.PropCrownJewelBasis] })},
 			"classification":         &graphql.Field{Type: graphql.String, Description: "Data classification from a real classifier (Macie/DLP/tag policy): pii|phi|pci|financial|secret|…", Resolve: field[ontology.Node](func(n ontology.Node) any { return n.Properties[ontology.PropClassification] })},
 			"secretsScrubbed":        &graphql.Field{Type: graphql.Boolean, Description: "True when a secret-looking value (token, key, password) was redacted out of this node's properties at ingest. The finding is kept; the credential is not - so the attack map never hands out a live secret.", Resolve: field[ontology.Node](func(n ontology.Node) any { return n.Bool(ontology.PropSecretsScrubbed) })},
@@ -63,6 +66,9 @@ func (a *API) graphTypes(t *schemaTypes) {
 			"to":          &graphql.Field{Type: graphql.String, Resolve: field[ontology.Edge](func(e ontology.Edge) any { return e.To })},
 			"probability": &graphql.Field{Type: graphql.Float, Resolve: field[ontology.Edge](func(e ontology.Edge) any { return e.ExploitProbability })},
 			"attack": &graphql.Field{Type: attackType, Resolve: field[ontology.Edge](func(e ontology.Edge) any {
+				if why, _ := e.Properties[ontology.PropK8sEscalation].(string); why != "" {
+					return attck.InCluster
+				}
 				if t, ok := attck.ForEdge(e.Type); ok {
 					return t
 				}
@@ -84,6 +90,18 @@ func (a *API) graphTypes(t *schemaTypes) {
 				}
 				return *s.technique
 			})},
+			"reason": &graphql.Field{Type: graphql.String, Description: "What gives this hop, in one sentence: the IAM techniques that the policies allow, the rule of a cluster role, what lets a container reach its host. Null when its source does not say.", Resolve: field[stepView](func(s stepView) any {
+				if s.reason == "" {
+					return nil
+				}
+				return s.reason
+			})},
+			"unverified": &graphql.Field{Type: graphql.String, Description: "What the source could not settle about this hop, for example a permissions boundary that was not in the input. The hop may not be real, and its probability is lower for it. Null when nothing is open.", Resolve: field[stepView](func(s stepView) any {
+				if s.unverified == "" {
+					return nil
+				}
+				return s.unverified
+			})},
 			"resolutionMethod": &graphql.Field{Type: graphql.String, Description: "Set when this hop's join was inferred by the resolver (digest|tag|name); absent for a hard, tool-asserted edge.", Resolve: field[stepView](func(s stepView) any {
 				if s.ResolutionMethod == "" {
 					return nil
@@ -96,7 +114,7 @@ func (a *API) graphTypes(t *schemaTypes) {
 				}
 				return s.ResolutionConfidence
 			})},
-			"weightBasis":      &graphql.Field{Type: graphql.String, Description: "Where this hop's probability came from: kev|epss|runtime (evidence) vs cvss|severity|heuristic (estimate).", Resolve: field[stepView](func(s stepView) any { return s.WeightBasis })},
+			"weightBasis":      &graphql.Field{Type: graphql.String, Description: "Where this hop's probability came from: kev|runtime (observed), epss (a forecast made from observations), cvss|severity|heuristic (an estimate).", Resolve: field[stepView](func(s stepView) any { return s.WeightBasis })},
 			"weightConfidence": &graphql.Field{Type: graphql.Float, Description: "How much to trust this hop's probability, [0,1], given its basis.", Resolve: field[stepView](func(s stepView) any { return s.WeightConfidence })},
 		},
 	})
@@ -166,7 +184,7 @@ func (a *API) estateQueries(t *schemaTypes) graphql.Fields {
 		},
 		"search": &graphql.Field{
 			Type:        graphql.NewList(hitType),
-			Description: "Full-text search across indexed assets and findings (requires OpenSearch).",
+			Description: "Full-text search across indexed assets and findings (requires OpenSearch). Best match first; what has left the graph, or belongs to an application the caller may not see, is not in it.",
 			Args: graphql.FieldConfigArgument{
 				"query": &graphql.ArgumentConfig{Type: graphql.NewNonNull(graphql.String)},
 				"size":  &graphql.ArgumentConfig{Type: graphql.Int, DefaultValue: 25},
@@ -187,6 +205,17 @@ func (a *API) estateQueries(t *schemaTypes) graphql.Fields {
 			Description: "Whether the AI-native layer (ANTHROPIC_API_KEY) is configured and open to this caller - it is not to an anonymous visitor of a read-only instance. The UI uses this to show/hide the AI assistant, summary, and explain features.",
 			Resolve: func(p graphql.ResolveParams) (any, error) {
 				return a.aiAvailableTo(p.Context), nil
+			},
+		},
+		"aiModel": &graphql.Field{
+			Type:        graphql.String,
+			Description: "The model that writes the AI layer's answers, by the name its provider has for it; null where aiEnabled is false. The attack paths are sent to it, so the UI names it before the first question.",
+			Resolve: func(p graphql.ResolveParams) (any, error) {
+				if !a.aiAvailableTo(p.Context) {
+					return nil, nil
+				}
+				_, model := a.ai.Describe()
+				return model, nil
 			},
 		},
 	}

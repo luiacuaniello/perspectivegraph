@@ -1,10 +1,11 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
-import { fetchDashboard, fetchGraph, fetchHistory, fetchStatus, statusFingerprint, type Dashboard, type GraphData, type History } from "./api/client";
+import { fetchDashboard, fetchGraph, fetchHistory, fetchOpenAfter, fetchPath, fetchStatus, PATH_LIMIT, spelled, statusFingerprint, type AttackPath, type Dashboard, type GraphData, type History } from "./api/client";
 import { BottomBar, TopBar, type View } from "./components/Navigation";
 import ExportMenu from "./components/ExportMenu";
 import AttackPathList from "./components/AttackPathList";
 import { routeLabel } from "./components/routeChannels";
 import TodayView from "./components/TodayView";
+import OpenTickets from "./components/OpenTickets";
 import AccuracyView from "./components/AccuracyView";
 import AttackPathDetail from "./components/AttackPathDetail";
 // Code-split: GraphCanvas pulls in Cytoscape (the heaviest dependency), so it loads
@@ -14,17 +15,22 @@ import SearchView from "./components/SearchView";
 import AssistantView from "./components/AssistantView";
 import IntroBanner from "./components/IntroBanner";
 import { useIntroDismissed } from "./components/useIntroDismissed";
-import EmptyState from "./components/EmptyState";
+import EmptyState, { NoRoute } from "./components/EmptyState";
+import { headline } from "./components/todayHeadline";
 import Button from "./components/ui/Button";
 import DashboardSkeleton from "./components/DashboardSkeleton";
 import EngineVersion from "./components/EngineVersion";
 import CommitVerdictView from "./components/CommitVerdictView";
 import ShortcutsDialog from "./components/ShortcutsDialog";
+import Modal from "./components/ui/Modal";
 import ThemeToggle from "./components/ThemeToggle";
 import { InfoIcon } from "./components/icons";
 import { hasRuntimeToken, signOut, trouble } from "./api/client";
+import { useOpenApi } from "./auth/readOnly";
 import { hashFor, parseHash, type CommitRef } from "./routeHash";
-import { plainKey } from "./keyboard";
+import { edgeKey } from "./components/graphMarks";
+import { plainKey, singleKeysOn } from "./keyboard";
+import { useApps } from "./auth/apps";
 
 const POLL_MS = 5000;
 
@@ -35,7 +41,7 @@ const VIEW_META: Record<View, { title: string; subtitle: string }> = {
   },
   paths: {
     title: "Attack paths",
-    subtitle: "Ranked end-to-end routes from internet exposure to sensitive assets.",
+    subtitle: "Ranked end-to-end routes from where an attacker can get in to sensitive assets.",
   },
   accuracy: {
     title: "Accuracy",
@@ -43,7 +49,7 @@ const VIEW_META: Record<View, { title: string; subtitle: string }> = {
   },
   assistant: {
     title: "AI assistant",
-    subtitle: "Ask about your attack surface and brief the board - grounded in the live graph (Claude).",
+    subtitle: "Ask about your attack surface and brief the board - grounded in the live graph.",
   },
   verdict: {
     title: "Commit verdict",
@@ -52,7 +58,9 @@ const VIEW_META: Record<View, { title: string; subtitle: string }> = {
 };
 
 export default function App() {
-  const [data, setData] = useState<Dashboard | null>(null);
+  // With what it was asked for, the application and how many open routes: the page names the one,
+  // and the menu is ahead of the data until the next answer.
+  const [data, setData] = useState<(Dashboard & { app: string; limit: number }) | null>(null);
   const [error, setError] = useState<string | null>(null);
   // Deep-linkable: #paths, #accuracy, … open the app on that section, and #paths/<id> on one
   // route (see routeHash.ts).
@@ -64,9 +72,16 @@ export default function App() {
   // check's link. null on that page is the form for asking about one by hand.
   const [commit, setCommit] = useState<CommitRef | null>(() => parseHash(window.location.hash).commit ?? null);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const openApi = useOpenApi();
   // "" = whole environment; otherwise scope paths + graph to one application.
   const [app, setApp] = useState<string>("");
+  // How many open routes to load, the last number that was answered, and why a larger one was not.
+  const [pathLimit, setPathLimit] = useState(PATH_LIMIT);
+  const answered = useRef<{ app: string; limit: number } | null>(null);
+  const [moreFailed, setMoreFailed] = useState<string | null>(null);
+  const apps = useApps();
   const [analyzedAt, setAnalyzedAt] = useState<string | null>(null);
+  const [stale, setStale] = useState(false);
   const [pruned, setPruned] = useState<{ nodes: number; edges: number } | null>(null);
   const [history, setHistory] = useState<History | null>(null);
   // Search is a palette, not a page; the graph is a lens on the selected path,
@@ -152,12 +167,31 @@ export default function App() {
       if (loading) return; // one at a time: on a large estate a full load outlasts a poll
       loading = true;
       try {
-        const d = await fetchDashboard(app || undefined);
+        const d = { ...(await fetchDashboard(app || undefined, pathLimit)), app, limit: pathLimit };
         if (!alive) return;
+        answered.current = d;
         setData(d);
         setError(null);
-        // Only now: a load that failed is owed another, however still the graph is.
-        shown = fp;
+        // Only now: a load that failed, or failed in part, is owed another, however still the
+        // graph is. Nor does the fingerprint before it count any more: it comes back when the
+        // store that was missing does, and the page would keep what it has without it.
+        shown = d.missing ? null : fp;
+        // The counts are of all the routes the reader may see, so they say nothing of one
+        // application's. Without them the page says less, and nothing is wrong.
+        if (!app && d.remediationPlan?.length) {
+          fetchOpenAfter(d.remediationPlan).then(
+            (remediationPlan) => alive && setData((now) => (now === d ? { ...d, remediationPlan } : now)),
+            () => {},
+          );
+        }
+      } catch (e) {
+        const last = answered.current;
+        const before = last?.app === app ? last.limit : PATH_LIMIT;
+        if (!alive || before >= pathLimit) throw e;
+        // A longer list that does not come is asked for once. Asked for with every poll, it kept
+        // the engine at its heaviest query, and the button at "Loading…", for as long as it failed.
+        setMoreFailed(trouble(e));
+        setPathLimit(before);
       } finally {
         loading = false;
       }
@@ -177,6 +211,7 @@ export default function App() {
         .then((s) => {
           if (!alive) return;
           if (s.analyzedAt) setAnalyzedAt(s.analyzedAt);
+          setStale(!!s.stale);
           setPruned({ nodes: s.prunedNodes ?? 0, edges: s.prunedEdges ?? 0 });
           const fp = statusFingerprint(s);
           if (fp !== shown) return load(fp);
@@ -195,17 +230,7 @@ export default function App() {
       alive = false;
       clearInterval(t);
     };
-  }, [app, reloadKey]);
-
-  // Derive the selected path from the freshest data (fall back to the top one).
-  const selected = useMemo(() => {
-    const paths = data?.attackPaths ?? [];
-    return paths.find((p) => p.id === selectedPathId) ?? paths[0] ?? null;
-  }, [data, selectedPathId]);
-  // A link can outlive its route: fixed since, or outside the application scope now shown.
-  // Falling back to the top route without a word would show the reader a different route
-  // under the link they were sent, which is worse than showing nothing.
-  const linkMissed = !!data && !!selectedPathId && !data.attackPaths.some((p) => p.id === selectedPathId);
+  }, [app, reloadKey, pathLimit]);
 
   // The list hides triaged-off (suppressed) paths unless the analyst opts in.
   const allPaths = useMemo(() => data?.attackPaths ?? [], [data]);
@@ -213,19 +238,63 @@ export default function App() {
   // ranking knew nothing of verdicts; it does now (a refuted route drops to P3 server-side),
   // and sinking it again buried the one refuted route that must not be buried - a runtime
   // alert the test contradicts, which the engine keeps in P1 as an evidence conflict.
-  const visiblePaths = useMemo(
-    () => (showSuppressed ? allPaths : allPaths.filter((p) => !p.suppressed)),
-    [allPaths, showSuppressed],
+  const [openPaths, suppressedPaths] = useMemo(
+    () => [allPaths.filter((p) => !p.suppressed), allPaths.filter((p) => p.suppressed)],
+    [allPaths],
   );
-  const suppressedCount = useMemo(() => allPaths.filter((p) => p.suppressed).length, [allPaths]);
+  const visiblePaths = showSuppressed ? allPaths : openPaths;
+  // How many there are in all, loaded or not; null when there may be more and nobody counted
+  // them: the engine counts them for everything the reader may see, not for one application.
+  const counted = data && !data.app ? data.posture : null;
+  const openTotal = counted?.activePaths ?? (data?.pathsCut ? null : openPaths.length);
+  const suppressedTotal = counted?.suppressedPaths ?? (data && suppressedPaths.length >= data.limit ? null : suppressedPaths.length);
+  const openCount = openTotal ?? `${openPaths.length}+`;
+  const more = (total: number | null, here: number) => total === null || total > here;
+  const [moreOpen, moreSuppressed] = [more(openTotal, openPaths.length), more(suppressedTotal, suppressedPaths.length)];
+  const cut = moreOpen || (showSuppressed && moreSuppressed);
+  const staleSince = stale && analyzedAt ? analyzedAt : undefined;
+  // Why there is no route to show, when there is none.
+  const nothing =
+    data && allPaths.length === 0 && data.posture?.nodes !== 0
+      ? headline({ ...data.posture, app: data.app, apps, open: 0, paths: [], risk: data.riskSimulation, violations: data.invariantViolations, staleSince })
+      : null;
   // The routes the list has a page for: what "Other routes to ..." can open.
   const listedIds = useMemo(() => new Set(allPaths.map((p) => p.id)), [allPaths]);
+
+  // The route on screen stays until the reader chooses another, and the first one shown counts
+  // as chosen. It used to follow the top of the ranking: a new analysis put another route under
+  // a form that was half filled in, and the decision was recorded against that one.
+  if (view === "paths" && !selectedPathId && data?.app === app && visiblePaths[0]) setSelectedPathId(visiblePaths[0].id);
+  // It can be one that was not loaded: below the first hundred, or outside the application
+  // chosen. Then it is asked for by its id. `kept` is the answer, or the copy the last load had
+  // while there is none; its path is null when the engine lists no such route.
+  const [kept, setKept] = useState<{ id: string; path: AttackPath | null; failed?: string } | null>(null);
+  const listed = allPaths.find((p) => p.id === selectedPathId);
+  if (listed && kept?.path !== listed) setKept({ id: listed.id, path: listed });
+  const found = kept?.id === selectedPathId ? kept : null;
+  const selected = listed ?? found?.path ?? null;
+  const elsewhere = [(moreOpen || moreSuppressed) && "it ranks below the routes loaded", app && `it is outside ${spelled(app)}`].filter(Boolean).join(", or ");
+  useEffect(() => {
+    if (view !== "paths" || !data || !selectedPathId || listed) return;
+    let stale = false;
+    fetchPath(selectedPathId).then(
+      (path) => {
+        if (!stale) setKept({ id: selectedPathId, path });
+      },
+      (e) => {
+        if (!stale) setKept((k) => (k?.id === selectedPathId && k.path ? k : { id: selectedPathId, path: null, failed: trouble(e) }));
+      },
+    );
+    return () => {
+      stale = true;
+    };
+  }, [view, data, selectedPathId, listed]);
 
   const { highlightNodes, highlightEdges } = useMemo(() => {
     const n = new Set<string>();
     const e = new Set<string>();
     selected?.nodes.forEach((node) => n.add(node.id));
-    selected?.steps.forEach((s) => e.add(`${s.from}->${s.to}`));
+    selected?.steps.forEach((s) => e.add(edgeKey(s.from, s.to, s.edgeType)));
     return { highlightNodes: n, highlightEdges: e };
   }, [selected]);
 
@@ -240,7 +309,9 @@ export default function App() {
   // seconds would re-lay the canvas out under the reader's hands.
   const routeKey = selected?.nodes.map((n) => n.id).join("\u0000") ?? "";
   const routeIds = useMemo(() => (routeKey ? routeKey.split("\u0000") : undefined), [routeKey]);
-  const graphKey = `${app}\u0001${routeKey}`;
+  // An application's part of the graph holds the routes listed for it, and nothing of another one.
+  const graphApp = (listed && data?.app) || undefined;
+  const graphKey = `${graphApp}\u0001${routeKey}`;
   const graphData = graphFetch && graphFetch.key === graphKey ? graphFetch.data : null;
   const graphTrouble = graphFailed?.key === graphKey ? graphFailed.why : null;
   const graphLoading = graphOpen && !!routeIds && !graphData && !graphTrouble;
@@ -269,7 +340,7 @@ export default function App() {
   useEffect(() => {
     if (!graphOpen || !routeIds || graphData) return;
     let stale = false;
-    fetchGraph(app || undefined, routeIds).then(
+    fetchGraph(graphApp, routeIds).then(
       (data) => {
         if (!stale) setGraphFetch({ key: graphKey, data });
       },
@@ -280,7 +351,7 @@ export default function App() {
     return () => {
       stale = true;
     };
-  }, [graphOpen, graphData, graphKey, app, routeIds]);
+  }, [graphOpen, graphData, graphKey, graphApp, routeIds]);
 
   // On a phone the list and the detail share one scrolling column, list first - so choosing
   // a route changed something below every other route, and nothing the user could see
@@ -326,23 +397,26 @@ export default function App() {
       <TopBar
         view={view}
         onNavigate={setView}
-        pathCount={data?.posture.activePaths ?? 0}
+        pathCount={openCount}
         aiEnabled={data?.aiEnabled ?? false}
         live={!error}
         analyzedAt={analyzedAt}
+        stale={stale}
         pruned={pruned}
         onOpenSearch={data?.searchEnabled ? () => setSearchOpen(true) : undefined}
       >
         {/* Ordered by consequence, not by convenience. The application scope changes what
             every number on the page means, so it leads; exports follow; appearance and
             session are utilities and come last. */}
-        {data && data.applications.length > 0 && (
+        {(!!data?.applications?.length || app) && (
           <label className="flex min-w-0 items-center gap-2 text-[12px] text-muted">
             <span className="sr-only xl:not-sr-only">Scope</span>
             <select
               value={app}
               onChange={(e) => {
                 setApp(e.target.value);
+                setPathLimit(PATH_LIMIT);
+                setMoreFailed(null);
                 selectPath(null);
               }}
               aria-label="Scope the dashboard to one application"
@@ -354,15 +428,15 @@ export default function App() {
               }`}
             >
               <option value="">All applications</option>
-              {data.applications.map((a) => (
+              {(data?.applications?.length ? data.applications : [app]).map((a) => (
                 <option key={a} value={a}>
-                  {a}
+                  {spelled(a)}
                 </option>
               ))}
             </select>
           </label>
         )}
-        <ExportMenu canExport={!!data && data.posture.nodes > 0} showPlayground={!hasRuntimeToken()} />
+        <ExportMenu canExport={!!data && data.posture?.nodes !== 0} showPlayground={openApi} />
         <ThemeToggle />
         {hasRuntimeToken() && (
           // An icon below xl, where the bar has no room for the words beside the tabs, scope,
@@ -395,9 +469,9 @@ export default function App() {
             <p className="mt-0.5 text-[13px] text-muted">{meta.subtitle}</p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {error && (
-              <span className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-[12px] text-amber-700">
-                {error}
+            {(error || data?.missing) && (
+              <span className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-[12px] text-amber-800">
+                {error || data?.missing}
               </span>
             )}
             {view === "today" && intro.dismissed && (
@@ -422,30 +496,38 @@ export default function App() {
           </div>
         )}
 
-        {view !== "verdict" && data && data.posture.nodes === 0 && (
+        {view !== "verdict" && data && data.posture?.nodes === 0 && (
           <div className="min-h-0 flex-1 px-4 pb-6 sm:px-8">
-            <EmptyState />
+            <EmptyState apps={apps} />
           </div>
         )}
 
-        {view !== "verdict" && data && data.posture.nodes > 0 && (
+        {view !== "verdict" && data && data.posture?.nodes !== 0 && (
           <div className="min-h-0 flex-1 px-4 pb-6 sm:px-8">
             {view === "today" && (
               <div className="flex h-full min-h-0 flex-col gap-4 overflow-y-auto pr-1">
                 {!intro.dismissed && <IntroBanner onDismiss={intro.dismiss} />}
                 <TodayView
+                  app={data.app}
+                  apps={apps}
                   posture={data.posture}
                   risk={data.riskSimulation}
-                  paths={visiblePaths}
+                  paths={openPaths}
+                  suppressed={suppressedPaths}
+                  capped={{ open: !!data.pathsCut, decided: suppressedPaths.length >= data.limit }}
+                  staleSince={staleSince}
                   plan={data.remediationPlan}
                   violations={data.invariantViolations}
                   calibration={data.calibration}
+                  validation={data.validation}
                   history={history ?? undefined}
                   onOpenPath={openPath}
                   onSeeAllPaths={() => setView("paths")}
                   onOpenAccuracy={() => setView("accuracy")}
                   coverage={data.ingestCoverage}
                 />
+                {/* As of the routes: they are new with each load, and not when the plan gets its counts. */}
+                <OpenTickets asOf={data.attackPaths} app={app} onOpenPath={openPath} onChanged={reload} />
               </div>
             )}
 
@@ -459,7 +541,7 @@ export default function App() {
               // underneath the list cards instead of after them.
               <div className="flex h-full min-h-0 flex-col gap-4 overflow-y-auto lg:grid lg:grid-cols-12 lg:gap-5 lg:overflow-hidden">
                 <div className="lg:col-span-4 lg:min-h-0 lg:overflow-y-auto lg:pr-1">
-                  {suppressedCount > 0 && (
+                  {suppressedTotal !== 0 && (
                     <label className="mb-2 flex items-center gap-2 text-[12px] text-slate-500">
                       <input
                         type="checkbox"
@@ -467,14 +549,19 @@ export default function App() {
                         onChange={(e) => setShowSuppressed(e.target.checked)}
                         className="accent-slate-600"
                       />
-                      Show suppressed ({suppressedCount})
+                      Show suppressed ({suppressedTotal ?? `${suppressedPaths.length} or more`})
                     </label>
                   )}
                   {/* Only where a keyboard is likely: a phone has no use for the hint. */}
                   <p className="mb-2 hidden text-[12px] text-muted lg:block">
-                    Press{" "}
-                    <kbd className="rounded border border-edge px-1 text-[12px] text-slate-500">?</kbd> for keyboard
-                    shortcuts
+                    {singleKeysOn() && (
+                      <>
+                        Press <kbd className="rounded border border-edge px-1 text-[12px] text-slate-500">?</kbd> for{" "}
+                      </>
+                    )}
+                    <button type="button" onClick={() => setShortcutsOpen(true)} className="underline underline-offset-2 hover:text-accent">
+                      keyboard shortcuts
+                    </button>
                   </p>
                   <AttackPathList
                     paths={visiblePaths}
@@ -484,34 +571,55 @@ export default function App() {
                       showDetail();
                     }}
                     onMove={(p) => selectPath(p.id)}
-                    onChanged={() => setReloadKey((k) => k + 1)}
+                    onChanged={reload}
+                    open={openTotal}
+                    suppressed={suppressedTotal}
+                    onMore={
+                      cut
+                        ? () => {
+                            setMoreFailed(null);
+                            setPathLimit(data.limit + PATH_LIMIT);
+                          }
+                        : undefined
+                    }
+                    loadingMore={data.limit < pathLimit}
+                    moreFailed={moreFailed}
                   />
                 </div>
                 <div ref={detailRef} className="lg:col-span-8 lg:min-h-0 lg:overflow-y-auto lg:pr-1">
-                  {linkMissed && (
+                  {/* Said in the place of the route, with no other one below it: the reader has
+                      come for this one, and what they decide must not land on the next. */}
+                  {found && !found.path && (
                     <div
                       role="status"
                       className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-edge bg-panel px-3.5 py-2.5 text-[13px] text-slate-700"
                     >
                       <span>
-                        The route in this link is not listed any more - it may have been fixed, a likelier
-                        route between the same two assets may have taken its place, or it is
-                        outside the application scope shown. Showing the top route instead.
+                        {found.failed
+                          ? `This route could not be loaded: ${found.failed}`
+                          : "This route is not listed any more. It may have been fixed, a likelier route between the same two assets may have taken its place, or it is outside the applications you may see."}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => selectPath(null)}
-                        className="text-[12px] font-medium text-accent underline-offset-4 hover:underline"
-                      >
-                        Dismiss
-                      </button>
+                      {(found.failed || visiblePaths[0]) && (
+                        <button
+                          type="button"
+                          onClick={() => (found.failed ? reload() : selectPath(null))}
+                          className="text-[12px] font-medium text-accent underline-offset-4 hover:underline"
+                        >
+                          {found.failed ? "Try again" : "Show the first route"}
+                        </button>
+                      )}
                     </div>
+                  )}
+                  {selected && !listed && (
+                    <p className="mb-2 text-[12px] text-muted">
+                      This route is not in the list shown{elsewhere && `: ${elsewhere}`}.
+                    </p>
                   )}
                   {selected && graphOpen ? (
                     // The graph earns its weight only as a lens on a route you have
                     // already chosen - never as a hairball you land on.
                     <div className="flex h-full min-h-0 flex-col gap-2">
-                      <div className="flex items-center justify-between">
+                      <div className="flex items-center justify-between gap-2">
                         <span className="truncate text-[12px] text-muted">
                           {routeLabel(selected)} in context
                           {pathNeighbourhood.nodes.length > 0 && (
@@ -523,6 +631,7 @@ export default function App() {
                         <Button
                           variant="secondary"
                           size="sm"
+                          className="shrink-0"
                           onClick={() => {
                             setGraphOpen(false);
                             showDetail();
@@ -573,10 +682,15 @@ export default function App() {
                         showDetail();
                       }}
                     />
-                  ) : (
+                  ) : found ? null : (
                     <div className="rounded-xl border border-edge bg-panel shadow-card p-6 text-sm text-slate-500">
-                      No attack paths yet. Seed the demo with{" "}
-                      <code className="text-slate-700">make seed</code>.
+                      {nothing ? (
+                        <NoRoute says={nothing} />
+                      ) : selectedPathId || data.app !== app ? (
+                        "Loading…"
+                      ) : (
+                        "A route opens here when you choose one in the list."
+                      )}
                     </div>
                   )}
                 </div>
@@ -587,10 +701,14 @@ export default function App() {
               <div className="h-full min-h-0 overflow-y-auto pr-1">
                 <AccuracyView
                   calibration={data.calibration}
-                  trend={data.calibrationTrend}
-                  validation={data.validation}
+                  trend={data.calibrationTrend ?? undefined}
+                  validation={data.validation ?? undefined}
                   paths={allPaths}
+                  openRoutes={openTotal ?? undefined}
                   onOpenPath={openPath}
+                  asOf={data.attackPaths}
+                  app={data.app}
+                  apps={apps}
                 />
               </div>
             )}
@@ -599,7 +717,7 @@ export default function App() {
               // Scrolls inside the content area like every other view, so a long answer
               // does not carry the top bar away with it.
               <div className="h-full min-h-0 overflow-y-auto pr-1">
-                <AssistantView />
+                <AssistantView model={data.aiModel} />
               </div>
             )}
           </div>
@@ -611,28 +729,20 @@ export default function App() {
       <BottomBar
         view={view}
         onNavigate={setView}
-        pathCount={data?.posture.activePaths ?? 0}
+        pathCount={openCount}
         aiEnabled={data?.aiEnabled ?? false}
       />
 
       {shortcutsOpen && <ShortcutsDialog onClose={() => setShortcutsOpen(false)} />}
 
       {searchOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 px-4 pt-[12vh]"
-          onClick={() => setSearchOpen(false)}
-        >
-          <div
-            className="w-full max-w-2xl rounded-2xl border border-edge bg-panel p-4 shadow-lift"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="mb-3 flex items-center justify-between">
-              <span className="text-[12px] text-muted">Search assets and findings</span>
-              <kbd className="rounded border border-edge px-1.5 py-0.5 text-[12px] text-slate-500">esc</kbd>
-            </div>
-            <SearchView enabled={data?.searchEnabled ?? false} />
+        <Modal labelledBy="search-title" className="max-w-2xl p-4" onClose={() => setSearchOpen(false)}>
+          <div className="mb-3 flex items-center justify-between">
+            <span id="search-title" className="text-[12px] text-muted">Search assets and findings</span>
+            <kbd className="rounded border border-edge px-1.5 py-0.5 text-[12px] text-slate-500">esc</kbd>
           </div>
-        </div>
+          <SearchView enabled={data?.searchEnabled ?? false} />
+        </Modal>
       )}
     </div>
   );

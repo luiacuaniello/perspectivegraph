@@ -299,9 +299,10 @@ than one tenant. What that means in practice:
   soon as they are known - what the merge gate reads - then the rest once its risk is. The
   other replicas look every two seconds and serve what they load, without computing it: the
   same paths, risk and commits, the same `status { fingerprint }`, so a dashboard behind a
-  load balancer refetches when the pass changes, not whenever it reaches another replica. A
-  replica that starts serves the passes already published at once, rather than nothing
-  until its first pass, minutes on a large graph. Size each replica for the largest tenant
+  load balancer refetches when the pass changes, not whenever it reaches another replica. It
+  also moves with a suppression, a ticket or a test result: every replica reads those in the
+  governance database. A replica that starts serves the passes already published at once,
+  rather than nothing until its first pass, minutes on a large graph. Size each replica for the largest tenant
   it may come to hold - after a failure, any replica can take any tenant - but a replica
   serving a tenant holds its paths, not its graph.
 - **The holder acts for its tenants, once.** Commit statuses and PR/MR comments, drift
@@ -310,7 +311,12 @@ than one tenant. What that means in practice:
   replicas load the ledger with the pass, so a replica that takes the tenant over carries on
   from the last holder, drift and count of passes included. Connector collection and the
   audit log's retention and anchors, done once per deployment, stay behind a **leader election**: one advisory lock,
-  which one replica holds. Both are session-scoped, so they need a connection in session
+  which one replica holds. Without a governance database that leader acts for every tenant, and
+  when the lead passes to another replica, an alert on what changes at that moment can be lost, or
+  come twice. The one that led keeps what it could not tell for some minutes: five, or ten ticks if
+  that is longer, and a round over the tenants. Until then its own history lacks it. If it leads
+  again in that time it tells it, and the other may have told it too.
+  Both locks are session-scoped, so they need a connection in session
   mode - not a PgBouncer in transaction mode - and both sessions ask the server to probe
   their connection: a replica that vanishes without closing it, its node lost, releases its
   locks within about half a minute, rather than the two hours of the Linux default.

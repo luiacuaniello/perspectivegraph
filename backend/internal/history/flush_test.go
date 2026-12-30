@@ -51,7 +51,7 @@ func TestAFailedSaveIsLoggedAndTheNextOneCatchesUp(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, id := range []string{"p1", "p2"} {
-		if _, ok := back.Get("acme", id); !ok {
+		if _, ok, _ := back.Get("acme", id); !ok {
 			t.Errorf("%s is missing after the save that succeeded: it did not catch up", id)
 		}
 	}

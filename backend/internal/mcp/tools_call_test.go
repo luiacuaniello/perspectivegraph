@@ -21,6 +21,7 @@ type fakeEngine struct {
 	data      string // the "data" object, verbatim
 	status    int
 	errors    string // a GraphQL "errors" array, verbatim
+	older     string // a field this engine does not know
 }
 
 func newFakeEngine(t *testing.T, data string) *fakeEngine {
@@ -33,6 +34,10 @@ func newFakeEngine(t *testing.T, data string) *fakeEngine {
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		f.lastQuery, f.lastAuth = body.Query, r.Header.Get("Authorization")
 		w.WriteHeader(f.status)
+		if f.older != "" && strings.Contains(body.Query, f.older) {
+			_, _ = fmt.Fprintf(w, `{"errors":[{"message":"Cannot query field \"%s\" on type \"Fix\"."}]}`, f.older)
+			return
+		}
 		if f.errors != "" {
 			_, _ = w.Write([]byte(`{"errors":` + f.errors + `}`))
 			return
@@ -90,10 +95,16 @@ func TestExplainAttackPathAsksForHopProvenance(t *testing.T) {
 	if _, err := callTool(t, f.api(""), "explain_attack_path", map[string]any{"path_id": "p1"}); err != nil {
 		t.Fatalf("call: %v", err)
 	}
-	for _, field := range []string{"weightBasis", "confidenceLabel", "attack", "steps"} {
+	for _, field := range []string{"weightBasis", "confidenceLabel", "attack", "steps", "complete", "toFill"} {
 		if !strings.Contains(f.lastQuery, field) {
 			t.Errorf("the query does not request %q, so the model loses that signal", field)
 		}
+	}
+
+	// An engine from before a field refuses the whole query, and still has the route.
+	f.older = "toFill"
+	if out, err := callTool(t, f.api(""), "explain_attack_path", map[string]any{"path_id": "p1"}); err != nil || !strings.Contains(out, "weightBasis") {
+		t.Errorf("from an engine without %s: %v %s", f.older, err, out)
 	}
 }
 
@@ -278,6 +289,27 @@ func TestPostureListsTheApplicationNames(t *testing.T) {
 	}
 }
 
+// An agent that reads "0 routes" tells somebody that all is well, so it is given what says
+// whether anything was searched for. An older engine does not have it, and still has the rest.
+func TestPostureSaysWhetherAnythingWasSearchedFor(t *testing.T) {
+	const why = "no asset is marked sensitive, so there was nothing to search a path to"
+	f := newFakeEngine(t, `{"posture":{"activePaths":0,"entryPoints":1,"crownJewels":0,"notAllClear":"`+why+`"}}`)
+	out, err := callTool(t, f.api(""), "get_posture", nil)
+	if err != nil || !strings.Contains(out, why) {
+		t.Errorf("get_posture: %v %s, want the reason %q", err, out, why)
+	}
+	for _, want := range []string{"entryPoints", "crownJewels notAllClear"} {
+		if !strings.Contains(f.lastQuery, want) {
+			t.Errorf("get_posture did not ask for %s: %s", want, f.lastQuery)
+		}
+	}
+
+	f.older, f.data = "entryPoints", `{"posture":{"activePaths":3}}`
+	if out, err := callTool(t, f.api(""), "get_posture", nil); err != nil || !strings.Contains(out, `"activePaths":3`) {
+		t.Errorf("from an engine without %s: %v %s", f.older, err, out)
+	}
+}
+
 func TestListFixesQueriesTheRemediationPlan(t *testing.T) {
 	f := newFakeEngine(t, `{"remediationPlan":[{"title":"Scope down IAM role","kind":"terraform","pathCount":4,"coveragePct":0.31}]}`)
 	out, err := callTool(t, f.api(""), "list_fixes", nil)
@@ -287,8 +319,16 @@ func TestListFixesQueriesTheRemediationPlan(t *testing.T) {
 	if !strings.Contains(out, "Scope down IAM role") {
 		t.Errorf("output lost the fix: %s", out)
 	}
-	if !strings.Contains(f.lastQuery, "remediationPlan") {
-		t.Errorf("list_fixes did not ask for the remediation plan: %s", f.lastQuery)
+	for _, want := range []string{"remediationPlan", "openAfter", "complete", "toFill"} {
+		if !strings.Contains(f.lastQuery, want) {
+			t.Errorf("list_fixes did not ask for %s: %s", want, f.lastQuery)
+		}
+	}
+
+	// An engine from before a field refuses the whole query. The plan it has is still the plan.
+	f.older = "openAfter"
+	if out, err := callTool(t, f.api(""), "list_fixes", nil); err != nil || !strings.Contains(out, "Scope down IAM role") {
+		t.Errorf("from an engine without %s: %v %s", f.older, err, out)
 	}
 }
 
@@ -414,6 +454,17 @@ func TestUnreachableEngineIsExplained(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "retry once") {
 		t.Errorf("error does not say whether trying again can help: %v", err)
+	}
+	// The model needs the host. A password in the address is not for it.
+	for address, want := range map[string]string{
+		"http://bot:s3cret@127.0.0.1:1":  "at http://127.0.0.1:1 (dial",
+		"http://127.0.0.1:1/s3cret@pg":   "at http://127.0.0.1:1 (dial",
+		"http://bot:s3cret@127.0.0.1:1x": "invalid port",
+		"bot:s3cret@127.0.0.1:1":         "does not begin with http",
+	} {
+		if _, err := callTool(t, NewAPI(address, ""), "list_fixes", nil); err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "s3cret") {
+			t.Errorf("%s: %v, want %q in it and not the password", address, err, want)
+		}
 	}
 }
 

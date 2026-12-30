@@ -26,6 +26,7 @@ package validation
 import (
 	"context"
 	"math"
+	"slices"
 )
 
 // reliabilityBins is the number of equal-width buckets in the reliability diagram
@@ -90,12 +91,15 @@ type Calibration struct {
 	// (kev/epss/cvss/severity/heuristic), so a residual error can be attributed to a
 	// provenance class - the diagnostic behind per-basis recalibration (P1).
 	BasisSegments []CalibrationSegment `json:"basis_segments,omitempty"`
-	// BrierRecalibratedByBasis is the Brier a *per-basis* Platt recalibration reaches
-	// (cross-validated from cvMinSamples on, in-sample below). When it beats
-	// BrierRecalibrated (the global monotone floor) by a material margin, the
-	// miscalibration is provenance-structured and a single global rescale is not enough -
-	// apply RecalibrationByBasis instead.
+	// BrierRecalibratedByBasis is the Brier a *per-basis* Platt recalibration reaches, on
+	// outcomes it was not fitted to. When it beats one Platt curve for all outcomes by a
+	// material margin, on enough of them, the miscalibration is provenance-structured and a
+	// single global rescale is not enough - apply RecalibrationByBasis instead. The Diagnosis
+	// says when that is so, and quotes both figures: BrierRecalibrated is of another kind of
+	// fit, and is not the one to compare with.
 	BrierRecalibratedByBasis float64 `json:"brier_recalibrated_by_basis,omitempty"`
+	// brierOneCurve is that Brier with one Platt curve for all outcomes.
+	brierOneCurve float64
 	// RecalibrationByBasis is the learned per-basis correction (apply
 	// sigmoid(intercept + slope·logit(score)) for a path whose weakest hop basis is
 	// Basis), published for out-of-band use like RecalibrationMap.
@@ -177,13 +181,15 @@ func observedOutcome(o Outcome) (y float64, isSample bool) {
 // path's S(P) against an any-route outcome - would bias the report, so the scope on
 // each verdict routes it to the correct track. A nil *Store and an empty dataset
 // both yield a well-formed, zero-valued report (HasData false).
-// calibrationOf computes the calibration report from a set of verdicts. Shared by both
-// backends, so how well the engine says it is calibrated cannot depend on where the
-// evidence happens to be stored.
+// calibrationOf computes the calibration report from a set of verdicts, newest first. Shared
+// by both backends, so how well the engine says it is calibrated cannot depend on where the
+// evidence happens to be stored - nor on how often the same test was run (InForce), nor on
+// predictions the engine did not make (graded).
 //
 // persistent is passed in rather than read from a store, because it changes the VERDICT
 // text: an in-memory deployment is told its numbers vanish on restart.
 func calibrationOf(records []Record, persistent bool) Calibration {
+	records, _, allUnlisted := graded(records)
 	detection := detectionStats(records)
 	pathSamples := make([]calSample, 0, len(records))
 	targetSamples := make([]calSample, 0, len(records))
@@ -245,8 +251,18 @@ func calibrationOf(records []Record, persistent bool) Calibration {
 		ecal.Diagnosis = ""
 		cal.Edge = &ecal
 	}
+	if allUnlisted {
+		for _, track := range []*Calibration{&cal, cal.Target} {
+			if track != nil && track.Diagnosis != "" {
+				track.Diagnosis += notTheEngines
+			}
+		}
+	}
 	return cal
 }
+
+// notTheEngines ends the diagnosis of a report made of predictions that came with the verdicts.
+const notTheEngines = " These predictions came with the verdicts, for paths the engine does not list (a self-test, for example): this says nothing about the engine's own scores."
 
 // computeCalibration grades a set of (prediction, outcome) samples - the shared core
 // behind both the path-scoped and target-scoped tracks. detection is attached before
@@ -283,6 +299,9 @@ func computeCalibration(samples []calSample, detection *DetectionStats, persiste
 	if n == 0 {
 		return cal
 	}
+	// The outcomes stand in the order they were recorded in, which says nothing about the
+	// scores. Which of them are held out together must not depend on it.
+	slices.SortFunc(samples, compareSamples)
 	core := calibrationStats(samples)
 	cal.Samples = core.n
 	cal.HasData = true
@@ -309,9 +328,9 @@ func computeCalibration(samples []calSample, detection *DetectionStats, persiste
 	cal.BrierRecalibrated, cal.RecalibrationMap = recalibrate(samples)
 	cal.Segments = calibrationSegments(samples)
 	// P1: does the miscalibration differ by evidence basis? Fit a per-basis correction
-	// and measure how much it beats the global monotone rescale.
+	// and measure how much it beats one for all.
 	cal.BasisSegments = basisSegments(samples)
-	cal.BrierRecalibratedByBasis, cal.RecalibrationByBasis = recalibrateByBasis(samples)
+	cal.BrierRecalibratedByBasis, cal.brierOneCurve, cal.RecalibrationByBasis = recalibrateByBasis(samples)
 	cal.Diagnosis = diagnose(cal)
 	return cal
 }

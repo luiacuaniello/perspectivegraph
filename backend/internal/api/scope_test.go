@@ -2,17 +2,19 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
-	"github.com/luiacuaniello/perspectivegraph/internal/auth"
 	"github.com/luiacuaniello/perspectivegraph/internal/coverage"
 )
 
@@ -133,47 +135,84 @@ func TestAFailingConnectorIsAmongTheFeeds(t *testing.T) {
 	}
 }
 
-// The cached risk simulation names the crown jewels it measures. A caller limited to one
-// application used to get every jewel of the tenant from it - another team's database by
-// name - while the same query given arguments of its own simulated the caller's graph
-// alone. The aggregates measure the tenant and name nothing, so they stay as they are.
-func TestTheCachedRiskSimulationNamesOnlyTheCallersJewels(t *testing.T) {
-	a, _, _ := twoAppAPI(t)
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) && len(a.analyzer.LatestRisk(auth.DefaultTenant).CrownJewels) < 2 {
-		time.Sleep(20 * time.Millisecond)
-	}
-	all := a.analyzer.LatestRisk(auth.DefaultTenant)
-	if len(all.CrownJewels) != 2 {
-		t.Fatalf("the cached simulation has %d crown jewels, want both applications' 2", len(all.CrownJewels))
-	}
+// A caller limited to one application got its own jewels under the tenant's probabilities, 5.8 of
+// the 4 it was shown expected to fall, while the same query given arguments of its own simulated
+// the caller's graph alone. It is one simulation now, of one part, and the violations are
+// counted as they are listed.
+func TestALimitedCallersRiskIsOfItsOwnPart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, _, _ := twoAppAPI(t)
+		synctest.Wait() // for the pass to be complete
 
-	const q = `{ riskSimulation { anyCompromiseProbability crownJewels { id } } }`
-	jewels := func(data map[string]any) (ids []string, prob float64) {
-		risk, _ := data["riskSimulation"].(map[string]any)
-		prob, _ = risk["anyCompromiseProbability"].(float64)
-		list, _ := risk["crownJewels"].([]any)
-		for _, j := range list {
-			m, _ := j.(map[string]any)
-			id, _ := m["id"].(string)
-			ids = append(ids, id)
+		const figures = ` { anyCompromiseProbability anyCiLow expectedCompromised crownJewels { id compromiseProbability } } `
+		const inFull = ` { sensitivityLow sensitivityHigh mixtureCompromiseProbability profileCompromise { profile } } `
+		const q = `{ given: riskSimulation` + figures + `asked: riskSimulation(iterations: 2000)` + figures +
+			`rest: riskSimulation` + inFull + `restAsked: riskSimulation(iterations: 2000)` + inFull +
+			`posture { policyViolations } invariantViolations { severity } }`
+		limited, everybody := query(t, a, q, scopedAdmin("payments")), query(t, a, q, unscopedAdmin())
+
+		risk := func(data map[string]any) (jewels map[string]any, expected float64) {
+			given := data["given"].(map[string]any)
+			if !reflect.DeepEqual(given, data["asked"]) {
+				t.Errorf("one question, two answers: %v, and with arguments %v", given, data["asked"])
+			}
+			jewels = map[string]any{}
+			for _, j := range given["crownJewels"].([]any) {
+				jewel := j.(map[string]any)
+				jewels[jewel["id"].(string)] = jewel["compromiseProbability"]
+			}
+			return jewels, given["expectedCompromised"].(float64)
 		}
-		sort.Strings(ids)
-		return ids, prob
-	}
+		mine, expected := risk(limited)
+		all, expectedOfAll := risk(everybody)
+		if len(all) != 2 || len(mine) != 1 || mine["db-payments"] != all["db-payments"] {
+			t.Errorf("the limited caller has %v of %v, want db-payments with the same figure", mine, all)
+		}
+		if expected != mine["db-payments"] || expectedOfAll <= expected {
+			t.Errorf("%v of the caller's jewels are expected to fall, and %v of all: want the sum of what each is shown", expected, expectedOfAll)
+		}
+		for _, data := range []map[string]any{limited, everybody} {
+			if n, listed := data["posture"].(map[string]any)["policyViolations"], len(data["invariantViolations"].([]any)); n != listed || n == 0 {
+				t.Errorf("%v violations are counted and %d listed", n, listed)
+			}
+		}
 
-	ids, scopedAny := jewels(query(t, a, q, scopedAdmin("payments")))
-	if strings.Join(ids, ",") != "db-payments" {
-		t.Errorf("the payments-scoped caller sees jewels %v, want only db-payments", ids)
-	}
-	ids, unscopedAny := jewels(query(t, a, q, unscopedAdmin()))
-	if strings.Join(ids, ",") != "db-payments,db-web" {
-		t.Errorf("an unrestricted caller sees jewels %v, want both", ids)
-	}
-	if scopedAny != unscopedAny {
-		t.Errorf("anyCompromiseProbability = %v scoped, %v unscoped: the aggregate is the tenant's for every caller", scopedAny, unscopedAny)
-	}
-	if n := len(a.analyzer.LatestRisk(auth.DefaultTenant).CrownJewels); n != 2 {
-		t.Errorf("filtering one caller's view left the shared cache with %d jewels, want 2", n)
-	}
+		// The caller's simulation stops at the point estimates: what it leaves out is null, not 0.
+		for name, value := range limited["rest"].(map[string]any) {
+			if value != nil {
+				t.Errorf("%s = %v, want null: nothing computed it", name, value)
+			}
+		}
+		for _, rest := range []any{limited["restAsked"], everybody["rest"]} {
+			for name, value := range rest.(map[string]any) {
+				if value == nil {
+					t.Errorf("%s is null, though the simulation has it", name)
+				}
+			}
+		}
+	})
+}
+
+// Every page of every team asks for its part after every pass.
+func TestALimitedCallersRiskIsSimulatedOncePerPass(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, _, _ := twoAppAPI(t)
+		simulations := func(app string) int {
+			t.Helper()
+			synctest.Wait()
+			request := &computeScope{remaining: 5, deadline: time.Now().Add(time.Minute), memo: map[string]any{}}
+			got := query(t, a, `{ riskSimulation { crownJewels { id } } }`, context.WithValue(scopedAdmin(app), computeCtxKey{}, request))
+			if got, want := fmt.Sprint(got), "map[riskSimulation:map[crownJewels:[map[id:db-"+app+"]]]]"; got != want {
+				t.Errorf("the %s team gets %s, want %s", app, got, want)
+			}
+			return 5 - request.remaining
+		}
+		if first, second, other := simulations("payments"), simulations("payments"), simulations("web"); first != 1 || second != 0 || other != 1 {
+			t.Errorf("%d simulations for a page, %d for the next one and %d for another team's, want 1, 0 and 1", first, second, other)
+		}
+		time.Sleep(time.Second) // the analyzer looks again at a graph that nobody changed
+		if again := simulations("payments"); again != 1 {
+			t.Errorf("%d simulations after another pass, want 1", again)
+		}
+	})
 }

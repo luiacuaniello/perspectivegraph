@@ -130,10 +130,14 @@ func TestTheGateRefusesAnonymousAndMalformedCalls(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	log := &capRecorder{}
 	public := seededAPI(t).WithGate([]ingestion.Collector{fixture{events: []ontology.Event{reachesLedger()}}}, nil).
-		WithAuth(auth.Chain{auth.NewTokenStore("gate:viewer"), anon}, nil)
+		WithAuth(auth.Chain{auth.NewTokenStore("gate:viewer"), anon}, log)
 	if code, _ := postGate(t, public, "", gateQuery); code != http.StatusForbidden {
 		t.Errorf("anonymous caller on a public instance: status %d, want 403", code)
+	}
+	if r := log.last(t, "auth.deny"); r.Fields["reason"] != "anonymous_gate" {
+		t.Errorf("the refusal was recorded as %+v", r)
 	}
 	if code, _ := postGate(t, public, "gate", gateQuery); code != http.StatusOK {
 		t.Errorf("signed-in caller on a public instance: status %d, want 200", code)

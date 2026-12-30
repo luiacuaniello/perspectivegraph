@@ -688,18 +688,26 @@ func (s *Store) fill(ctx context.Context, tx *sql.Tx, late map[elemKey]bool, nod
 // conflict. Keys are deduplicated first: ON CONFLICT DO UPDATE refuses to touch a row twice
 // in one statement, and an event may list the same node twice.
 func (s *Store) recordOrigins(ctx context.Context, tx *sql.Tx, o graph.Origin, nodes []ontology.Node, edges []ontology.Edge) error {
-	seen := map[elemKey]bool{}
+	seen := map[elemKey]int{}
 	var kinds, as, bs, cs []string
-	add := func(k elemKey) {
-		if !seen[k] {
-			seen[k] = true
-			kinds, as, bs, cs = append(kinds, k.kind), append(as, k.a), append(bs, k.b), append(cs, k.c)
+	var noes []bool // recorded only where the source has an origin already (graph.ClaimKeys)
+	put := func(k elemKey, no bool) {
+		if i, ok := seen[k]; ok {
+			noes[i] = noes[i] && no
+			return
 		}
+		seen[k] = len(kinds)
+		kinds, as, bs, cs, noes = append(kinds, k.kind), append(as, k.a), append(bs, k.b), append(cs, k.c), append(noes, no)
 	}
+	add := func(k elemKey) { put(k, false) }
 	for _, n := range nodes {
 		add(elemKey{kind: "n", a: n.ID})
-		for _, key := range graph.ClaimKeys(n.Properties) {
+		claims, no := graph.ClaimKeys(n.Properties)
+		for _, key := range claims {
 			add(claimOf(n.ID, key))
+		}
+		for _, key := range no {
+			put(claimOf(n.ID, key), true)
 		}
 	}
 	for _, e := range edges {
@@ -710,10 +718,12 @@ func (s *Store) recordOrigins(ctx context.Context, tx *sql.Tx, o graph.Origin, n
 	}
 	if _, err := tx.ExecContext(ctx, s.sql(`INSERT INTO {g}.origins (kind, a, b, c, source, scope, seen_at)
 		SELECT u.kind, u.a, u.b, u.c, $5, $6, $7
-		FROM unnest($1::text[], $2::text[], $3::text[], $4::text[]) AS u(kind, a, b, c)
+		FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $8::bool[]) AS u(kind, a, b, c, is_no)
+		WHERE NOT u.is_no OR EXISTS (SELECT 1 FROM {g}.origins o
+			WHERE o.kind = u.kind AND o.a = u.a AND o.b = u.b AND o.c = u.c AND o.source = $5)
 		ON CONFLICT (kind, a, b, c, source, scope) DO UPDATE
 		SET seen_at = GREATEST({g}.origins.seen_at, EXCLUDED.seen_at)`),
-		pq.Array(kinds), pq.Array(as), pq.Array(bs), pq.Array(cs), o.Source, o.Scope, o.Seen); err != nil {
+		pq.Array(kinds), pq.Array(as), pq.Array(bs), pq.Array(cs), o.Source, o.Scope, o.Seen, pq.Array(noes)); err != nil {
 		return fmt.Errorf("record origins: %w", err)
 	}
 	return nil

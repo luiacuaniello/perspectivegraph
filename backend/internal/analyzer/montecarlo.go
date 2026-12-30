@@ -215,6 +215,9 @@ func compileGraph(snap graph.Snapshot) *mcGraph {
 		id(n.ID)
 	}
 	for _, e := range snap.Edges {
+		if !e.Type.Walkable() {
+			continue
+		}
 		from, to := id(e.From), id(e.To)
 		// Weight provenance (kev/runtime/epss/cvss/severity/heuristic): the confidence
 		// sets how much the credible band lets this edge move; the basis drives p(e|c)
@@ -356,6 +359,10 @@ type RiskOptions struct {
 	// analyses by counting them, one core each (api/compute.go), and one request fanning
 	// out over every core would break that bound for the rest.
 	Parallel bool
+	// Decided are the ids of the routes somebody suppressed or refuted. A what-if lists what is
+	// open behind them, before and after the cut, as a pass does (Listed): without them a cut
+	// that closes such a route would seem to close nothing.
+	Decided map[string]bool
 }
 
 // workersFor is how many goroutines a simulation runs `tasks` independent units of work

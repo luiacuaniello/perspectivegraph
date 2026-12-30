@@ -95,5 +95,6 @@ nats:
 # decision about how long you keep records of who looked at the attack map, so the chart
 # does not make it for you - but on a deployment that will actually run, make it:
 #   auditRetention: "2160h"   # 90 days
-# Verify what remains with: perspectivegraph verify-audit -postgres
+# Verify what remains with, for a release named pg:
+#   kubectl exec deploy/pg-perspectivegraph-backend -- /perspectivegraph verify-audit -postgres
 auditRetention: ""

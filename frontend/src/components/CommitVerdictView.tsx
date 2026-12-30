@@ -3,7 +3,8 @@ import { fetchVerdict, humanDuration, type AttackPath, type CommitRoute, type Co
 import { validSha, validSlug, type CommitRef } from "../routeHash";
 import Badge from "./ui/Badge";
 import Button from "./ui/Button";
-import { NodeName, TargetIcon } from "./routeChannelViews";
+import { chance, namesakes } from "./pathLanguage";
+import { AssetName, RouteStart, TargetIcon } from "./routeChannelViews";
 
 // One commit's answer from the merge gate: the page a pull request's check links to. A red
 // check whose Details opened the dashboard's front page left the developer to find their
@@ -98,12 +99,16 @@ function VerdictCard({ verdict: v, onOpenPath }: { verdict: CommitVerdict; onOpe
       <section aria-labelledby="verdict-commit" className="rounded-xl border border-edge bg-panel p-5 shadow-card">
         <p className="text-[12px] text-muted">Commit</p>
         <h2 id="verdict-commit" className="mt-0.5 break-all font-mono text-[15px] text-slate-900">
-          {v.slug} <span className="text-slate-500">at</span> {shortSha(v.sha)}
+          {v.slug} <span className="text-slate-500">at</span> {v.sha}
         </h2>
         <div className="mt-3 flex flex-wrap items-start gap-x-2.5 gap-y-1.5">
           <OutcomeBadge outcome={outcome} />
           <p className="min-w-0 flex-1 text-[14px] leading-snug text-slate-700">
             {summary(outcome, counted.length, already.length, perCommit)}
+            {/* Two commits can begin alike, so the engine does not guess which one is meant. */}
+            {outcome === "unknown" &&
+              v.sha.length < 40 &&
+              " This SHA is shortened, and the engine finds a commit only by the SHA that came with the scan. Try the whole one, all 40 characters."}
           </p>
         </div>
         <p className="mt-3 text-[12px] text-muted">
@@ -183,6 +188,7 @@ function RouteSection({
   perCommit: boolean;
   onOpenPath: (id: string) => void;
 }) {
+  const among = namesakes(paths.flatMap((p) => [p.nodes[0], p.nodes[p.nodes.length - 1]]));
   return (
     <section className="rounded-xl border border-edge bg-panel p-4 shadow-card">
       <h3 className="text-[14px] font-semibold text-slate-900">
@@ -192,7 +198,7 @@ function RouteSection({
       <ul className="mt-2 flex flex-col gap-1">
         {paths.map((p) => (
           <li key={p.id}>
-            <RouteRow path={p} change={changeLabel(standing.get(p.id), p, perCommit)} onOpen={() => onOpenPath(p.id)} />
+            <RouteRow path={p} among={among} change={changeLabel(standing.get(p.id), p, perCommit)} onOpen={() => onOpenPath(p.id)} />
           </li>
         ))}
       </ul>
@@ -200,8 +206,7 @@ function RouteSection({
   );
 }
 
-function RouteRow({ path: p, change, onOpen }: { path: AttackPath; change: string; onOpen: () => void }) {
-  const entry = p.nodes[0];
+function RouteRow({ path: p, among, change, onOpen }: { path: AttackPath; among: Set<string>; change: string; onOpen: () => void }) {
   const target = p.nodes[p.nodes.length - 1];
   return (
     <button
@@ -211,15 +216,11 @@ function RouteRow({ path: p, change, onOpen }: { path: AttackPath; change: strin
     >
       <TargetIcon path={p} className="mt-[4px]" />
       <span className="min-w-0 flex-1">
-        <NodeName name={target?.name} className="block break-words text-[13px] font-medium text-slate-800" />
+        <span className="block break-words text-[13px] font-medium text-slate-800">
+          <AssetName asset={target} among={among} />
+        </span>
         <span className="mt-0.5 block text-[12px] text-slate-600">
-          {p.directAccess ? (
-            "open to anyone · direct access"
-          ) : (
-            <>
-              from <NodeName name={entry?.name} /> · {p.steps.length} {p.steps.length === 1 ? "hop" : "hops"}
-            </>
-          )}
+          <RouteStart route={p} among={among} />
         </span>
         {/* The route's standing with this commit, not its triage status: "New" beside "Was
             there before this commit" read as a contradiction. The paths view has the status. */}
@@ -240,7 +241,7 @@ function changeLabel(r: CommitRoute | undefined, p: AttackPath, perCommit: boole
     case "introduced":
       return "Opened by this commit";
     case "worsened":
-      return `Made likelier by this commit: ${pct(r.previousScore)} before, ${pct(p.score)} now`;
+      return `Made likelier by this commit: ${chance(r.previousScore)} before, ${chance(p.score)} now`;
     case "later":
       return "Appeared through it after it arrived";
     case "recorded":
@@ -266,7 +267,7 @@ function LookupForm({ onLookup }: { onLookup: (commit: CommitRef) => void }) {
       return;
     }
     if (!validSha(c)) {
-      setError("A commit is its SHA: 7 to 64 hexadecimal characters.");
+      setError("A commit is its whole SHA: 40 hexadecimal characters.");
       return;
     }
     setError(null);
@@ -295,7 +296,7 @@ function LookupForm({ onLookup }: { onLookup: (commit: CommitRef) => void }) {
         <input
           value={sha}
           onChange={(e) => setSha(e.target.value)}
-          placeholder="3f2a91c…"
+          placeholder="all 40 characters"
           autoComplete="off"
           spellCheck={false}
           className="h-9 rounded-lg border border-edge bg-panel px-2.5 font-mono text-[13px] font-normal text-slate-900 outline-hidden focus:border-accent"
@@ -317,10 +318,6 @@ function LookupForm({ onLookup }: { onLookup: (commit: CommitRef) => void }) {
 
 function shortSha(sha: string): string {
   return sha.length > 12 ? sha.slice(0, 12) : sha;
-}
-
-function pct(score: number): string {
-  return `${Math.round(score * 100)}%`;
 }
 
 function ago(iso: string): string {

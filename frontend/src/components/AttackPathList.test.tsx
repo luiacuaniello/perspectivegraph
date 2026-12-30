@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import AttackPathList from "./AttackPathList";
 import type { AttackPath } from "../api/client";
 import { READ_ONLY_REASON, ReadOnlyContext } from "../auth/readOnly";
+import { asset } from "../test/asset";
 
 const route: AttackPath = {
   id: "ap-edge-admin",
@@ -11,9 +12,9 @@ const route: AttackPath = {
   priorityLabel: "P2",
   runtimeConfirmed: true,
   nodes: [
-    { id: "lb", label: "LoadBalancer", name: "edge-alb (0.0.0.0/0)", properties: {} },
-    { id: "c", label: "Container", name: "payments", properties: {} },
-    { id: "role", label: "IAM_Role", name: "payments-admin (AdministratorAccess)", properties: {} },
+    asset({ id: "lb", label: "LoadBalancer", name: "edge-alb (0.0.0.0/0)" }),
+    asset({ id: "c", label: "Container", name: "payments" }),
+    asset({ id: "role", label: "IAM_Role", name: "payments-admin (AdministratorAccess)" }),
   ],
   steps: [
     { edgeType: "EXPOSES", from: "lb", to: "c", probability: 0.9 },
@@ -52,6 +53,19 @@ describe("AttackPathList", () => {
     expect(row).not.toHaveTextContent("55%");
   });
 
+  it("tells two assets of one name apart, in the headings and at the start of the lines", () => {
+    const [lb, c, role] = route.nodes;
+    const other: AttackPath = { ...route, id: "ap-2", nodes: [{ ...lb, id: "lb2", place: "account 222" }, c, { ...role, id: "role2", place: "account 222" }] };
+    render(<AttackPathList paths={[{ ...route, nodes: [lb, c, { ...role, account: "111" }] }, other]} selectedId={null} onSelect={() => {}} />);
+    expect(screen.getAllByRole("heading").map((h) => h.textContent)).toEqual([
+      "1payments-admin (AdministratorAccess) (IAM role, account 111)",
+      "2payments-admin (AdministratorAccess) (IAM role, account 222)",
+    ]);
+    expect(screen.getAllByRole("button", { name: /^payments-admin/ }).map((b) => b.textContent)[1]).toContain(
+      "from edge-alb (0.0.0.0/0) (Load balancer, account 222) · 2 hops",
+    );
+  });
+
   it("uses the exploit score only when priority is unavailable", () => {
     const olderBackendRoute: AttackPath = {
       ...route,
@@ -60,18 +74,20 @@ describe("AttackPathList", () => {
       priorityLabel: null,
       runtimeConfirmed: false,
     };
-    render(<AttackPathList paths={[olderBackendRoute]} selectedId={null} onSelect={() => {}} />);
+    const { rerender } = render(<AttackPathList paths={[olderBackendRoute]} selectedId={null} onSelect={() => {}} />);
     const row = screen.getByRole("button", { name: /payments-admin/ });
 
     expect(within(row).getByText("55%")).toBeInTheDocument();
     expect(within(row).queryByText("P2")).toBeNull();
+    rerender(<AttackPathList paths={[{ ...olderBackendRoute, score: 0.003 }]} selectedId={null} onSelect={() => {}} />);
+    expect(screen.getByRole("button", { name: /payments-admin/ })).toHaveTextContent("under 1%");
   });
 
   it("gives the runtime indicator its accessible name", () => {
     render(<AttackPathList paths={[route]} selectedId={null} onSelect={() => {}} />);
     const row = screen.getByRole("button", { name: /payments-admin/ });
 
-    expect(within(row).getByRole("img", { name: "Runtime-confirmed by Falco" })).toBeInTheDocument();
+    expect(within(row).getByRole("img", { name: "runtime alert on this route" })).toBeInTheDocument();
   });
 
   it("shows both ends of a route in full", () => {
@@ -86,6 +102,13 @@ describe("AttackPathList", () => {
     expect(container.querySelector(".truncate")).toBeNull();
   });
 
+  it("says of a route from leaked credentials that they have to leak first", () => {
+    render(<AttackPathList paths={[{ ...route, entry: "credential" }]} selectedId={null} onSelect={() => {}} />);
+    expect(screen.getByRole("button", { name: /payments-admin/ })).toHaveTextContent(
+      "from edge-alb (0.0.0.0/0), if its credentials leak · 2 hops",
+    );
+  });
+
   it("reads a direct-access path as open, not as a zero-hop route from itself", () => {
     // A crown jewel open to anyone is its own path: one node, no steps. Rendered like any
     // other it read "from exports-bucket · 0 hops".
@@ -95,7 +118,7 @@ describe("AttackPathList", () => {
       score: 1,
       runtimeConfirmed: false,
       directAccess: true,
-      nodes: [{ id: "b", label: "Bucket", name: "exports-bucket", properties: {} }],
+      nodes: [asset({ id: "b", label: "Bucket", name: "exports-bucket" })],
       steps: [],
     };
     render(<AttackPathList paths={[open]} selectedId={null} onSelect={() => {}} />);
@@ -122,6 +145,44 @@ describe("AttackPathList", () => {
     expect(screen.getByRole("button", { name: /payments-admin/ })).toHaveTextContent("Refuted");
   });
 
+  // It read "✓ Proven", with "walked this route end to end" on it.
+  it("does not call a route proven that a tester walked part of the way", () => {
+    const status = (outcome: "partial" | "confirmed") => {
+      const { unmount } = render(
+        <AttackPathList paths={[{ ...route, validation: { outcome, source: "caldera", evidence: "", testedAt: "" } }]} selectedId={null} onSelect={() => {}} />,
+      );
+      const pill = screen.getByTitle(/^A red-team or BAS run/);
+      const says = [pill.textContent, pill.title];
+      unmount();
+      return says;
+    };
+    expect(status("confirmed")).toEqual(["✓Proven", expect.stringMatching(/walked this route end to end/)]);
+    expect(status("partial")).toEqual(["Partly walked", expect.stringMatching(/got part of the way along this route, and not to its end/)]);
+  });
+
+  // Both are in the engine, and the row said "New": nobody has looked at this route yet.
+  it("says of a route that came back what was decided on it", () => {
+    const day = (at: string) => new Date(at).toLocaleDateString();
+    const lapsed = { reason: "accept-risk" as const, owner: "secops@acme", createdAt: "2026-11-28T09:00:00Z", expiresAt: "2026-12-28T09:00:00Z" };
+    const closed = { id: "tk-1", owner: "ana", status: "closed" as const, closedAt: "2026-12-20T09:00:00Z" };
+    const row = (over: Partial<AttackPath>) => {
+      const { unmount } = render(<AttackPathList paths={[{ ...route, ...over }]} selectedId={null} onSelect={() => {}} />);
+      const text = screen.getByRole("button", { name: /payments-admin/ }).textContent;
+      unmount();
+      return text;
+    };
+    const expired = `Suppression expired ${day(lapsed.expiresAt)} (accept risk, secops@acme)`;
+    const shut = `Ticket closed ${day(closed.closedAt)} (ana), but the route is open`;
+    expect(row({ lapsedSuppression: lapsed })).toContain(`${expired}Back`);
+    expect(row({ closedTicket: closed })).toContain(`${shut}Back`);
+    expect(row({ lapsedSuppression: lapsed, closedTicket: closed })).toContain(`${expired}${shut}Back`);
+    expect(row({ lapsedSuppression: null, closedTicket: null })).toMatch(/New$/);
+    // Somebody is on it again: that is what the row says.
+    const again = row({ lapsedSuppression: lapsed, ticket: { id: "tk-2", owner: "bob", status: "open" } });
+    expect(again).toMatch(/Fixing$/);
+    expect(again).not.toContain("expired");
+  });
+
   it("groups the routes to one asset under it, in the engine's order", () => {
     // cluster-admin reached four ways read as four unrelated rows. The question is what you
     // stand to lose, and by how many routes.
@@ -132,8 +193,8 @@ describe("AttackPathList", () => {
       priorityLabel: priority >= 70 ? "P1" : "P2",
       runtimeConfirmed: false,
       nodes: [
-        { id: `e-${id}`, label: "LoadBalancer", name: entry, properties: {} },
-        { id: target.id, label: "IAM_Role", name: target.name, properties: {} },
+        asset({ id: `e-${id}`, label: "LoadBalancer", name: entry }),
+        asset({ id: target.id, label: "IAM_Role", name: target.name }),
       ],
       steps: [{ edgeType: "EXPOSES", from: `e-${id}`, to: target.id, probability: 0.9 }],
     });

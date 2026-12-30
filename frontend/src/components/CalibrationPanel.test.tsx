@@ -153,5 +153,7 @@ describe("CalibrationPanel", () => {
     );
 
     expect(screen.getByText("Brier score over time")).toBeInTheDocument();
+    // One point a minute at most, so their number says nothing of how many passes there were.
+    expect(screen.getByText(/^0\.200 → 0\.150 since 1 October/)).toBeInTheDocument();
   });
 });

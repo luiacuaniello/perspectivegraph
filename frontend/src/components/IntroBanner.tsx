@@ -73,7 +73,7 @@ export default function IntroBanner({ onDismiss }: { onDismiss: () => void }) {
           <ZapIcon className="mt-0.5 h-4 w-4 shrink-0 text-flag" />
           <span>
             A live-activity marker means the path is <span className="font-medium text-slate-800">runtime-confirmed</span> -
-            something is exploiting it right now, not just in theory.
+            a runtime sensor fired on it, and that alert still counts.
           </span>
         </li>
         <li className="flex gap-2">

@@ -234,6 +234,9 @@ type primitive struct {
 	// A role is no user and belongs to no group, so a role holding only these actions
 	// can grant power to users it cannot act as - not to itself.
 	userOnly bool
+	// service is the one that a technique with iam:PassRole hands the role to, by the name
+	// it has in the condition key iam:PassedToService.
+	service string
 }
 
 // principalKind is what kind of principal a technique is checked for.
@@ -257,13 +260,13 @@ var primitives = []primitive{
 	{name: "iam:UpdateAssumeRolePolicy (make an admin role assumable)", actions: []string{"iam:UpdateAssumeRolePolicy"}},
 	{name: "iam:CreateAccessKey (mint keys for a privileged user)", actions: []string{"iam:CreateAccessKey"}},
 	{name: "iam:CreateLoginProfile (set a console password on a user)", actions: []string{"iam:CreateLoginProfile"}},
-	{name: "iam:PassRole + lambda:CreateFunction (run code as a passed role)", actions: []string{"iam:PassRole", "lambda:CreateFunction"}},
-	{name: "iam:PassRole + ec2:RunInstances (launch an instance with a passed role)", actions: []string{"iam:PassRole", "ec2:RunInstances"}},
-	{name: "iam:PassRole + cloudformation:CreateStack", actions: []string{"iam:PassRole", "cloudformation:CreateStack"}},
-	{name: "iam:PassRole + glue:CreateDevEndpoint", actions: []string{"iam:PassRole", "glue:CreateDevEndpoint"}},
-	{name: "iam:PassRole + sagemaker:CreateNotebookInstance", actions: []string{"iam:PassRole", "sagemaker:CreateNotebookInstance"}},
-	{name: "iam:PassRole + datapipeline:CreatePipeline", actions: []string{"iam:PassRole", "datapipeline:CreatePipeline"}},
-	{name: "iam:PassRole + codebuild:CreateProject", actions: []string{"iam:PassRole", "codebuild:CreateProject"}},
+	{name: "iam:PassRole + lambda:CreateFunction (run code as a passed role)", actions: []string{"iam:PassRole", "lambda:CreateFunction"}, service: "lambda.amazonaws.com"},
+	{name: "iam:PassRole + ec2:RunInstances (launch an instance with a passed role)", actions: []string{"iam:PassRole", "ec2:RunInstances"}, service: "ec2.amazonaws.com"},
+	{name: "iam:PassRole + cloudformation:CreateStack", actions: []string{"iam:PassRole", "cloudformation:CreateStack"}, service: "cloudformation.amazonaws.com"},
+	{name: "iam:PassRole + glue:CreateDevEndpoint", actions: []string{"iam:PassRole", "glue:CreateDevEndpoint"}, service: "glue.amazonaws.com"},
+	{name: "iam:PassRole + sagemaker:CreateNotebookInstance", actions: []string{"iam:PassRole", "sagemaker:CreateNotebookInstance"}, service: "sagemaker.amazonaws.com"},
+	{name: "iam:PassRole + datapipeline:CreatePipeline", actions: []string{"iam:PassRole", "datapipeline:CreatePipeline"}, service: "datapipeline.amazonaws.com"},
+	{name: "iam:PassRole + codebuild:CreateProject", actions: []string{"iam:PassRole", "codebuild:CreateProject"}, service: "codebuild.amazonaws.com"},
 	{name: "iam:AddUserToGroup (add self to a privileged group)", actions: []string{"iam:AddUserToGroup"}, userOnly: true},
 	{name: "iam:AttachGroupPolicy (attach AdministratorAccess to your group)", actions: []string{"iam:AttachGroupPolicy"}, userOnly: true},
 	{name: "iam:PutGroupPolicy (inline an admin policy on your group)", actions: []string{"iam:PutGroupPolicy"}, userOnly: true},
@@ -295,6 +298,9 @@ type PrivescPrimitive struct {
 	Actions []string
 	// UserOnly marks a technique that only a user can turn on itself (see AppliesTo).
 	UserOnly bool
+	// PassedTo is the service that a technique with iam:PassRole hands the role to, as the
+	// condition key iam:PassedToService names it. Empty for the others.
+	PassedTo string
 }
 
 // AppliesTo reports whether the technique can work for the principal with this ARN. The
@@ -308,7 +314,7 @@ func (p PrivescPrimitive) AppliesTo(principalARN string) bool {
 func PrivescPrimitives() []PrivescPrimitive {
 	out := make([]PrivescPrimitive, 0, len(primitives))
 	for _, p := range primitives {
-		out = append(out, PrivescPrimitive{Name: p.name, Actions: append([]string(nil), p.actions...), UserOnly: p.userOnly})
+		out = append(out, PrivescPrimitive{Name: p.name, Actions: append([]string(nil), p.actions...), UserOnly: p.userOnly, PassedTo: p.service})
 	}
 	return out
 }

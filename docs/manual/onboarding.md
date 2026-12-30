@@ -101,7 +101,8 @@ request must be signed/authorized - otherwise you get `401`.
   GitHub Action, the Postman collection and `perspectivegraph ingest` all send v2 alone.
 
 - **API** (`API_TOKENS` set): send `Authorization: Bearer <viewer-token>` on
-  every GraphQL request. The in-browser playground is disabled when auth is on.
+  every GraphQL request. The in-browser playground is disabled when auth is on, also on an
+  instance that lets visitors in with `API_ANONYMOUS_ROLE`.
   `GET /auth/me` with the same header shows what the token resolved to - the quickest way
   to tell a wrong token (401, `invalid_credential`) from one that expired (401,
   `expired_credential`) and from a role that is too low (`"canWrite": false`).
@@ -114,7 +115,8 @@ request must be signed/authorized - otherwise you get `401`.
 - **Audit-of-views** (`AUDIT_LOG_PATH` set): the tool is a map of how to breach
   the org, so set this in production - it tamper-evidently records who *viewed*
   the attack paths/graph (with the path ids seen) and who *exported* the map, not
-  just who changed it. Check integrity with `perspectivegraph verify-audit <path>`.
+  just who changed it. [Check its integrity](../OPERATIONS.md#verifying-the-chain) with
+  `perspectivegraph verify-audit <path>`, in the backend's container.
 
 The snippets below show the unsigned, single-tenant form for readability; add the
 signature / bearer / `X-Tenant` headers when auth and tenancy are enabled.
@@ -281,7 +283,8 @@ SBOM are then one.
 
 An image with `signed:false` that the internet reaches breaks the
 `no-internet-to-unsigned-image` invariant: Today counts it under *Policy invariants broken*, the
-API names it in `invariantViolations`, and its routes mark the image *unsigned*. An image that
+API names it in `invariantViolations`, and its routes mark the image *unsigned*. Each such image
+is one violation, however many ways lead to it. An image that
 was not assessed breaks nothing: unknown is not the same as unsigned.
 
 ### Semgrep (SAST weaknesses + secrets)
@@ -539,7 +542,7 @@ Post security groups + instances + VPC peerings; PerspectiveGraph derives who ca
 reach whom (`0.0.0.0/0` or `::/0 → internet_exposed`, SG-to-SG ingress → `CONNECTS_TO`,
 carrying the ports it opens). Keep each rule's `IpProtocol`, `FromPort` and `ToPort`, and
 the IPv6 sources under `Ipv6Ranges` where AWS puts them: exposure is decided port by
-port, so the path shows *internet-exposed · tcp/443*, and a shell or database answering
+port, so the path shows *internet-exposed · tcp/443*, and a shell or database open to
 the internet (SSH, RDP, the Kubernetes API, PostgreSQL…) gets a warning of its own. A
 rule without a protocol counts as all traffic, as before. For **reachability
 precision**, also include the instances' addresses (`PrivateIpAddress`,
@@ -549,7 +552,8 @@ public address to arrive at, a route to an internet gateway for their family and
 that lets them through, first match by rule number - so an open SG on a private-subnet
 instance, on one with no public IP, or behind an ACL that allows only 443 is no longer a
 false positive, and ICMP alone is never an entry point. Omit them and the SG alone
-decides (backward-compatible). Each of an instance's `NetworkInterfaces` listed with its
+decides (backward-compatible); the note on *internet-exposed* then says what the data did not have
+(`exposureBasis` in GraphQL). Each of an instance's `NetworkInterfaces` listed with its
 `Groups`, as `describe-instances` returns them, is reached on its own, through its `SubnetId`
 and its groups, on its own addresses (`Association.PublicIp`, `Ipv6Addresses`); listed
 without, its addresses are the instance's. The verdict is re-evaluated on every ingest: close a
@@ -916,6 +920,10 @@ Edge types: `EXPOSES`, `ROUTES_TO`, `HOSTS`, `CONNECTS_TO`, `ASSUMES`,
 `Image`, `Package`, `Library`, `User`, `IAM_Role`, `ServiceAccount`, `IdentityProvider`, `CVE`,
 `Weakness`, `Misconfiguration`, `Secret`.
 
+`MITIGATES` joins a control, such as a web application firewall, to what it protects. It is drawn,
+not walked: no route goes along it, and it lowers no score. When the control does stop a route,
+suppress that route with the reason `mitigating-control`.
+
 **The vocabulary is closed, and the endpoint enforces it**: a label or edge type outside
 these lists is rejected with `400`, naming the offending value. It has to be closed,
 because downstream code treats it as a bounded set - the AI layer renders the target's
@@ -970,7 +978,8 @@ curl -s -X POST "$API_URL/graphql" -H 'Content-Type: application/json' -d '{
 }' | jq
 ```
 
-**K-shortest**: the top routes to one sensitive asset, by id or name, best first:
+**K-shortest**: the top routes to one sensitive asset, by id or name, best first. A name that several
+assets have is refused, and the error lists their ids:
 
 ```bash
 curl -s -X POST "$API_URL/graphql" -H 'Content-Type: application/json' -d '{
@@ -978,7 +987,8 @@ curl -s -X POST "$API_URL/graphql" -H 'Content-Type: application/json' -d '{
 }' | jq
 ```
 
-**What-if**: cut an edge and see the risk that is left. `from` and `to` take an id or a name:
+**What-if**: cut an edge and see the risk that is left. `from` and `to` take an id or a name, with the
+same rule. `removedEdges` is 0 when there is no such edge:
 
 ```bash
 curl -s -X POST "$API_URL/graphql" -H 'Content-Type: application/json' -d '{
@@ -992,18 +1002,22 @@ curl -s -X POST "$API_URL/graphql" -H 'Content-Type: application/json' -d '{
 curl -s "$API_URL/export/oscal" | jq '.["assessment-results"].results[0].findings[].title'
 ```
 
+It answers 503, with the reason, until the first analysis of your data has finished.
+
 `riskSimulation` is reproducible per `seed`; what-if runs the same trials
 before and after, so the delta is the cut's effect, not Monte Carlo noise.
 
 Each path also reports the **provenance** of its score so it isn't false
 precision: `confidence` + `confidenceLabel` (high/medium/low) summarize how its
-hops were weighted, and each `steps { weightBasis }` is `kev`/`epss`/`runtime`
-(observed evidence) or `cvss`/`severity`/`heuristic` (an estimate). Turn on
+hops were weighted, and each `steps { weightBasis }` is `kev`/`runtime` (observed),
+`epss` (a forecast) or `cvss`/`severity`/`heuristic` (an estimate). Turn on
 `THREATINTEL=on` to upgrade CVE hops from severity guesses to KEV/EPSS evidence -
 which raises the confidence of paths that rest on really-exploited CVEs. (Caveat:
 EPSS is a *marginal* exploitation rate, not a per-edge traversal probability - fed
 as-is on purpose so calibration corrects the bias; see
 [Honest probabilities](scoring.md#honest-probabilities-provenance-not-false-precision).)
+`steps { reason unverified }` says what gives a hop - the IAM technique, the RBAC rule, what lets a
+container reach its host - and what its source could not settle.
 
 The bare product `∏p` is only the baseline; each path also exposes **three honest
 uncertainty views**: the correlation band `[score, scoreUpperBound]` (the
@@ -1016,18 +1030,23 @@ to trust them.
 
 ### Close the loop: verify a fix, then own it
 
-A remediation you can't trust is a scaffold. Each generated fix records the edge
-it cuts, so the API *verifies* it by simulating the removal - `remediationPlan` answers
+A remediation you can't trust is a scaffold. Each generated fix records the edges
+it cuts, so the API *verifies* it by simulating the graph without them - `remediationPlan` answers
 `verification { verified pathsEliminated riskReductionPct expectedReduction }`, i.e.
-"this provably removes N paths and drops risk by X%", not just "here's a YAML". Each proof is a
+"without this hop N paths are gone and the risk drops by X%", not just "here's a YAML". Each proof is a
 full what-if over the graph, so ask for them one fix at a time -
 `remediationPlan(title: "…") { verification { … } }` - rather than across the whole
 plan: one request may run at most 20 such analyses (what-ifs, verifications, custom
 risk simulations, k-shortest searches), and the rest of its heavy fields answer with an
 error. Then turn a path into an **owned, tracked ticket** so it actually gets done. A path has one
-open ticket at a time; with `TICKET_WEBHOOK_URL` set, the ticket also goes to your tracker (Jira,
-GitHub, SOAR). When auth is on, opening and closing one needs `admin`. Here one is opened, all of
-them are listed, and one is closed:
+open ticket at a time: opened again, it is the same one, and the answer says `"existing": true`. With
+`TICKET_WEBHOOK_URL` set, the ticket also goes to [your tracker](working-the-findings.md#what-becomes-of-a-ticket).
+The answer has `sent_at` when the tracker took it, and `send_error` when it did not. Then the same
+request sends it again. In the list, `route_state` says of each open ticket what became of its path:
+`open`, `resolved`, or `unlisted` when it is no attack path now and the history does not know it. It is
+missing while the history cannot be read. A ticket stays open until somebody closes it. When auth is
+on, opening and closing a ticket needs `admin`. Here one is opened, all of them are listed, and one is
+closed:
 
 ```bash
 curl -s -X POST "$API_URL/tickets" -H 'Content-Type: application/json' \
@@ -1091,14 +1110,17 @@ it changes it is another route, with another id, and it is on the board until yo
 A pod counts as the workload that runs it, so a rollout does not change the id.
 Suppressed paths drop out of the number of routes on **Today**, and the
 `riskSimulation` doesn't change - suppression is a *view* decision, not a graph
-edit. Set `SUPPRESSIONS_PATH` so decisions survive a restart (otherwise they are
+edit. [The merge gate still counts them](working-the-findings.md#triage--suppression-close-the-false-positive-loop).
+Set `SUPPRESSIONS_PATH` so decisions survive a restart (otherwise they are
 in-memory only). In the dashboard, use **⊘ Suppress / triage** on any path and
 the **Show suppressed** box above the list.
 
 From the keyboard, on the attack paths list: `j` and `k` move down and up the routes,
 Enter opens one, and `t` and `a` open the selected route's Triage and Assign. Those
 still take a second step: the key shows the options, and nothing is saved until you
-choose one. `?` lists every key, anywhere in the dashboard.
+choose one. `?` lists every key, anywhere in the dashboard. In that window you can also switch
+these keys off, if you speak to the computer or press keys by mistake. The browser remembers it,
+and the link above the list of routes opens the window again.
 
 > Tip: when a kill chain shows an **inferred link · N%** badge, the link was
 > *inferred* (e.g. container→image by tag/name, not digest) - verify it before
@@ -1108,10 +1130,13 @@ choose one. `?` lists every key, anywhere in the dashboard.
 
 ## 7. Troubleshooting - "I see no attack paths"
 
-Work down this list; it is almost always one of these:
+**Today** says which of the first two it is. In GraphQL, `posture { entryPoints crownJewels }` counts
+both, and `notAllClear` gives the reason. Work down this list; it is almost always one of these:
 
-1. **No seed** - nothing is `internet_exposed`. Check §3; mark an entry point.
-2. **No target** - nothing is `crown_jewel`. Tag a sensitive store (§3).
+1. **No seed** - nothing is `internet_exposed`: Today says *Nothing is exposed to the internet, as far
+   as the engine knows*. Check §3; mark an entry point.
+2. **No target** - nothing is `crown_jewel`: Today says *No answer yet: no asset is marked sensitive*.
+   Tag a sensitive store (§3).
 3. **Seed and target exist but aren't connected** - the topology edge between
    them is missing (the §5 gap). Add the `EXPOSES`/`ROUTES_TO` edge.
 4. **Ids don't match across sources** - the image ref or repo name differs. Use

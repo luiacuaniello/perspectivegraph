@@ -17,16 +17,32 @@ already work, so PerspectiveGraph plugs straight into the PR:
   With `DASHBOARD_URL` set, its Details link opens that commit's page in the dashboard
   (`#verdict/<owner>/<repo>/<sha>`): whether the commit was analysed and when, the routes
   it opened or made likelier, and the ones that run through it but were there before it.
-  The page also takes a repository and a commit by hand, at `#verdict`.
+  The page also takes a repository and a commit by hand, at `#verdict`. Give it the whole SHA that
+  the scan was sent with: the engine does not find a commit by its first digits.
 - **Remediation-as-PR** - `POST /remediation/pr` (or the **Open fix PR** button on
   a path) branches off the default branch, commits the generated fix
-  (NetworkPolicy / Terraform / IAM policy), and opens a pull request. The fix
-  arrives as something you *review and merge*, not copy-paste.
+  (NetworkPolicy / Terraform / a script), and opens a pull request. The fix
+  arrives as something you *review and merge*, not copy-paste. Its text says which
+  files are drafts. A merge alone closes nothing: a NetworkPolicy or a Terraform file
+  has to be applied, and a script (`.sh`) has to be run.
+  Ask again and you get the pull request that is open, as it is, or a new one if it was
+  closed or an earlier try failed. Files that the default branch has already are left out.
 
-One `GITHUB_TOKEN` drives all three (dry-run - logged, not posted - until it's set;
-GitHub Enterprise via `GITHUB_API_URL`). The same path context the analyzer already
+One `GITHUB_TOKEN` drives all three (GitHub Enterprise via `GITHUB_API_URL`). Until it is
+set, the comment and the status are written to the log instead. The same path context the analyzer already
 carries (`repo_slug` / `pr_number` / `commit_sha`) is what routes each action to the
 right PR and commit.
+
+A fix pull request has no dry run. **Open fix PR** is grey, with the reason under it, and
+`POST /remediation/pr` refuses, when
+
+- there is no token, or `GITHUB_DRY_RUN=true`;
+- nothing on the path was reported with a repository (`?slug=` at `/ingest`). What the connectors
+  read from a live account or cluster has none;
+- the repository is not in `REPO_ALLOWLIST` (below).
+
+The file is under *Fix* all the same: copy it from there. In GraphQL the reason is
+`attackPaths { fixPullRequest { repository blocked } }`.
 
 **The comment and the status count what the merge gate counts** (below): the routes a change
 opened or made likelier, not every route through an asset it touched. They run after the
@@ -69,7 +85,8 @@ names the destinations, as exact slugs or an owner wildcard:
 REPO_ALLOWLIST=acme/payments-api,acme/*
 ```
 
-Empty means every real write is refused (dry-run still logs what it would do), and a
+Empty means every real write is refused (for the comment and the status, the dry run still logs
+what it would do), and a
 refusal is logged with the slug it declined.
 
 Everything below - the connectors, topology discovery, scoring, runtime
@@ -105,6 +122,11 @@ soon as its paths are known, without waiting for the risk simulation that follow
 When none of the change's assets can be reached from an attack seed at all, a clean verdict says
 so. That is fine for a service that is not deployed; for one that is, the usual cause is a scan
 naming the image differently from the workload that runs it.
+
+**A suppressed route still counts.** The gate, the commit status and the verdict on a commit
+do not look at [suppressions](working-the-findings.md#triage--suppression-close-the-false-positive-loop):
+when you accept or dismiss a route that turned a check red, the check stays red. Otherwise
+whoever may suppress a route could get a change past the gate.
 
 **Local mode needs no deployment.** The runner reads your estate read-only, applies this pull
 request's scan, and answers in-process with the same engine:
@@ -518,16 +540,31 @@ for the gates built on it.
 
 When a scan is fed with PR context (the `make seed` demo passes
 `?slug=acme/payments-api&pr=42`), the action layer comments on the originating
-pull request - but **only** for findings on a verified attack path, with the
+pull request - but **only** for findings on an open attack path, with the
 path diagram and a remediation hint, which for a CVE names the package and the
-version that fixes it there. It upserts a single comment per path
-(idempotent across the analyzer's repeated passes). Without a `GITHUB_TOKEN` it
-runs in **dry-run**, logging exactly what it would post. Set the token *and* the
-allowlist that bounds where it may write (see above) to go live:
+version that fixes it there. The likelihood it gives is an estimate: it says with how
+much confidence, and whether a runtime sensor fired. Each path has one comment, which
+is updated when what it says changes, and stays as it was once the path is closed. Of
+many open paths at most ten get one, the likeliest first, and the last comment says how
+many more paths count against the change.
+Without a `GITHUB_TOKEN` it runs in **dry-run**, logging exactly what it would post. Set
+the token *and* the allowlist that bounds where it may write (see above) to go live:
 
 ```bash
 GITHUB_TOKEN=ghp_… REPO_ALLOWLIST=acme/payments-api make run-backend
 ```
+
+The analysis does not wait for the comments and the commit statuses: they follow a
+moment later. When the forge does not answer, or says that there were too many calls,
+the engine leaves it alone for a minute, then for up to ten, or for as long as the
+forge asks, up to an hour. It then sends what is true by that time.
+
+A forge can also refuse one comment for its text. The engine does not send that one again
+while the text stays the same, unless it was restarted in between. The other comments do
+not wait for it, and the last one counts its path with those that have no comment.
+
+The engine edits the comments that begin with its own hidden marker. An answer of yours
+that quotes one stays as you wrote it.
 
 Then open the dashboard at http://localhost:5173 and the GraphQL playground at
 http://localhost:8080/graphql. Prefer Postman? Import

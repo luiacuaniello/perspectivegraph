@@ -16,6 +16,7 @@ package validation
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -23,7 +24,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -91,6 +94,15 @@ type Record struct {
 	Evidence string    `json:"evidence,omitempty"` // notes / a link to the run
 	Route    string    `json:"route,omitempty"`    // human route, esp. for "missed"
 	TestedAt time.Time `json:"tested_at"`
+	// RouteNames are the names of the path's nodes, entry first and sensitive asset last, as they
+	// were when the verdict was recorded. The path id says nothing to whoever reads the verdict
+	// once the path is closed or gone from the list. Empty for a path that the engine has no
+	// record of, and for a verdict recorded before this existed.
+	RouteNames []string `json:"route_names,omitempty"`
+	// AssetID is the sensitive asset at the end of the path, under the name that the path's own id
+	// goes by (ontology.RouteKey). It says which asset a target-scoped verdict is about, by whatever
+	// path it was filed: two assets can have one name. Empty where the engine did not list the path.
+	AssetID string `json:"asset_id,omitempty"`
 	// PredictedScore is the path's exploit-probability score S(P) at the moment the
 	// verdict was recorded (captured server-side from the live analysis). It is what
 	// turns a pile of verdicts into a *calibration* dataset: pairing the model's
@@ -128,30 +140,55 @@ type Record struct {
 	// PredictedPriority is the path's triage Priority in [0,100] at the moment the verdict
 	// was recorded - the order an operator actually works through - captured server-side
 	// like PredictedScore, so discrimination can grade that ordering and not only S(P).
+	// The runtime alerts on the path are left out of it, and out of WeightBasis and
+	// CorrelatedHops: a test that works raises them (analyzer.BeforeAlert).
 	// A pointer, not a zero sentinel: Priority is rounded to one decimal and a weak path
 	// legitimately scores 0.0, and those are exactly the refuted paths the metric needs.
 	// Treating 0 as "unknown" would drop the bottom of the order and flatter the result.
 	// nil = not captured (a verdict recorded before this existed, or no live path).
 	PredictedPriority *float64 `json:"predicted_priority,omitempty"`
+	// PredictedBy says whose prediction the fields above are. PredictedByEngine: the engine
+	// listed the path, and took them from its own analysis. PredictedBySender: it did not list
+	// it, so they came with the verdict, or are empty. Empty: a verdict recorded before this
+	// existed, or one that no prediction of a path belongs to (a missed route, a KEV forecast).
+	PredictedBy string `json:"predicted_by,omitempty"`
 }
 
-// Metrics is the rolled-up, evidence-based trust summary for a tenant.
+// The values of Record.PredictedBy.
+const (
+	PredictedByEngine = "engine"
+	PredictedBySender = "sender"
+)
+
+// Metrics is the rolled-up, evidence-based trust summary for a tenant. It counts the routes
+// that were tested, and the assets tested as reached or not by any route (scope target): each
+// once, with its latest outcome, however often it was tested. A graded KEV forecast (scope
+// edge) tested no route and is not in it. Verdicts on routes that the engine did not list are
+// counted apart (Unlisted).
 type Metrics struct {
 	Confirmed int     `json:"confirmed"`
 	Refuted   int     `json:"refuted"`
 	Partial   int     `json:"partial"`
-	Missed    int     `json:"missed"`
+	Missed    int     `json:"missed"`    // routes a tester found that the engine did not show
 	Tested    int     `json:"tested"`    // confirmed + refuted + partial (paths surfaced and tested)
 	Precision float64 `json:"precision"` // confirmed / (confirmed+refuted)
 	Recall    float64 `json:"recall"`    // confirmed / (confirmed+missed)
 	HasData   bool    `json:"has_data"`  // false ⇒ precision/recall are undefined
+	// Unlisted counts the verdicts that no prediction of the engine can be compared with: on an id
+	// that it never listed (a typing error, the self-test), of a test that did not get through on a
+	// route that was already closed, and of a test of an asset that no listed route reached any
+	// more. They are in no other figure here and not in the calibration, unless there are no
+	// others: then all the figures are made of them, and UnlistedCounted says so.
+	Unlisted        int  `json:"unlisted"`
+	UnlistedCounted bool `json:"unlisted_counted"`
 }
 
 var (
-	ErrInvalidOutcome = errors.New("validation: invalid outcome")
+	ErrInvalidOutcome = errors.New("validation: invalid outcome (want confirmed|refuted|partial|missed)")
 	ErrInvalidScope   = errors.New("validation: invalid scope (want path|target)")
 	ErrMissingSource  = errors.New("validation: source required (who/what tested it)")
 	ErrMissingPathID  = errors.New("validation: path id required (except for outcome=missed)")
+	ErrNUL            = errors.New("validation: the text holds a NUL character, which cannot be stored: leave it out")
 	ErrNotFound       = errors.New("validation: not found")
 )
 
@@ -178,6 +215,7 @@ type Store struct {
 	// can fold them in before it swaps the file. Both are guarded by mu.
 	compacting bool
 	pending    []logEvent
+	rewritten  *sync.Cond // on mu: a rewrite ended
 }
 
 // Option configures a Store.
@@ -195,6 +233,7 @@ func WithSealer(sealer cryptostore.Sealer) Option {
 
 func New(path string, opts ...Option) (*Store, error) {
 	s := &Store{path: path, byTenant: map[string][]Record{}, now: time.Now, rnd: randID, sealer: cryptostore.Nop()}
+	s.rewritten = sync.NewCond(&s.mu)
 	for _, opt := range opts {
 		opt(s)
 	}
@@ -221,16 +260,174 @@ type Verdicts interface {
 	List(ctx context.Context, tenant string) ([]Record, error)
 	Metrics(ctx context.Context, tenant string) (Metrics, error)
 	Calibration(ctx context.Context, tenant string) (Calibration, error)
+	// Mark is a short text that changes with every write of the tenant's verdicts, "" with none.
+	// Every open page asks for it every few seconds, and List would read them all each time.
+	Mark(ctx context.Context, tenant string) (string, error)
 	Persistent() bool
 }
 
-// Current returns the verdict in force on each path, which is its latest. recs are a tenant's
-// verdicts as List gives them, newest first. A missed path is not one of the engine's: it has
-// no verdict here.
+// subject is the one thing a verdict is about.
+type subject struct {
+	scope         Scope
+	pathID        string
+	assetID       string // in place of the path, for a target-scoped verdict
+	unlisted      bool   // the engine did not list the path
+	source, route string // of a missed route, which has no path id
+}
+
+// subjectOf says what a verdict is about: a later verdict about the same thing counts instead of
+// it. ok is false for a verdict that no other one replaces.
+//
+// A path may carry both a path-scoped verdict (this exact path works) and a target-scoped one
+// (the jewel was reached at all): they test different things, so the scope is part of it.
+//
+// So is whether the engine listed the path. A path that was walked, fixed and tested again is
+// refuted, and no longer listed. That it was walked while the engine listed it stays true.
+//
+// A target-scoped verdict is about the asset, and names one of the paths to it. The same test names
+// another one once that is fixed. assets has the asset of each path (assetsOf). Where it has none,
+// the verdict is known by its path.
+//
+// A missed route is known by who reported it and by the text that describes it, since the
+// engine has no id for it. So a report imported again has not found a second one. Without a
+// text nothing says that two of them are the same, and both count.
+//
+// An edge-scoped verdict closes a sealed forecast over its own window, so the same CVE
+// forecast again next month is an independent sample. Replacing by key would keep one row per
+// CVE and discard almost the whole calibration dataset.
+func subjectOf(r Record, assets map[string]string) (about subject, ok bool) {
+	switch {
+	case scopeOrDefault(r.Scope) == ScopeEdge:
+		return subject{}, false
+	case r.Outcome == Missed:
+		return subject{source: r.Source, route: r.Route}, r.Route != ""
+	}
+	about = subject{scope: scopeOrDefault(r.Scope), pathID: r.PathID, unlisted: r.PredictedBy == PredictedBySender}
+	if asset := assets[r.PathID]; asset != "" && about.scope == ScopeTarget {
+		about.pathID, about.assetID = "", asset
+	}
+	return about, true
+}
+
+// assetsOf is the asset that each path leads to, by the id of the path, as far as the verdicts say.
+// The id of a path is made of what is on it, so what one verdict says holds for all on that path.
+func assetsOf(recs []Record) map[string]string {
+	assets := map[string]string{}
+	for _, r := range recs {
+		if r.AssetID != "" {
+			assets[r.PathID] = r.AssetID
+		}
+	}
+	return assets
+}
+
+// InForce returns the verdicts that count: of those about the same thing, the newest. recs are
+// a tenant's verdicts as List gives them, newest first.
+//
+// Every figure is computed from these, in both backends. PostgreSQL keeps each run of a
+// test, and six routes tested in four weekly runs are six routes, not twenty-four samples:
+// counted as such, the same few tests would make the report surer of itself every week.
+func InForce(recs []Record) []Record {
+	seen, assets := make(map[subject]bool, len(recs)), assetsOf(recs)
+	out := make([]Record, 0, len(recs))
+	for _, r := range recs {
+		if about, ok := subjectOf(r, assets); ok {
+			if seen[about] {
+				continue
+			}
+			seen[about] = true
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// graded returns the verdicts that the figures are made of: those in force, without the ones on
+// routes that the engine did not list. Such a verdict says nothing about the engine, which
+// predicted nothing: whoever sent it wrote the prediction too, or there is none. unlisted is how
+// many there are. When no other test is recorded they are graded all the same (all): that is
+// how the self-test shows what the report does. A forecast about a CVE that came from outside is
+// likewise left out where the engine has forecasts of its own.
+func graded(recs []Record) (out []Record, unlisted int, all bool) {
+	recs = InForce(recs)
+	tests, forecasts := false, false // of the engine's own predictions
+	for _, r := range recs {
+		edge := scopeOrDefault(r.Scope) == ScopeEdge
+		switch {
+		case r.PredictedBy == PredictedBySender:
+			if !edge {
+				unlisted++
+			}
+		case edge:
+			forecasts = true
+		case r.Outcome != Missed:
+			tests = true
+		}
+	}
+	out = make([]Record, 0, len(recs))
+	for _, r := range recs {
+		own := tests
+		if scopeOrDefault(r.Scope) == ScopeEdge {
+			own = forecasts
+		}
+		if r.PredictedBy != PredictedBySender || !own {
+			out = append(out, r)
+		}
+	}
+	return out, unlisted, unlisted > 0 && !tests
+}
+
+// testsRoute reports whether a verdict says how a test of its path went. A target-scoped one
+// does not: it names a path only to say which asset was reached, or not, by whatever route. A
+// missed route is not one of the engine's.
+func testsRoute(r Record) bool {
+	return r.PathID != "" && r.Outcome != Missed && scopeOrDefault(r.Scope) == ScopePath
+}
+
+// TestedBy is the latest verdict of a source on each path that it has tested, on the path itself, or
+// with scope target on each asset, by whatever path. recs are a tenant's verdicts as List gives
+// them, newest first, and so are the ones it returns.
+//
+// A refuted one that does not say whose prediction it goes with is left out. It comes from an
+// earlier release, which filed such a finding on the most urgent of the paths that matched, so
+// nobody may have tried this one. The names of a route can be on an older verdict alone: the latest
+// has none when the engine had forgotten the path by then.
+func TestedBy(recs []Record, source string, scope Scope) []Record {
+	var tested []Record
+	at, assets := map[string]int{}, assetsOf(recs)
+	for _, r := range recs {
+		if r.Source != source || r.PathID == "" || r.Outcome == Missed || scopeOrDefault(r.Scope) != scope ||
+			(r.Outcome == Refuted && r.PredictedBy == "") {
+			continue
+		}
+		r.AssetID = assets[r.PathID]
+		about := r.PathID
+		if scope == ScopeTarget {
+			about = cmp.Or(r.AssetID, r.PathID)
+		}
+		if i, ok := at[about]; !ok {
+			at[about] = len(tested)
+			tested = append(tested, r)
+		} else if len(tested[i].RouteNames) == 0 && tested[i].PathID == r.PathID {
+			tested[i].RouteNames = r.RouteNames
+		}
+	}
+	return tested
+}
+
+// standsOnRoute reports whether a verdict says something about its path as the engine lists it.
+// A test that failed while the path was closed does not: it says that the fix held, and once
+// somebody has opened the path again it would send it to the end of the list.
+func standsOnRoute(r Record) bool {
+	return testsRoute(r) && (r.Outcome != Refuted || r.PredictedBy != PredictedBySender)
+}
+
+// Current returns the verdict in force on each path: that of the latest test of the path
+// itself. recs are a tenant's verdicts as List gives them, newest first.
 func Current(recs []Record) map[string]Record {
 	current := make(map[string]Record, len(recs))
 	for _, r := range recs {
-		if r.PathID == "" || r.Outcome == Missed {
+		if !standsOnRoute(r) {
 			continue
 		}
 		if _, newer := current[r.PathID]; !newer {
@@ -253,8 +450,18 @@ func normalize(r Record, now func() time.Time, newID func() string) (Record, err
 	if r.Source == "" {
 		return Record{}, ErrMissingSource
 	}
+	// Edge-scoped verdicts grade a CVE hop, not a surfaced path, so there is no path to
+	// reference; the CVE travels in Route.
 	if r.Outcome != Missed && r.PathID == "" && scopeOrDefault(r.Scope) != ScopeEdge {
 		return Record{}, ErrMissingPathID
+	}
+	// The raw output of a tool can hold one, and PostgreSQL has no place for it. Taken for a
+	// failure of the store, it would stop the rest of its report every time it is sent again.
+	if strings.ContainsRune(r.PathID+r.Source+r.Route+r.Evidence, 0) {
+		return Record{}, ErrNUL
+	}
+	if strings.ContainsRune(r.AssetID, 0) { // nor has it for this one, which the sender did not write
+		r.AssetID = ""
 	}
 	r.Tenant = tenantKey(r.Tenant)
 	if r.TestedAt.IsZero() {
@@ -275,74 +482,54 @@ func (s *Store) Persistent() bool { return s != nil && s.path != "" }
 // token and "acme_corp" from the analyzer are one tenant. Empty is the default tenant.
 func tenantKey(t string) string { return tnt.Normalize(t) }
 
-// Put records a verdict. A confirmed/refuted/partial verdict references a real
-// path (PathID) and replaces any prior verdict for that path (latest test wins);
-// "missed" verdicts accumulate (each is a distinct false negative). Source is
-// always required - a verdict without provenance isn't evidence.
+// Put records a verdict. A confirmed/refuted/partial verdict references a real path (PathID),
+// and takes the place of what its source said of the same thing before (repeats).
+// Source is always required - a verdict without provenance isn't evidence.
 func (s *Store) Put(_ context.Context, r Record) (Record, error) {
 	if s == nil {
 		return Record{}, errors.New("validation: store not configured")
 	}
-	if !ValidOutcome(r.Outcome) {
-		return Record{}, fmt.Errorf("%w: %q", ErrInvalidOutcome, r.Outcome)
-	}
-	if !ValidScope(r.Scope) {
-		return Record{}, fmt.Errorf("%w: %q", ErrInvalidScope, r.Scope)
-	}
-	if r.Source == "" {
-		return Record{}, ErrMissingSource
-	}
-	// Edge-scoped verdicts grade a CVE hop, not a surfaced path, so there is no path to
-	// reference; the CVE travels in Route.
-	if r.Outcome != Missed && r.PathID == "" && scopeOrDefault(r.Scope) != ScopeEdge {
-		return Record{}, ErrMissingPathID
-	}
-	r.Tenant = tenantKey(r.Tenant)
-	if r.TestedAt.IsZero() {
-		r.TestedAt = s.now().UTC()
-	} else {
-		r.TestedAt = r.TestedAt.UTC()
-	}
-	r.ID = s.rnd()
-
-	s.mu.Lock()
-	s.applyPutLocked(r)
-	// The APPEND happens under the lock: it is one small write, and serialising it with
-	// the memory mutation is what guarantees log order and in-memory order can never
-	// disagree, which is what makes replay faithful. A full rewrite does not - see
-	// compact - so noteLocked only reports that one is due and we run it below, with
-	// the lock released.
-	rewrite, err := s.noteLocked(logEvent{Op: "put", Rec: &r})
-	s.mu.Unlock()
-	if err != nil && !rewrite {
+	r.ID = "" // the store's to give
+	r, err := normalize(r, s.now, s.rnd)
+	if err != nil {
 		return Record{}, err
 	}
-	if rewrite {
-		if err := s.compact(); err != nil {
-			return Record{}, err
-		}
+	if err := s.record(logEvent{Op: "put", Rec: &r}); err != nil {
+		return Record{}, fmt.Errorf("validation: %s could not be written: %w", s.path, err)
 	}
 	return r, nil
+}
+
+// repeats reports whether two verdicts about the same thing are runs of one test, of which the file
+// keeps the last. What somebody else found is no such run, and nor is a test that got through beside
+// one that says a fix held (standsOnRoute). Both stay, as in PostgreSQL, and the reads say which
+// one counts.
+//
+// An earlier release kept one verdict for a path, whoever sent it, and did not say whose prediction
+// it went with. Its log goes on meaning what it meant: one that was replaced does not come back.
+func repeats(a, b Record) bool {
+	if a.PredictedBy == "" && b.PredictedBy == "" {
+		return true
+	}
+	return a.Source == b.Source && standsOnRoute(a) == standsOnRoute(b)
 }
 
 // applyPutLocked is the in-memory half of Put, shared with log replay so a reloaded
 // store and a live one cannot diverge. The caller holds s.mu and has already validated
 // and materialised r.
+//
+// Each report of a missed route stays, and the figures count one (InForce). An earlier release kept
+// them all, so its log can delete the last one and mean that the one before it still counts. Tests of
+// one asset by two paths stay as well: what they lead to is for the reads to compare.
 func (s *Store) applyPutLocked(r Record) {
 	list := s.byTenant[r.Tenant]
-	// Edge-scoped verdicts accumulate like "missed" does, and for the same reason: each
-	// one closes a separate sealed forecast over its own window, so the same CVE
-	// forecast again next month is an independent sample. Replacing by key would keep
-	// one row per CVE and discard almost the whole calibration dataset.
-	if r.Outcome != Missed && scopeOrDefault(r.Scope) != ScopeEdge {
-		// One current verdict per (surfaced path, scope): a path may legitimately carry
-		// both a path-scoped verdict (this exact path works) and a target-scoped one (the
-		// jewel was reached at all) - they validate different events - so the replacement
-		// key includes the scope; only a same-scope re-test supersedes.
+	if about, ok := subjectOf(r, nil); ok && r.Outcome != Missed {
 		filtered := list[:0:0]
 		for _, x := range list {
-			if x.Outcome == Missed || x.PathID != r.PathID || scopeOrDefault(x.Scope) != scopeOrDefault(r.Scope) {
+			if other, ok := subjectOf(x, nil); !ok || other != about || !repeats(x, r) {
 				filtered = append(filtered, x)
+			} else if r.AssetID == "" { // the path was closed by now, and only the test before knew its asset
+				r.AssetID = x.AssetID
 			}
 		}
 		list = filtered
@@ -350,21 +537,9 @@ func (s *Store) applyPutLocked(r Record) {
 	s.byTenant[r.Tenant] = append(list, r)
 }
 
-// applyDeleteLocked is the in-memory half of Delete, likewise shared with replay. It
-// reports whether anything was removed.
-func (s *Store) applyDeleteLocked(tenant, id string) bool {
-	list := s.byTenant[tenant]
-	out := list[:0:0]
-	found := false
-	for _, x := range list {
-		if x.ID == id {
-			found = true
-			continue
-		}
-		out = append(out, x)
-	}
-	s.byTenant[tenant] = out
-	return found
+// applyDeleteLocked is the in-memory half of Delete, likewise shared with replay.
+func (s *Store) applyDeleteLocked(tenant, id string) {
+	s.byTenant[tenant] = slices.DeleteFunc(slices.Clone(s.byTenant[tenant]), func(x Record) bool { return x.ID == id })
 }
 
 // Delete removes a verdict by id.
@@ -372,37 +547,27 @@ func (s *Store) Delete(_ context.Context, tenant, id string) error {
 	if s == nil {
 		return errors.New("validation: store not configured")
 	}
-	tenant = tenantKey(tenant)
-	s.mu.Lock()
-	if !s.applyDeleteLocked(tenant, id) {
-		s.mu.Unlock()
-		return ErrNotFound
+	err := s.record(logEvent{Op: "del", Tenant: tenantKey(tenant), ID: id})
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return fmt.Errorf("validation: %s could not be written: %w", s.path, err)
 	}
-	rewrite, err := s.noteLocked(logEvent{Op: "del", Tenant: tenant, ID: id})
-	s.mu.Unlock()
-	if err != nil && !rewrite {
-		return err
-	}
-	if rewrite {
-		return s.compact()
-	}
-	return nil
+	return err
 }
 
-// Get returns the current verdict for a surfaced path, if any.
-func (s *Store) Get(_ context.Context, tenant, pathID string) (Record, bool, error) {
+// Get returns the current verdict for a surfaced path, if the path itself was tested.
+func (s *Store) Get(_ context.Context, tenant, pathID string) (rec Record, ok bool, err error) {
 	if s == nil || pathID == "" {
 		return Record{}, false, nil
 	}
 	tenant = tenantKey(tenant)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for _, r := range s.byTenant[tenant] {
-		if r.Outcome != Missed && r.PathID == pathID {
-			return r, true, nil
+	for _, r := range s.byTenant[tenant] { // the one that Current has
+		if r.PathID == pathID && standsOnRoute(r) && (!ok || newer(r, rec)) {
+			rec, ok = r, true
 		}
 	}
-	return Record{}, false, nil
+	return rec, ok, nil
 }
 
 // List returns a tenant's verdicts, newest first.
@@ -418,13 +583,40 @@ func (s *Store) List(_ context.Context, tenant string) ([]Record, error) {
 	return out, nil
 }
 
+// Mark is how many verdicts there are, which one is the newest, and the sum of their times: a
+// verdict dated before the newest can take the place of another, and only the sum moves then.
+func (s *Store) Mark(_ context.Context, tenant string) (string, error) {
+	if s == nil {
+		return "", nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	list := s.byTenant[tenantKey(tenant)]
+	if len(list) == 0 {
+		return "", nil
+	}
+	newest, times := &list[0], int64(0)
+	for i := range list {
+		r := &list[i]
+		times += r.TestedAt.UnixMicro()
+		if newer(*r, *newest) {
+			newest = r
+		}
+	}
+	return fmt.Sprintf("%d %s %x", len(list), newest.ID, times), nil
+}
+
 // Metrics rolls up precision/recall over the validated subset for a tenant.
-// metricsOf computes precision and recall over a set of verdicts. Shared by both
-// backends: a precision that moved when a deployment changed where it stores evidence
+// metricsOf computes precision and recall over a set of verdicts, newest first. Shared by
+// both backends: a precision that moved when a deployment changed where it stores evidence
 // would be indistinguishable from the engine getting better.
 func metricsOf(recs []Record) Metrics {
 	var m Metrics
+	recs, m.Unlisted, m.UnlistedCounted = graded(recs)
 	for _, r := range recs {
+		if scopeOrDefault(r.Scope) == ScopeEdge {
+			continue // a graded forecast about a CVE: no route was tested
+		}
 		switch r.Outcome {
 		case Confirmed:
 			m.Confirmed++
@@ -522,10 +714,12 @@ func randID() string {
 // The id is unique per record, so this is a genuine total order and both backends can
 // implement it identically.
 func sortRecords(out []Record) {
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].TestedAt.Equal(out[j].TestedAt) {
-			return out[i].TestedAt.After(out[j].TestedAt)
-		}
-		return out[i].ID < out[j].ID
-	})
+	sort.Slice(out, func(i, j int) bool { return newer(out[i], out[j]) })
+}
+
+func newer(a, b Record) bool {
+	if !a.TestedAt.Equal(b.TestedAt) {
+		return a.TestedAt.After(b.TestedAt)
+	}
+	return a.ID < b.ID
 }

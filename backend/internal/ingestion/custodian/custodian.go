@@ -227,7 +227,7 @@ func (b *builder) ec2(r map[string]any) {
 	}
 	tg := tags(r)
 	nodeID := ontology.ScopedID(ontology.LabelVirtualMachine, b.account, id)
-	props := map[string]any{ontology.PropARN: str(r["Arn"])}
+	props := map[string]any{ontology.PropARN: str(r["Arn"]), "instance_id": id}
 	if b.account != "" {
 		props[ontology.PropAccount] = b.account
 	}
@@ -390,6 +390,9 @@ func (b *builder) bucket(r map[string]any) {
 	}
 	tg := tags(r)
 	props := map[string]any{}
+	if b.account != "" {
+		props[ontology.PropAccount] = b.account
+	}
 	// A bucket is public through its ACL or through its policy. ACLs are disabled by
 	// default on buckets created since April 2023, so the policy is how a bucket is made
 	// public today - and it was not read: a bucket opened by policy looked private.
@@ -447,11 +450,13 @@ func (b *builder) bucket(r map[string]any) {
 	// The roles and users the policy names - often in other accounts - reach the data
 	// whatever their own policies say: the access lives on the bucket.
 	for _, arn := range policy.Grantees(append(append([]string(nil), bucketReadActions...), bucketWriteActions...)...) {
-		from := b.roleNode(arn, "")
+		from := ontology.NewID(ontology.LabelUser, arn)
 		if strings.Contains(arn, ":user/") {
-			from = ontology.NewID(ontology.LabelUser, arn)
 			b.upsert(ontology.Node{ID: from, Label: ontology.LabelUser, Name: arn[strings.LastIndex(arn, "/")+1:],
 				Properties: map[string]any{ontology.PropARN: arn}})
+		} else {
+			from = b.roleNode(arn, "")
+			b.nodes[from].Properties[ontology.PropARN] = arn
 		}
 		b.edge(ontology.EdgeHasPermission, from, id, bucketPolicyGrantProb)
 	}

@@ -10,11 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	neturl "net/url"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/luiacuaniello/perspectivegraph/internal/httpx"
 	"github.com/luiacuaniello/perspectivegraph/internal/metrics"
 	"github.com/luiacuaniello/perspectivegraph/internal/tracing"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
@@ -174,6 +176,9 @@ type Options struct {
 func Connect(ctx context.Context, url, stream, subject string, o Options) (*Broker, error) {
 	b := newBroker(stream, subject, o)
 	nc, err := nats.Connect(url, b.connectOptions(o)...)
+	if u := (*neturl.Error)(nil); errors.As(err, &u) {
+		return nil, fmt.Errorf("nats connect: NATS_URL cannot be read as an address: %s", httpx.Reason(err))
+	}
 	if err != nil {
 		return nil, fmt.Errorf("nats connect: %w", err)
 	}

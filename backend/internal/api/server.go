@@ -515,6 +515,11 @@ type snapshotLoader struct {
 	once    sync.Once
 	snap    graph.Snapshot
 	err     error
+
+	// Read once too: see view.past.
+	pastOnce sync.Once
+	past     pastDecisions
+	pastErr  error
 }
 
 func (l *snapshotLoader) load(ctx context.Context) (graph.Snapshot, error) {

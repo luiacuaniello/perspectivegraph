@@ -34,7 +34,40 @@ describe("TopBar", () => {
 
   it("says when the backend cannot be reached", () => {
     render(<TopBar view="today" onNavigate={() => {}} pathCount={0} live={false} />);
-    expect(screen.getByRole("status")).toHaveAttribute("title", "backend unreachable");
+    expect(screen.getByRole("status")).toHaveTextContent("backend unreachable");
+  });
+
+  // A screen reader speaks each change of a status: with the age of the data in it, that was
+  // every five seconds.
+  it("does not announce the time that passes", () => {
+    const at = (seconds: number) => new Date(Date.now() - seconds * 1000).toISOString();
+    const bar = (seconds: number) => <TopBar view="today" onNavigate={() => {}} pathCount={0} live analyzedAt={at(seconds)} />;
+    const { rerender } = render(bar(10));
+    const said = screen.getByRole("status").textContent;
+    expect(document.body.textContent).toMatch(/1\ds ago/);
+    rerender(bar(40));
+    expect(document.body.textContent).toMatch(/4\ds ago/);
+    expect(screen.getByRole("status").textContent).toBe(said);
+  });
+
+  // The dot stayed green, and below 1280 pixels nothing said how old the board was.
+  it("shows the age of the data at every width when the next analysis is overdue", () => {
+    const at = new Date(Date.now() - 5 * 3_600_000).toISOString();
+    const { rerender } = render(<TopBar view="today" onNavigate={() => {}} pathCount={0} live analyzedAt={at} />);
+    const dots = () => [...screen.getByRole("status").parentElement!.querySelectorAll("[class*=bg-]")].map((e) => /bg-(\w+)-/.exec(e.className)?.[1]);
+    expect(screen.getByText("analyzed 5h ago")).toHaveClass("hidden", "xl:inline");
+    expect(dots()).toEqual(["emerald", "emerald"]);
+
+    rerender(<TopBar view="today" onNavigate={() => {}} pathCount={0} live analyzedAt={at} stale />);
+    expect(screen.getByText("analyzed 5h ago")).toHaveClass("xl:hidden");
+    expect(screen.getByText("analyzed 5h ago · the next analysis is overdue")).toHaveClass("hidden", "xl:inline");
+    expect(dots()).toEqual(["amber"]);
+    expect(screen.getByRole("status")).toHaveTextContent(/^the next analysis is overdue$/);
+  });
+
+  it("gives no age before the first analysis", () => {
+    render(<TopBar view="today" onNavigate={() => {}} pathCount={0} live analyzedAt="0001-01-01T00:00:00Z" />);
+    expect(screen.getByRole("status").parentElement).toHaveAttribute("title", "live");
   });
 
   it("offers search only when the engine has it", () => {

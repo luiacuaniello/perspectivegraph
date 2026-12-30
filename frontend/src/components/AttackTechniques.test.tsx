@@ -19,6 +19,7 @@ const T1611 = technique("T1611", "Escape to Host");
 const route = (id: string, techniques: (AttackTechnique | null)[]): AttackPath => ({
   id,
   score: 0.5,
+  runtimeConfirmed: false,
   nodes: [],
   steps: techniques.map((attack, i) => ({ edgeType: "EXPOSES", from: `${id}-${i}`, to: `${id}-${i + 1}`, probability: 0.5, attack })),
   remediations: [],
@@ -51,6 +52,9 @@ describe("AttackTechniques", () => {
   });
 
   it("says when the list it counts is not every open route", () => {
+    const { unmount } = render(<AttackTechniques paths={[route("a", [T1190])]} openRoutes={1} more />);
+    expect(screen.getByText("Across the top 1 open routes.")).toBeInTheDocument();
+    unmount();
     render(<AttackTechniques paths={[route("a", [T1190])]} openRoutes={140} />);
     expect(screen.getByText("Across the top 1 of 140 open routes.")).toBeInTheDocument();
   });

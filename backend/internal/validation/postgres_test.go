@@ -3,8 +3,10 @@ package validation
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -95,8 +97,11 @@ func TestMetricsMatchTheFileBackend(t *testing.T) {
 		verdict("acme", "ap-2", Confirmed),
 		verdict("acme", "ap-3", Refuted),
 		{Tenant: "acme", Outcome: Missed, Source: "tester", Route: "lb -> db"},
+		{Tenant: "acme", PathID: "ap-tpyo", Outcome: Confirmed, Source: "tester", PredictedBy: PredictedBySender, PredictedScore: 0.9},
+		// Fixed, and tested again: the engine does not list it any more.
+		{Tenant: "acme", PathID: "ap-1", Outcome: Refuted, Source: "tester", PredictedBy: PredictedBySender},
 	}
-	for _, r := range recs {
+	for _, r := range append(recs, repeatedRuns()...) {
 		if _, err := pg.Put(ctx, r); err != nil {
 			t.Fatalf("pg put: %v", err)
 		}
@@ -118,6 +123,35 @@ func TestMetricsMatchTheFileBackend(t *testing.T) {
 	}
 	if pgM.Precision == 0 || pgM.Recall == 0 {
 		t.Errorf("precision/recall came out zero: %+v", pgM)
+	}
+	if pgM.Tested != 10 || pgM.Missed != 3 || pgM.Unlisted != 2 {
+		t.Errorf("tested %d, missed %d and %d unlisted, want 10, 3 and 2: a repeated test counts once, one on a route the engine does not list apart", pgM.Tested, pgM.Missed, pgM.Unlisted)
+	}
+	// Each run stays in the table.
+	if rows, err := pg.List(ctx, "acme"); err != nil || len(rows) != len(recs)+len(repeatedRuns()) {
+		t.Errorf("the table holds %d verdicts (%v), want every one that was recorded", len(rows), err)
+	}
+}
+
+// The verdict on a route does not depend on where the evidence lives.
+func TestTheVerdictOfARouteMatchesTheFileBackend(t *testing.T) {
+	ctx := context.Background()
+	pg := pgStore(t)
+	recs, want := testsOfRoutes()
+	for _, r := range recs {
+		if _, err := pg.Put(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list, err := pg.List(ctx, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := Current(list)
+	for id, o := range want {
+		if r, ok, err := pg.Get(ctx, "acme", id); err != nil || r.Outcome != o || ok != (o != "") || current[id].Outcome != o {
+			t.Errorf("verdict on %s: by itself %q (%v, %v), in the list %q, want %q", id, r.Outcome, ok, err, current[id].Outcome, o)
+		}
 	}
 }
 
@@ -144,6 +178,15 @@ func TestCalibrationMatchesTheFileBackend(t *testing.T) {
 		}
 	}
 
+	for _, r := range repeatedRuns() {
+		if _, err := pg.Put(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := file.Put(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	pgCal, err := pg.Calibration(ctx, "acme")
 	if err != nil {
 		t.Fatal(err)
@@ -151,6 +194,9 @@ func TestCalibrationMatchesTheFileBackend(t *testing.T) {
 	fileCal, err := file.Calibration(ctx, "acme")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if pgCal.Samples != 18 || pgCal.Target == nil || pgCal.Target.Samples != 1 || pgCal.Edge == nil || pgCal.Edge.Samples != 4 {
+		t.Errorf("postgres graded %d routes, target %+v, edge %+v; want 18, 1 and 4: a repeated test counts once", pgCal.Samples, pgCal.Target, pgCal.Edge)
 	}
 	if pgCal.Brier != fileCal.Brier || pgCal.ECE != fileCal.ECE || pgCal.Samples != fileCal.Samples {
 		t.Fatalf("calibration differs by backend:\n  postgres brier=%v ece=%v n=%d\n  file     brier=%v ece=%v n=%d",
@@ -235,6 +281,47 @@ func TestUncapturedPriorityStaysNil(t *testing.T) {
 	}
 }
 
+// Who made the prediction, what the route was called and which asset it leads to come back as they
+// were kept. The names are ingested strings: PostgreSQL refuses a NUL in a text, and a verdict must
+// not be lost over one. A verdict that an earlier release writes beside this one has none of the three.
+func TestProvenanceComesBack(t *testing.T) {
+	ctx := context.Background()
+	s := pgStore(t)
+	kept := verdict("acme", "ap-1", Confirmed)
+	kept.PredictedBy, kept.RouteNames = PredictedByEngine, []string{"edge \"alb\"", "pod\x00", "база"}
+	kept.AssetID = "Database:база"
+	bare := verdict("acme", "ap-2", Confirmed)
+	for _, r := range []Record{kept, bare} {
+		if _, err := s.Put(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO validations (tenant, id, path_id, outcome, source, tested_at) VALUES ('acme', 'vd-old', 'ap-3', 'confirmed', 'old', now())`); err != nil {
+		t.Fatalf("as an earlier release records it: %v", err)
+	}
+	comeBack := func(wants map[string]Record) {
+		t.Helper()
+		for pathID, want := range wants {
+			got, ok, err := s.Get(ctx, "acme", pathID)
+			if err != nil || !ok {
+				t.Fatalf("%s: %v %v", pathID, ok, err)
+			}
+			if got.PredictedBy != want.PredictedBy || !slices.Equal(got.RouteNames, want.RouteNames) || got.AssetID != want.AssetID {
+				t.Errorf("%s: predicted by %q, names %q, asset %q; want %q, %q and %q", pathID, got.PredictedBy, got.RouteNames, got.AssetID, want.PredictedBy, want.RouteNames, want.AssetID)
+			}
+		}
+	}
+	comeBack(map[string]Record{"ap-1": kept, "ap-2": bare, "ap-3": {}})
+
+	// Under an id that is there, the later record takes the place of the earlier, whole.
+	again := verdict("acme", "ap-3", Confirmed)
+	again.ID, again.PredictedBy, again.RouteNames, again.AssetID = "vd-old", PredictedBySender, []string{"alb", "db"}, "Database:db"
+	if _, err := s.Put(ctx, again); err != nil {
+		t.Fatal(err)
+	}
+	comeBack(map[string]Record{"ap-3": again})
+}
+
 // The order is graded from evidence held in either backend, and the backends return it in
 // different orders. The AUC and its interval must still be the same bits in both.
 func TestDiscriminationMatchesTheFileBackend(t *testing.T) {
@@ -289,15 +376,10 @@ func TestDeletingAnAbsentVerdictIsReported(t *testing.T) {
 // the other would have refused, or the dataset differs by deployment.
 func TestVerdictValidationMatchesTheFileBackend(t *testing.T) {
 	s := pgStore(t)
-	ctx := context.Background()
-	for name, r := range map[string]Record{
-		"bad outcome": {Tenant: "acme", PathID: "p", Outcome: Outcome("maybe"), Source: "x"},
-		"no source":   {Tenant: "acme", PathID: "p", Outcome: Confirmed},
-		"no path id":  {Tenant: "acme", Outcome: Confirmed, Source: "x"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			if _, err := s.Put(ctx, r); err == nil {
-				t.Error("accepted unaccountable evidence")
+	for _, tc := range refused {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := s.Put(context.Background(), tc.rec); !errors.Is(err, tc.want) {
+				t.Errorf("Put = %v, want %v", err, tc.want)
 			}
 		})
 	}

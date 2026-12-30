@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -150,7 +151,7 @@ func TestPersistenceRoundtrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	exp := time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)
+	exp := time.Now().UTC().Add(time.Hour)
 	if _, err := s.Put(context.Background(), Record{PathID: "ap-9", Owner: "secops", Reason: ReasonMitigatingControl, ExpiresAt: &exp}); err != nil {
 		t.Fatal(err)
 	}
@@ -169,6 +170,42 @@ func TestPersistenceRoundtrip(t *testing.T) {
 	}
 	if rec.ExpiresAt == nil || !rec.ExpiresAt.Equal(exp) {
 		t.Fatalf("reloaded expiry mismatch: %v", rec.ExpiresAt)
+	}
+}
+
+// A decision that cannot be written is refused, and hides nothing. It used to be in force from
+// then on, though its author was told that it had failed, until a restart took it back.
+func TestADecisionThatCannotBeSavedIsNotInForce(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "stores")
+	path := filepath.Join(dir, "suppressions.json")
+	s, err := New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(ctx, Record{PathID: "ap-1", Owner: "alice", Reason: ReasonAcceptRisk}); err != nil {
+		t.Fatal(err)
+	}
+	// A file where the directory was: nothing can be written there, by root either.
+	if err := errors.Join(os.Rename(dir, dir+".away"), os.WriteFile(dir, nil, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, r := range []Record{
+		{PathID: "ap-2", Owner: "bob", Reason: ReasonAcceptRisk},
+		{PathID: "ap-1", Owner: "bob", Reason: ReasonFalsePositive},
+	} {
+		if _, err := s.Put(ctx, r); err == nil || !strings.Contains(err.Error(), path) {
+			t.Errorf("suppressing %s with nowhere to write it: %v, want an error that names %s", r.PathID, err, path)
+		}
+	}
+	if err := s.Delete(ctx, "default", "ap-1"); err == nil {
+		t.Error("taking a suppression back with nowhere to write that: no error")
+	}
+
+	active, _ := s.ActiveSet(ctx, "default")
+	if len(active) != 1 || active["ap-1"].Owner != "alice" {
+		t.Errorf("in force after the refusals: %+v, want ap-1 as alice left it and nothing else", active)
 	}
 }
 

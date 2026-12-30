@@ -276,7 +276,7 @@ func Describes(n ontology.Node, of Aspect) bool {
 // ReachProps are what the collectors write about whether the internet reaches an asset.
 var ReachProps = []string{
 	ontology.PropNetworkExposed, ontology.PropInternetExposed, ontology.PropPublicAccess,
-	"exposed_ports", "exposed_management_ports", "net_reachability", "exposure", "public_via", "public_blocked_by", "open_routes",
+	"exposed_ports", "exposed_management_ports", "net_reachability", "exposure", ontology.PropExposureBasis, "public_via", "public_blocked_by", "open_routes",
 }
 
 // LeaveToEstate is events without what they say of the reach of the settled assets, where

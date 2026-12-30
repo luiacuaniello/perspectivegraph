@@ -9,6 +9,7 @@ import (
 	"runtime/debug"
 	"syscall"
 
+	"github.com/luiacuaniello/perspectivegraph/internal/httpx"
 	"github.com/luiacuaniello/perspectivegraph/internal/mcp"
 )
 
@@ -47,7 +48,11 @@ func runMCP(args []string) error {
 	client := mcp.NewAPI(*api, *token)
 	srv := mcp.NewServer("perspectivegraph", buildVersion(), mcp.Tools(client))
 
-	fmt.Fprintf(os.Stderr, "perspectivegraph mcp: serving %d tools against %s\n", len(mcp.Tools(client)), *api)
+	engine := "an address that cannot be read"
+	if u, err := httpx.Address(*api); err == nil {
+		engine = u.Scheme + "://" + u.Host // no more: agents keep what a server prints, and the rest can hold a password
+	}
+	fmt.Fprintf(os.Stderr, "perspectivegraph mcp: serving %d tools against %s\n", len(mcp.Tools(client)), engine)
 	if err := srv.Serve(ctx, os.Stdin, os.Stdout); err != nil && ctx.Err() == nil {
 		return err
 	}

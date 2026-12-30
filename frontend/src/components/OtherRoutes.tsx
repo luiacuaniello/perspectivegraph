@@ -2,7 +2,8 @@ import { useState } from "react";
 import { fetchOtherRoutes, type AttackPath, type RouteSketch } from "../api/client";
 import Button from "./ui/Button";
 import InfoTip from "./InfoTip";
-import { NodeName } from "./routeChannelViews";
+import { chance, namesakes } from "./pathLanguage";
+import { NodeName, RouteStart } from "./routeChannelViews";
 
 // "If I close this route, is the asset still reachable?" The list answers it for the best
 // route from each entry; the engine's k-shortest search answers it for the asset, by
@@ -41,7 +42,7 @@ export default function OtherRoutes({ path, isListed, onOpenPath }: Props) {
     <section aria-labelledby={`other-routes-${path.id}`} className="rounded-xl border border-edge bg-panel p-5 shadow-card">
       <h3 id={`other-routes-${path.id}`} className="flex items-center gap-1.5 text-xs font-semibold text-muted">
         Other routes to <NodeName name={target.name} className="text-slate-700" />
-        <InfoTip text="The engine's most probable routes to the same asset, from any entry. They are ranked by probability, not by priority, and include routes taken off the board. A fix on this route may close some of them too: the what-if on a hop says which." />
+        <InfoTip text="The engine's most probable routes to the same asset, from any entry. They are ranked by probability, not by priority, and include routes taken off the board. A fix on this route may close some of them too: the what-if on a hop says how many routes are left." />
       </h3>
 
       {state.kind === "idle" && (
@@ -67,7 +68,12 @@ export default function OtherRoutes({ path, isListed, onOpenPath }: Props) {
           <ol className="mt-2 flex flex-col gap-1">
             {state.routes.map((r) => (
               <li key={r.id}>
-                <OtherRoute route={r} listed={isListed(r.id)} onOpen={() => onOpenPath(r.id)} />
+                <OtherRoute
+                  route={r}
+                  among={namesakes([path, ...state.routes].map((x) => x.nodes[0]))}
+                  listed={!!r.priorityLabel || isListed(r.id)}
+                  onOpen={() => onOpenPath(r.id)}
+                />
               </li>
             ))}
           </ol>
@@ -76,14 +82,12 @@ export default function OtherRoutes({ path, isListed, onOpenPath }: Props) {
   );
 }
 
-function OtherRoute({ route: r, listed, onOpen }: { route: RouteSketch; listed: boolean; onOpen: () => void }) {
-  const entry = r.nodes[0];
-  const hops = r.steps.length;
+function OtherRoute({ route: r, among, listed, onOpen }: { route: RouteSketch; among: Set<string>; listed: boolean; onOpen: () => void }) {
   const body = (
     <>
       <span className="min-w-0 flex-1">
         <span className="block text-[13px] text-slate-700">
-          from <NodeName name={entry?.name} /> · {hops} {hops === 1 ? "hop" : "hops"}
+          <RouteStart route={r} among={among} />
         </span>
         <span className="mt-0.5 block text-[12px] text-muted">
           {r.nodes
@@ -95,7 +99,7 @@ function OtherRoute({ route: r, listed, onOpen }: { route: RouteSketch; listed: 
         </span>
       </span>
       <span className="shrink-0 text-[13px] font-semibold tabular-nums text-slate-800" title="How likely the whole route is.">
-        {Math.round(r.score * 100)}%
+        {chance(r.score)}
       </span>
     </>
   );

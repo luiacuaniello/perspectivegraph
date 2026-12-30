@@ -1,8 +1,25 @@
 import { GemIcon, GlobeIcon, ShieldIcon } from "./icons";
+import { named, type Headline } from "./todayHeadline";
 
 // Shown on first run when the graph is empty: instead of a blank dashboard, tell
-// a newcomer exactly what this does and the one command that lights it up.
-export default function EmptyState() {
+// a newcomer exactly what this does and the one command that lights it up. For a reader whose
+// access is limited to some applications it is empty when the engine has none of them, and the
+// sample data would be the wrong advice.
+export default function EmptyState({ apps }: { apps: string[] }) {
+  if (apps.length > 0) {
+    return (
+      <div className="grid h-full place-items-center">
+        <div className="max-w-xl rounded-2xl border border-edge bg-panel shadow-card p-8 text-center">
+          <h2 className="text-lg font-semibold text-slate-900">Nothing here that you can see</h2>
+          <p className="mx-auto mt-2 max-w-md break-words text-[13px] leading-relaxed text-slate-600">
+            Nothing in the engine belongs to {named(apps, apps.length)}, the application{apps.length === 1 ? "" : "s"} your
+            access is limited to. Either no scan of {apps.length === 1 ? "it" : "them"} has arrived yet, or the name in your
+            access is not the one in the scans. Ask whoever gave you the access.
+          </p>
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="grid h-full place-items-center">
       <div className="max-w-xl rounded-2xl border border-edge bg-panel shadow-card p-8 text-center">
@@ -32,5 +49,39 @@ export default function EmptyState() {
         </p>
       </div>
     </div>
+  );
+}
+
+// What stands in the place of a route when there is none: the same answer as on Today.
+export function NoRoute({ says }: { says: Headline }) {
+  return (
+    <>
+      <p className="font-medium text-slate-900">{says.title.map((w) => (typeof w === "string" ? w : w.name))}</p>
+      <p className="mt-1">
+        <Because says={says} />
+      </p>
+    </>
+  );
+}
+
+// The reason under a headline, and where the manual says what to do about it.
+export function Because({ says }: { says: Headline }) {
+  return (
+    <>
+      {says.text}
+      {says.help && (
+        <>
+          {" "}
+          <a
+            href={says.help.href}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="font-medium text-accent underline-offset-4 hover:underline"
+          >
+            {says.help.label}
+          </a>
+        </>
+      )}
+    </>
   );
 }

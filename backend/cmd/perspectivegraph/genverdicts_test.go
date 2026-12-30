@@ -17,6 +17,8 @@ import (
 type verdictLog struct {
 	sources []string // of the verdicts held; a verdict's id is its place in the list
 	hidden  int      // more of them, on paths the token may not see
+	extra   []string // entries of the list, as JSON, that the metrics do not count
+	apart   int      // verdicts the metrics count apart: on paths the engine does not list
 	locked  bool
 	calls   int
 }
@@ -25,13 +27,17 @@ func (l *verdictLog) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	l.calls++
 	switch r.Method {
 	case http.MethodGet:
-		list := []map[string]string{}
+		list := []any{}
 		for i, source := range l.sources {
 			if source != "" {
 				list = append(list, map[string]string{"id": fmt.Sprintf("v%d", i), "source": source})
 			}
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"validations": list, "metrics": validation.Metrics{Tested: len(list) + l.hidden}})
+		metrics := validation.Metrics{Tested: len(list) + l.hidden, Unlisted: l.apart}
+		for _, entry := range l.extra {
+			list = append(list, json.RawMessage(entry))
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"validations": list, "metrics": metrics})
 	case http.MethodPost:
 		var v struct{ Source string }
 		_ = json.NewDecoder(r.Body).Decode(&v)
@@ -54,6 +60,8 @@ func TestSyntheticVerdictsStayAwayFromRealOnes(t *testing.T) {
 		name, args  string
 		held        []string
 		hidden      int
+		extra       []string
+		apart       int
 		locked      bool
 		left        []string // what the log holds at the end
 		complaint   string
@@ -66,11 +74,15 @@ func TestSyntheticVerdictsStayAwayFromRealOnes(t *testing.T) {
 		{name: "-reset-all", args: "-count 1 -reset-all", held: []string{team, earlier}, left: []string{now}},
 		{name: "-reset -count 0, beside a red team's", args: "-count 0 -reset", held: []string{team, earlier, earlier}, left: []string{team}},
 		{name: "a token that sees a part", args: "-count 1 -reset-all", hidden: 3, complaint: "sees 0 of the 3 verdicts", untouchable: true},
+		{name: "a token that sees a part, and what no figure counts", args: "-count 1 -reset-all", hidden: 2, extra: []string{
+			`{"id":"r1","source":"redteam-2026Q4","replaced":true}`, `{"id":"e1","source":"kev-holdout","scope":"edge"}`,
+		}, complaint: "sees 0 of the 2 verdicts", untouchable: true},
+		{name: "a token that sees none of those counted apart", args: "-count 1 -reset-all", held: []string{earlier}, apart: 1, left: []string{earlier}, complaint: "sees 1 of the 2 verdicts", untouchable: true},
 		{name: "-count 0 alone", args: "-count 0", held: []string{earlier}, left: []string{earlier}, complaint: "count must be >= 1, or 0 with -reset"},
 		{name: "-reset, refused", args: "-count 1 -reset", held: []string{earlier}, locked: true, left: []string{earlier}, complaint: "reset: DELETE /validations/v0 returned 403"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			log := &verdictLog{sources: c.held, hidden: c.hidden, locked: c.locked}
+			log := &verdictLog{sources: c.held, hidden: c.hidden, extra: c.extra, apart: c.apart, locked: c.locked}
 			srv := httptest.NewServer(log)
 			defer srv.Close()
 			exit, _, stderr := runBinary(t, "genverdicts -api "+srv.URL+" "+c.args)
@@ -112,8 +124,8 @@ func TestTheSelfTestNeedsNoEngine(t *testing.T) {
 		if err := json.Unmarshal([]byte(report), &got); err != nil {
 			t.Fatalf("%s: %v in %q %q", s.Name, err, report, stderr)
 		}
-		if exit != 0 || got.Samples != 500 || !strings.Contains(got.Diagnosis, s.WantInDiag) {
-			t.Errorf("%s: exit %d, %+v, want 500 samples and %q in the diagnosis", s.Name, exit, got, s.WantInDiag)
+		if exit != 0 || got.Samples != 500 || !strings.Contains(got.Diagnosis, s.WantInDiag) || !strings.Contains(got.Diagnosis, "says nothing about the engine's own scores") {
+			t.Errorf("%s: exit %d, %+v, want 500 samples, and %q and whose predictions they are in the diagnosis", s.Name, exit, got, s.WantInDiag)
 		}
 		// What the manual says these two show: the order can be sound while the scores are not.
 		if want := map[string]string{"overconfident": "discriminates", "low-resolution": "indistinguishable-from-chance"}[s.Name]; want != "" && got.Discrimination.Verdict != want {

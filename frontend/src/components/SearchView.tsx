@@ -4,16 +4,20 @@ import { labelColor } from "./graphColors";
 import { SearchIcon } from "./icons";
 
 const DEBOUNCE_MS = 300;
+// How many matches are asked for, and listed.
+const LISTED = 25;
 
 export default function SearchView({ enabled = true }: { enabled?: boolean }) {
   const [query, setQuery] = useState("");
-  const [hits, setHits] = useState<SearchHit[] | null>(null);
+  // The answer, with the words it answers: the box may hold others by then.
+  const [found, setFound] = useState<{ words: string; hits: SearchHit[] } | null>(null);
+  const hits = found?.hits ?? null;
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const timer = useRef<number | undefined>(undefined);
 
   // The lint flags the three setState calls below as "synchronous setState in an effect".
-  // Deliberate, and not the cascading case the rule is aimed at: none of hits, error or
+  // Deliberate, and not the cascading case the rule is aimed at: none of found, error or
   // busy is in this effect's dependencies, so clearing them cannot re-enter it. It is a
   // single extra render on the transition to an empty box, which is what emptying a
   // search field should cost. Deriving the three values instead would trade that render
@@ -23,22 +27,28 @@ export default function SearchView({ enabled = true }: { enabled?: boolean }) {
     const q = query.trim();
     if (!q) {
       // eslint-disable-next-line react-hooks/set-state-in-effect -- see the note above
-      setHits(null);
+      setFound(null);
       setError(null);
       setBusy(false);
       return;
     }
     setBusy(true);
+    // The answer to earlier words may come after the one to these, and is dropped.
+    let asked = true;
     timer.current = window.setTimeout(() => {
-      searchAssets(q)
+      searchAssets(q, LISTED)
         .then((h) => {
-          setHits(h);
+          if (!asked) return;
+          setFound({ words: q, hits: h });
           setError(null);
         })
-        .catch((e) => setError(String(e.message ?? e)))
-        .finally(() => setBusy(false));
+        .catch((e) => asked && setError(String(e.message ?? e)))
+        .finally(() => asked && setBusy(false));
     }, DEBOUNCE_MS);
-    return () => window.clearTimeout(timer.current);
+    return () => {
+      asked = false;
+      window.clearTimeout(timer.current);
+    };
   }, [query]);
 
   const maxScore = hits?.length ? Math.max(...hits.map((h) => h.score)) : 1;
@@ -88,9 +98,9 @@ export default function SearchView({ enabled = true }: { enabled?: boolean }) {
           </svg>
         </span>
         <input
-          autoFocus
           value={query}
           onChange={(e) => setQuery(e.target.value)}
+          aria-label="Search assets and findings"
           placeholder="Search assets & findings - try “log4j”, “PII”, “secret”, a CVE id…"
           className="w-full rounded-xl border border-edge bg-panel shadow-card py-3 pl-10 pr-4 text-sm text-slate-800 placeholder:text-slate-500 outline-hidden transition focus:border-accent focus:ring-2 focus:ring-accent/15"
         />
@@ -102,7 +112,7 @@ export default function SearchView({ enabled = true }: { enabled?: boolean }) {
       </div>
 
       {error && (
-        <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 text-xs text-amber-700">
+        <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 text-xs text-amber-800">
           Search failed: {error}
         </div>
       )}
@@ -111,13 +121,7 @@ export default function SearchView({ enabled = true }: { enabled?: boolean }) {
         <div className="min-h-0 flex-1 overflow-y-auto pr-1">
           {hits.length === 0 ? (
             <div className="rounded-xl border border-edge bg-panel shadow-card p-5 text-sm text-slate-500">
-              No results for <span className="text-slate-700">“{query.trim()}”</span>.
-              <p className="mt-2 text-xs text-slate-500">
-                Full-text search needs the optional OpenSearch index: start it with{" "}
-                <code className="text-slate-700">make up-search</code>, run the backend with{" "}
-                <code className="text-slate-700">OPENSEARCH_URL=http://localhost:9200</code> and re-ingest
-                (<code className="text-slate-700">make seed</code>) so assets get indexed.
-              </p>
+              No results for <span className="text-slate-700">“{found?.words}”</span>.
             </div>
           ) : (
             <ul className="flex flex-col gap-2">
@@ -145,6 +149,11 @@ export default function SearchView({ enabled = true }: { enabled?: boolean }) {
                   </span>
                 </li>
               ))}
+              {hits.length === LISTED && (
+                <li className="px-4 py-2 text-[12px] text-muted">
+                  The {LISTED} best matches. There may be more: add a word to narrow the search.
+                </li>
+              )}
             </ul>
           )}
         </div>

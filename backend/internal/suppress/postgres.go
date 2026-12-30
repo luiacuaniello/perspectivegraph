@@ -3,6 +3,7 @@ package suppress
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -58,15 +59,27 @@ func (p *PGStore) Put(ctx context.Context, r Record) (Record, error) {
 		return Record{}, err
 	}
 
+	names, err := json.Marshal(r.RouteNames)
+	if err != nil {
+		return Record{}, err
+	}
 	const q = `
-		INSERT INTO suppressions (tenant, path_id, reason, owner, note, created_at, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		INSERT INTO suppressions (tenant, path_id, reason, owner, note, created_at, expires_at, route_names)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, NULLIF($8, 'null'))
 		ON CONFLICT (tenant, path_id) DO UPDATE SET
 			reason = EXCLUDED.reason, owner = EXCLUDED.owner, note = EXCLUDED.note,
-			created_at = EXCLUDED.created_at, expires_at = EXCLUDED.expires_at`
-	if _, err := p.db.ExecContext(ctx, q,
-		r.Tenant, r.PathID, string(r.Reason), r.Owner, r.Note, r.CreatedAt, r.ExpiresAt); err != nil {
+			created_at = EXCLUDED.created_at, expires_at = EXCLUDED.expires_at,
+			route_names = COALESCE(EXCLUDED.route_names, suppressions.route_names)
+		RETURNING route_names`
+	var kept sql.NullString // of a path that is gone, what it was called when it was first decided
+	if err := p.db.QueryRowContext(ctx, q,
+		r.Tenant, r.PathID, string(r.Reason), r.Owner, r.Note, r.CreatedAt, r.ExpiresAt, string(names)).Scan(&kept); err != nil {
 		return Record{}, fmt.Errorf("suppress: put %s/%s: %w", r.Tenant, r.PathID, err)
+	}
+	if kept.Valid {
+		if err := json.Unmarshal([]byte(kept.String), &r.RouteNames); err != nil {
+			return Record{}, fmt.Errorf("suppress: put %s/%s: route names: %w", r.Tenant, r.PathID, err)
+		}
 	}
 	return r, nil
 }
@@ -96,7 +109,7 @@ func (p *PGStore) Get(ctx context.Context, tenant, pathID string) (Record, bool,
 		return Record{}, false, errors.New("suppress: store not configured")
 	}
 	const q = `
-		SELECT tenant, path_id, reason, owner, note, created_at, expires_at
+		SELECT tenant, path_id, reason, owner, note, created_at, expires_at, route_names
 		FROM suppressions WHERE tenant = $1 AND path_id = $2`
 	r, err := scanOne(p.db.QueryRowContext(ctx, q, tenantKey(tenant), pathID))
 	switch {
@@ -119,7 +132,7 @@ func (p *PGStore) List(ctx context.Context, tenant string) ([]Record, error) {
 		return nil, errors.New("suppress: store not configured")
 	}
 	const q = `
-		SELECT tenant, path_id, reason, owner, note, created_at, expires_at
+		SELECT tenant, path_id, reason, owner, note, created_at, expires_at, route_names
 		FROM suppressions WHERE tenant = $1 ORDER BY created_at DESC`
 	rows, err := p.db.QueryContext(ctx, q, tenantKey(tenant))
 	if err != nil {
@@ -147,7 +160,7 @@ func (p *PGStore) ActiveSet(ctx context.Context, tenant string) (map[string]Reco
 		return nil, errors.New("suppress: store not configured")
 	}
 	const q = `
-		SELECT tenant, path_id, reason, owner, note, created_at, expires_at
+		SELECT tenant, path_id, reason, owner, note, created_at, expires_at, route_names
 		FROM suppressions
 		WHERE tenant = $1 AND (expires_at IS NULL OR expires_at > now())`
 	rows, err := p.db.QueryContext(ctx, q, tenantKey(tenant))
@@ -178,9 +191,15 @@ func scanRow(row scanner) (Record, error) {
 		r      Record
 		reason string
 		expiry sql.NullTime
+		names  sql.NullString
 	)
-	if err := row.Scan(&r.Tenant, &r.PathID, &reason, &r.Owner, &r.Note, &r.CreatedAt, &expiry); err != nil {
+	if err := row.Scan(&r.Tenant, &r.PathID, &reason, &r.Owner, &r.Note, &r.CreatedAt, &expiry, &names); err != nil {
 		return Record{}, err
+	}
+	if names.Valid {
+		if err := json.Unmarshal([]byte(names.String), &r.RouteNames); err != nil {
+			return Record{}, fmt.Errorf("names on the path %s: %w", r.PathID, err)
+		}
 	}
 	r.Reason = Reason(reason)
 	if expiry.Valid {

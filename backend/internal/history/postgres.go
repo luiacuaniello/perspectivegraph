@@ -21,7 +21,8 @@ import (
 // which pod answered the request. From here, every replica sees the same history.
 //
 // Writes stay best-effort, as they were: history is observability, and an analyzer pass
-// must never fail because a trend point could not be recorded.
+// must never fail because a trend point could not be recorded. ObservePass alone says so: the
+// analyzer tells nobody of a change that is not recorded.
 type PGStore struct {
 	db          *sql.DB
 	now         func() time.Time
@@ -67,7 +68,8 @@ func (p *PGStore) clock(ctx context.Context, tenant string) time.Time {
 	if p.wrote[tenant].Sub(now) > p.sampleEvery {
 		before := now.Add(-time.Microsecond)
 		for _, q := range []string{
-			`UPDATE history_paths SET first_seen = LEAST(first_seen, $2::timestamptz), last_seen = $2::timestamptz
+			`UPDATE history_paths SET first_seen = LEAST(first_seen, $2::timestamptz), last_seen = $2::timestamptz,
+				decided_at = CASE WHEN decided_at = last_seen THEN $2::timestamptz END
 			 WHERE tenant = $1 AND open AND last_seen > $2::timestamptz`,
 			`DELETE FROM history_posture WHERE tenant = $1 AND at > $2::timestamptz`,
 			`DELETE FROM history_calibration WHERE tenant = $1 AND at > $2::timestamptz`,
@@ -89,9 +91,9 @@ func (p *PGStore) clock(ctx context.Context, tenant string) time.Time {
 // It runs in one transaction because a half-recorded pass is worse than an unrecorded
 // one - a path marked resolved while its peers were not would contribute a bogus
 // resolution to the MTTR, which is a number people plan work against.
-func (p *PGStore) ObservePass(tenant string, open []Observation, riskPct float64) {
+func (p *PGStore) ObservePass(tenant string, open []Observation, riskPct float64) error {
 	if p == nil || p.db == nil {
-		return
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), writeTimeout)
 	defer cancel()
@@ -99,12 +101,13 @@ func (p *PGStore) ObservePass(tenant string, open []Observation, riskPct float64
 	now := p.clock(ctx, tenant)
 
 	if err := p.observe(ctx, tenant, open, now); err != nil {
-		// Best-effort by design: observability must not fail an analyzer pass.
-		slog.Warn("history: recording a pass failed", "tenant", tenant, "err", err)
-		return
+		return err
 	}
-	p.samplePosture(ctx, tenant, PosturePoint{At: now, CriticalPaths: exposure(open), RiskPct: riskPct})
+	if riskPct != RiskLater {
+		p.samplePosture(ctx, tenant, PosturePoint{At: now, CriticalPaths: exposure(open), RiskPct: riskPct})
+	}
 	p.forget(ctx, tenant)
+	return nil
 }
 
 func (p *PGStore) observe(ctx context.Context, tenant string, open []Observation, now time.Time) error {
@@ -124,6 +127,7 @@ func (p *PGStore) observe(ctx context.Context, tenant string, open []Observation
 	routes := make([]string, 0, len(open))
 	scores := make([]float64, 0, len(open))
 	legs := make([]string, 0, len(open))
+	decided := make([]bool, 0, len(open))
 	at := make(map[string]int, len(open))
 	var hidden []string
 	for _, o := range open {
@@ -132,30 +136,33 @@ func (p *PGStore) observe(ctx context.Context, tenant string, open []Observation
 			continue
 		}
 		if i, dup := at[o.ID]; dup {
-			routes[i], scores[i], legs[i] = o.Route, o.Score, o.Legs
+			routes[i], scores[i], legs[i], decided[i] = o.Route, o.Score, o.Legs, o.Decided
 			continue
 		}
 		at[o.ID] = len(ids)
 		ids, routes, scores, legs = append(ids, o.ID), append(routes, o.Route), append(scores, o.Score), append(legs, o.Legs)
+		decided = append(decided, o.Decided)
 	}
 	if len(ids) > 0 {
 		// A path that was resolved and is back is a REGRESSION, not a continuation:
 		// first_seen restarts so "open for" reflects this occurrence rather than the
-		// original one months ago, and the reopen is counted.
+		// original one months ago, and the reopen is counted. decided_at is last_seen where the
+		// path was decided on (selectPaths).
 		const q = `
-			INSERT INTO history_paths (tenant, id, route, score, legs, first_seen, last_seen, open, resolved_at, reopens)
-			SELECT $1, u.id, u.route, u.score, u.legs, $6, $6, true, NULL, 0
-			FROM unnest($2::text[], $3::text[], $4::double precision[], $5::text[]) AS u(id, route, score, legs)
+			INSERT INTO history_paths (tenant, id, route, score, legs, decided_at, first_seen, last_seen, open, resolved_at, reopens)
+			SELECT $1, u.id, u.route, u.score, u.legs, CASE WHEN u.decided THEN $7::timestamptz END, $7, $7, true, NULL, 0
+			FROM unnest($2::text[], $3::text[], $4::double precision[], $5::text[], $6::boolean[]) AS u(id, route, score, legs, decided)
 			ON CONFLICT (tenant, id) DO UPDATE SET
 				route = EXCLUDED.route,
 				score = EXCLUDED.score,
 				legs = EXCLUDED.legs,
+				decided_at = EXCLUDED.decided_at,
 				last_seen = EXCLUDED.last_seen,
 				open = true,
 				resolved_at = NULL,
 				first_seen = CASE WHEN history_paths.open THEN history_paths.first_seen ELSE EXCLUDED.first_seen END,
 				reopens = history_paths.reopens + CASE WHEN history_paths.open THEN 0 ELSE 1 END`
-		if _, err := tx.ExecContext(ctx, q, tenant, pq.Array(ids), pq.Array(routes), pq.Array(scores), pq.Array(legs), now); err != nil {
+		if _, err := tx.ExecContext(ctx, q, tenant, pq.Array(ids), pq.Array(routes), pq.Array(scores), pq.Array(legs), pq.Array(decided), now); err != nil {
 			return fmt.Errorf("upsert %d paths: %w", len(ids), err)
 		}
 	}
@@ -163,22 +170,21 @@ func (p *PGStore) observe(ctx context.Context, tenant string, open []Observation
 	// Anything open last pass and absent now is resolved, which is what feeds MTTR. One that a
 	// clock that was ahead opened is not resolved before that.
 	const resolve = `
-		UPDATE history_paths SET open = false, resolved_at = GREATEST(first_seen, $2::timestamptz), legs = NULL
+		UPDATE history_paths SET open = false, resolved_at = GREATEST(first_seen, $2::timestamptz), legs = NULL, decided_at = NULL
 		WHERE tenant = $1 AND open AND NOT (id = ANY($3))
 		RETURNING first_seen, resolved_at`
 	done, err := repaired(tx.QueryContext(ctx, resolve, tenant, now, pq.Array(append(ids, hidden...))))
 	if err != nil {
 		return fmt.Errorf("resolve closed paths: %w", err)
 	}
-	if done.Count > 0 {
-		const count = `
-			INSERT INTO history_repairs (tenant, repairs, seconds) VALUES ($1, $2, $3)
-			ON CONFLICT (tenant) DO UPDATE SET
-				repairs = history_repairs.repairs + EXCLUDED.repairs,
-				seconds = history_repairs.seconds + EXCLUDED.seconds`
-		if _, err := tx.ExecContext(ctx, count, tenant, done.Count, done.Seconds); err != nil {
-			return fmt.Errorf("count %d repairs: %w", done.Count, err)
-		}
+	// Without a repair too: the tenant's row says that a pass of it was recorded (Known).
+	const count = `
+		INSERT INTO history_repairs (tenant, repairs, seconds) VALUES ($1, $2, $3)
+		ON CONFLICT (tenant) DO UPDATE SET
+			repairs = history_repairs.repairs + EXCLUDED.repairs,
+			seconds = history_repairs.seconds + EXCLUDED.seconds`
+	if _, err := tx.ExecContext(ctx, count, tenant, done.Count, done.Seconds); err != nil {
+		return fmt.Errorf("count %d repairs: %w", done.Count, err)
 	}
 	return tx.Commit()
 }
@@ -228,6 +234,22 @@ func (p *PGStore) Open(tenant string) ([]PathRecord, error) {
 		return nil, fmt.Errorf("history: read the open paths: %w", err)
 	}
 	return recs, nil
+}
+
+// Known reports whether a pass of the tenant was ever recorded.
+func (p *PGStore) Known(tenant string) (bool, error) {
+	if p == nil || p.db == nil {
+		return false, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), readTimeout)
+	defer cancel()
+	var known bool
+	err := p.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM history_repairs WHERE tenant = $1)`,
+		tenantKey(tenant)).Scan(&known)
+	if err != nil {
+		return false, fmt.Errorf("history: look for a recorded pass: %w", err)
+	}
+	return known, nil
 }
 
 // SampleTrend records a posture point without touching the path lifecycle, so the
@@ -354,21 +376,22 @@ func (p *PGStore) trim(ctx context.Context, tenant string, s series) {
 }
 
 // Get returns one path's lifecycle record.
-func (p *PGStore) Get(tenant, id string) (PathRecord, bool) {
+func (p *PGStore) Get(tenant, id string) (PathRecord, bool, error) {
 	if p == nil || p.db == nil {
-		return PathRecord{}, false
+		return PathRecord{}, false, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), readTimeout)
 	defer cancel()
 
 	rec, err := scanPath(p.db.QueryRowContext(ctx, selectPaths+` AND id = $2`, tenantKey(tenant), id))
 	if err != nil {
-		if !errors.Is(err, sql.ErrNoRows) {
-			slog.Warn("history: reading a path record failed", "id", id, "err", err)
+		if errors.Is(err, sql.ErrNoRows) {
+			return PathRecord{}, false, nil
 		}
-		return PathRecord{}, false
+		slog.Warn("history: reading a path record failed", "id", id, "err", err)
+		return PathRecord{}, false, fmt.Errorf("history: get %s: %w", id, err)
 	}
-	return rec, true
+	return rec, true, nil
 }
 
 // Trend returns the most recent posture points, oldest first, capped at limit.
@@ -471,9 +494,9 @@ func (p *PGStore) Stats(tenant string) Stats {
 }
 
 // selectPaths reads a tenant's records as scanPath takes them. One an earlier release wrote
-// has no legs.
+// has no legs, and one that it saw last was not decided on: it moves last_seen alone.
 const selectPaths = `
-	SELECT tenant, id, route, score, first_seen, last_seen, open, resolved_at, reopens, COALESCE(legs, '')
+	SELECT tenant, id, route, score, first_seen, last_seen, open, resolved_at, reopens, COALESCE(legs, ''), COALESCE(decided_at = last_seen, false)
 	FROM history_paths WHERE tenant = $1`
 
 func (p *PGStore) records(q, tenant string) ([]PathRecord, error) {
@@ -507,7 +530,7 @@ func scanPath(row rowScanner) (PathRecord, error) {
 		resolved sql.NullTime
 	)
 	if err := row.Scan(&rec.Tenant, &rec.ID, &rec.Route, &rec.Score,
-		&rec.FirstSeen, &rec.LastSeen, &rec.Open, &resolved, &rec.Reopens, &rec.Legs); err != nil {
+		&rec.FirstSeen, &rec.LastSeen, &rec.Open, &resolved, &rec.Reopens, &rec.Legs, &rec.Decided); err != nil {
 		return PathRecord{}, err
 	}
 	rec.FirstSeen = rec.FirstSeen.UTC()

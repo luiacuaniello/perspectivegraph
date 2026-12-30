@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/luiacuaniello/perspectivegraph/internal/httpx"
 )
 
 // The tools are deliberately few. An agent plans better against eight sharp
@@ -42,6 +44,11 @@ func (a *API) query(ctx context.Context, q string, out any) error {
 	if err != nil {
 		return err
 	}
+	at, err := httpx.Address(a.BaseURL)
+	if err != nil {
+		return fmt.Errorf("the engine cannot be reached: %w. Retrying will not help - the address is set where this server is "+
+			"launched (PG_API_URL or --api), so tell the user", err)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.BaseURL+"/graphql", bytes.NewReader(body))
 	if err != nil {
 		return err
@@ -52,8 +59,8 @@ func (a *API) query(ctx context.Context, q string, out any) error {
 	}
 	resp, err := a.HTTP.Do(req)
 	if err != nil {
-		return fmt.Errorf("the engine is unreachable at %s (%w): usually temporary, so retry once - if it fails again "+
-			"every other tool will fail too, and whoever runs this server has to check the engine and its address", a.BaseURL, err)
+		return fmt.Errorf("the engine is unreachable at %s (%s): usually temporary, so retry once - if it fails again "+
+			"every other tool will fail too, and whoever runs this server has to check the engine and its address", at.Scheme+"://"+at.Host, httpx.Reason(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
@@ -163,17 +170,23 @@ func posture(api *API) Tool {
 		Name: "get_posture",
 		Description: "Summarize the environment: how many attack routes are open, how many are runtime-confirmed, " +
 			"how many assets and relationships are mapped, and which sensitive assets an attacker can currently reach. " +
+			"That no route is open is good news only after a search: when `notAllClear` is there, report what it says. " +
 			"Start here to orient before enumerating anything: it also gives the names the other tools take - the " +
 			"sensitive assets routes_to_target accepts and the applications `app` arguments accept.",
 		InputSchema:  obj(map[string]any{}),
 		OutputSchema: postureOutput(),
 		Call: func(ctx context.Context, _ map[string]any) (string, error) {
-			return api.answer(ctx, `{
-              posture { criticalPaths activePaths suppressedPaths runtimeConfirmed kevOnPaths policyViolations nodes edges }
+			var out string
+			err := orOlderEngine("entryPoints crownJewels notAllClear", func(newer string) (err error) {
+				out, err = api.answer(ctx, fmt.Sprintf(`{
+              posture { criticalPaths activePaths suppressedPaths runtimeConfirmed kevOnPaths policyViolations nodes edges %s }
               riskSimulation { anyCompromiseProbability sensitivityLow sensitivityHigh
-                crownJewels { name label compromiseProbability } }
+                crownJewels { id name label compromiseProbability } }
               applications
-            }`)
+            }`, newer))
+				return err
+			})
+			return out, err
 		},
 	}
 }
@@ -187,7 +200,8 @@ func listPaths(api *API) Tool {
 			"estimates, not measurements calibrated against real outcomes - call get_score_trust before presenting any " +
 			"of them as a probability, and prefer the ranking over the absolute values. It returns one page: when " +
 			"`nextOffset` is not null more routes exist, and passing it as `offset` returns the next ones. Routes an " +
-			"analyst has suppressed are listed too, marked `suppressed`.",
+			"analyst has suppressed are listed too, marked `suppressed`. An empty list can also mean that nothing was " +
+			"searched for: see `notAllClear` in get_posture.",
 		InputSchema: obj(map[string]any{
 			"limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 100, "default": 20,
 				"description": "How many routes to return, priority-first."},
@@ -247,20 +261,22 @@ func explainPath(api *API) Tool {
 			if id == "" {
 				return "", fmt.Errorf("path_id is required; get one from list_attack_paths")
 			}
-			// The engine has no route-by-id query, so the ranking is read a page at a time
-			// until the id turns up. The first page is nearly always the only one; the cap
+			// An engine before 1.45.0 has no route-by-id query, so the ranking is read a page at a
+			// time until the id turns up. The first page is nearly always the only one; the cap
 			// keeps an id that does not exist from costing a walk through a huge estate.
 			for page := 0; page < explainMaxPages; page++ {
 				var res struct {
 					AttackPaths []map[string]any `json:"attackPaths"`
 				}
-				err := api.query(ctx, fmt.Sprintf(`{ attackPaths(%s) {
+				err := orOlderEngine("complete toFill", func(newer string) error {
+					return api.query(ctx, fmt.Sprintf(`{ attackPaths(%s) {
               id score scoreUpperBound correlatedHops confidence confidenceLabel posteriorMean scoreCiLow scoreCiHigh
               mixtureScore profileScores { profile prior score }
               priority priorityLabel priorityReason priorityFactors runtimeConfirmed suppressed
               nodes { id name label internetExposed crownJewel severity cvss kev }
               steps { edgeType from to probability weightBasis weightConfidence attack { id name tactic } }
-              remediations { title kind rationale content cut { from to type } } } }`, pageArgs(nil, explainPage, page*explainPage)), &res)
+              remediations { title kind rationale content cut { from to type } %s } } }`, pageArgs(nil, explainPage, page*explainPage), newer), &res)
+				})
 				if err != nil {
 					if page > 0 && isNoPaging(err) {
 						break // an engine too old to page: the first page was all there is to read
@@ -292,9 +308,9 @@ func routesToTarget(api *API) Tool {
 			"traverses removes them all; cutting one that appears in a single route removes one. Each route comes " +
 			"with its hops, ready to hand to simulate_fix. It returns the best `k` and has no further page.",
 		InputSchema: obj(map[string]any{
-			"target": map[string]any{"type": "string", "description": "The sensitive asset to reach, by name or node id: a `name` under get_posture's crownJewels (e.g. 'account-admin (effective)'), or an `id` from search_assets. A target nothing reaches returns an empty list, not an error."},
+			"target": map[string]any{"type": "string", "description": "The sensitive asset to reach, by node id or name: an `id` or `name` under get_posture's crownJewels (e.g. 'account-admin (effective)'), or an `id` from search_assets. An id is exact. A name that several assets have is refused, and the error lists their ids; a name or id that no asset has is refused too. A target nothing reaches returns an empty list, not an error."},
 			"k":      map[string]any{"type": "integer", "minimum": 1, "maximum": 20, "default": 5, "description": "How many distinct routes to return, best first. Fewer routes come back when fewer exist."},
-			"from":   map[string]any{"type": "string", "description": "Optional entry point to start from, by name or node id. Omit to consider every internet-exposed entry point."},
+			"from":   map[string]any{"type": "string", "description": "Optional entry point to start from, by node id (exact) or by a name that only one asset has. Omit to consider every internet-exposed entry point."},
 		}, "target"),
 		OutputSchema: routesOutput(),
 		Call: func(ctx context.Context, args map[string]any) (string, error) {
@@ -307,8 +323,8 @@ func routesToTarget(api *API) Tool {
 			if f, ok := args["from"].(string); ok && f != "" {
 				from = fmt.Sprintf(", from: %s", jsonString(f))
 			}
-			// No priority: the engine computes it for the ranked routes only, and here it
-			// would come back 0 on every route. The hops are asked for instead, because an
+			// No priority: only the ranked routes have one, and an engine before 1.45.0
+			// answers 0 for every route here. The hops are asked for instead, because an
 			// alternate route cannot be handed to explain_attack_path - see routesOutput.
 			q := fmt.Sprintf(`{ kShortestPaths(target: %s, k: %d%s) {
               id score nodes { name label }
@@ -321,9 +337,10 @@ func routesToTarget(api *API) Tool {
 func listFixes(api *API) Tool {
 	return Tool{
 		Name: "list_fixes",
-		Description: "Return the remediation plan: the fewest changes that remove the most risk, choke points first, each " +
-			"with the share of critical-path risk it eliminates and how many routes it cuts. This is usually the right " +
-			"answer to 'what should we do' - a hundred routes typically collapse into a handful of changes.",
+		Description: "Return the remediation plan: the fewest changes that touch the most risk, choke points first, each " +
+			"with how many open routes it cuts, the share of the risk on them, and how many routes are left open after it. " +
+			"This is usually the right answer to 'what should we do' - a hundred routes typically collapse into a handful " +
+			"of changes. A suppressed route has no change here.",
 		InputSchema: obj(map[string]any{
 			"app": map[string]any{"type": "string", "description": appParam},
 		}),
@@ -336,8 +353,13 @@ func listFixes(api *API) Tool {
 			// verification is omitted on purpose: proving each fix re-runs a full
 			// simulation per fix, which is minutes on a real estate. simulate_fix
 			// does that for ONE change, when the agent actually wants the proof.
-			return api.answer(ctx, fmt.Sprintf(`{ remediationPlan%s {
-              title kind filename rationale pathCount riskCovered coveragePct } }`, scope))
+			var out string
+			err := orOlderEngine("openAfter complete toFill", func(newer string) (err error) {
+				out, err = api.answer(ctx, fmt.Sprintf(`{ remediationPlan%s {
+              title kind filename rationale pathCount riskCovered coveragePct %s } }`, scope, newer))
+				return err
+			})
+			return out, err
 		},
 	}
 }
@@ -356,8 +378,8 @@ func simulateFix(api *API) Tool {
 				"type": "array", "minItems": 1, "maxItems": 20,
 				"description": "Relationships to remove. Take each from a step of explain_attack_path (its from/to), or pass the `cut` of one of that route's remediations as it is.",
 				"items": obj(map[string]any{
-					"from": map[string]any{"type": "string", "description": "Where the relationship starts: the `from` of a step in explain_attack_path (a node id or name)."},
-					"to":   map[string]any{"type": "string", "description": "Where the relationship ends: the `to` of the same step (a node id or name)."},
+					"from": map[string]any{"type": "string", "description": "Where the relationship starts: the `from` of a step in explain_attack_path, a node id, which is exact. A name works when only one asset has it; one that several have is refused, and the error lists their ids."},
+					"to":   map[string]any{"type": "string", "description": "Where the relationship ends: the `to` of the same step, a node id, or a name that only one asset has."},
 					"type": map[string]any{"type": "string", "description": "Optional relationship type to cut: the step's `edgeType`, e.g. EXPOSES or HAS_PERMISSION. Omit to cut every relationship from `from` to `to`."},
 				}, "from", "to"),
 			},
@@ -504,6 +526,18 @@ func pageArgs(args map[string]any, limit, offset int) string {
 		parts = append(parts, fmt.Sprintf("app: %s", jsonString(a)))
 	}
 	return strings.Join(parts, ", ")
+}
+
+// orOlderEngine asks with the newer fields, and once more without any when the engine does not
+// know one of them: it refuses the whole query for that.
+func orOlderEngine(newer string, ask func(newer string) error) error {
+	err := ask(newer)
+	for _, field := range strings.Fields(newer) {
+		if err != nil && strings.Contains(err.Error(), `Cannot query field "`+field+`"`) {
+			return ask("")
+		}
+	}
+	return err
 }
 
 // isNoPaging recognises an engine that predates the offset argument.

@@ -2,7 +2,9 @@ package validation
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -202,6 +204,31 @@ func TestLegacyFileLoadsAndMigratesOnFirstWrite(t *testing.T) {
 	}
 }
 
+// 1.44.1 kept each report of a missed route, and these are the lines it wrote for two of one route,
+// the second of them deleted. A log that is read back must not lose the first.
+func TestALogOfAnEarlierReleaseKeepsItsMissedRoutes(t *testing.T) {
+	log := logMagicV2 + "\n"
+	for _, line := range []string{
+		`{"op":"put","rec":{"id":"vd-23d80969c027","tenant":"default","outcome":"missed","source":"bas","route":"web -\u003e db","tested_at":"2026-12-30T19:28:16.449614Z"}}`,
+		`{"op":"put","rec":{"id":"vd-77b6ca869864","tenant":"default","outcome":"missed","source":"bas","route":"web -\u003e db","tested_at":"2026-12-30T19:28:16.453659Z"}}`,
+		`{"op":"del","tenant":"default","id":"vd-77b6ca869864"}`,
+	} {
+		log += base64.StdEncoding.EncodeToString([]byte(line)) + "\n"
+	}
+	path := filepath.Join(t.TempDir(), "v.log")
+	if err := os.WriteFile(path, []byte(log), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, _ := s.List(context.Background(), "default")
+	if m, _ := s.Metrics(context.Background(), "default"); len(list) != 1 || list[0].ID != "vd-23d80969c027" || m.Missed != 1 {
+		t.Errorf("the log has %+v and counts %d missed, want the first report and 1", list, m.Missed)
+	}
+}
+
 // Compaction has to actually run, or replay cost grows without bound even though each
 // individual write is cheap.
 func TestLogCompactsAsItGrows(t *testing.T) {
@@ -236,26 +263,46 @@ func TestLogCompactsAsItGrows(t *testing.T) {
 // A crash during an append leaves a partial final line. That event never completed, so
 // dropping it is correct - and the records before it must survive.
 func TestTornFinalLineIsTolerated(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "v.log")
-	s, err := New(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mustPut(t, s, rec("ap-1", Confirmed))
-	mustPut(t, s, rec("ap-2", Confirmed))
+	const half = "dGhpcyBpcyBhIHRvcn"
+	for name, torn := range map[string]func(log string) string{
+		"half a line":              func(log string) string { return log + half },
+		"all but the last newline": func(log string) string { return strings.TrimSuffix(log, "\n") },
+		"half a line that an earlier release wrote on to": func(log string) string { return log + half + "dGhlIG5leHQgb25l\n" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "v.log")
+			s, err := New(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mustPut(t, s, rec("ap-1", Confirmed))
+			mustPut(t, s, rec("ap-2", Confirmed))
 
-	b, _ := os.ReadFile(path)
-	if err := os.WriteFile(path, append(b, []byte("dGhpcyBpcyBhIHRvcn")...), 0o600); err != nil {
-		t.Fatal(err)
-	}
+			if err := os.WriteFile(path, []byte(torn(string(mustRead(t, path)))), 0o600); err != nil {
+				t.Fatal(err)
+			}
 
-	reloaded, err := New(path)
-	if err != nil {
-		t.Fatalf("a torn tail made the whole store unreadable: %v", err)
-	}
-	if got := lenOf(reloaded.List(context.Background(), "acme")); got != 2 {
-		t.Fatalf("recovered %d records after a torn tail, want 2", got)
+			reloaded, err := New(path)
+			if err != nil {
+				t.Fatalf("a torn tail made the whole store unreadable: %v", err)
+			}
+			if got := lenOf(reloaded.List(context.Background(), "acme")); got != 2 {
+				t.Fatalf("recovered %d records after a torn tail, want 2", got)
+			}
+
+			// The next one is not written on to what is left of the line: it would be lost with it, and
+			// with one more after it the log would be refused at the next start.
+			for i, id := range []string{"ap-3", "ap-4"} {
+				mustPut(t, reloaded, rec(id, Confirmed))
+				again, err := New(path)
+				if err != nil {
+					t.Fatalf("the log is unreadable after %d more: %v", i+1, err)
+				}
+				if got := lenOf(again.List(context.Background(), "acme")); got != 3+i {
+					t.Errorf("%d more were recorded, and %d are there after a restart, want %d", i+1, got, 3+i)
+				}
+			}
+		})
 	}
 }
 
@@ -281,6 +328,102 @@ func TestMidFileCorruptionIsAnError(t *testing.T) {
 
 	if _, err := New(path); err == nil {
 		t.Fatal("a corrupted line in the middle of the log loaded silently")
+	}
+}
+
+// away takes the directory of a store away and leaves a file in its place, so that nothing can
+// be written there, by root either. What it returns brings the directory back.
+func away(t *testing.T, dir string) (back func()) {
+	t.Helper()
+	if err := errors.Join(os.Rename(dir, dir+".away"), os.WriteFile(dir, nil, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		t.Helper()
+		if err := errors.Join(os.Remove(dir), os.Rename(dir+".away", dir)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A verdict that cannot be written is refused, and does not count. It used to count from then
+// on, though its sender was told that it had failed, until a restart took it back in silence.
+func TestAVerdictThatCannotBeSavedDoesNotCount(t *testing.T) {
+	ctx := context.Background()
+	for name, first := range map[string][]Record{
+		"a new store": nil, "a log": {rec("ap-1", Confirmed), rec("ap-2", Confirmed)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "stores")
+			path := filepath.Join(dir, "v.log")
+			s, err := New(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range first {
+				mustPut(t, s, r)
+			}
+			held := func() string {
+				list, _ := s.List(ctx, "acme")
+				b, _ := json.Marshal(list)
+				return string(b)
+			}
+			before := held()
+			if len(first) == 0 {
+				if err := os.Mkdir(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			back := away(t, dir)
+			for range 2 {
+				if _, err := s.Put(ctx, rec("ap-1", Refuted)); err == nil || !strings.Contains(err.Error(), path) {
+					t.Errorf("a verdict with nowhere to go: %v, want an error that names %s", err, path)
+				}
+			}
+			if list, _ := s.List(ctx, "acme"); len(list) > 0 {
+				if err := s.Delete(ctx, "acme", list[0].ID); err == nil || errors.Is(err, ErrNotFound) {
+					t.Errorf("deleting one: %v, want the store's error", err)
+				}
+			}
+			if got := held(); got != before {
+				t.Errorf("after the refusals the store holds\n%s\nwant what it held:\n%s", got, before)
+			}
+
+			// The next one that can be written is saved with everything that was in force.
+			back()
+			mustPut(t, s, rec("ap-3", Partial))
+			after := held()
+			if s, err = New(path); err != nil {
+				t.Fatal(err)
+			}
+			if got := held(); got != after || strings.Contains(got, string(Refuted)) || strings.Count(got, `"id"`) != len(first)+1 {
+				t.Errorf("after a restart the store holds\n%s\nand held\n%s", got, after)
+			}
+		})
+	}
+}
+
+// Shortening the log is housekeeping. When it fails the verdict that set it off is saved all
+// the same, and its sender used to be told that it was not.
+func TestAVerdictIsSavedThoughTheLogCannotBeShortened(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v.log")
+	sealer := &failAfterSealer{n: 1 << 20}
+	s, err := New(path, WithSealer(sealer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for s.logEvents <= compactThreshold(1)-1 {
+		mustPut(t, s, rec("ap-1", Confirmed))
+	}
+	sealer.n = 1 // the verdict itself, and not the rewrite it sets off
+	last := mustPut(t, s, rec("ap-1", Refuted))
+	sealer.n = 1 << 20
+	if s, err = New(path, WithSealer(sealer)); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok, _ := s.Get(context.Background(), "acme", "ap-1"); !ok || got.ID != last.ID {
+		t.Errorf("after a restart the verdict is %+v (found %v), want the last one", got, ok)
 	}
 }
 

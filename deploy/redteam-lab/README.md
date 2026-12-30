@@ -11,8 +11,8 @@ repository touches AWS on its own.
 When this was written, the premise was that refuting the engine required standing up
 deliberately vulnerable environments. That turned out to be mostly wrong. AWS's own
 policy evaluator, `iam:SimulatePrincipalPolicy`, is a **dry run**: it answers "would this
-be allowed" while applying the SCPs, permission boundaries and condition keys the
-engine's own reader skips - for free, creating nothing, with no exploitable
+be allowed" while applying the SCPs and permission boundaries, and naming the condition
+keys, that the engine's own reader skips - for free, creating nothing, with no exploitable
 infrastructure anywhere. Two of the axes below already have working labs that cost
 nothing, and one of them found a real bug.
 
@@ -24,7 +24,7 @@ So the honest status of the seven randomization axes is:
 | Permission boundary | **covered, free** | `make boundary-lab-aws` - this is the one that produced the engine's first genuine false positive; the engine now evaluates boundaries and the lab is its regression test. |
 | Real privesc primitive | **covered, free** | `make redteam-aws` - the oracle answers both ways, so precision over escalation claims is an uncensored measurement. |
 | Resource scoping (`*` / single) | **covered, free** | `perspectivegraph redteam -principal <arn> -resource <arn>` puts the question to AWS over one resource instead of `*`. Without it a resource-scoped grant answers `implicitDeny` and is indistinguishable from no grant, so `-compare` reports the engine's `resource_scoped` claim as *unsettled* rather than refuting a question nobody asked. |
-| Condition keys | **half covered, free** | The oracle no longer mistakes them for refusals: an `implicitDeny` carrying `MissingContextValues` is reported as unsettled, names the keys, and is excluded from the calibration set. *Settling* one - passing `--context-entries` - is deliberately not built: whether an `aws:SourceIp` or MFA condition holds is a fact about the attacker, not a judgement the oracle should make for you. |
+| Condition keys | **half covered, free** | The oracle no longer mistakes them for refusals: an `implicitDeny` carrying `MissingContextValues` is reported as unsettled, names the keys, and is excluded from the calibration set. *Settling* one - passing `--context-entries` - is deliberately not built: whether an `aws:SourceIp` or MFA condition holds is a fact about the attacker, not a judgement the oracle should make for you. The one exception is `iam:PassedToService`, whose value the technique decides: there the oracle asks again with it. |
 | SCP on the OU | **blocked on cost, not on code** | Requires AWS Organizations. Enabling it on a free-tier account forfeits the credits immediately, so this waits for an account where that does not matter. |
 | IMDS posture (v1/v2) | **genuinely needs this lab** | Distinguishing p≈0.9 from p≈0.6 on the ASSUMES hop needs a real instance and a real SSRF. No API can settle "did the attacker get code execution". |
 
@@ -78,9 +78,10 @@ of each hop is recorded too, so a bias can be traced to the kind of evidence beh
 **How many.** At least 40 settled outcomes, at least 10 of them confirmed and 10 refuted. The
 engine's own floors are lower, and are floors against fitting noise rather than targets: it
 gives no calibration verdict below 8 settled outcomes, no discrimination (AUC) verdict below
-10 per class, and below 20 it tests the isotonic recalibration by leaving out one outcome at
-a time, while the per-provenance one is measured on the outcomes it was fitted to. If a lab
-yields fewer outcomes than planned, the report says so rather than stretching them.
+10 per class, no advice to correct the scores per provenance below 30, and below 20 it tests
+both recalibrations, the isotonic one and the one per provenance, by leaving out one outcome at
+a time. If a lab yields fewer outcomes than planned, the report says so rather than stretching
+them.
 
 **Corrections are graded out of sample.** A correction fitted on outcomes - per provenance,
 isotonic or Platt - is evaluated only on outcomes it was not fitted to.

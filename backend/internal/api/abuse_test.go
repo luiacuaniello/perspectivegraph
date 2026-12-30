@@ -15,7 +15,7 @@ import (
 // A2: a signed export carries a detached Ed25519 signature a consumer verifies
 // with the published public key.
 func TestExportIsSignedAndVerifiable(t *testing.T) {
-	a, _ := testAPI(t)
+	a := seededAPI(t)
 	signer, err := exportsign.New(strings.Repeat("ab", 32))
 	if err != nil {
 		t.Fatal(err)
@@ -43,9 +43,12 @@ func TestExportIsSignedAndVerifiable(t *testing.T) {
 
 // Unsigned export (no signer) carries no signature header.
 func TestExportUnsignedByDefault(t *testing.T) {
-	a, _ := testAPI(t)
+	a := seededAPI(t)
 	rw := httptest.NewRecorder()
 	a.exportOSCAL(rw, httptest.NewRequest("GET", "/export/oscal", nil).WithContext(viewerCtx()))
+	if rw.Code != 200 {
+		t.Fatalf("the export answered %d: %s", rw.Code, rw.Body)
+	}
 	if h := rw.Header().Get("X-PerspectiveGraph-Signature"); h != "" {
 		t.Fatalf("unsigned export should have no signature header, got %q", h)
 	}

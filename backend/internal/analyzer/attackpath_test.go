@@ -340,6 +340,59 @@ func everyRoute(snap graph.Snapshot) []graph.RawPath {
 	return out
 }
 
+// A control and what it protects are drawn together, and that is no way in. A firewall facing
+// the internet was an entry to all there is behind the weakness it protects, so describing it
+// raised the risk.
+func TestAControlIsNoWayIn(t *testing.T) {
+	ctx := context.Background()
+	bare := graph.Snapshot{
+		Nodes: []ontology.Node{
+			{ID: "lb", Label: ontology.LabelLoadBalancer, Properties: map[string]any{ontology.PropInternetExposed: true}},
+			{ID: "web", Label: ontology.LabelContainer},
+			{ID: "cve", Label: ontology.LabelCVE},
+			{ID: "orders", Label: ontology.LabelDatabase, Properties: map[string]any{ontology.PropCrownJewel: true}},
+		},
+		Edges: []ontology.Edge{
+			{Type: ontology.EdgeRoutesTo, From: "lb", To: "web", ExploitProbability: 0.9},
+			{Type: ontology.EdgeAffects, From: "web", To: "cve", ExploitProbability: 0.2},
+			{Type: ontology.EdgeExploits, From: "cve", To: "orders", ExploitProbability: 0.6},
+		},
+	}
+	waf := ontology.Node{ID: "waf", Label: ontology.LabelLoadBalancer, Properties: map[string]any{ontology.PropInternetExposed: true}}
+	guarded := graph.Snapshot{
+		Nodes: append(slices.Clone(bare.Nodes), waf, ontology.Node{ID: "agent", Label: ontology.LabelContainer}),
+		Edges: append(slices.Clone(bare.Edges),
+			ontology.Edge{Type: ontology.EdgeMitigates, From: "waf", To: "cve", ExploitProbability: 0.9},
+			ontology.Edge{Type: ontology.EdgeRoutesTo, From: "web", To: "agent", ExploitProbability: 0.9}, // beside the workload
+			ontology.Edge{Type: ontology.EdgeMitigates, From: "agent", To: "cve", ExploitProbability: 0.9}),
+	}
+	want := jsonOf(t, FindCriticalPaths(bare))
+	if got := jsonOf(t, FindCriticalPaths(guarded)); got != want {
+		t.Errorf("with the controls the search lists\n%s\nwant what there is without them\n%s", got, want)
+	}
+	if got := jsonOf(t, rankRawPaths(everyRoute(guarded), nil)); got != want {
+		t.Errorf("of what the database's path finder lists\n%s\nwant\n%s", got, want)
+	}
+	if ways, err := KShortestToTarget(ctx, guarded, "", "orders", 10); err != nil || len(ways) != 1 {
+		t.Errorf("%d ways to the asset (%v), want one", len(ways), err)
+	}
+	risk := func(snap graph.Snapshot) float64 {
+		sim, err := SimulateRisk(ctx, snap, 2000, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sim.AnyCompromiseProbability
+	}
+	if before, after := risk(bare), risk(guarded); after != before {
+		t.Errorf("the controls move the risk from %v to %v", before, after)
+	}
+	// A route an earlier release listed over a control is closed, not hidden behind another.
+	old := legsOf(AttackPath{Nodes: []ontology.Node{waf, bare.Nodes[2], bare.Nodes[3]}})
+	if openIn(guarded, map[string]string{"old": old})["old"] {
+		t.Error("a route over a control counts as open")
+	}
+}
+
 // halfOf is a decision on about half of the routes there are, whether a pass lists them or not.
 func halfOf(routes []graph.RawPath) map[string]bool {
 	decided := map[string]bool{}

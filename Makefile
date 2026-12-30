@@ -59,8 +59,9 @@ demo-run:
 	  -d '{"query":"{ attackPaths(limit:1){ priorityLabel priority score runtimeConfirmed nodes{ name label } remediations{ title kind filename } } }"}' \
 	  | jq '.data.attackPaths[0]'
 	@echo ""
-	@echo "→ Open the dashboard: http://localhost:3000  (see the kill chain, then click 'Open fix PR')"
-	@echo "  Make the fix a REAL pull request: set GITHUB_TOKEN on a sandbox repo - see docs/manual/ci-gate.md."
+	@echo "→ Open the dashboard: http://localhost:3000  (see the kill chain, then the generated file under Fix)"
+	@echo "  'Open fix PR' makes that file a pull request. It needs GITHUB_TOKEN, REPO_ALLOWLIST and a path"
+	@echo "  through something reported with ?slug= - see docs/manual/ci-gate.md."
 	@echo ""
 	@echo "  The 'Accuracy' view reads 'insufficient data' on purpose: no outcomes have been"
 	@echo "  recorded, so the scores are estimates, and the page says so instead of inventing"
@@ -335,7 +336,7 @@ validate-harness-aws:
 validate-aws:
 	@bash scripts/validate-aws-readonly.sh
 
-## redteam-aws: grade the engine's privilege-escalation claims against AWS's OWN policy evaluator (iam:SimulatePrincipalPolicy) - the one authority independent of the engine that produced the scores. FREE and READ-ONLY: every check is a dry run, nothing is created, and no vulnerable infrastructure is needed. Unlike the engine's own policy reader, the simulation applies service control policies, permission boundaries and condition keys - so a principal the engine calls escalating but a boundary actually stops comes back DENIED, a genuine false positive found without exploiting anything. PRINCIPAL=<arn> settles one (comma-separated for several); default asks about the account's roles, the first 200 of them, and LIMIT=0 about all. COMPARE=1 also runs the ENGINE over the same account and exits non-zero wherever the two disagree - each disagreement is a false positive or a miss - or when a role was left out. Exits non-zero too when AWS did not answer. ROLE_ARN=<arn> assumes a read-only role first. Uses the AWS credentials of your shell, or those of PROFILE=<name>, in REGION=<region> (default eu-north-1). Needs iam:SimulatePrincipalPolicy (+ iam:ListRoles for the sweep, and the connector's read-only grant for COMPARE).
+## redteam-aws: grade the engine's privilege-escalation claims against AWS's OWN policy evaluator (iam:SimulatePrincipalPolicy) - the one authority independent of the engine that produced the scores. FREE and READ-ONLY: every check is a dry run, nothing is created, and no vulnerable infrastructure is needed. Unlike the engine's own policy reader, the simulation applies service control policies and permission boundaries - so a principal the engine calls escalating but a boundary actually stops comes back DENIED, a genuine false positive found without exploiting anything. A permission that depends on a condition of the role's own policies (MFA, a source address) comes back unsettled; a refusal by the organisation's policies is marked, because AWS does not report their conditions. PRINCIPAL=<arn> settles one (comma-separated for several); default asks about the account's roles, the first 200 of them, and LIMIT=0 about all. COMPARE=1 also runs the ENGINE over the same account and exits non-zero wherever the two disagree - each disagreement is a false positive or a miss - or when a role was left out. Exits non-zero too when AWS did not answer. ROLE_ARN=<arn> assumes a read-only role first. Uses the AWS credentials of your shell, or those of PROFILE=<name>, in REGION=<region> (default eu-north-1). Needs iam:SimulatePrincipalPolicy (+ iam:ListRoles for the sweep, and the connector's read-only grant for COMPARE).
 redteam-aws:
 	cd backend && $(if $(PROFILE),AWS_PROFILE=$(PROFILE)) $(GO) run ./cmd/perspectivegraph redteam \
 	  -region $(or $(REGION),$(AWS_REGION),eu-north-1) \

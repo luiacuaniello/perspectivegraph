@@ -54,7 +54,9 @@ it on your machine.
 
 You don't need to deploy anything for this. A single binary asks AWS's own policy evaluator
 which of your roles can end up as administrator, taking into account the service control
-policies, permission boundaries and condition keys that reading the policies alone would miss.
+policies and permission boundaries that reading the policies alone would miss. A permission that
+depends on a condition of the role's own policies, such as MFA or a source address, comes back as
+unsettled.
 This is the build for a Mac with Apple silicon. For another system, put `linux_amd64`,
 `linux_arm64` or `darwin_amd64` in place of `darwin_arm64`:
 

@@ -177,6 +177,9 @@ type field struct {
 	bytes []byte
 }
 
+// signed is a number that may be below zero, which protobuf writes as the uint64 with its bits.
+func (f field) signed() int64 { return int64(f.u) } // #nosec G115
+
 func fields(b []byte) ([]field, error) {
 	var out []field
 	for len(b) > 0 {
@@ -359,11 +362,11 @@ func decodeSpan(b []byte) (Span, error) {
 		case 5:
 			s.Name = string(f.bytes)
 		case 6:
-			s.Kind = int(f.u)
+			s.Kind = int(f.signed())
 		case 7:
-			s.Start = time.Unix(0, int64(f.u))
+			s.Start = time.Unix(0, f.signed())
 		case 8:
-			s.End = time.Unix(0, int64(f.u))
+			s.End = time.Unix(0, f.signed())
 		case 9:
 			k, v, err := decodeKeyValue(f.bytes)
 			if err != nil {
@@ -392,13 +395,13 @@ func decodeSpan(b []byte) (Span, error) {
 					if err := expect("Status", sf, protowire.VarintType); err != nil {
 						return Span{}, err
 					}
-					s.StatusCode = int(sf.u)
+					s.StatusCode = int(sf.signed())
 				default:
 					return Span{}, fmt.Errorf("unexpected field %d in Status", sf.num)
 				}
 			}
 		case 16:
-			s.Flags = uint32(f.u)
+			s.Flags = uint32(f.u) // #nosec G115 -- a fixed32 on the wire
 		}
 	}
 	return s, nil
@@ -416,7 +419,7 @@ func decodeEvent(b []byte) (Event, error) {
 			if err := expect("Event", f, protowire.Fixed64Type); err != nil {
 				return Event{}, err
 			}
-			e.At = time.Unix(0, int64(f.u))
+			e.At = time.Unix(0, f.signed())
 		case 2:
 			if err := expect("Event", f, protowire.BytesType); err != nil {
 				return Event{}, err
@@ -478,7 +481,7 @@ func decodeKeyValue(b []byte) (string, any, error) {
 			case 2:
 				value = v.u != 0
 			case 3:
-				value = int64(v.u)
+				value = v.signed()
 			}
 			set = true
 		default:

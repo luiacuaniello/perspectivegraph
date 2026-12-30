@@ -50,6 +50,16 @@ type originKey struct{ source, scope string }
 
 type origins map[originKey]time.Time
 
+// from reports whether one of them is of source.
+func (os origins) from(source string) bool {
+	for k := range os {
+		if k.source == source {
+			return true
+		}
+	}
+	return false
+}
+
 // claimKey names a claim: a property of a node (graph.ClaimKeys).
 type claimKey struct{ node, key string }
 
@@ -124,7 +134,7 @@ func (s *Store) upsertBatchLocked(nodes []ontology.Node, edges []ontology.Edge, 
 		return false
 	}
 	for _, n := range nodes {
-		claims := graph.ClaimKeys(n.Properties)
+		claims, noes := graph.ClaimKeys(n.Properties)
 		if stored, ok := s.nodes[n.ID]; ok && o != nil {
 			n = graph.Fill(stored, n, late(s.nodeOrigins[n.ID]), func(key string) bool {
 				return late(s.claimOrigins[claimKey{n.ID, key}])
@@ -133,6 +143,11 @@ func (s *Store) upsertBatchLocked(nodes []ontology.Node, edges []ontology.Edge, 
 		s.upsertNodeLocked(n)
 		if o != nil {
 			note(s.nodeOrigins, n.ID, *o)
+			for _, key := range noes {
+				if s.claimOrigins[claimKey{n.ID, key}].from(o.Source) {
+					claims = append(claims, key)
+				}
+			}
 			for _, key := range claims {
 				note(s.claimOrigins, claimKey{n.ID, key}, *o)
 			}

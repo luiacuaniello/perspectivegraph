@@ -12,7 +12,8 @@ import { techniqueCounts } from "./techniques";
 
 const SHOWN = 5;
 
-export default function AttackTechniques({ paths, openRoutes }: { paths: AttackPath[]; openRoutes: number }) {
+// more says that openRoutes is not all of them: there can be others that the page does not have.
+export default function AttackTechniques({ paths, openRoutes, more }: { paths: AttackPath[]; openRoutes: number; more?: boolean }) {
   const [all, setAll] = useState(false);
   const counts = techniqueCounts(paths);
   if (counts.length === 0) return null;
@@ -46,7 +47,7 @@ export default function AttackTechniques({ paths, openRoutes }: { paths: AttackP
         ))}
       </ol>
       <div className="mt-2 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-[12px] text-muted">
-        {paths.length < openRoutes ? <span>Across the top {paths.length} of {openRoutes} open routes.</span> : <span />}
+        {more || paths.length < openRoutes ? <span>Across the top {paths.length}{!more && ` of ${openRoutes}`} open routes.</span> : <span />}
         {counts.length > SHOWN && (
           <button type="button" onClick={() => setAll((v) => !v)} className="text-slate-500 transition hover:text-slate-700">
             {all ? "Show fewer" : `Show all ${counts.length}`}

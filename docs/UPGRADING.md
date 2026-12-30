@@ -48,6 +48,7 @@ start, and who can reach it:
 - [`verify-audit` fails for a log that is missing or empty](#verify-audit-fails-for-a-log-that-is-missing-or-empty)
 - [The backend's JSON log has no drawings in it](#the-backends-json-log-has-no-drawings-in-it)
 - [The single-VM recipe: less log, no dump for a restart, and two things to add](#the-single-vm-recipe-less-log-no-dump-for-a-restart-and-two-things-to-add)
+- [Single VM: Caddy is built with OpenTelemetry 1.48.0](#single-vm-caddy-is-built-with-opentelemetry-1480)
 - [`redteam` fails when it could not check, and says what it left out](#redteam-fails-when-it-could-not-check-and-says-what-it-left-out)
 - [The labs: your shell's AWS profile, and an answer on what is left](#the-labs-your-shells-aws-profile-and-an-answer-on-what-is-left)
 - [The calibration self-test leaves the engine's verdicts alone](#the-calibration-self-test-leaves-the-engines-verdicts-alone)
@@ -88,6 +89,63 @@ after the upgrade:
 - [The history keeps the last 10,000 closed paths of a tenant](#the-history-keeps-the-last-10000-closed-paths-of-a-tenant)
 - [A restart with the graph in memory resolves no path](#a-restart-with-the-graph-in-memory-resolves-no-path)
 - [`ANALYZER_MAX_HOPS` limits the search in the database only](#analyzer_max_hops-limits-the-search-in-the-database-only)
+
+**The dashboard, what people decide in it, and who is told:**
+
+- [Today gives an all-clear only after a search](#today-gives-an-all-clear-only-after-a-search)
+- [The dashboard says when the analysis has stopped](#the-dashboard-says-when-the-analysis-has-stopped)
+- [A store that cannot be read no longer empties the dashboard](#a-store-that-cannot-be-read-no-longer-empties-the-dashboard)
+- [Limited to some applications: the risk and the count of violations are your own](#limited-to-some-applications-the-risk-and-the-count-of-violations-are-your-own)
+- [The list of attack paths goes past the first 100](#the-list-of-attack-paths-goes-past-the-first-100)
+- [A decision stays with the path it was made on](#a-decision-stays-with-the-path-it-was-made-on)
+- [Triage on a line of the list holds for 30 days](#triage-on-a-line-of-the-list-holds-for-30-days)
+- [A decision that cannot be saved is refused, and changes nothing](#a-decision-that-cannot-be-saved-is-refused-and-changes-nothing)
+- [Suppressions, tickets and verdicts refuse what cannot be meant](#suppressions-tickets-and-verdicts-refuse-what-cannot-be-meant)
+- [Today lists the open tickets, and marks those whose path is gone](#today-lists-the-open-tickets-and-marks-those-whose-path-is-gone)
+- [A ticket says whether the tracker took it](#a-ticket-says-whether-the-tracker-took-it)
+- [A drift alert that was refused is sent again, and a path that opened during a restart is told](#a-drift-alert-that-was-refused-is-sent-again-and-a-path-that-opened-during-a-restart-is-told)
+- [Comments and statuses on pull requests no longer hold up the analysis](#comments-and-statuses-on-pull-requests-no-longer-hold-up-the-analysis)
+- [A path that starts from leaked credentials says so](#a-path-that-starts-from-leaked-credentials-says-so)
+- [The reason of a likely route no longer says "on evidence"](#the-reason-of-a-likely-route-no-longer-says-on-evidence)
+- [The policy violations name every asset](#the-policy-violations-name-every-asset)
+- [`MITIGATES` is drawn, not walked](#mitigates-is-drawn-not-walked)
+- [A name that several assets have is refused, with their ids](#a-name-that-several-assets-have-is-refused-with-their-ids)
+- [`kShortestPaths` gives no priority to a route that is in no ranking](#kshortestpaths-gives-no-priority-to-a-route-that-is-in-no-ranking)
+
+**The generated fixes.** Take the new files in place of those you applied:
+
+- [The generated NetworkPolicy selects the pods of the workload](#the-generated-networkpolicy-selects-the-pods-of-the-workload)
+- [The fix for an IAM escalation denies the actions that the engine found](#the-fix-for-an-iam-escalation-denies-the-actions-that-the-engine-found)
+- [Roles of a Kubernetes cluster get a fix for the cluster](#roles-of-a-kubernetes-cluster-get-a-fix-for-the-cluster)
+- [A generated fix says when it is a draft](#a-generated-fix-says-when-it-is-a-draft)
+- [Generated fixes have new titles and file names](#generated-fixes-have-new-titles-and-file-names)
+- [The remediation plan leaves out suppressed paths, and says what stays open](#the-remediation-plan-leaves-out-suppressed-paths-and-says-what-stays-open)
+- ["Open fix PR" can be pressed again](#open-fix-pr-can-be-pressed-again)
+
+**What you tested, and how accurate the scores are:**
+
+- [A verdict on the asset moves no route](#a-verdict-on-the-asset-moves-no-route)
+- [Precision and recall count each test once](#precision-and-recall-count-each-test-once)
+- [A verdict on a route the engine does not list is counted apart](#a-verdict-on-a-route-the-engine-does-not-list-is-counted-apart)
+- [A refuted finding is not filed on a route by guess](#a-refuted-finding-is-not-filed-on-a-route-by-guess)
+- [A route walked part of the way is no longer shown as proven](#a-route-walked-part-of-the-way-is-no-longer-shown-as-proven)
+- [The page of a commit has the priority from after the tests](#the-page-of-a-commit-has-the-priority-from-after-the-tests)
+- [An outcome keeps the names of its route](#an-outcome-keeps-the-names-of-its-route)
+- [The triage order is graded without runtime alerts](#the-triage-order-is-graded-without-runtime-alerts)
+- [The calibration no longer blames the kind of evidence on a few outcomes](#the-calibration-no-longer-blames-the-kind-of-evidence-on-a-few-outcomes)
+- [The recalibration map gives a score one value](#the-recalibration-map-gives-a-score-one-value)
+- [`make validate-harness` records nothing when it could not measure](#make-validate-harness-records-nothing-when-it-could-not-measure)
+- [`redteam` settles a role that may pass others to one service](#redteam-settles-a-role-that-may-pass-others-to-one-service)
+
+**The audit log, the exports and the AI assistant:**
+
+- [The audit log records refused changes, and AI calls that failed](#the-audit-log-records-refused-changes-and-ai-calls-that-failed)
+- [More forms of a secret are masked at ingest](#more-forms-of-a-secret-are-masked-at-ingest)
+- [An export is refused while nothing has been analysed](#an-export-is-refused-while-nothing-has-been-analysed)
+- [A suppressed path is marked in the exports, and left out of the alerts and the assistant](#a-suppressed-path-is-marked-in-the-exports-and-left-out-of-the-alerts-and-the-assistant)
+- [The OSCAL file names fewer controls, and lists the ones it looks at](#the-oscal-file-names-fewer-controls-and-lists-the-ones-it-looks-at)
+- [The SIEM feed: `kev_on_path`](#the-siem-feed-kev_on_path)
+- [The AI assistant: ten questions in a row, and an answer that was cut says so](#the-ai-assistant-ten-questions-in-a-row-and-an-answer-that-was-cut-says-so)
 
 **Where the manual was wrong.** The engine is as it was:
 
@@ -481,7 +539,9 @@ What to do:
   `no_tenant` and `unverified_credential`; they were counted as `invalid_credential`. The shipped alert
   on refused credentials leaves them out. The one on 5xx answers counts the 503s, so it can fire while
   only the identity provider is down. `write_forbidden` counts refused changes only: every page a viewer
-  opened used to add one. In the audit log, `auth.deny` now has a `reason`.
+  opened used to add one. In the audit log, `auth.deny` now has a `reason`, and its `subject` is who
+  asked when the identity provider signed the token; it was always `unknown`. The engine's log says why
+  somebody who signed in has no role.
 - To stop trusting a stolen signing key at once, withdraw it at the provider and restart the backend.
   Everybody still signed in with that key then counts as one wrong credential, so where many share an
   address, raise `AUTH_LOCKOUT_THRESHOLD` for that restart.
@@ -671,6 +731,28 @@ What to do:
   yours, and add that file at the end of `COMPOSE_FILE` in `.env`.
 - For a dump at a moment of your choice, run `docker compose run --rm backup once`.
 
+### Single VM: Caddy is built with OpenTelemetry 1.48.0
+
+**Affects you if** you run the single-VM recipe (`make prod-init`). Nothing else contains Caddy:
+neither the Helm chart nor the other compose files use it.
+
+The recipe's Caddy held OpenTelemetry's exporters in versions that three advisories name:
+GHSA-49pp-h3pg-v763 (CVE-2026-162188, a request with broken text in a header loses the traces of other
+requests), GHSA-fjhj-hvgg-j937 (CVE-2026-162186, an answer of the collector stops an export for good) and
+GHSA-g3pw-h497-xqr9 (CVE-2026-162195, a malformed header setting is logged with its credentials). Caddy
+uses the exporters for its `tracing` directive and for metrics sent by OTLP. The recipe's Caddyfile has
+neither, so none of the three is reached; the bump keeps the image clear of them all the same.
+
+What to do: upgrade as [the recipe describes](manual/single-vm.md#upgrade). `make prod-init` rebuilds
+Caddy's image; `docker compose up -d` on its own keeps the old one running. To see what the running Caddy
+was built with:
+
+```bash
+docker compose exec caddy caddy build-info | grep exporters/otlp
+```
+
+The lines name `v1.48.0`, and `v0.24.0` for `otlplog`, once the upgrade is done.
+
 ### `redteam` fails when it could not check, and says what it left out
 
 **Affects you if** a job runs `perspectivegraph redteam` or `make redteam-aws`, or a script reads what
@@ -831,15 +913,17 @@ What to do:
 - Expect routes to close when each source reports again: they were closed already, and still shown.
   After a rolling update, let each source report once more when the last old replica has stopped.
 - With `SEED_IAM_USERS` off again, IAM users stop being starting points at the next IAM report.
-- If you take marks back by hand, with `false` on `/ingest/events`, send the `source` that set them.
-  A `false` from another source changes nothing now.
+- If you take marks back by hand, with `false` on `/ingest/events`, send the `source` that set them,
+  and for `crown_jewel` also the `crown_jewel_basis` of the asset (`crownJewelBasis` in the API). A
+  `false` from another source changes nothing now.
 - Who set the marks that are there before the upgrade is not known, so the first no of any source
   ends them. Send those you set by hand once more after the upgrade, with your own `source`.
 - If a source sends an asset in several reports, let each one repeat all it says of the asset
   ([the manual](manual/running.md#operating-it-freshness-backup--dr)).
-- Send the number of the pull request with the commit (`&pr=` on a report, `pr_number` on an event).
-  What a pull request opens is kept by that number now, and holds until its own next report says
-  otherwise. Pull requests without a number share one answer, and the last one counts, as before.
+- Send the repository and the number of the pull request with the commit (`&slug=` and `&pr=` on a
+  report, `repo_slug` and `pr_number` on an event). What a pull request opens is kept by them now, and
+  holds until its own next report says otherwise. The pull requests of one repository that send no
+  number share one answer, and the last one counts, as before.
 - The merge gate's default rule judges a change as if it were merged: a route that it closes no longer
   counts against it.
 
@@ -1007,8 +1091,9 @@ of a store can do this, so check that the right people can.
 
 The list has the likeliest path from an entry to a sensitive asset. When somebody suppressed it, or
 a test refuted it, another open path between the same two was not listed at all. The list now has
-the next likeliest too, up to the first that nobody has decided on. These paths are not new: they
-were open before the upgrade, and no alert announces them.
+the next likeliest too, up to the first that nobody has decided on. No alert announces the paths that
+come into the list with the upgrade: an earlier release did not look behind such a path, so nothing
+says when they opened. From then on, one that opens there is announced like any other.
 
 `criticalPaths`, `activePaths`, the exports and the remediation plan count them, so these numbers
 can go up. The trend does not count them, nor do the merge gate, the commit statuses and the
@@ -1026,7 +1111,7 @@ likelier path was closed, the older one came back as a new path, with a new age.
 looks in the graph whether such a path is still open. If it is, it keeps its age, and no alert names
 it. What the history recorded before the upgrade stays as it is.
 
-What to do: nothing. With `GOVERNANCE_BACKEND=postgres`, the first start adds a column to
+What to do: nothing. With `GOVERNANCE_BACKEND=postgres`, the first start adds two columns to
 `history_paths`. That makes the database newer than earlier releases understand, so they refuse to
 start against it: to roll back, restore the backup taken before the upgrade.
 
@@ -1296,6 +1381,887 @@ what the setting does.
 
 What to do: remove the setting, as it has no effect. Suppress the paths that are too long for you to
 act on.
+
+### Today gives an all-clear only after a search
+
+**Affects you if** you read the dashboard's front page, or if a SIEM, a GRC tool or an agent reads the
+exports or the MCP server.
+
+- A sensitive asset that the internet reaches directly, such as a tagged database with a public
+  address, has no route, because there is no step to take. Today said "Nothing sensitive is reachable
+  today" about it, and only a policy card counted it. The headline now counts it and names it.
+- So does an asset behind a route so unlikely that no simulated attack took it. A chance that small is
+  written as "under 1%", not 0%: an asset's, a route's, and that of each of its hops.
+- The same all-clear stood there when no asset was marked sensitive, when nothing was exposed to the
+  internet, and before the first analysis. Today now says which of the three it is, and links to
+  [the two markers](manual/onboarding.md#3-the-two-markers-that-make-paths-appear).
+- The exports, the assistant and the MCP server said no more than "no attack path" in these cases, and
+  about the public database. They now say why that is not an all-clear: both exports in the header
+  `X-PerspectiveGraph-NotAllClear`, the OSCAL file in the description of the result too, and the MCP
+  tool `get_posture` in `notAllClear`. With a token limited to some applications, they also say when
+  a path of other applications leads to a sensitive asset that the token can see.
+
+What to do: expect the number of reachable assets to go up if you have such assets. Let the job that
+collects the SIEM feed read the header: without a route the feed is an empty file. The routes, the
+scores and the merge gate stay as they are. In GraphQL, `posture` has three new fields: `entryPoints`
+and `crownJewels` (at 0, there was nothing to look for), and `notAllClear`.
+
+### The dashboard says when the analysis has stopped
+
+**Affects you if** you read the dashboard, or follow `status` in GraphQL.
+
+When the analysis failed and the API could still answer, the dashboard showed the last result with a
+green dot, however old it was. The engine now says when the next analysis is overdue, in the new
+field `status { stale }`. The dashboard then shows an amber dot and the age of the data, and Today
+says of when its answer is. It takes a little over an hour at the default `ANALYZER_INTERVAL`, and
+about ten minutes with the graph in memory. With many tenants or large graphs it takes longer, by
+three times what it takes to analyse all of them once. A graph that nothing changes stays fresh: the
+engine analyses it again before that, now by the clock too, where many tenants or long passes made it late.
+
+What to do: nothing. If you see the amber dot,
+[Operations](OPERATIONS.md#health-and-what-it-now-refuses-to-hide) says where to look.
+
+### A store that cannot be read no longer empties the dashboard
+
+**Affects you if** you read the dashboard, or a script of yours polls `status { fingerprint }`.
+
+When the engine could not read one of its stores, for example the one with the test results, the
+dashboard showed an error, and no route if you had just opened it. It now shows what the engine could
+read. A line at the top begins with `Missing here:`, names the parts that are missing and gives the
+reason. It goes when everything is there.
+
+`status { fingerprint }` now also moves when a suppression, a ticket or a test result is recorded,
+changed or taken back, so an open page shows within seconds what a colleague has changed. While one of
+the three cannot be read, it ends in `:unread`.
+
+What to do: nothing for the dashboard. A script that loads everything again when the fingerprint moves
+does so more often. [Operations](OPERATIONS.md#health-and-what-it-now-refuses-to-hide) says what a
+query of your own gets when a store cannot be read.
+
+### Limited to some applications: the risk and the count of violations are your own
+
+**Affects you if** a token or an OIDC claim limits somebody to some applications, or if you choose an
+application in the dashboard's menu.
+
+A limited reader got their own routes, under the risk and the number of violations of the whole
+tenant. `riskSimulation` without arguments now covers their part of the graph: what belongs to those
+applications, and what is connected to it. The engine simulates that part once for each analysis.
+Four fields are null in that answer: `sensitivityLow`, `sensitivityHigh`,
+`mixtureCompromiseProbability` and `profileCompromise`. Name a number of trials to get them:
+`riskSimulation(iterations: 2000)`. `posture { policyViolations }` is now how many violations the
+reader can list. `status`, `history` and the calibration are still the tenant's.
+
+In the dashboard, a chosen application was set against everybody's routes: "2 of your 8 open routes".
+Its changes are now counted against its own routes, and what is about the whole environment says so.
+So do the figures of the Accuracy page. There, a limited reader is also told that the list of outcomes
+has only those on their own routes, so it can be shorter than the figures say.
+
+What to do: a script that reads these numbers with a limited token gets smaller ones. A reader without
+a limit gets the same as before.
+
+### The list of attack paths goes past the first 100
+
+**Affects you if** you have more than 100 open paths, or many suppressed ones.
+
+The dashboard loaded the first 100 paths of the ranking and did not say that there were more. The
+suppressed ones were among them, so each decision took an open path off the page: after a hundred
+decisions the list was empty, whatever was still open. A link to a path further down said that it may
+have been fixed. The list now has the 100 most urgent open paths, says how many there are, and
+**Show 100 more** loads the next ones. The suppressed ones are loaded apart, and a link opens its path
+wherever that ranks.
+
+What to do: nothing. If you set `EXFIL_ALERT_THRESHOLD`, know that one load of the page now counts up
+to 100 suppressed paths beside the 100 open ones.
+
+### A decision stays with the path it was made on
+
+**Affects you if** you suppress paths, open tickets or record test results in the dashboard.
+
+While no path was chosen in the list, the page showed the first one of the ranking. When a new
+analysis put another path first, the page changed to that path and kept the form that was open, with
+everything typed in it. The decision was then recorded on the other path. The page now keeps the path
+it shows until you choose another, and each path has its own forms.
+
+What to do: look once through the decisions made in the dashboard. A note that speaks of another path
+than the one it is on was recorded this way: take it back, and record it again on the right one.
+`$API` is the address of the backend; add your `Authorization` header if it needs a token:
+
+```bash
+curl -s "$API/suppressions"
+curl -s "$API/tickets"
+curl -s "$API/validations"
+```
+
+### Triage on a line of the list holds for 30 days
+
+**Affects you if** you suppress paths with **Triage** on a line of *Attack paths*, or with the key `t`.
+
+A decision made there had no expiry, and nothing said so. It now holds for 30 days, as the form on
+the path's page proposes, and the line says it before you choose. Then the path is back on the board.
+The decisions already recorded stay as they are.
+
+The name went wrong in two ways. The field was gone after the first letter, so `stan` was recorded as
+`s`. And the browser remembered one name for two people: who got the last ticket was also written
+down as who accepted the next risk. The two names are now apart, and the one that will be recorded is
+always in the field.
+
+What to do: look for decisions without an expiry, or with an owner that is not who decided, and record
+those again. `$API` is the address of the backend; add your `Authorization` header if it needs a token:
+
+```bash
+curl -s "$API/suppressions" | jq -r '.suppressions[] | [.path_id, .owner, .expires_at // "no expiry"] | @tsv'
+```
+
+### A decision that cannot be saved is refused, and changes nothing
+
+**Affects you if** suppressions, tickets or verdicts are kept in files (`SUPPRESSIONS_PATH`,
+`TICKETS_PATH`, `VALIDATIONS_PATH`; `persistence.enabled` in the chart), or a script reads the answer
+of `POST /validations/import`.
+
+With a full disk, such a write was answered with an error and counted all the same, until the next
+restart took it back. A ticket was sent to `TICKET_WEBHOOK_URL` before it was saved, once more for
+each try. The log did not say why. A report of verdicts was answered with 400, as if it were wrong.
+
+Now nothing changes until the file is written: the path stays on the board, and no tracker hears of
+the ticket. The answer is 500, and the log names the file. A report stops at the first verdict that
+cannot be saved: `error` names that finding, and `results` has only the ones before it.
+
+What to do: after a 500, make room on the disk and send the same again. Send a report as a whole: its
+findings are judged together, and each test counts once.
+
+### Suppressions, tickets and verdicts refuse what cannot be meant
+
+**Affects you if** a script posts to `/suppressions`, `/tickets` or `/validations`.
+
+A field that the request does not have was ignored, and the answer was 200. So `ttl_days: 30`, or
+`ttlDays: -30`, made a suppression that never ends, and one whose `expiresAt` was in the past hid
+nothing. All of these are now refused with a 400, which says what is accepted.
+
+An id that no attack path has is still taken, so a script that writes its decisions ahead goes on
+working. The answer to `/suppressions` and `/tickets` then has a `warning`, as the one to
+`/validations` has.
+
+What to do: run your scripts once and look for a 400: take out the field it names. Look for
+suppressions that should have ended:
+
+```bash
+curl -s "$API/suppressions" | jq '.suppressions[] | select(.expires_at == null)'
+```
+
+(`$API` is the address of the backend; add your `Authorization` header if it needs a token.)
+
+### Today lists the open tickets, and marks those whose path is gone
+
+**Affects you if** you open tickets on attack paths.
+
+A ticket could be closed in the dashboard only on the page of its path. That page goes when the fix
+works, so the ticket stayed open, and no page showed it. **Today** now has a list **Open tickets**,
+with those whose path is gone first, each with a **Close** button. `GET /tickets` says the same in
+`route_state` and `route_resolved_at`. An administrator who is limited to some applications can now
+close a ticket after its path is gone.
+
+What to do: go through the list once. Close what is done. A path of a Kubernetes pod can have a new id
+after the upgrade (see "Attack paths keep their id through a rollout"), and its ticket is then marked as
+if the path was gone. If the work is not done, open a ticket on the new path before you close the old
+one. The tickets from before the upgrade do not say which application they are about: when their path is
+gone, only an administrator of the whole tenant sees them.
+
+### A ticket says whether the tracker took it
+
+**Affects you if** `TICKET_WEBHOOK_URL` is set, or a script posts tickets.
+
+A ticket that the tracker refused, or did not answer, looked like one it took. Only the log had a
+line, and the engine never sent it again. Now the ticket has `sent_at` or `send_error`, the path's page
+says "Not sent to the tracker" with the reason, and **Send again** sends it once more. So does a
+`POST /tickets` for the same path. When the tracker's answer gives the address of the ticket's page,
+the dashboard links to it. `perspectivegraph_outbound_failures_total{kind="ticket"}` counts the failures.
+
+The answer to `POST /tickets` has `"existing": true` when the path had a ticket already, and the audit
+log no longer has another `ticket.create` for it.
+
+What to do: if your receiver can keep a ticket and still answer with an error, let it recognise the
+ticket's `id`, which is the same each time. Tickets from before the upgrade have neither field, and are
+not sent again. If the tracker does not have one of them, close it and open it once more.
+
+### A drift alert that was refused is sent again, and a path that opened during a restart is told
+
+**Affects you if** `ALERT_WEBHOOK_URL` is set.
+
+An alert was sent once. If the chat answered with an error, or not at all, nobody was told of those
+paths, then or later. And unless `GOVERNANCE_BACKEND=postgres`, the first analysis after a restart
+sent nothing, so a path that opened while the engine was down for its upgrade was never announced.
+
+An alert that is not taken now waits, and is sent again with what has changed since: after a minute,
+then after longer pauses, ten minutes at most. If the receiver asks for more time, it gets it, up to an
+hour. The alert waits in memory, so a restart before then loses it; the paths are on the board all the
+same. With `HISTORY_PATH` set, the first analysis after a start tells what opened and closed while the
+engine was down. [The manual](manual/working-the-findings.md#what-an-alert-tells-and-when)
+names the one path it cannot tell you of. In Slack's format an alert names the first 20 new paths and
+counts the rest.
+
+An alert goes out once the posture history has the change. One that a dropped connection to
+PostgreSQL held back was lost; a later analysis now sends it. While the database cannot take the
+change, the log says so, and the analysis tries again, less often each time.
+
+An engine with its graph in memory and `HISTORY_PATH` set, to which no report came for a day after its
+start, sent every recorded path as resolved, again and again. It now sends nothing before a report comes.
+
+A receiver can refuse an alert for its text: the names in it come from your assets, and it can be too
+long. The alert is then sent once more with the numbers alone. In the `generic` format it has two new
+fields, `appeared_total` and `resolved_total`, and in that case the lists are null.
+
+What to do:
+
+- Expect an alert at the start after this upgrade if the list of paths changes with it. The paths
+  behind a suppressed or refuted one are not in it.
+- If the receiver takes an alert but its answer is lost, the same alert can arrive twice.
+- An address that answers with a redirect to a page (301, 302 or 303) never got the alert, and counted
+  as delivered. It counts as a failure now. If the log names another host, put that address in
+  `ALERT_WEBHOOK_URL`. The same goes for a ticket and `TICKET_WEBHOOK_URL`; the path's page names the
+  host too.
+- `perspectivegraph_outbound_failures_total{kind="alert"}` counts the attempts that failed.
+
+### Comments and statuses on pull requests no longer hold up the analysis
+
+**Affects you if** `GITHUB_TOKEN` or `GITLAB_TOKEN` is set.
+
+They were sent during the analysis, and each that got no answer took ten seconds. So a forge that did
+not answer held up the board, the alerts and the gate, for every tenant. They are sent beside the
+analysis now. A forge that does not answer, or says that there were too many calls, is left alone for a
+minute, then for up to ten, or for as long as it asks, up to an hour. After that it is told what is
+true by then.
+
+Of many open paths at most ten get a comment, the likeliest first, and the last comment says how many
+more there are. A comment no longer calls a path "verified", or "actively exploited" after a runtime
+alert. It says "open attack path", with an estimated likelihood and the confidence in it, and in which
+hour a sensor fired. The comments on open pull requests change once after the upgrade.
+
+One comment no longer keeps the others back. Where the token may not edit it, for example because
+another bot user wrote it, the engine writes its own beside it. Where the forge refuses the text, the
+engine does not send it again until the text changes, or the engine restarts. An answer that quotes a
+comment of the engine's stays as it is.
+
+What to do:
+
+- A path of a Kubernetes pod or an Auto Scaling group can have a new id (see "Attack paths keep their id
+  through a rollout"). An open pull request then gets a new comment on it, and the old one stays as it
+  was: delete the old one, or leave it until the pull request is closed.
+- If a script of yours reads the comments, it may have to wait a few seconds after a scan.
+- If one reads the log, `pr commenter failed` and `pr check failed` are now `not delivered`, `the forge
+  refused it` and, for one text, `the forge did not take this comment`.
+  `perspectivegraph_outbound_failures_total`, kinds `comment` and `status`, counts them all.
+
+### A path that starts from leaked credentials says so
+
+**Affects you if** you set `SEED_IAM_USERS=true` (Helm `backend.seedIamUsers`).
+
+With the setting on, a path that exists only if the credentials of an IAM user leak looked like any other.
+The OSCAL file, the comment on a pull request and the assistant called the user internet-exposed. The
+dashboard now says *if its credentials leak*, and the others say it in their own words. A user who is
+a sensitive asset, an administrator for one, was called "open to anyone"; the reason and the factors of
+its priority now name its credentials.
+
+In GraphQL a path has the new field `entry`: `internet`, `public` for an asset open to anyone, or
+`credential`. A record of the SIEM feed has `entries`, the kinds on the paths through the asset.
+
+What to do: nothing. To work on the two kinds of path one after the other, select by `entry`.
+
+### The reason of a likely route no longer says "on evidence"
+
+**Affects you if** something reads the words of `priorityReason`, from the API or from the MCP server.
+
+A route that is likely (80% or more) into a high-value asset is P1 when its confidence is medium or high.
+A CVSS score is enough for that, and a CVSS score is an estimate. The reason said all the same "on evidence
+rather than assumption". It now reads "an attacker is likely (81%) to complete this route into a
+high-value asset, and that rests on more than default weights". Which routes are P1 has not changed.
+
+What to do: a filter on the old words needs the new ones. `priorityLabel` is the better field for it.
+
+### The policy violations name every asset
+
+**Affects you if** you read `invariantViolations` or `posture.policyViolations`, or the card *Policy
+invariants broken*.
+
+For a rule about a path, such as `no-internet-to-unsigned-image`, the list had one violation per entry
+point: the nearest asset that breaks the rule. With two unsigned images behind one load balancer it named
+one, and the other only once the first was signed. It now has one violation per asset, with the way to it
+from the nearest entry. The numbers change with nothing changed in the estate: up where one entry leads to
+several such assets, down where several entries lead to one.
+
+`invariantViolations(limit: N)` returns the first N of each rule, and the new field `total` says how many
+the rule has. The log has one warning per broken rule, with `violations=<how many>`, not one per violation.
+
+What to do: set a threshold on the number anew after the first analysis. The merge gate does not read it.
+
+### `MITIGATES` is drawn, not walked
+
+**Affects you if** you send `MITIGATES` relationships to `/ingest/events`. No built-in source does.
+
+The relationship joins a control to what it protects. The engine took it for a step an attacker can make:
+a web application firewall that faces the internet became an entry to everything behind the weakness it
+protects, and the risk went up. It is now shown in the graph only. No path, simulation, policy check or
+merge gate goes along it, and it lowers no score.
+
+What to do: nothing. The paths that went over a control disappear at the first analysis, with the risk
+they added, and a merge gate that was red because of one turns green.
+
+### A name that several assets have is refused, with their ids
+
+**Affects you if** a script or an agent calls `kShortestPaths` or `whatIf`, or the MCP tools
+`routes_to_target` and `simulate_fix`, with names instead of ids.
+
+Two accounts can each have a role `platform-admin`. By name, the answer was about one of the two, and
+not always the same one: it could say that nothing reaches the role, or that a cut changes nothing.
+
+Such a name is refused now, and the error lists the ids to choose from. `kShortestPaths` also refuses
+a name or an id that no asset has; it answered with an empty list, as for an asset that nothing
+reaches. In `whatIf`, what no asset has still cuts nothing: `removedEdges` is 0. An id gets the same
+answer as before.
+
+What to do: where a name repeats, pass the id. `riskSimulation { crownJewels { id name } }` gives the
+ids of the sensitive assets, and so does the tool `get_posture`.
+
+### `kShortestPaths` gives no priority to a route that is in no ranking
+
+**Affects you if** a script reads `priority` or `priorityLabel` from `kShortestPaths`. That query
+returns the routes that `attackPaths` ranks and others beside them. It gave each of them the priority
+0 and an empty label, which reads as the least urgent. A route that `attackPaths` lists now has the
+same priority in both answers. Another one has null in both fields.
+
+What to do: let the script accept null there.
+
+### The generated NetworkPolicy selects the pods of the workload
+
+**Affects you if** you applied a generated NetworkPolicy, by hand or by merging a fix pull request.
+
+The policy selected the pods with the label `app: <name of the pod>`. A pod seldom has that label, so
+the policy was accepted, selected nothing and left the route open. It now selects them by the labels
+they have in the cluster dump, without those that change with each roll-out.
+
+A policy does not take away what another one allows, and most network plugins apply none to a pod that
+uses the network of its node (`hostNetwork: true`). The file now says so, with the command that lists
+the policies. For a pod on the network of its node, and for one in `kube-system`, it is a draft.
+
+What to do: send the cluster dump again, take the new file and apply it. Check from outside that the
+route is closed before you suppress it. This lists the old ones, and which pods each selects:
+
+```bash
+kubectl get networkpolicy -A | grep perspective-deny-ingress
+```
+
+### The fix for an IAM escalation denies the actions that the engine found
+
+**Affects you if** you applied a generated "Block privilege escalation for ..." file, by hand or by
+merging a fix pull request.
+
+The file denied one fixed list of 11 actions. A user who can add itself to a group, or change the
+policies of its group, was not held by it, and neither was a role or a user that is an administrator
+already. The file now denies the actions of each technique that the engine found for that role or
+user, and the one that would take the Deny off again. For an administrator the fix is now "Scope down
+IAM role ..." or "Scope down IAM user ...", and for a role of IAM Identity Center "Change the permission
+set of IAM role ...". These two are drafts, because you have to say what it needs instead.
+
+What to do: open the route again, and apply the new file in place of the old one. In AWS the old
+policy has the name of the role or the user in lower case, with a hyphen for every character that is
+no letter and no digit, and ends in `-block-privesc`: `my-role-block-privesc` for `My_Role`.
+
+### Roles of a Kubernetes cluster get a fix for the cluster
+
+**Affects you if** you send cluster dumps or read EKS clusters, and applied a generated fix for a route
+that goes by a role of the cluster.
+
+The fix was Terraform for an AWS role with the name of the Kubernetes role. It could not close the
+route, and where the AWS account has a role of that name, it changed that one. The fix is now a script
+for the cluster: it takes the account out of the binding, takes away the EKS access policy, or says
+which entry of `aws-auth` to take out. The binding itself stays, for other accounts can be in it.
+
+What to do: look for the old files in your Terraform code, and take out the ones for a Kubernetes role:
+
+```bash
+grep -rnE 'perspective_(block_privesc|least_privilege)_' --include='*.tf' .
+```
+
+Send the cluster dump again, or let the connector read the cluster: until then the script does not know
+the binding, and is a draft. When the cluster refuses the script, the binding has changed since: send
+the dump once more, and take the new file.
+
+A hop on which a Kubernetes role gives itself more is now ATT&CK technique **T1098.006** (Additional
+Container Cluster Roles) and no longer T1098.003, which stays for IAM. What filters on the id of the
+technique sees the new one.
+
+### A generated fix says when it is a draft
+
+**Affects you if** you applied a generated fix whose title begins with "Restrict public ingress to",
+"Segment", "Scope down IAM role" or "Revoke", or a program reads the `kind` of a fix.
+
+These files did not do what their title says. The first two added a rule to a security group, and the
+open rule stayed. The third gave the role one more policy, and the broad one stayed. The last denied
+the role everything on every resource, until somebody changed its `Resource`. They are now commands
+that take the open rule or the broad policy away, and a Deny on the one bucket.
+
+Where the engine does not know a value, the fix is a draft. The first line of the file says what to
+fill in; so do the card in the dashboard, the text of the pull request, and the new fields `complete`
+and `toFill`. A fix that is a script has the new `kind` `shell`, and its file name ends in `.sh`.
+
+What to do: look for the old files, check that the open rule or the broad policy is gone, and take the
+new file:
+
+```bash
+grep -rnE 'perspective_(restrict|segment|least_privilege|revoke)_' --include='*.tf' .
+```
+
+### Generated fixes have new titles and file names
+
+**Affects you if** a script, an agent or a saved link names a generated fix by its title or its file
+name.
+
+Two assets with one name - a `web` in two namespaces, a role in two accounts - had one fix under one
+title. The plan counted it for the paths of both, and its file closed the paths of one. Each asset now
+has its own fix. The title says where the asset is, as in "Deny ingress to StatefulSet prod/web", and
+adds the cluster, or the account and the Region, when the source says which. The file name ends in
+eight characters that stand for the asset.
+
+What to do: read the titles again. `remediationPlan(title:)` takes a title as this query gives it:
+
+```graphql
+{ remediationPlan { title filename } }
+```
+
+### The remediation plan leaves out suppressed paths, and says what stays open
+
+**Affects you if** you have suppressed paths, or a script or an agent reads `remediationPlan`, the
+`verification` of a fix, or the MCP tool `list_fixes`.
+
+The plan counted suppressed paths too, and could put a fix first that served only them. It now has
+fixes for the open paths alone. `pathCount`, `riskCovered` and `coveragePct` can be lower, and
+`coveragePct` is a share of the risk on the open paths. A fix for a suppressed path is still on that
+path's own page.
+
+`pathCount` counts the listed paths that a fix cuts. Another path between the same two assets can take
+the place of one. The new field `openAfter` is how many paths are left once the fix and every fix above
+it in the plan are made.
+
+`verified` is now true only when fewer paths are left after the cut. It was also true when only the
+risk went down. A fix whose path has a parallel one can go from true to false: `expectedReduction`
+still says how much risk goes. `pathsBefore`, `pathsAfter` and the paths of `whatIf` now include the
+ones listed behind a suppressed or refuted path, as `criticalPaths` does.
+
+What to do: a script that drops a fix with `verified: false` should read `expectedReduction` too.
+
+### "Open fix PR" can be pressed again
+
+**Affects you if** you open fix pull requests from the dashboard or with `POST /remediation/pr`.
+
+It worked once for each file. After a try that failed half way, after the pull request was closed, or
+when another one had put the same file on the default branch, every later try failed until somebody
+deleted the branch. You now get the pull request that is open, or a new one with the files that the
+default branch does not have. The answer has a new field, `existing`: true for one that was open
+before, and `files` is then 0. When the default branch has every file, the answer is status 422.
+
+What to do: close the fix pull requests that are open from before the upgrade, and ask for new ones,
+because their files are the old ones. An earlier try can have left a branch without a pull request,
+with old files on it: delete it before you ask again. This lists the branches:
+
+```bash
+git ls-remote --heads origin 'perspectivegraph/fix-*'
+```
+
+### A verdict on the asset moves no route
+
+**Affects you if** you send red-team or BAS verdicts with `"scope": "target"`.
+
+Such a verdict says that the asset was reached, or was not, by whatever route. It names a path only to
+say which asset. The path was then shown as if somebody had tested it: P1 with "walked this route end
+to end", or P3 and refuted. It now keeps its own band, and its `validation` is the verdict on the path
+itself, or null. The verdict on the asset still counts in the precision, in the recall and in
+`calibration.target`, and the Accuracy page lists it as "Asset reached" or "Not reached".
+
+What to do: where a test walked that very path, or could not, record it once more with
+`"scope": "path"`.
+
+### Precision and recall count each test once
+
+**Affects you if** you run the same red-team or BAS tests again and again, have several tools or people
+who test the same routes, keep the verdicts in PostgreSQL (`GOVERNANCE_BACKEND=postgres`), or have
+`KEV_HOLDOUT` on.
+
+- On PostgreSQL a route that is tested every week counted once for each run, in the precision, the
+  recall and the calibration. With the verdicts in a file it counted once. The latest test counts now,
+  in both, whoever made it.
+- A test of an asset (`"scope": "target"`) counted once for each route that it was filed on, so one
+  asset could count as confirmed and as refuted. It counts once now, whichever of its routes the test
+  names: a verdict keeps the asset's id (`asset_id`).
+- With the verdicts in a file, what one `source` had found was lost when another one tested the same
+  route. The last outcome of each source stays now.
+- A missed route counted once more at each import of the same report, so the recall went down. The same
+  `route` text from the same `source` counts once now. The list keeps each report of it.
+- The graded forecasts of the KEV hold-out counted as tested routes, most of them as refuted. They are
+  in `calibration.edge` only.
+
+So `tested`, `precision` and `recall` can change once, with the upgrade, and on PostgreSQL the
+calibration too. `GET /validations` also lists the outcomes that do not count any more, and marks them
+with `"replaced": true`: every earlier report of a missed route, on PostgreSQL every earlier run, and in
+a file the last one of each other source. When you delete a verdict, the newest one left on that route
+counts again.
+
+What to do: a script that counts the entries of `GET /validations` has to leave out those with
+`"replaced": true`, or read `metrics`. If you record missed routes with the same text for different
+routes, give each one its own text in `route`.
+
+Verdicts on an asset from before the upgrade do not say which asset, and count by the route that they
+name. When the asset has been tested again by another route, delete the old one
+(`DELETE /validations/{id}`), or both count. This lists them:
+
+```bash
+export API_URL=http://localhost:8080
+curl -s "$API_URL/validations" | jq -c '.validations[]?
+  | select(.scope == "target" and .predicted_by == null and .replaced != true)
+  | {id, path_id, source, outcome, tested_at}'
+```
+
+### A verdict on a route the engine does not list is counted apart
+
+**Affects you if** you record red-team or BAS verdicts, and some name a route by an id that the engine did
+not list at that moment: a typing error, a route that was already closed, or an engine that had just
+started.
+
+Such a verdict counted in the precision and the recall like any other, and in the calibration with
+whatever score its sender wrote. What becomes of it now:
+
+- **An id that the engine has never listed** is recorded with `"predicted_by": "sender"`, and counted in
+  `metrics.unlisted` only: there is no prediction to compare it with. An engine that has no other
+  verdicts, as after `perspectivegraph genverdicts`, still makes its report of these, and says that it is
+  not about its own scores.
+- **A route that is closed, and a test that did not get through** is counted apart too. It says that the
+  fix holds, and not that the engine was wrong.
+- **A route that is closed, and a test that did** counts, against the score that the route had. A tester
+  often reports after the fix.
+- **A test of the asset** (`"scope": "target"`) names a route only to say which asset. It counts while a
+  listed route reaches that asset, and is counted apart when none does.
+- **An engine that has not finished its first analysis** lists nothing yet. `POST /validations` and
+  `POST /validations/import` answer 503 with `Retry-After`, and record nothing. Missed routes are taken.
+  A report gets the same answer while the database cannot be read, and so does a verdict on a route that
+  is not listed.
+
+The answer to the request says which it is in a `warning`, or in `results`, and the Accuracy page says how
+many are counted apart.
+
+What to do: let whatever sends verdicts by itself send them again after a 503. A whole report can be sent
+again, since each test counts once. Verdicts recorded before the upgrade do not say which they are, and
+count as before. This lists the ones for which the engine had no score, mostly for that reason:
+
+```bash
+export API_URL=http://localhost:8080
+curl -s "$API_URL/validations" | jq -c '.validations[]?
+  | select(.path_id and .scope != "edge" and (.predicted_score // 0) == 0)
+  | {id, path_id, source, outcome}'
+```
+
+Delete the mistyped ones (`DELETE /validations/{id}`), and record them again with the right id. PostgreSQL
+keeps every run of a test: delete all the ids that the list has for that `path_id` and `source`, or the
+run before the one you deleted counts again.
+
+### A refuted finding is not filed on a route by guess
+
+**Affects you if** you import red-team or BAS reports (`make import-verdicts`, `importverdicts`, or
+`POST /validations/import`) whose findings name a route by its `target`.
+
+A finding went to the most urgent route whose asset contained the name, without a word about it. So a
+`refuted` finding for `cluster-admin` could take the priority away from the route to `cluster-admin
+(effective)`, which nobody had tried. Now a name that is exactly the one given wins. And a finding can be
+about a closed route, if the same `source` tested it before. When several routes match:
+
+- A `confirmed` finding goes to the one that the same `source` tested before, or else to the most urgent
+  one, as before. A route that another finding of the report says something else about comes last, or is
+  left out if that finding gives its `pathId`.
+- A `partial` one goes there too, but it takes no success back. If the source got to the end of one of
+  them, the finding goes to one that it walked in part, or to no route.
+- A `refuted` one goes to the one that the same `source` tested before, if that is closed by now, or if
+  the last test did not get through either. So a report that is sent every week says whether a fix holds,
+  and the next route to the same asset keeps its priority. Where that leaves none, or several, the
+  finding goes to no route.
+
+A `refuted` finding also needs the whole name of the asset now, and of the entry if it gives one. A part
+is enough only for a closed route that the same `source` tested before. And when one report has two
+attempts on the same route, one that got through and one that did not, the route works, in whatever order
+they come. Before, the last one won. Only what a finding says of a `pathId` goes before what others say
+by name. [Accuracy](manual/accuracy.md) has all the rules.
+
+The command prints where each finding was filed, or why it was not, with the routes to choose from. The
+answer of `POST /validations/import` has the same in `results`.
+
+What to do: add the whole name, the entry (`from`) or the `pathId` to the refuted findings that are left
+out, and import the report again. A `refuted` verdict from before the upgrade does not count as tested
+before: it may have been filed by guess. And no verdict from then has the names of its route, by which a
+closed one is found. So where a refuted finding is about a route that was tested before the upgrade, give
+its `pathId` once.
+
+Then look at your `refuted` verdicts (`GET /validations`): one that an earlier import filed on the wrong
+route stays until you delete it (`DELETE /validations/{id}`). On PostgreSQL each import left one of its
+own. This lists them all, by route and source:
+
+```bash
+export API_URL=http://localhost:8080
+curl -s "$API_URL/validations" | jq -c '[.validations[]? | select(.outcome == "refuted")]
+  | group_by([.path_id, .source])[] | {path_id: .[0].path_id, source: .[0].source, ids: map(.id)}'
+```
+
+### A route walked part of the way is no longer shown as proven
+
+**Affects you if** you record outcomes as `partial`.
+
+The list and Today showed such a route as "✓ Proven", with the words "walked this route end to end". It now
+reads "Partly walked". The Accuracy page counts these outcomes in a figure of their own, so that its figures
+add up to the outcomes in the list below them. The API has not changed: `partial` was already a count of its
+own there, and is in neither the precision nor the recall.
+
+What to do: nothing.
+
+### The page of a commit has the priority from after the tests
+
+**Affects you if** you record red-team or BAS outcomes, and read the page of a commit or the priorities of
+`prVerdict`.
+
+A path that a tester walked is P1 in the list, and one that a tester could not walk is P3. The page of a
+commit gave the same path the priority from before the test. It has the one of the list now. What counts
+against a commit is as it was.
+
+What to do: nothing.
+
+### An outcome keeps the names of its route
+
+**Affects you if** you record red-team or BAS outcomes, or `GOVERNANCE_BACKEND=postgres`.
+
+The list of outcomes on the Accuracy page showed a path id once the route was fixed, with no name. An
+outcome now keeps the names of the assets on its route (`route_names` in `GET /validations`), and the list
+shows them. It also keeps the id of the asset at the end (`asset_id`). Outcomes recorded before the
+upgrade have neither, so they still show the id of the path.
+
+What to do: nothing. With `GOVERNANCE_BACKEND=postgres`, the first start adds three columns to
+`validations`. That makes the database newer than earlier releases understand, so they refuse to
+start against it: to roll back, restore the backup taken before the upgrade.
+
+### The triage order is graded without runtime alerts
+
+**Affects you if** you record red-team or BAS verdicts, and Falco watches the assets that are tested.
+
+A test that works sets the sensor off. The alert put the route into P1, and the verdict, recorded
+afterwards, kept that priority as the prediction. So routes that nothing told apart before the test came
+out as a perfect order: `priorityDiscrimination` said `discriminates`. A verdict now records the priority,
+and the evidence basis, that the route has without the runtime alerts on it.
+
+The AUC of the **Triage order** can go down with the next verdicts. Nothing changes in the list of
+routes: a live alert still makes a route P1.
+
+What to do: the verdicts recorded before the upgrade keep what they had. If tests of yours raised
+alerts, read the **Triage order** of the Accuracy page as too good until you have tested those routes
+again: the new verdict takes the place of the old one.
+
+### The calibration no longer blames the kind of evidence on a few outcomes
+
+**Affects you if** you read `calibration.diagnosis` or `brierRecalibratedByBasis`, or have applied
+`recalibrationByBasis` to your scores.
+
+With fewer than about a hundred outcomes, the report often advised a correction per evidence basis
+(`per-basis recalibration (P1)`), also when the scores needed none. Below 20 outcomes the figure behind
+the advice was measured on the outcomes that the correction was fitted to, and it was compared with
+another kind of fit. Both are now measured alike, on outcomes they were not fitted to, and the advice
+is given from 30 outcomes on, with both figures.
+
+So `brierRecalibratedByBasis` goes up on a small store, and the diagnosis can name another cause, or
+none. The scores and the bands do not change: the engine never applies a correction itself.
+
+What to do: if you applied `recalibrationByBasis` on the strength of a few outcomes, look at the
+diagnosis again, and stop when it does not say `per-basis` any more.
+
+### The recalibration map gives a score one value
+
+**Affects you if** you read `calibration.recalibrationMap` or `brierRecalibrated`, or have applied the map
+to your scores.
+
+Several routes often have the same score. When some of them turned out real and others not, the map could
+hold that score twice, once with 0 and once with 1, or once with 0.5, by which route had been tested
+first. The outcomes of one score now make one point. So the map and `brierRecalibrated` can move once,
+with the upgrade, and no longer depend on the order of the tests. The engine applies neither itself.
+
+What to do: if you apply the map, take the new one.
+
+### `make validate-harness` records nothing when it could not measure
+
+**Affects you if** you ran `make validate-harness`, on Linux with a firewall most of all.
+
+The script exploits a vulnerable app and waits for its callback; no callback meant `refuted`. That was
+also its answer when the app had died before the exploit, or when a firewall of your own machine had
+stopped the callback of an app that is exploitable. Now a connection from the app's own network has to
+arrive first, and the app has to answer the request. If not, the script says `nothing measured` and
+records nothing. For that first connection it pulls the `busybox` image that `docker-compose.yml` uses.
+
+What to do: look at the `refuted` verdicts with the source `validate-harness` (`GET /validations`). Run
+the script again for the same target: a new outcome takes the place of the old one. If it now says
+`nothing measured`, delete the old verdict (`DELETE /validations/{id}`), and on PostgreSQL those of
+earlier runs too.
+
+`make validate-harness-k8s` keeps to the same rule. It ended without a word when a pod or the API server
+did not answer, and lost what it had measured on its other route.
+
+### `redteam` settles a role that may pass others to one service
+
+**Affects you if** you run `perspectivegraph redteam`, or `make redteam-aws`, on roles that hold
+`iam:PassRole` under the condition `iam:PassedToService`, as AWS's own `AWSLambda_FullAccess` grants it.
+
+Such a role came back `unsettled`, because AWS was asked without a value for that key. The technique
+decides the value: it passes the role to Lambda, or to EC2. The command now asks again with it, so the
+role comes back as `ESCALATES`, or as `no privesc` when the service is one that none of the techniques
+uses. Conditions that turn on who asks, such as MFA or a source address, still come back `unsettled` when
+they are in the role's own policies. The README said that these were taken into account.
+
+AWS does not report the conditions of a service control policy. One that only refuses other regions, or a
+session without MFA, refuses this question too, and the answer looked like a proof that the engine was
+wrong. The command now marks such a role with `(refused by the organisation)`. `-compare` counts it as
+unsettled where the engine says `ESCALATES`, and no longer ends with an error because of it.
+
+What to do: run the command again on such an account, and read the new `ESCALATES` lines. With `-compare`
+the engine can now disagree about such a role, because it reads the permission as if it had no condition,
+and the command then exits non-zero.
+
+### The audit log records refused changes, and AI calls that failed
+
+**Affects you if** you keep the audit log, above all if a SIEM reads it.
+
+A change asked for without the role `admin` left only the `api` record that every request leaves, the
+same as a change that was made. So did a visitor turned away from the assistant or the merge gate. An
+AI call that the provider did not answer left no record of its own, and neither did a deleted verdict.
+Now:
+
+- those refusals are `auth.deny` records, with the caller's name and role and the `reason`
+  `write_forbidden`, `anonymous_ai` or `anonymous_gate`. The same one repeated within
+  `AUDIT_READS_WINDOW` is counted, as a repeated read is;
+- the record of an AI call has an `outcome`, `ok` or `error`;
+- a deleted verdict is `validation.delete`.
+
+What to do: a rule that fires on every `auth.deny` now fires for these refusals too. To see only wrong
+credentials, select the `reason` `invalid_credential`. The manual has
+[the whole list](manual/security.md#what-the-audit-log-records) of what is recorded and what is not.
+
+### More forms of a secret are masked at ingest
+
+**Affects you if** you feed Falco alerts or events of your own, and `SCRUB_INGEST` is on, as it is by
+default.
+
+The masking knew a few vendors' tokens, the first line of a private key, and `password=…` with double
+quotes or none. The rest was stored as it came: the body of the key, a password in single quotes or in
+JSON, `--password …` on a command line, a Bearer header, the password in a URL, and the newer tokens of
+GitHub, GitLab and npm. Values inside a list or an object were not looked at, nor was the name of a
+property, as in `"password": "…"`. All of these are now masked.
+
+Left as they are, where a part used to be masked: the ARN of a secret, an image with its digest, and a
+name that ends in `-secret`, `-token`, `-password` or `-api-key` with a version, a date or a digest
+behind it, such as `rotate-secret:2024.11.03`. Behind a key such as `secret:` they are still masked.
+
+What to do: a value stored before stays until its source reports the asset again, or `GRAPH_TTL` removes
+it. If a Falco command line or an event of yours may have carried a password or a key, change that
+password or key. A property of your own events whose name ends in `secret` or `token`, and that holds
+only a name, needs another name (`secret_name`). The manual lists
+[the forms that are known](manual/security.md#data-hygiene-a-map-of-the-attack-surface-never-a-vault-of-secrets).
+
+### An export is refused while nothing has been analysed
+
+**Affects you if** a job collects `GET /export/oscal` or `GET /export/ndjson`.
+
+Before the first scan arrived, between the start of the engine and its first analysis, and for a token
+whose tenant was misspelt, both exports answered 200 with a file that had no attack path in it, signed
+if you sign exports. It could not be told from a clean environment. Both now answer 503, with a JSON
+`error` that gives the reason and the `code` `not_analysed`. An environment that was read and has no
+attack path still answers 200. If that is not an all-clear, a header
+[says why](#today-gives-an-all-clear-only-after-a-search).
+
+The files now say what they rest on: how many assets the last analysis read, and when. In OSCAL these
+are the result's `assets-read` and `analysed-at`, and its `start` and each `collected` are the time of
+that analysis, no longer of the request. Both answers carry the headers
+`X-PerspectiveGraph-AssetsRead` and `X-PerspectiveGraph-AnalysedAt`. While replicas of the version
+before still run, the number of assets can be missing.
+
+What to do: let the job try again after a 503. If it lasts, look at the tenant your token names.
+
+### A suppressed path is marked in the exports, and left out of the alerts and the assistant
+
+**Affects you if** you suppress paths, and a GRC tool or a SIEM reads the exports, a chat gets the drift
+alerts, or you use the AI assistant.
+
+A suppression took a path off the board only. The OSCAL file showed it as an open risk, the SIEM feed had
+no word of the decision, a drift alert named the path when it went and when it came back, and the
+assistant counted it among the open ones. Now:
+
+- in OSCAL its risk has the status `deviation-approved`, with the reason, the owner and the expiry of the
+  decision. The controls the path undermines stay not satisfied;
+- a SIEM record has `suppressed`, true when every path through the asset is suppressed, and
+  `suppressions`, the decisions;
+- a drift alert leaves out the paths that are suppressed at that moment;
+- the assistant's summary and answers leave them out and say how many there are. They now also know what
+  a test found on a path, and the first three fixes of the plan;
+- `history { activePaths }` is new: `openPaths` without the suppressed ones.
+
+The merge gate, the commit status and the verdict on a commit count a suppressed path, as before.
+
+What to do: a program that reads the OSCAL file must accept a risk that is not `open`. Both files now have
+the names typed as owners: check who receives them.
+
+### The OSCAL file names fewer controls, and lists the ones it looks at
+
+**Affects you if** a GRC tool or an auditor reads `GET /export/oscal`.
+
+The file called a control "not satisfied" where the path was no evidence against it: System Monitoring
+(SI-4) and Incident Handling (IR-4) when a runtime alert had seen an attack, and Protection of
+Information at Rest (SC-28) for every path that ends in a database or a bucket, encrypted or not. These
+three findings are gone. Each observation now says `EXAMINE`, because the configuration was read, and no
+longer `TEST`.
+
+With `SEED_IAM_USERS=true`, a path that starts from an IAM user counts against Account Management (AC-2)
+and no longer against Boundary Protection (SC-7). The text calls the user "Credential-exposed", not
+"Internet-exposed".
+
+Each result now has `reviewed-controls`, the controls that a path can count against. The format requires
+it, and a strict reader refused the file without it.
+
+What to do: a tool that follows the findings shows those three as closed after the next export. Nothing
+was repaired: note there that they rested on no evidence.
+
+### The SIEM feed: `kev_on_path`
+
+**Affects you if** a SIEM rule reads `kev` from `GET /export/ndjson`.
+
+`kev` is true on the record of a known-exploited weakness only, and no alert is about a CVE. The new field
+`kev_on_path` is true for every asset with such a weakness on one of its paths: the host, the container,
+the database at the end.
+
+What to do: rank alerts by `kev_on_path`.
+
+### The AI assistant: ten questions in a row, and an answer that was cut says so
+
+**Affects you if** you use the AI assistant, or a client of yours calls `/ai/*`.
+
+- `AI_RATE_PER_MIN=10` refused the third question in a row. All ten may now come one after the other,
+  and after that there is one more every six seconds.
+- `Retry-After` on a 429 was always `1`. It is now the number of seconds until the next request
+  passes, on the rest of the API and on ingestion too.
+- An answer that reached a length limit (`AI_MAX_TOKENS`) came back like a complete one. It now
+  carries `"truncated": true`, and the dashboard says that its end is missing.
+- With a model in `ANTHROPIC_MODEL` that cannot turn thinking off, such as Opus 5.5 or later, every
+  question failed with 502. It is now asked at the lowest effort. What it thinks counts against
+  `AI_MAX_TOKENS`: raise it if answers come back cut. If the model used it all up before it wrote a
+  word, there is no answer, and the error (502) says to raise it.
+- Before the first analysis the model was told that there is no attack path, and wrote so.
+  `/ai/summary` and `/ai/query` now answer 503 with the reason, as the exports do. Where the analysis
+  had nothing to search for, the model is told
+  [why that is not an all-clear](#today-gives-an-all-clear-only-after-a-search).
+- The page said that Claude answers, whatever the model was. It names the model (`aiModel` in GraphQL).
+- The dashboard's nginx gave up on `/ai/` after 60 seconds, while the engine waits 90 for the model.
+  It now waits 100.
+
+What to do: with an nginx file of your own for the dashboard, set `proxy_read_timeout 100s;` in
+`location /ai/`. An ingress in front has
+[a limit of its own](manual/ai-and-mcp.md#ask-your-attack-surface-ai-native---claude-or-huggingface).
+If ten paid calls at once are too many, lower `AI_RATE_PER_MIN`.
 
 ### Without `AUDIT_LOG_PATH` there is no audit log
 

@@ -56,6 +56,30 @@ func TestProxiesPassEveryReportTheBackendAccepts(t *testing.T) {
 	}
 }
 
+// The engine waits for the model's answer longer than nginx waits for the engine's, unless nginx
+// is told. An answer that came after a minute was paid for, and the page showed a 504.
+func TestTheDashboardsProxiesWaitForTheModel(t *testing.T) {
+	root := repoRoot(t)
+	seconds := func(name, src, pattern string) int {
+		t.Helper()
+		m := regexp.MustCompile(pattern).FindStringSubmatch(src)
+		if m == nil {
+			t.Fatalf("%s: no timeout found (pattern %s)", name, pattern)
+		}
+		n, err := strconv.Atoi(m[1])
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return n
+	}
+	model := seconds("ai/ai.go", mustRead(t, root, "backend", "internal", "ai", "ai.go"), `Timeout: (\d+) \* time\.Second`)
+	for _, name := range []string{"frontend/nginx.conf", "deploy/helm/perspectivegraph/templates/frontend.yaml"} {
+		if got := seconds(name, locationBlock(t, mustRead(t, root, name), "/ai/"), `proxy_read_timeout\s+(\d+)s;`); got <= model {
+			t.Errorf("%s gives up on /ai/ after %ds, and the engine waits %ds for the model", name, got, model)
+		}
+	}
+}
+
 // locationBlock returns an nginx location block's body: the lines after `location <path> {`
 // up to the line that closes it. Line by line, because the chart's copy is a template whose
 // {{ }} braces defeat a brace-matching pattern.

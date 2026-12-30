@@ -1,6 +1,8 @@
 package analyzer
 
 import (
+	"context"
+	"maps"
 	"math"
 	"testing"
 
@@ -94,5 +96,33 @@ func TestCriticalPathCarriesTheInferredCause(t *testing.T) {
 	}
 	if len(causes) != 1 || causes[0] != string(ontology.EdgeAffects)+":CVE-2024-0727" {
 		t.Errorf("causes on the path = %v, want exactly the AFFECTS hop into CVE-2024-0727", causes)
+	}
+}
+
+// A generated fix takes away what gives a hop, so the path carries it, whichever search found
+// the path. Nothing else of the edge goes along.
+func TestAPathCarriesWhatGivesAHop(t *testing.T) {
+	snap := graph.Snapshot{
+		Nodes: []ontology.Node{
+			{ID: "ci", Label: ontology.LabelIAMRole, Name: "ci", Properties: map[string]any{ontology.PropInternetExposed: true}},
+			{ID: "admin", Label: ontology.LabelIAMRole, Name: "account-admin", Properties: map[string]any{ontology.PropCrownJewel: true}},
+		},
+		Edges: []ontology.Edge{{Type: ontology.EdgeCanEscalateTo, From: "ci", To: "admin", ExploitProbability: 0.9,
+			Properties: map[string]any{"primitives": "iam:PutRolePolicy", "reason": "", "primitive_count": 1, "last_seen": "2026-01-01T00:00:00Z"}}},
+	}
+	alternates, err := KShortestPaths(context.Background(), snap, "ci", "admin", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fromDatabase, _ := attackPathFromRaw(graph.RawPath(snap))
+	for name, paths := range map[string][]AttackPath{
+		"the search": FindCriticalPaths(snap), "the alternates": alternates, "the database": {fromDatabase},
+	} {
+		if len(paths) != 1 || len(paths[0].Steps) != 1 {
+			t.Fatalf("%s: %+v", name, paths)
+		}
+		if got := paths[0].Steps[0].Via; !maps.Equal(got, map[string]string{"primitives": "iam:PutRolePolicy"}) {
+			t.Errorf("%s: via = %v", name, got)
+		}
 	}
 }

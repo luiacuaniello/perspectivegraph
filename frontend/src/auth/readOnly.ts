@@ -18,6 +18,12 @@ export const ReadOnlyContext = createContext<string | null>(null);
 
 export const useReadOnly = () => useContext(ReadOnlyContext);
 
+// OpenApiContext is whether the API asks nobody for a credential, by GET /auth/config: the
+// one case in which it serves the GraphQL playground. A read-only instance does not.
+export const OpenApiContext = createContext(false);
+
+export const useOpenApi = () => useContext(OpenApiContext);
+
 export const READ_ONLY_REASON = "Changes are off on this read-only instance";
 
 export const roleReason = (role: string) => `Signed in as ${role}: changes need the admin role`;

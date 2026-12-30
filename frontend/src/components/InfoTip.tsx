@@ -108,12 +108,22 @@ export default function InfoTip({ text, className }: Props) {
         i
       </button>
       {(open || peek) && (
+        // The pointer may go onto the text, to read it or to select it: the space between the
+        // two is part of the tip, and a click on it is not one on the row underneath.
         <span
-          role="tooltip"
           style={{ transform: `translateX(calc(-50% + ${shift}px))` }}
-          className="pointer-events-none absolute left-1/2 top-full z-30 mt-1.5 w-56 rounded-lg border border-edge bg-slate-900/95 px-3 py-2 text-[12px] font-normal normal-case leading-relaxed tracking-normal text-slate-100 shadow-lg"
+          className="absolute left-1/2 top-full z-30 w-56 cursor-auto pt-1.5"
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
         >
-          {text}
+          <span
+            role="tooltip"
+            className="block rounded-lg border border-edge bg-slate-900/95 px-3 py-2 text-[12px] font-normal normal-case leading-relaxed tracking-normal text-slate-100 shadow-lg"
+          >
+            {text}
+          </span>
         </span>
       )}
     </span>

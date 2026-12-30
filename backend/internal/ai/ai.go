@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/httpx"
@@ -43,10 +44,21 @@ const (
 	defaultHFBaseURL = "https://router.huggingface.co/v1"
 )
 
+// Answer is what a model wrote.
+type Answer struct {
+	Text string
+	// Truncated is true when the model was stopped by a length limit, so the end is missing.
+	Truncated bool
+}
+
+// ErrNoRoom is returned when the model had used up the length limit before it wrote any text, as
+// one that thinks can.
+var ErrNoRoom = errors.New("the model used up the length limit before it wrote an answer: raise AI_MAX_TOKENS")
+
 // Client turns a system + user prompt into a text completion.
 type Client interface {
 	Enabled() bool
-	Complete(ctx context.Context, system, user string) (string, error)
+	Complete(ctx context.Context, system, user string) (Answer, error)
 	// Describe names the backend that answers, as ("anthropic"|"huggingface"|"none",
 	// model id). It is part of the interface rather than read from config at the call
 	// site so the answer names the client that actually produced it - and never the
@@ -120,13 +132,15 @@ type nop struct{}
 
 func (nop) Enabled() bool              { return false }
 func (nop) Describe() (string, string) { return "none", "" }
-func (nop) Complete(context.Context, string, string) (string, error) {
-	return "", errors.New("AI features are not configured (set ANTHROPIC_API_KEY, or HF_TOKEN for HuggingFace)")
+func (nop) Complete(context.Context, string, string) (Answer, error) {
+	return Answer{}, errors.New("AI features are not configured (set ANTHROPIC_API_KEY, or HF_TOKEN for HuggingFace)")
 }
 
 type claude struct {
 	cfg  Config
 	http *http.Client
+	// alwaysThinks is set once the model has refused a request that turns thinking off.
+	alwaysThinks atomic.Bool
 }
 
 func (c *claude) Enabled() bool { return true }
@@ -152,7 +166,14 @@ type request struct {
 	//
 	// Turning it on is a deliberate, and billable, choice: raise AI_MAX_TOKENS well
 	// past the prose budget first, or the same truncation returns.
-	Thinking thinking `json:"thinking"`
+	//
+	// Some models refuse to have it off. They get no Thinking, and the lowest effort.
+	Thinking     *thinking     `json:"thinking,omitempty"`
+	OutputConfig *outputConfig `json:"output_config,omitempty"`
+}
+
+type outputConfig struct {
+	Effort string `json:"effort"`
 }
 
 type thinking struct {
@@ -172,27 +193,22 @@ type response struct {
 // Complete sends a single non-streaming message and returns the concatenated
 // text blocks. A safety refusal (HTTP 200, stop_reason "refusal") is surfaced as
 // an error rather than empty output.
-func (c *claude) Complete(ctx context.Context, system, user string) (string, error) {
-	body, err := json.Marshal(request{
-		Model:     c.cfg.Model,
-		MaxTokens: c.cfg.MaxTokens,
-		System:    system,
-		Messages:  []message{{Role: "user", Content: user}},
-		Thinking:  thinking{Type: "disabled"},
-	})
+func (c *claude) Complete(ctx context.Context, system, user string) (Answer, error) {
+	thinks := c.alwaysThinks.Load()
+	resp, err := c.ask(ctx, system, user, thinks)
+	if httpx.Status(err) == http.StatusBadRequest && !thinks {
+		// Only the model's own answer says that it cannot have thinking off, so any 400 to a
+		// request that turned it off is asked once more without that - also when another request
+		// has found it out meanwhile. It is another mistake if that fails too.
+		if resp, err = c.ask(ctx, system, user, true); err == nil {
+			c.alwaysThinks.Store(true)
+		}
+	}
 	if err != nil {
-		return "", err
-	}
-	headers := map[string]string{
-		"x-api-key":         c.cfg.APIKey,
-		"anthropic-version": anthropicVer,
-	}
-	var resp response
-	if err := httpx.Do(ctx, c.http, http.MethodPost, c.cfg.BaseURL+"/v1/messages", headers, "application/json", body, &resp); err != nil {
-		return "", fmt.Errorf("claude: %w", err)
+		return Answer{}, err
 	}
 	if resp.StopReason == "refusal" {
-		return "", errors.New("the model declined to answer this request")
+		return Answer{}, errors.New("the model declined to answer this request")
 	}
 	var sb strings.Builder
 	for _, b := range resp.Content {
@@ -201,10 +217,41 @@ func (c *claude) Complete(ctx context.Context, system, user string) (string, err
 		}
 	}
 	out := strings.TrimSpace(sb.String())
-	if out == "" {
-		return "", errors.New("empty response from the model")
+	switch {
+	case out == "" && resp.StopReason == "max_tokens":
+		return Answer{}, ErrNoRoom
+	case out == "":
+		return Answer{}, errors.New("empty response from the model")
 	}
-	return out, nil
+	cut := resp.StopReason == "max_tokens" || resp.StopReason == "model_context_window_exceeded"
+	return Answer{Text: out, Truncated: cut}, nil
+}
+
+// ask sends one request. thinks says that the model cannot have thinking off.
+func (c *claude) ask(ctx context.Context, system, user string, thinks bool) (resp response, err error) {
+	req := request{
+		Model:     c.cfg.Model,
+		MaxTokens: c.cfg.MaxTokens,
+		System:    system,
+		Messages:  []message{{Role: "user", Content: user}},
+	}
+	if thinks {
+		req.OutputConfig = &outputConfig{Effort: "low"}
+	} else {
+		req.Thinking = &thinking{Type: "disabled"}
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return resp, err
+	}
+	headers := map[string]string{
+		"x-api-key":         c.cfg.APIKey,
+		"anthropic-version": anthropicVer,
+	}
+	if err := httpx.Do(ctx, c.http, http.MethodPost, c.cfg.BaseURL+"/v1/messages", headers, "application/json", body, &resp); err != nil {
+		return resp, fmt.Errorf("claude: %w", err)
+	}
+	return resp, nil
 }
 
 // ── HuggingFace / OpenAI-compatible ─────────────────────────────────────
@@ -242,7 +289,7 @@ type chatResponse struct {
 // which HuggingFace's Inference-Providers router (and any OpenAI-compatible
 // endpoint) accepts - and returns the assistant message text. The system prompt,
 // when present, is sent as the leading system message.
-func (o *openAICompat) Complete(ctx context.Context, system, user string) (string, error) {
+func (o *openAICompat) Complete(ctx context.Context, system, user string) (Answer, error) {
 	msgs := make([]chatMessage, 0, 2)
 	if system != "" {
 		msgs = append(msgs, chatMessage{Role: "system", Content: system})
@@ -255,19 +302,23 @@ func (o *openAICompat) Complete(ctx context.Context, system, user string) (strin
 		Messages:  msgs,
 	})
 	if err != nil {
-		return "", err
+		return Answer{}, err
 	}
 	headers := map[string]string{"Authorization": "Bearer " + o.cfg.HFToken}
 	var resp chatResponse
 	if err := httpx.Do(ctx, o.http, http.MethodPost, o.cfg.HFBaseURL+"/chat/completions", headers, "application/json", body, &resp); err != nil {
-		return "", fmt.Errorf("huggingface: %w", err)
+		return Answer{}, fmt.Errorf("huggingface: %w", err)
 	}
 	if len(resp.Choices) == 0 {
-		return "", errors.New("empty response from the model")
+		return Answer{}, errors.New("empty response from the model")
 	}
+	cut := resp.Choices[0].FinishReason == "length"
 	out := strings.TrimSpace(resp.Choices[0].Message.Content)
-	if out == "" {
-		return "", errors.New("empty response from the model")
+	switch {
+	case out == "" && cut:
+		return Answer{}, ErrNoRoom
+	case out == "":
+		return Answer{}, errors.New("empty response from the model")
 	}
-	return out, nil
+	return Answer{Text: out, Truncated: cut}, nil
 }

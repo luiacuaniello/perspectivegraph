@@ -105,7 +105,7 @@ cd backend
 GOTOOLCHAIN=go1.27.5 CGO_ENABLED=0 go build ./... && go vet ./... && go test ./...
 GOTOOLCHAIN=go1.27.5 CGO_ENABLED=1 go test -race ./...
 go run golang.org/x/vuln/cmd/govulncheck@latest ./...
-go run github.com/securego/gosec/v2/cmd/gosec@v2.29.0 -quiet -exclude=G104 ./...
+go run github.com/securego/gosec/v2/cmd/gosec@v2.31.0 -exclude=G104 ./...   # "Golang errors" count too
 (cd ../deploy/caddy && go run golang.org/x/vuln/cmd/govulncheck@latest ./...)
 ```
 
@@ -212,8 +212,8 @@ licence named without its text.
 - **Go:** `gofmt`, `go vet`, **`gosec`** clean. Justify an unavoidable gosec
   finding inline with `// #nosec Gxxx -- why it's safe`, never a blanket exclude.
   Tests (and a fuzz test for parsers) for new logic. New deps must be pure-Go.
-- **Frontend:** must pass `tsc`, `build`, and `vitest`. Use the inline SVG icon
-  set (`components/icons.tsx`) - **no emoji in the UI**; colors come from the
+- **Frontend:** must pass `tsc`, `build`, and `npm test`, which checks the types of the
+  tests and runs them. Use the inline SVG icon set (`components/icons.tsx`) - **no emoji in the UI**; colors come from the
   CSS-variable design tokens (so light/dark both work), not hardcoded hex.
 - **Running the stack while you work:** `make demo` runs the *published* images, so it
   will not show your changes. Use **`make demo-build`** (or `make up-full`), which builds

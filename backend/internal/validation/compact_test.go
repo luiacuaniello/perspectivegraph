@@ -131,6 +131,28 @@ func TestWritesDuringCompactionSurviveTheSwap(t *testing.T) {
 	}
 }
 
+// The first verdict makes the log, with a rewrite. One that came in meanwhile was answered as
+// recorded and was in neither the rewrite nor the log: the next restart lost it.
+func TestAVerdictBesideTheFirstOneIsSavedToo(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v.log")
+	s, err := New(path, WithSealer(slowSealer{per: 50 * time.Millisecond}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() { mustPut(t, s, rec("ap-1", Confirmed)) })
+	waitUntilCompacting(t, s)
+	mustPut(t, s, rec("ap-2", Confirmed))
+	wg.Wait()
+	reloaded, err := New(path, WithSealer(slowSealer{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lenOf(reloaded.List(context.Background(), "acme")); got != 2 {
+		t.Errorf("%d verdicts after a restart, want both", got)
+	}
+}
+
 // The reason for moving the encode out of the critical section. A reader must not wait
 // for a compaction: it used to block for the full rewrite - 137 ms at 100k records.
 //

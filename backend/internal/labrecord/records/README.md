@@ -12,7 +12,8 @@ the run was made with.
 
 They are built into the binary (`internal/labrecord`) and shown on the dashboard's Accuracy
 page, so an instance shows how the engine's rules were checked, and with which version: a
-record can be older than the instance. Commit a record
+record can be older than the instance. The script writes none for an engine with uncommitted
+changes: commit them first, then run the lab. Commit a record
 only from a run you are willing to stand behind; a record with a disagreement is still a
 record, and the page shows it as one. A record must never carry an AWS account ID: the
 loader refuses a file with a twelve-digit number in it.

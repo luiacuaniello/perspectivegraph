@@ -53,6 +53,25 @@ describe("InfoTip", () => {
     expect(screen.queryByRole("tooltip")).toBeNull();
   });
 
+  // The pointer goes onto the text to read it: over a gap, or a text that takes no pointer, the
+  // tip closed on the way.
+  it("takes the pointer, and keeps a click on it from the row underneath", () => {
+    const row = vi.fn();
+    render(
+      <div onClick={row}>
+        <InfoTip text="A credible interval." />
+      </div>,
+    );
+    const button = screen.getByRole("button", { name: /credible/ });
+    fireEvent.pointerEnter(button.parentElement!);
+    const tip = screen.getByRole("tooltip");
+    fireEvent.click(tip);
+    expect(row).not.toHaveBeenCalled();
+    for (let e: HTMLElement | null = tip; e && e !== button.parentElement; e = e.parentElement) {
+      expect(e.className).not.toMatch(/pointer-events-none|\bmt-/);
+    }
+  });
+
   // A transparent bubble still counts as overflow, and gave scrolling panels a sideways
   // scroll on a phone: closed, it must not be in the layout at all.
   it("is not in the document while closed", () => {

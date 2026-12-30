@@ -13,7 +13,7 @@ package analyzer
 //
 //	p(e|c) = sigmoid( logit(p(e)) + δ(e) + skill(c)·sensitivity(basis(e)) )
 //	S_c(P) = ∏ p(e|c)
-//	S(P)   = Σ_c P(c)·S_c(P)         (the marginal, correlation-aware score)
+//	M(P)   = Σ_c P(c)·S_c(P)         (the marginal, correlation-aware score: MixtureScore)
 //
 // δ(e) anchors the profiles to the edge's own probability: it is the one shift for
 // which Σ_c P(c)·p(e|c) = p(e). The probabilities the collectors assign - EPSS, a KEV
@@ -25,7 +25,7 @@ package analyzer
 // from 81% to 64% under a lens described as adding correlation - which can only raise
 // a chain. Anchored, the mixture changes nothing but the correlation: one hop reads
 // exactly p, and a path reads between the independent product and its weakest hop,
-// Score ≤ S(P) ≤ ScoreUpperBound, because hops that rise and fall together with the
+// Score ≤ M(P) ≤ ScoreUpperBound, because hops that rise and fall together with the
 // attacker are positively associated and no joint law beats the Fréchet ceiling.
 //
 // Marginalizing over c reintroduces the positive correlation the bare product drops

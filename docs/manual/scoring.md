@@ -39,8 +39,8 @@ modelled as a **Beta(α,β) posterior** with mean `p` and concentration κ scale
 confidence - many pseudo-observations for kev/runtime, few for a heuristic guess - plus one for each
 observation an edge's `evidence_count` reports (κ = κ(basis) + n: evidence only ever tightens it)
 ([`uncertainty.go`](../../backend/internal/analyzer/uncertainty.go), Marsaglia-Tsang gamma→beta, zero
-deps). Propagating those posteriors through the product gives a 90% credible interval per path
-(`scoreCiLow`/`scoreCiHigh`), and re-driving the Monte Carlo from them (an outer epistemic loop
+deps). Propagating those posteriors through the attacker mixture described next gives a 90% credible
+interval per path (`scoreCiLow`/`scoreCiHigh`), and re-driving the Monte Carlo from them (an outer epistemic loop
 around the inner reachability trials) replaces the old flat ±30% sensitivity band with one the
 evidence justifies. The inner trials are the same for every draw, so the band's width is what the
 inputs cause, not the sampling noise of 400 trials (which alone used to make it ±4 points). Point estimates are untouched; only their *trust* is now quantified.
@@ -50,7 +50,7 @@ The independence assumption itself is addressed at the root by an **attacker-pro
 variable - the attacker's capability - so the score is marginalized over a small set of profiles c
 (commodity/criminal/apt), each with a prior `P(c)` and a skill that shifts every hop's success
 log-odds, scaled by the hop's skill-sensitivity (≈0 for a public KEV exploit, ≈1 for a heuristic
-guess): `p(e|c) = σ(logit p + δ(e) + skill(c)·sens(basis))`, `S(P) = Σ P(c)·∏ p(e|c)`. δ(e) anchors
+guess): `p(e|c) = σ(logit p + δ(e) + skill(c)·sens(basis))`, `M(P) = Σ P(c)·∏ p(e|c)`. δ(e) anchors
 the profiles to the hop's own probability - it is the shift at which `Σ_c P(c)·p(e|c) = p(e)` - because
 EPSS, a KEV floor or a severity mapping describe the attackers out there taken together, not one median
 attacker. Conditioning makes independence honest *within* a profile; marginalizing reintroduces the
@@ -156,15 +156,17 @@ Every edge weight now declares **where it came from**, and every path a
 > heuristics too, which is why they carry low-confidence bases. See
 > [`internal/threatintel`](../../backend/internal/threatintel) and `internal/ingestion/severity.go`.
 
-Each hop in the kill chain is tagged (**KEV**/**runtime** green, **default weight** grey)
+Each hop in the kill chain is tagged with its source - **KEV**, **EPSS**, **runtime**, **from CVSS**,
+**from severity**, **default weight** - the evidence in a darker grey than the estimates,
 and, when it is something an attacker does, mapped to a **MITRE ATT&CK technique + tactic**
 (`T1190 · Initial Access`, clickable to the ATT&CK page) - so a probability-ranked route
 reads as a recognizable kill chain a defender can map to detections and controls. The
 technique is read in the route's context: initial access is credited to the hop where
 access is gained (the exploit when the route has one, the exposure otherwise), and an
 exploit after the attacker is already inside is lateral movement (T1210). Facts about
-software - an image that ships a library, a library that has a CVE - carry none, and IAM
-privilege escalation is T1098.003 (additional cloud roles). Today turns the mapping
+software - an image that ships a library, a library that has a CVE - carry none.
+Privilege escalation is T1098.003 (additional cloud roles) in IAM, and T1098.006
+(additional container cluster roles) in a Kubernetes cluster. Today turns the mapping
 around: its **ATT&CK techniques on these routes** card lists the techniques the open
 routes use and how many routes use each, so a detection written for the one at the top
 watches the most routes. The path also carries
@@ -187,8 +189,8 @@ estimate is exact.
 There is a second, orthogonal uncertainty: not *"are the hops correlated?"* but
 *"how well do we even know each `p`?"*. So each edge's probability is treated as a
 **Beta posterior** whose width is set by its evidence - tight for a KEV/runtime hop,
-wide for a heuristic guess - and propagated through the product to a **90% credible
-interval** on the score (`scoreCiLow`/`scoreCiHigh`, the UI's *"90% CI 39-71%"*).
+wide for a heuristic guess - and propagated through the attacker mixture below to a **90% credible
+interval** (`scoreCiLow`/`scoreCiHigh`, the UI's *"90% CI 39-71%"*).
 The same per-edge posteriors feed the Monte Carlo headline: instead of a flat ±30%
 "sensitivity" wiggle, the band is now an outer epistemic loop that resamples every
 edge from its posterior, so it is the spread the evidence justifies.
@@ -199,14 +201,15 @@ steps are correlated through a latent variable - **the attacker's capability**. 
 the score is also marginalized over a small set of **attacker profiles** (commodity
 / criminal / APT), each with a threat-model prior `P(c)` and a skill that shifts each
 hop's odds by how much it actually depends on skill (a public KEV exploit barely, a
-heuristic topology guess a lot): `S(P) = Σ P(c)·∏ p(e|c)`. *Within* a profile the
+heuristic topology guess a lot): `M(P) = Σ P(c)·∏ p(e|c)`. *Within* a profile the
 independence is honest; *marginalizing* reintroduces the positive correlation the bare
 product drops. The profiles are anchored so that, averaged, they give back each hop's own
 probability: the mixture changes the correlation and nothing else, and reads between the
 naive score and the weakest hop. The payoff is the per-profile breakdown a SOC triages on -
 *"72% vs an APT, 18% vs commodity"* - surfaced on each path. Retune the priors to
-your own threat model with `ATTACKER_PROFILE_PRIORS` (the naive score is kept as the
-independent baseline; the mixture is the sharper lens on top).
+your own threat model with `ATTACKER_PROFILE_PRIORS`. The mixture, `mixtureScore`, is the
+*"blended"* figure beside the profiles, on the route's **Evidence** tab. The naive score is still the figure of the route: the one that is
+shown first, that goes into the priority, and that a test of the route is graded against.
 
 ## Triage priority: what to fix first, not 500 findings
 
@@ -215,19 +218,21 @@ answers *how easy*; it doesn't answer *how much should I care*. So each path als
 gets a composite **triage priority** (0–100) that blends the signals an analyst
 actually weighs, each with a fixed share:
 
-- exploitability (`score`), 35%, and how much to trust it (`confidence`), 15%,
-- **runtime-confirmed** (a live Falco alert - it's not theoretical, it's happening), or
-  **open to anyone** (a direct-access path: the asset is readable now, weighted like a live
-  alert), 22%,
-- **target sensitivity** (a classified-PII sensitive asset outranks a name-heuristic guess), 13%,
-- a **KEV** weakness anywhere on the route (known-exploited in the wild), 10%,
-- **blast radius** (an internet entry that opens many paths counts for more), 5%.
+| Signal | Share | What a route gets of it |
+|---|---|---|
+| Exploitability (`score`) | 35% | the score |
+| How much to trust it (`confidence`) | 15% | the confidence |
+| **Runtime-confirmed** (a live Falco alert - it's not theoretical, it's happening), or **open to anyone** (a direct-access path: the asset is readable now, weighted like a live alert) | 22% | all of it, or nothing |
+| **Target sensitivity** | 13% | all of it for an asset with a data classification, 70% for a tagged one, 60% for an administrator role, 40% for one guessed from its name |
+| A **KEV** weakness anywhere on the route (known-exploited in the wild) | 10% | all of it, or nothing |
+| **Blast radius** (an entry that opens the way to many assets counts for more) | 5% | a quarter for each sensitive asset its entry reaches beyond the first, up to all of it |
 
 From 70 it is **P1**, from 40 **P2**, below that **P3**. No setting changes the shares or the
 bands.
 
-Paths come back **priority-first**, so `attackPaths(limit:5)` *is* the "fix these
-today" list, and every priority is **explainable** - it carries the factors
+Paths come back **priority-first**, so `attackPaths(limit: 5, suppressed: false)` *is* the "fix
+these today" list (`suppressed: false` leaves out the paths you have decided on), and every
+priority is **explainable** - it carries the factors
 (`"runtime-confirmed (active)"`, `"KEV on path"`, `"classified PII target"`,
 `"entry shared by 4 paths"`) rather than a black-box rank. The effect is the
 honest re-ranking you want: a **runtime-confirmed path to PII at 36%** outranks an
@@ -237,30 +242,36 @@ honest re-ranking you want: a **runtime-confirmed path to PII at 36%** outranks 
 exploitability at a third, and alone it could not put a live attack into
 AdministratorAccess above P2. The facts: a **runtime alert** on the route, for a day after it fired (`FALCO_ALERT_WINDOW`); an asset **open
 to anyone**; a **KEV** weakness on a route an attacker is likely (≥ 50%) to complete; or a
-route that is likely (≥ 80%), on evidence rather than default weights, into a
+route that is likely (≥ 80%), on more than default weights (its `confidenceLabel` is medium or
+high: a CVSS score is enough for that, and it is an estimate), into a
 high-value (not name-inferred) asset. `priorityReason` says which, in one sentence. Inside
-P1 the order is kept: every P1 path sits at 70 plus 30% of its blend.
+P1 the order is kept: every P1 path sits at 70 plus 30% of its blend. The page of a path below
+P1 says what keeps it there, for example no live alert.
 
 **Red-team and BAS verdicts re-band a path where paths are listed**: one a tester walked
 end to end is P1; one a tester could not walk drops to P3 - unless a runtime alert fired on
 it or it is open to anyone, which a failed test does not undo: that path stays and says
-the **evidence conflicts**. The analyzer's own Priority never contains a verdict: it is
+the **evidence conflicts**. A verdict on the asset alone (`scope: target`: it was reached, by
+whatever route) moves no route. The analyzer's own Priority never contains a verdict: it is
 what the next verdict records and the triage order is graded against
-(`priorityDiscrimination`), and a ranking a verdict already moved would grade itself.
+(`priorityDiscrimination`), and a ranking a verdict already moved would grade itself. For the same
+reason the verdict records it without the runtime alerts on the route, which the test may have set off.
 
 **The dashboard lists the same order one asset at a time.** Routes are grouped under the
 sensitive asset they reach - "cluster-admin, 4 routes" rather than four rows that look
 unrelated - and a group sits where its most urgent route sits, so reading the groups top to
 bottom is reading the engine's order. Routes a tester refuted (with no runtime alert or open
 access to contradict the test) are set apart in a closed **Refuted by tests** section: they
-are candidates to suppress as false positives, not work still to do.
+are candidates to suppress as false positives, not work still to do. The list starts with the 100
+most urgent open routes. When there are more, it says how many, and **Show 100 more** loads the
+next ones.
 
 **Every route has a link**: `#paths/<path id>` opens the dashboard on it, and **Copy link** in
 the detail puts that link on the clipboard for a ticket or a chat. Path ids are derived from
 the assets on the route, a pod by the workload that runs it, so a link stays good while the
-route is listed, rollouts included; one whose route is not listed any more - fixed, behind
-a likelier one, or outside the application scope shown - says so instead of quietly showing
-another route.
+route is listed, however far down, and rollouts do not end it. One whose route is not listed
+any more - fixed, behind a likelier one, or outside the applications you may see - says so, and
+shows no other route in its place. In GraphQL, `attackPaths(id: "…")` answers with that one path.
 
 ## Quantified risk, what-if & compliance export
 
@@ -276,7 +287,10 @@ harder questions, and PerspectiveGraph answers them:
   The headline is honest about its own uncertainty: alongside the sampling CI it
   reports a **credible band**, `sensitivityLow` to `sensitivityHigh` (the answer when each
   edge's probability is redrawn from its Beta posterior - wide for guesses, tight for
-  evidence) - a tight band means trust the number, a wide one means treat it qualitatively.
+  evidence). When it is wide, treat the number qualitatively. A narrow one is no proof of
+  good evidence: many routes that add up make it narrow too. With a token limited to some
+  applications, all of this is about your part of the graph, and the band is there only when the
+  query says how many trials to run: `riskSimulation(iterations: 2000)`.
 - **K-shortest paths** (`kShortestPaths`) - Yen's algorithm lists the top-K routes
   to a sensitive asset, so you see the near-best alternates a single edge-cut would
   leave standing. In the dashboard, **Look for other routes** at the foot of a route's
@@ -290,9 +304,12 @@ harder questions, and PerspectiveGraph answers them:
   on any hop of a kill chain to simulate cutting it.
 - **OSCAL compliance export** - `GET /export/oscal` renders the posture as a NIST
   **OSCAL 1.1.2 assessment-results** document: each attack path becomes an
-  observation + risk, and each undermined **NIST 800-53 control** (SC-7, AC-6,
-  RA-5, SI-2, AC-2 for IAM privesc, SI-4/IR-4 when runtime-confirmed, …) a
-  not-satisfied finding - the language GRC tooling and auditors actually consume.
+  observation + risk, and each undermined **NIST 800-53 control** a
+  not-satisfied finding - the language GRC tooling and auditors actually consume. A path
+  counts against SC-7 when it starts from what the internet reaches or anyone may use, AC-2
+  when it starts from leaked credentials or escalates IAM privileges, AC-6 for an identity on
+  it, RA-5 and SI-2 for a CVE, CM-7 for a misconfiguration and SA-11 for a weakness in code. No
+  other control is assessed. A runtime alert counts against none: the observation says it.
 
 Both exports - OSCAL and the SIEM NDJSON enrichment feed - download straight from
 the dashboard's **Export** menu in the top bar, or over HTTP, OSCAL for example:
@@ -300,3 +317,20 @@ the dashboard's **Export** menu in the top bar, or over HTTP, OSCAL for example:
 ```bash
 curl -s http://localhost:8080/export/oscal > oscal.json
 ```
+
+Both have every path you may see, the suppressed ones too, and mark those with the reason,
+the owner and the expiry of the decision: in the OSCAL document the risk of such a path has
+the status `deviation-approved` instead of `open`.
+
+Both say what they rest on: how many assets the last analysis read, and when. The OSCAL
+result carries it as `assets-read` and `analysed-at`, and either answer as the headers
+`X-PerspectiveGraph-AssetsRead` and `X-PerspectiveGraph-AnalysedAt`. While nothing has been
+analysed for your tenant, both answer 503 with the reason, instead of a file without a route
+that reads like a clean environment.
+
+A file without an open route is not always good news. It can also mean that no asset is marked
+sensitive, that none is an entry point, or that a sensitive one is itself open to the internet. With a
+token limited to some applications, a route through the assets of others can lead to a sensitive one
+that you see, and is not in the file. In each of these cases the header
+`X-PerspectiveGraph-NotAllClear` says why, and so does the last sentence of the OSCAL result's
+description. The SIEM feed has the header alone: without a route it is an empty file.

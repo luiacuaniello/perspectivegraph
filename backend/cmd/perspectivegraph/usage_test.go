@@ -40,6 +40,9 @@ func TestFirstContactWithTheBinary(t *testing.T) {
 		{args: "help redteam", stderr: "Usage of redteam", refused: "help requested"},
 		{args: "redteam -h", stderr: "Usage of redteam", refused: "help requested"},
 		{args: "mcp -h", stderr: "Usage of mcp", refused: "help requested"},
+		// An agent keeps what its servers print: the engine's host, and no password.
+		{args: "mcp -api http://bot:s3cret@127.0.0.1:1", stderr: "against http://127.0.0.1:1\n", refused: "s3cret"},
+		{args: "mcp -api bot:s3cret@127.0.0.1:1", stderr: "against an address that cannot be read", refused: "s3cret"},
 		{args: "ingest -h", stderr: "usage: perspectivegraph ingest", refused: "help requested"},
 		{args: "verify-audit -h", stderr: "Usage of verify-audit", refused: "help requested"},
 		{args: "copy-graph -h", stdout: "usage: perspectivegraph copy-graph", refused: "help requested"},

@@ -37,13 +37,13 @@ func TestCheckFailsThenResolves(t *testing.T) {
 	ctx := context.Background()
 
 	// Pass 1: the PR's change sits on a critical path → failure.
-	r.OnCriticalPaths(ctx, "default", []analyzer.AttackPath{pathWithPR("acme/web", "deadbeef", "customers-db")})
+	r.pass(ctx, "default", []analyzer.AttackPath{pathWithPR("acme/web", "deadbeef", "customers-db")})
 	if len(fp.calls) != 1 || fp.calls[0] != "acme/web@deadbeef=failure" {
 		t.Fatalf("expected one failure status, got %v", fp.calls)
 	}
 
 	// Pass 2: path gone (fixed) → the same commit flips to success.
-	r.OnCriticalPaths(ctx, "default", nil)
+	r.pass(ctx, "default", nil)
 	if len(fp.calls) != 2 || fp.calls[1] != "acme/web@deadbeef=success" {
 		t.Fatalf("expected a success status on resolution, got %v", fp.calls)
 	}
@@ -58,7 +58,7 @@ func TestCheckSkipsPathsWithoutCommit(t *testing.T) {
 		{ID: "lb", Properties: map[string]any{ontology.PropRepoSlug: "acme/web"}},
 		{ID: "j", Properties: map[string]any{ontology.PropCrownJewel: true}},
 	}}
-	r.OnCriticalPaths(context.Background(), "default", []analyzer.AttackPath{p})
+	r.pass(context.Background(), "default", []analyzer.AttackPath{p})
 	if len(fp.calls) != 0 {
 		t.Errorf("a path without a commit sha must not post a status, got %v", fp.calls)
 	}
@@ -71,15 +71,15 @@ func TestStatusLinksToTheCommitsVerdict(t *testing.T) {
 	fp := &fakeStatus{}
 	r := newStatusReporter(fp, mustAllow(t, "acme/*"), "https://pg.example.com/")
 	ctx := context.Background()
-	r.OnCriticalPaths(ctx, "default", []analyzer.AttackPath{pathWithPR("acme/web", "deadbeef", "customers-db")})
-	r.OnCriticalPaths(ctx, "default", nil)
+	r.pass(ctx, "default", []analyzer.AttackPath{pathWithPR("acme/web", "deadbeef", "customers-db")})
+	r.pass(ctx, "default", nil)
 	want := "https://pg.example.com/#verdict/acme/web/deadbeef"
 	if len(fp.links) != 2 || fp.links[0] != want || fp.links[1] != want {
 		t.Fatalf("links = %q, want %q on the failure and on the success", fp.links, want)
 	}
 
 	none := &fakeStatus{}
-	newStatusReporter(none, mustAllow(t, "acme/*"), "").OnCriticalPaths(ctx, "default",
+	newStatusReporter(none, mustAllow(t, "acme/*"), "").pass(ctx, "default",
 		[]analyzer.AttackPath{pathWithPR("acme/web", "deadbeef", "customers-db")})
 	if len(none.links) != 1 || none.links[0] != "" {
 		t.Errorf("without a dashboard the status must carry no link, got %q", none.links)

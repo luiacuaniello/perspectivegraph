@@ -575,8 +575,8 @@ code is actually reachable in the running stack:
   chart also adds it to the dashboard's Content-Security-Policy, and refuses to render an
   address a policy cannot name. The IdP has to accept requests from the dashboard's origin
   ([SSO login](security.md#multi-tenant-isolation--sso-login)).
-- **Dev workflow** - `github.token` turns the PR comment / merge-gate status and
-  remediation-as-PR from dry-run into live, for the repositories `repoAllowlist` names
+- **Dev workflow** - `github.token` makes the PR comment and the merge-gate status real (without
+  it they are only logged) and switches fix pull requests on, for the repositories `repoAllowlist` names
   (`--set 'repoAllowlist={acme/payments-api}'`; empty refuses every write);
   `github.dashboardUrl` is the dashboard's address, where a merge-gate status links to that
   commit's page.

@@ -19,6 +19,7 @@ package validation
 // lenses above measure the numbers, not the ranking.
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"math/rand/v2"
@@ -50,6 +51,11 @@ type calSample struct {
 	correlated bool
 	hops       int
 	basis      string // the path's weakest-evidence hop basis (kev|epss|...), for per-basis recalibration
+}
+
+// compareSamples orders samples by all that a fit reads of them.
+func compareSamples(a, b calSample) int {
+	return cmp.Or(cmp.Compare(a.p, b.p), cmp.Compare(a.y, b.y), cmp.Compare(a.basis, b.basis))
 }
 
 // CalibrationPoint is one step of the learned recalibration curve (raw model score
@@ -182,11 +188,36 @@ func reliabilityDiagram(samples []calSample) []ReliabilityBin {
 }
 
 const (
-	// cvMinSamples: below this, k folds are too thin to cross-validate. The recalibrated
-	// Brier is then leave-one-out, and the per-basis one in-sample (the optimistic floor).
+	// cvMinSamples: below this, k folds are too thin to cross-validate, and one outcome at a
+	// time is left out instead (foldCount).
 	cvMinSamples = 20
 	cvFolds      = 5
 )
+
+// foldCount is into how many parts n outcomes are split, so that a correction is always
+// measured on outcomes it was not fitted to.
+func foldCount(n int) int {
+	if n >= cvMinSamples {
+		return cvFolds
+	}
+	return n // leave-one-out
+}
+
+// folds gives each of n samples its part out of k, the same one every time: the report is
+// reproducible, and two corrections of the same samples are measured on the same split.
+func folds(n, k int) []int {
+	idx := make([]int, n)
+	for i := range idx {
+		idx[i] = i
+	}
+	rng := rand.New(rand.NewPCG(0x5eed, 0x1234)) // #nosec G404 -- deterministic PRNG for reproducible diagnostics, not security-sensitive
+	rng.Shuffle(n, func(i, j int) { idx[i], idx[j] = idx[j], idx[i] })
+	fold := make([]int, n)
+	for pos, i := range idx {
+		fold[i] = pos % k
+	}
+	return fold
+}
 
 // isoBlock is one step of a fitted isotonic map: the block's upper score boundary and
 // its fitted (monotone non-decreasing) probability.
@@ -194,8 +225,15 @@ type isoBlock struct {
 	maxX, fitted float64
 }
 
+// sameScore is how close two scores are when they are one: the same hops multiplied in another
+// order differ in the last digits.
+const sameScore = 1e-9
+
 // fitIsotonic runs pool-adjacent-violators over the samples (sorted by score) and
 // returns the monotone step blocks (for prediction) and the publishable map points.
+//
+// The outcomes of one score are one block from the start. Taken one by one, they made two
+// points of it, 0.72 → 0 and 0.72 → 1, whenever the refuted ones came first.
 func fitIsotonic(samples []calSample) (blocks []isoBlock, pts []CalibrationPoint) {
 	if len(samples) == 0 {
 		return nil, nil
@@ -207,8 +245,15 @@ func fitIsotonic(samples []calSample) (blocks []isoBlock, pts []CalibrationPoint
 		cnt              int
 	}
 	var bl []b
-	for _, s := range ss {
-		bl = append(bl, b{sumY: s.y, sumP: s.p, maxP: s.p, cnt: 1})
+	for i, s := range ss {
+		if n := len(bl); n > 0 && s.p-ss[i-1].p < sameScore {
+			bl[n-1] = b{sumY: bl[n-1].sumY + s.y, sumP: bl[n-1].sumP + s.p, maxP: s.p, cnt: bl[n-1].cnt + 1}
+		} else {
+			bl = append(bl, b{sumY: s.y, sumP: s.p, maxP: s.p, cnt: 1})
+		}
+		if i+1 < len(ss) && ss[i+1].p-s.p < sameScore {
+			continue // more outcomes of this score to come
+		}
 		for len(bl) >= 2 {
 			a, c := bl[len(bl)-2], bl[len(bl)-1]
 			if a.sumY/float64(a.cnt) <= c.sumY/float64(c.cnt) {
@@ -230,7 +275,7 @@ func fitIsotonic(samples []calSample) (blocks []isoBlock, pts []CalibrationPoint
 // covers p, clamped to the ends).
 func predictIsotonic(blocks []isoBlock, p float64) float64 {
 	for _, b := range blocks {
-		if p <= b.maxX {
+		if p < b.maxX+sameScore {
 			return b.fitted
 		}
 	}
@@ -255,27 +300,14 @@ func recalibrate(samples []calSample) (float64, []CalibrationPoint) {
 		return 0, nil
 	}
 	_, pts := fitIsotonic(samples) // full-data map for publishing/applying
-	if n >= cvMinSamples {
-		return isotonicBrierCV(samples, cvFolds), pts
-	}
-	return isotonicBrierCV(samples, n), pts // leave-one-out
+	return isotonicBrierCV(samples, foldCount(n)), pts
 }
 
 // isotonicBrierCV estimates the recalibrated Brier out-of-sample: a deterministic
 // k-fold split (so the report is reproducible), fitting the isotonic map on the train
 // folds and scoring the held-out one.
 func isotonicBrierCV(samples []calSample, k int) float64 {
-	n := len(samples)
-	idx := make([]int, n)
-	for i := range idx {
-		idx[i] = i
-	}
-	rng := rand.New(rand.NewPCG(0x5eed, 0x1234)) // #nosec G404 -- deterministic PRNG for reproducible diagnostics, not security-sensitive
-	rng.Shuffle(n, func(i, j int) { idx[i], idx[j] = idx[j], idx[i] })
-	fold := make([]int, n)
-	for pos, i := range idx {
-		fold[i] = pos % k
-	}
+	fold := folds(len(samples), k)
 	var sum float64
 	cnt := 0
 	for f := 0; f < k; f++ {
@@ -340,9 +372,9 @@ func calibrationSegments(samples []calSample) []CalibrationSegment {
 // bucketing each verdict by the path's weakest-evidence basis (a path is only as
 // trustworthy as its least-evidenced hop) and fitting a per-basis Platt correction
 // logit(p_cal) = a + b·logit(p_raw), ridge-shrunk toward the identity (0,1) so a thin
-// basis bucket stays near the raw score instead of overfitting. The gap between the
-// global recalibrated Brier and the per-basis one measures how much the miscalibration
-// is provenance-structured - the P1 payoff, quantified.
+// basis bucket stays near the raw score instead of overfitting. The gap between the Brier of
+// one such curve for all outcomes and that of a curve per basis measures how much the
+// miscalibration is provenance-structured - the P1 payoff, quantified.
 
 const (
 	// basisShrinkage is the ridge weight pulling each per-basis Platt fit toward the
@@ -352,6 +384,9 @@ const (
 	// basisImprovementThreshold is how much (in Brier) a per-basis recalibration must
 	// beat the global one before we call the miscalibration provenance-structured.
 	basisImprovementThreshold = 0.02
+	// minBasisSamples: with fewer outcomes than this, bases that mean nothing beat one curve
+	// for all by chance, and more often than one time in twenty.
+	minBasisSamples = 30
 )
 
 // BasisRecalibration is the learned per-basis Platt correction: apply
@@ -410,22 +445,22 @@ func plattFit(samples []calSample, lambda float64) (a, b float64) {
 	return a, b
 }
 
-func basisOrUnknown(b string) string {
-	if b == "" {
+func basisOf(s calSample) string {
+	if s.basis == "" {
 		return "unknown"
 	}
-	return b
+	return s.basis
 }
 
-// basisFits returns the full-data per-basis Platt coefficients keyed by basis.
-func basisFits(samples []calSample) map[string][2]float64 {
-	byBasis := map[string][]calSample{}
+// plattFits returns the Platt coefficients of each group of samples, keyed by group.
+func plattFits(samples []calSample, group func(calSample) string) map[string][2]float64 {
+	byGroup := map[string][]calSample{}
 	for _, s := range samples {
-		k := basisOrUnknown(s.basis)
-		byBasis[k] = append(byBasis[k], s)
+		k := group(s)
+		byGroup[k] = append(byGroup[k], s)
 	}
-	fits := make(map[string][2]float64, len(byBasis))
-	for k, sub := range byBasis {
+	fits := make(map[string][2]float64, len(byGroup))
+	for k, sub := range byGroup {
 		a, b := plattFit(sub, basisShrinkage)
 		fits[k] = [2]float64{a, b}
 	}
@@ -433,14 +468,20 @@ func basisFits(samples []calSample) map[string][2]float64 {
 }
 
 // recalibrateByBasis fits a per-basis Platt correction and returns the Brier that
-// basis-conditioned map reaches (k-fold cross-validated when there is enough data, so
-// it doesn't flatter itself on thin buckets) plus the publishable per-basis curves.
-func recalibrateByBasis(samples []calSample) (float64, []BasisRecalibration) {
+// basis-conditioned map reaches, the Brier that one Platt curve for all outcomes reaches, and
+// the publishable per-basis curves.
+//
+// Both figures are of the same fit, on the same outcomes, each predicted by a curve fitted
+// without it: what is left between them is the basis. The per-basis one used to be measured on
+// the outcomes it was fitted to when there were fewer than twenty, and compared with an
+// isotonic map, which needs more outcomes to settle. Then a correction per basis looked better in
+// nine of ten small datasets whose scores needed none.
+func recalibrateByBasis(samples []calSample) (byBasis, oneCurve float64, curves []BasisRecalibration) {
 	n := len(samples)
 	if n == 0 {
-		return 0, nil
+		return 0, 0, nil
 	}
-	fits := basisFits(samples)
+	fits := plattFits(samples, basisOf)
 	bases := make([]string, 0, len(fits))
 	for k := range fits {
 		bases = append(bases, k)
@@ -448,40 +489,20 @@ func recalibrateByBasis(samples []calSample) (float64, []BasisRecalibration) {
 	sort.Strings(bases)
 	counts := map[string]int{}
 	for _, s := range samples {
-		counts[basisOrUnknown(s.basis)]++
+		counts[basisOf(s)]++
 	}
-	var perBasis []BasisRecalibration
 	for _, k := range bases {
-		perBasis = append(perBasis, BasisRecalibration{Basis: k, Samples: counts[k], Intercept: fits[k][0], Slope: fits[k][1]})
+		curves = append(curves, BasisRecalibration{Basis: k, Samples: counts[k], Intercept: fits[k][0], Slope: fits[k][1]})
 	}
-	if n >= cvMinSamples {
-		return plattByBasisBrierCV(samples, cvFolds), perBasis
-	}
-	// In-sample fallback (too few to cross-validate).
-	var sum float64
-	for _, s := range samples {
-		ab := fits[basisOrUnknown(s.basis)]
-		d := sigmoidP(ab[0]+ab[1]*logitP(s.p)) - s.y
-		sum += d * d
-	}
-	return sum / float64(n), perBasis
+	all := func(calSample) string { return "" }
+	return plattBrierCV(samples, foldCount(n), basisOf), plattBrierCV(samples, foldCount(n), all), curves
 }
 
-// plattByBasisBrierCV cross-validates the per-basis recalibration: fit per-basis Platt
-// on the train folds, score the held-out fold with each sample's own basis fit (a basis
-// unseen in training falls back to the raw score). Deterministic split (reproducible).
-func plattByBasisBrierCV(samples []calSample, k int) float64 {
-	n := len(samples)
-	idx := make([]int, n)
-	for i := range idx {
-		idx[i] = i
-	}
-	rng := rand.New(rand.NewPCG(0x5eed, 0x1234)) // #nosec G404 -- deterministic PRNG for reproducible diagnostics, not security-sensitive
-	rng.Shuffle(n, func(i, j int) { idx[i], idx[j] = idx[j], idx[i] })
-	fold := make([]int, n)
-	for pos, i := range idx {
-		fold[i] = pos % k
-	}
+// plattBrierCV cross-validates a Platt recalibration with a curve for each group: fit on the
+// train folds, score the held-out fold with each sample's own group's fit (a group unseen in
+// training falls back to the raw score).
+func plattBrierCV(samples []calSample, k int, group func(calSample) string) float64 {
+	fold := folds(len(samples), k)
 	var sum float64
 	cnt := 0
 	for f := 0; f < k; f++ {
@@ -491,14 +512,14 @@ func plattByBasisBrierCV(samples []calSample, k int) float64 {
 				train = append(train, samples[i])
 			}
 		}
-		fits := basisFits(train)
+		fits := plattFits(train, group)
 		for i := range samples {
 			if fold[i] != f {
 				continue
 			}
 			s := samples[i]
-			pred := s.p // basis unseen in training ⇒ raw score
-			if ab, ok := fits[basisOrUnknown(s.basis)]; ok {
+			pred := s.p // group unseen in training ⇒ raw score
+			if ab, ok := fits[group(s)]; ok {
 				pred = sigmoidP(ab[0] + ab[1]*logitP(s.p))
 			}
 			d := pred - s.y
@@ -517,7 +538,7 @@ func plattByBasisBrierCV(samples []calSample, k int) float64 {
 func basisSegments(samples []calSample) []CalibrationSegment {
 	byBasis := map[string][]calSample{}
 	for _, s := range samples {
-		byBasis[basisOrUnknown(s.basis)] = append(byBasis[basisOrUnknown(s.basis)], s)
+		byBasis[basisOf(s)] = append(byBasis[basisOf(s)], s)
 	}
 	bases := make([]string, 0, len(byBasis))
 	for k := range byBasis {
@@ -585,15 +606,16 @@ func diagnose(cal Calibration) string {
 	if d := cal.Detection; d != nil && d.HighScoreTested >= minCalibrationSamples && d.HighScoreDetectionRate >= detectionConcern {
 		return "detection-axis (#7): reachable high-score paths are frequently detected/blocked, so the score over-predicts undetected compromise - add a P(reach and not-detected) term."
 	}
-	// Provenance-structured (P1), checked before low-resolution: if a per-basis rescale
-	// materially beats the global monotone one, the evidence basis supplies the
+	// Provenance-structured (P1), checked before low-resolution: if a curve per basis
+	// materially beats one curve for all, the evidence basis supplies the
 	// separation the raw score lacks - the miscalibration is provenance-structured (EPSS
 	// hot, heuristic cold), not irreducibly low-resolution, and the per-basis map fixes
 	// it where a single global curve can't. It is also the cheapest fix, so it precedes
 	// the structural (#6) branch.
-	if len(cal.RecalibrationByBasis) >= 2 && cal.BrierRecalibratedByBasis > 0 &&
-		cal.BrierRecalibrated-cal.BrierRecalibratedByBasis > basisImprovementThreshold {
-		return "per-basis recalibration (P1): the score is miscalibrated differently by evidence basis (e.g. EPSS runs hot, heuristic runs cold), which a single global rescale can't fix - apply the per-basis map (recalibrationByBasis)."
+	if cal.Samples >= minBasisSamples && len(cal.RecalibrationByBasis) >= 2 &&
+		cal.brierOneCurve-cal.BrierRecalibratedByBasis > basisImprovementThreshold {
+		return fmt.Sprintf("per-basis recalibration (P1): the score is miscalibrated differently by evidence basis (e.g. EPSS runs hot, heuristic runs cold), which a single global rescale can't fix (Brier %.3f with a curve per basis, %.3f with one for all, on outcomes neither was fitted to) - apply the per-basis map (recalibrationByBasis).",
+			cal.BrierRecalibratedByBasis, cal.brierOneCurve)
 	}
 	// Every claim below about ORDER - "the ranking is sound", "barely separates real from
 	// fake" - is read from the discrimination metric, not inferred from calibration

@@ -42,7 +42,7 @@ func tripsDB(t *testing.T) *sql.DB {
 // which happens on a schedule anyone can read - handed a brute-forcer a clean slate.
 func TestALockoutSurvivesARestart(t *testing.T) {
 	db := tripsDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	store, err := NewPGTrips(ctx, db)
 	if err != nil {
@@ -74,7 +74,7 @@ func TestALockoutSurvivesARestart(t *testing.T) {
 // retries until it lands on a pod that has never heard of it.
 func TestAnotherReplicaSeesTheLockout(t *testing.T) {
 	db := tripsDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	a, err := NewPGTrips(ctx, db)
 	if err != nil {
@@ -95,7 +95,7 @@ func TestAnotherReplicaSeesTheLockout(t *testing.T) {
 // it rather than accumulating one per lockout ever taken.
 func TestAnExpiredLockoutStopsLockingAndIsSweptAway(t *testing.T) {
 	db := tripsDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	store, err := NewPGTrips(ctx, db)
 	if err != nil {

@@ -155,7 +155,7 @@ func (s *Store) prepareProvenance(ctx context.Context) error {
 			legacy = append(legacy, k)
 		}
 		prows.Close()
-		return s.insertOrigins(ctx, tx, legacy, graph.Origin{Source: legacySource, Seen: time.Now()})
+		return s.insertOrigins(ctx, tx, legacy, nil, graph.Origin{Source: legacySource, Seen: time.Now()})
 	})
 	if err == nil {
 		s.provReady = true
@@ -165,43 +165,51 @@ func (s *Store) prepareProvenance(ctx context.Context) error {
 
 // recordOrigins records o on every node and edge of a write.
 func (s *Store) recordOrigins(ctx context.Context, tx *sql.Tx, o graph.Origin, nodes []ontology.Node, edges []ontology.Edge) error {
-	keys := make([]elemKey, 0, len(nodes)+len(edges))
+	keys, noes := make([]elemKey, 0, len(nodes)+len(edges)), []elemKey(nil)
 	for _, n := range nodes {
 		keys = append(keys, nodeKey(n.ID))
-		for _, key := range graph.ClaimKeys(n.Properties) {
+		claims, no := graph.ClaimKeys(n.Properties)
+		for _, key := range claims {
 			keys = append(keys, claimOf(n.ID, key))
+		}
+		for _, key := range no {
+			noes = append(noes, claimOf(n.ID, key))
 		}
 	}
 	for _, e := range edges {
 		keys = append(keys, edgeKey(e))
 	}
-	return s.insertOrigins(ctx, tx, keys, o)
+	return s.insertOrigins(ctx, tx, keys, noes, o)
 }
 
-// insertOrigins writes one provenance row per key, keeping the latest time on conflict.
+// insertOrigins writes one provenance row per key, keeping the latest time on conflict; one of the
+// noes only where o's source has a row already (graph.ClaimKeys).
 // Keys are deduplicated first: ON CONFLICT DO UPDATE refuses to touch one row twice in a
 // statement, and an event may list the same node twice.
-func (s *Store) insertOrigins(ctx context.Context, tx *sql.Tx, keys []elemKey, o graph.Origin) error {
-	if len(keys) == 0 {
+func (s *Store) insertOrigins(ctx context.Context, tx *sql.Tx, keys, noes []elemKey, o graph.Origin) error {
+	if len(keys)+len(noes) == 0 {
 		return nil
 	}
-	seen := make(map[elemKey]bool, len(keys))
+	seen := make(map[elemKey]bool, len(keys)+len(noes))
 	var kinds, as, bs, cs []string
-	for _, k := range keys {
+	var no []bool
+	for i, k := range slices.Concat(keys, noes) {
 		if seen[k] {
 			continue
 		}
 		seen[k] = true
-		kinds, as, bs, cs = append(kinds, k.kind), append(as, k.a), append(bs, k.b), append(cs, k.c)
+		kinds, as, bs, cs, no = append(kinds, k.kind), append(as, k.a), append(bs, k.b), append(cs, k.c), append(no, i >= len(keys))
 	}
 	t := s.provRef()
 	// #nosec G202 -- t is two quoted identifiers built from a validated graph name
 	_, err := tx.ExecContext(ctx, `INSERT INTO `+t+` (kind, a, b, c, source, scope, seen_at)
 		SELECT u.kind, u.a, u.b, u.c, $5, $6, $7
-		FROM unnest($1::text[], $2::text[], $3::text[], $4::text[]) AS u(kind, a, b, c)
+		FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $8::bool[]) AS u(kind, a, b, c, is_no)
+		WHERE NOT u.is_no OR EXISTS (SELECT 1 FROM `+t+` o
+			WHERE o.kind = u.kind AND o.a = u.a AND o.b = u.b AND o.c = u.c AND o.source = $5)
 		ON CONFLICT (kind, a, b, c, source, scope) DO UPDATE
 		SET seen_at = GREATEST(`+t+`.seen_at, EXCLUDED.seen_at)`,
-		pq.Array(kinds), pq.Array(as), pq.Array(bs), pq.Array(cs), o.Source, o.Scope, o.Seen)
+		pq.Array(kinds), pq.Array(as), pq.Array(bs), pq.Array(cs), o.Source, o.Scope, o.Seen, pq.Array(no))
 	if err != nil {
 		return fmt.Errorf("record origins: %w", err)
 	}
@@ -375,7 +383,7 @@ func (s *Store) Sweep(ctx context.Context, source, scope string, taken time.Time
 			source, scopes, taken); err != nil {
 			return fmt.Errorf("sweep: %w", err)
 		}
-		if err := s.insertOrigins(ctx, tx, []elemKey{{kind: sweptKind}}, graph.Origin{Source: source, Scope: scope, Seen: taken}); err != nil {
+		if err := s.insertOrigins(ctx, tx, []elemKey{{kind: sweptKind}}, nil, graph.Origin{Source: source, Scope: scope, Seen: taken}); err != nil {
 			return err
 		}
 

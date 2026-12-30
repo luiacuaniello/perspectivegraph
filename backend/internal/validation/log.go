@@ -29,8 +29,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/atomicfile"
@@ -74,36 +77,52 @@ type logEvent struct {
 // that the time readers actually feel went down 27x.
 func compactThreshold(live int) int { return 2*live + 64 }
 
-// noteLocked records one event, with the lock held and the memory mutation already done.
+// record saves one event and puts it in force, in that order: one that cannot be saved changes
+// nothing. In the other order a verdict that was answered with an error counted all the same,
+// until a restart undid it.
 //
-// It only ever APPENDS - the O(1) path. When a full rewrite is required instead it says
-// so and does nothing, leaving the caller to run compact() after releasing the lock. That
-// split is the whole point: the expensive work must not happen inside the critical
-// section.
-//
-// A full rewrite is required when there is no log to extend (a fresh store, or a v1 file
-// being migrated), and after a failed append - in which case the event is on disk nowhere
-// but is in memory, so the rewrite is what recovers it. The whole-file format this
-// replaced self-healed on the next write, and losing that property would have been a real
-// regression.
-func (s *Store) noteLocked(ev logEvent) (needsRewrite bool, err error) {
-	if s.path == "" {
-		return false, nil
+// It extends the log, under the lock, which keeps the order on disk and in memory the same.
+// Where there is no log to extend - a fresh store, a v1 file still to be migrated, or a log
+// whose last append failed and may have left half a line - the event goes in with a rewrite
+// (see rewriteLocked). While another rewrite is making such a log, it waits for that one.
+func (s *Store) record(ev logEvent) error {
+	s.mu.Lock()
+	for {
+		if ev.Op == "del" && !slices.ContainsFunc(s.byTenant[ev.Tenant], func(r Record) bool { return r.ID == ev.ID }) {
+			s.mu.Unlock()
+			return ErrNotFound
+		}
+		if s.path == "" {
+			break
+		}
+		if !s.dirty && !s.legacy && s.logEvents > 0 {
+			err := s.appendLocked(ev)
+			if err == nil {
+				break
+			}
+			s.dirty = true
+		}
+		if !s.compacting {
+			return s.rewriteLocked(&ev)
+		}
+		s.rewritten.Wait()
 	}
-	if s.dirty || s.legacy || s.logEvents == 0 {
-		return true, nil
-	}
-	if err := s.appendLocked(ev); err != nil {
-		s.dirty = true
-		return true, err
-	}
+	s.applyEventLocked(ev)
 	// A compaction running right now is building its snapshot from a copy taken before
 	// this event existed, so hand the event to it as well or the rewrite would silently
 	// roll the store back to that snapshot.
 	if s.compacting {
 		s.pending = append(s.pending, ev)
 	}
-	return s.logEvents > compactThreshold(s.liveCountLocked()), nil
+	due := s.path != "" && s.logEvents > compactThreshold(s.liveCountLocked())
+	s.mu.Unlock()
+	if due {
+		// The event is saved already, whatever becomes of this.
+		if err := s.compact(); err != nil {
+			slog.Warn("validation: the log could not be shortened; it is whole, and the next write tries again", "err", err)
+		}
+	}
+	return nil
 }
 
 // appendLocked writes one encoded event to the tail of the current log.
@@ -163,8 +182,22 @@ func (s *Store) liveCountLocked() int {
 	return n
 }
 
-// compact rewrites the log as exactly one put per live record, WITHOUT holding the lock
-// across the expensive part. The caller must not hold s.mu.
+// compact rewrites the log as exactly one put per live record. The caller must not hold s.mu.
+func (s *Store) compact() error {
+	if s == nil || s.path == "" {
+		return nil
+	}
+	s.mu.Lock()
+	if s.compacting {
+		s.mu.Unlock()
+		return nil // one at a time; the in-flight rewrite already covers this state
+	}
+	return s.rewriteLocked(nil)
+}
+
+// rewriteLocked is the rewrite, WITHOUT holding the lock across the expensive part. It is
+// called with the lock held and returns with it released. An event given goes into the new log,
+// and takes effect once that is in place.
 //
 // Three phases, and the middle one is why this exists:
 //
@@ -184,21 +217,16 @@ func (s *Store) liveCountLocked() int {
 // nothing else does. A background goroutine would spare even that request, at the price
 // of a lifecycle to own, errors with no caller to return them to, and a shutdown race -
 // too much machinery for an event this rare.
-func (s *Store) compact() error {
-	if s == nil || s.path == "" {
-		return nil
-	}
-
+func (s *Store) rewriteLocked(add *logEvent) error {
 	// ── phase 1: snapshot ──────────────────────────────────────────────
-	s.mu.Lock()
-	if s.compacting {
-		s.mu.Unlock()
-		return nil // one at a time; the in-flight rewrite already covers this state
-	}
 	s.compacting = true
 	s.pending = s.pending[:0]
-	records := make([]Record, 0, s.liveCountLocked())
-	for _, list := range s.byTenant {
+	next := Store{byTenant: maps.Clone(s.byTenant)}
+	if add != nil {
+		next.applyEventLocked(*add)
+	}
+	records := make([]Record, 0, next.liveCountLocked())
+	for _, list := range next.byTenant {
 		records = append(records, list...)
 	}
 	s.mu.Unlock()
@@ -217,6 +245,7 @@ func (s *Store) compact() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.compacting = false
+	defer s.rewritten.Broadcast()
 	defer func() { s.pending = nil }()
 
 	if err != nil {
@@ -246,6 +275,9 @@ func (s *Store) compact() error {
 	s.logEvents = len(records) + len(s.pending)
 	s.legacy = false
 	s.dirty = false
+	if add != nil {
+		s.applyEventLocked(*add) // no write came between: without a log to extend, they wait
+	}
 	return nil
 }
 
@@ -317,6 +349,11 @@ func (s *Store) replayLog(b []byte) error {
 		}
 	}
 
+	// The next event is written on to the end of the file. Where that has no newline, after an append
+	// that was cut short or in a copy that dropped it, the two would be on one line and both be lost
+	// at the next start. So that event goes in with a rewrite.
+	s.dirty = !bytes.HasSuffix(b, []byte("\n"))
+
 	count := 0
 	for i, ln := range lines {
 		ln = bytes.TrimSpace(ln)
@@ -330,7 +367,11 @@ func (s *Store) replayLog(b []byte) error {
 			// to the log without the key - or that it predates the key and was never sealed.
 			// Nor is a sealed record when the key is missing.
 			if i == last && !errors.Is(err, cryptostore.ErrPlaintext) && !errors.Is(err, cryptostore.ErrSealed) {
-				break // torn tail from an interrupted append
+				// Torn tail from an interrupted append. It can end in a newline too, where an
+				// earlier release wrote the next event on to it: with one more line after it, the
+				// log would be refused.
+				s.dirty = true
+				break
 			}
 			return fmt.Errorf("validation: %s line %d: %w", s.path, i+1, err)
 		}

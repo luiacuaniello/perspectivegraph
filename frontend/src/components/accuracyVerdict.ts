@@ -1,4 +1,4 @@
-import type { Calibration } from "../api/client";
+import type { Calibration, Discrimination } from "../api/client";
 
 // Below this many recorded outcomes a calibration verdict is a direction, not a finding.
 //
@@ -8,8 +8,40 @@ import type { Calibration } from "../api/client";
 // state the verdict, and both must say the same thing about it.
 export const PROVISIONAL_BELOW = 30;
 
-export function isProvisional(c?: Calibration): boolean {
+export function isProvisional(c?: Calibration | null): boolean {
   return !!c?.hasData && c.samples < PROVISIONAL_BELOW;
+}
+
+// orderSays is what the outcomes say about the order that the scores put routes in. The
+// calibration's verdict does not say it: a score that orders nothing, or the wrong way round,
+// matches the average as soon as its mean does.
+export function orderSays(c?: Calibration | null): string {
+  switch (c?.discrimination?.verdict) {
+    case "discriminates":
+      return "The order holds: as a rule, the routes that turned out real score higher than the refuted ones.";
+    case "inverted":
+      return "The order is the wrong way round: as a rule, the refuted routes score higher than the confirmed ones. Do not work down the list by score, and check first that confirmed and refuted were not swapped when the outcomes were recorded.";
+    case "indistinguishable-from-chance":
+      return "The order has not been shown to mean anything: chance alone could put the confirmed routes where they are.";
+    default:
+      return "The order of the routes has not been graded yet: that takes ten confirmed outcomes and ten refuted ones.";
+  }
+}
+
+// edgeOrderSays is the same for the per-CVE forecasts, where the order is all that the graded event
+// can speak of. There the outcomes are CVEs that CISA catalogued as exploited, and CVEs it did not.
+export function edgeOrderSays(d?: Discrimination | null): string {
+  const auc = d?.auc == null ? "" : ` (AUC ${d.auc.toFixed(2)}, 95% interval ${d.aucLow?.toFixed(2)}-${d.aucHigh?.toFixed(2)}; 0.50 is a coin)`;
+  switch (d?.verdict) {
+    case "discriminates":
+      return `The order holds: CVEs scored higher were catalogued as exploited more often than those scored lower${auc}.`;
+    case "inverted":
+      return `The order is upside down: CVEs scored higher were catalogued as exploited less often than those scored lower${auc}.`;
+    case "indistinguishable-from-chance":
+      return `The order has not been shown to mean anything: chance alone could spread the exploited CVEs over the scores like this${auc}.`;
+    default:
+      return `Too early to tell whether CVEs scored higher get exploited more often: that takes ten that were catalogued as exploited and ten that were not${d ? `, and there are ${d.positives} and ${d.negatives}` : ""}.`;
+  }
 }
 
 // meaningFor is the instruction the verdict implies, in the reader's terms: how to read a
@@ -30,19 +62,17 @@ export function meaningFor(c?: Calibration): string {
             : c.verdict === "well-calibrated"
               ? " So far they hold up."
               : "";
-    return `adjust nothing yet. Use the scores to decide which routes to look at first, not as probabilities - ${c.samples} outcomes cannot say how far a score is off.${lean}`;
+    return `adjust nothing yet, and do not read the scores as probabilities: ${c.samples} outcome${c.samples === 1 ? "" : "s"} cannot say how far a score is off.${lean} ${orderSays(c)}`;
   }
   switch (c.verdict) {
     case "well-calibrated":
-      return "read the scores as probabilities: a route at 70% turns out real about 70% of the time.";
+      return `read the scores as probabilities: a route at 70% turns out real about 70% of the time. ${orderSays(c)}`;
     case "calibrated-on-average":
-      return "use the scores to rank routes, not as probabilities: the average is right, but individual scores are not.";
+      return `do not read the scores as probabilities: the average is right, but individual scores are not. ${orderSays(c)}`;
     case "overconfident":
-      return `read the probabilities as about ${gap} points too high.${
-        c.discrimination?.verdict === "discriminates" ? " The order still holds: the routes at the top are the right ones to open first." : ""
-      }`;
+      return `read the probabilities as about ${gap} points too high. ${orderSays(c)}`;
     case "underconfident":
-      return `read the probabilities as about ${gap} points too low: attackers get further than the scores say.`;
+      return `read the probabilities as about ${gap} points too low: attackers get further than the scores say. ${orderSays(c)}`;
     default:
       return "adjust nothing yet: there are too few outcomes to say how far the scores are off.";
   }

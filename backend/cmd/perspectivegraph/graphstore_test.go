@@ -500,6 +500,67 @@ func TestStoreFactoryWithoutADatabase(t *testing.T) {
 	}
 }
 
+// The driver repeats a POSTGRES_DSN that it cannot read. Whoever opens the database says what is
+// wrong with it instead, and starts without one where that is allowed.
+func TestADSNThatCannotBeReadIsNotRepeated(t *testing.T) {
+	ctx := context.Background()
+	for dsn, want := range map[string]string{
+		"postgres://writer:s3cret@127.0.0.1:54x2/pg":               `cannot be read as an address: invalid port \"...\"`,
+		"postgres://writer:s3/cret@127.0.0.1:5432/pg":              "a password in an address has to be percent-encoded",
+		"writer:s3cret@127.0.0.1:5432/pg":                          "neither postgres://",
+		"writer:s3cret@127.0.0.1:5432/pg?sslmode=disable":          "neither postgres://",
+		" postgres://writer:s3cret@127.0.0.1:5432/pg":              "neither postgres://",
+		"host=127.0.0.1 user=writer password=two s3cret dbname=pg": "neither postgres://",
+	} {
+		var cl closers
+		logged := captureLog(t)
+		_, backend, err := storeFactory(ctx, config.Config{PostgresDSN: dsn, GraphStore: graphStoreTables}, &cl)
+		if s := logged.String(); err != nil || backend != backendMemoryDegraded || !strings.Contains(s, want) || strings.Contains(s, "cret") {
+			t.Errorf("%s: %q, %v, want the in-memory fallback and %s in the log, which says\n%s", dsn, backend, err, want, s)
+		}
+		want = strings.ReplaceAll(want, `\"`, `"`)
+		_, shared := openGovernancePool(ctx, config.Config{GovernanceBackend: "postgres", PostgresDSN: dsn}, &cl)
+		t.Setenv("POSTGRES_DSN", dsn)
+		_, checked := openGovernanceDB("verify-audit")
+		for what, err := range map[string]error{"the governance stores": shared, "verify-audit": checked} {
+			if err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "cret") {
+				t.Errorf("%s, %s: %v, want %s", dsn, what, err, want)
+			}
+		}
+		cl.close()
+	}
+
+	// What a setting does not take is said as before: it holds no password.
+	if _, err := openPostgres("host=127.0.0.1 password=s3cret sslmode=maybe"); err == nil || !strings.Contains(err.Error(), "maybe") {
+		t.Errorf("a wrong sslmode: %v, want it named", err)
+	}
+	// So is what the driver says where a DSN names no user and the system has none, as in a container
+	// that runs under a number of its own. An error of its parser is not, whatever it says.
+	nobody := errors.New("user: Current requires cgo or $USER, $HOME set in environment")
+	for _, tc := range []struct {
+		dsn  string
+		err  error
+		want string
+	}{
+		{"host=db password=s3cret dbname=pg", nobody, "names no user"},
+		{"postgres://db/pg", nobody, "names no user"},
+		{" postgres://writer:s3cret@db/pg?sslmode=disable", nobody, "neither postgres://"},
+		{"host=db password=two s3cret", errors.New(`missing "=" after "s3cret" in connection info string`), "neither postgres://"},
+	} {
+		if err := dsnProblem(tc.dsn, tc.err); err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "cret") {
+			t.Errorf("%s, of which the driver says %q: %v, want %s", tc.dsn, tc.err, err, tc.want)
+		}
+	}
+	for _, dsn := range []string{"", "host=db", " user = u", "postgresql://u:p%2Fw@db/pg", "postgres://db"} {
+		db, err := openPostgres(dsn)
+		if err != nil {
+			t.Errorf("%q: %v", dsn, err)
+			continue
+		}
+		_ = db.Close()
+	}
+}
+
 // On a PostgreSQL without Apache AGE - most managed ones - auto keeps the graph in plain
 // tables, and AGE asked for by name is a store that cannot be opened. It skips where AGE is
 // installed: CI runs it on the image the AGE one is built from.

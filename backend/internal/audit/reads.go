@@ -23,9 +23,10 @@ import (
 // view all day leaves one record a window instead of a dozen, and nothing about who read
 // what, from where and when is lost - a read whose result changed is another kind.
 //
-// Only the actions it is given are folded; every other record goes through as it is, so
-// writes, exports and denials stay one record per event. A crash loses the repeats not yet
-// written, never a first read.
+// The actions it is given are folded, and the refusal of a caller who is signed in, or let in
+// as a visitor (see folds). Every other record goes through as it is, so a write that happened,
+// an export and a credential turned away stay one record per event. A crash loses the repeats
+// not yet written, never a first read.
 type Reads struct {
 	next    Recorder
 	actions map[string]bool
@@ -77,10 +78,19 @@ func NewReads(next Recorder, window time.Duration, actions ...string) *Reads {
 	return r
 }
 
+// folds reports whether a record's repeats are counted. Beside the reads it is the refusal of a
+// caller the instance let in, whose role does not allow what it asked for: the only auth.deny
+// that names a role. That caller gets the same answer as often as the rate limit lets it ask,
+// and one record each time would fill the log. A credential turned away names no role: how
+// many of those there are is what tells somebody guessing.
+func (r *Reads) folds(action, role string) bool {
+	return r.actions[action] || action == "auth.deny" && role != ""
+}
+
 // Record records the first read of a kind and counts its repeats; any other record goes
 // straight through.
 func (r *Reads) Record(ctx context.Context, action, subject, role, tenant string, fields map[string]any) {
-	if r.actions[action] {
+	if r.folds(action, role) {
 		if key, ok := kindOf(action, subject, role, tenant, fields); ok && r.repeated(key, action, subject, role, tenant, fields) {
 			return
 		}

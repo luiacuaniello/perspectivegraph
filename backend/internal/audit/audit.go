@@ -117,7 +117,7 @@ func Open(path string, opts ...Option) (*Log, error) {
 	sealer := sealerFrom(opts)
 	seq, prev, end, err := tail(path, sealer)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("audit log %s: %w", path, err)
 	}
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600) // #nosec G304 -- operator-configured audit-log path, not attacker-controlled
 	if err != nil {
@@ -397,6 +397,11 @@ func hashRecord(r Record) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// errDamaged is what to do about a line that is no record, and that no crash cut short: the
+// chain is not continued behind it, since every record after it would be one nobody can check.
+var errDamaged = errors.New("the log is damaged there, and the engine does not go on from it - if STORE_ENCRYPTION_KEY " +
+	"was changed, set the one before; if not, move the file to a safe place and start again, and a new log begins")
+
 // tail returns the last seq + hash in an existing log (0, "" if absent), and where in the
 // file the next record goes: after the last whole one and its newline. That is short of the
 // file's end when a record cut short follows, and one past it when only the newline is missing.
@@ -412,8 +417,9 @@ func tail(path string, sealer cryptostore.Sealer) (seq int64, hash string, end i
 
 	var (
 		last    Record
-		read    int64 // the file up to the end of the line at hand
-		newline bool  // whether that line has one
+		n       int   // the line at hand, counted from one
+		read    int64 // the file up to its end
+		newline bool  // whether it has one
 	)
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
@@ -424,6 +430,7 @@ func tail(path string, sealer cryptostore.Sealer) (seq int64, hash string, end i
 		return n, line, err
 	})
 	for sc.Scan() {
+		n++
 		if line := sc.Bytes(); len(line) > 0 {
 			var rec Record
 			dec, err := decodeLine(line, sealer)
@@ -436,10 +443,13 @@ func tail(path string, sealer cryptostore.Sealer) (seq int64, hash string, end i
 				// A record is synced with its newline before the next is written, so only a
 				// line with no newline behind it can be one cut short. A line the key did not
 				// seal is not that, wherever it sits, and nor is a sealed one without the key.
-				if !newline && !errors.Is(err, cryptostore.ErrPlaintext) && !errors.Is(err, cryptostore.ErrSealed) {
+				if errors.Is(err, cryptostore.ErrPlaintext) || errors.Is(err, cryptostore.ErrSealed) {
+					return 0, "", 0, fmt.Errorf("line %d: %w", n, err)
+				}
+				if !newline {
 					return last.Seq, last.Hash, end, nil
 				}
-				return 0, "", 0, err
+				return 0, "", 0, fmt.Errorf("line %d: %w: %w", n, err, errDamaged)
 			}
 			last = rec
 		}
@@ -448,7 +458,9 @@ func tail(path string, sealer cryptostore.Sealer) (seq int64, hash string, end i
 			end++
 		}
 	}
-	if err := sc.Err(); err != nil {
+	if err := sc.Err(); errors.Is(err, bufio.ErrTooLong) {
+		return 0, "", 0, fmt.Errorf("line %d: %w: %w", n+1, err, errDamaged)
+	} else if err != nil {
 		return 0, "", 0, err
 	}
 	return last.Seq, last.Hash, end, nil

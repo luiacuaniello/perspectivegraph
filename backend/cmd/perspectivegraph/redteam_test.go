@@ -24,7 +24,7 @@ type awsAccount struct {
 	roles  int                 // role/team-0001 and on, in the order ListRoles gives them
 	linked int                 // service-linked ones, listed first
 	named  []string            // more roles, by name, listed last
-	grants map[string][]string // role name -> the actions it is granted, each "action" or "action on arn"
+	grants map[string][]string // role name -> the actions it is granted, each "action", "action on arn" or "action to service"
 	refuse []string            // calls it refuses as well
 }
 
@@ -72,15 +72,25 @@ func (a awsAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if res := r.FormValue("ResourceArns.member.1"); res != "" {
 			over = res
 		}
+		service := r.FormValue("ContextEntries.member.1.ContextKeyValues.member.1")
 		body.WriteString("<EvaluationResults>")
 		for i := 1; r.FormValue("ActionNames.member."+strconv.Itoa(i)) != ""; i++ {
-			action, decision := r.FormValue("ActionNames.member."+strconv.Itoa(i)), "implicitDeny"
+			action, decision, missing := r.FormValue("ActionNames.member."+strconv.Itoa(i)), "implicitDeny", ""
 			for _, grant := range a.grants[strings.TrimPrefix(r.FormValue("PolicySourceArn"), accountPrefix)] {
-				if granted, on, named := strings.Cut(grant, " on "); granted == action && (!named || on == over) {
+				if granted, to, named := strings.Cut(grant, " to "); named {
+					if service == "" {
+						missing = "<member>iam:PassedToService</member>"
+					} else if granted == action && to == service {
+						decision = "allowed"
+					}
+				} else if granted, on, named := strings.Cut(grant, " on "); granted == action && (!named || on == over) {
 					decision = "allowed"
 				}
 			}
-			fmt.Fprintf(&body, "<member><EvalActionName>%s</EvalActionName><EvalDecision>%s</EvalDecision></member>", action, decision)
+			if decision == "allowed" {
+				missing = ""
+			}
+			fmt.Fprintf(&body, "<member><EvalActionName>%s</EvalActionName><EvalDecision>%s</EvalDecision><MissingContextValues>%s</MissingContextValues></member>", action, decision, missing)
 		}
 		body.WriteString("</EvaluationResults>")
 	case "GetAccountAuthorizationDetails":
@@ -89,12 +99,17 @@ func (a awsAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			name := strings.TrimPrefix(arn, accountPrefix)
 			fmt.Fprintf(&body, "<member><RoleName>%s</RoleName><Arn>%s</Arn><AssumeRolePolicyDocument>%s</AssumeRolePolicyDocument><RolePolicyList>", name, arn, url.QueryEscape(`{"Statement":[]}`))
 			for i, grant := range a.grants[name] {
+				grant, to, given := strings.Cut(grant, " to ")
 				action, on, named := strings.Cut(grant, " on ")
 				if !named {
 					on = "*"
 				}
+				condition := ""
+				if given {
+					condition = fmt.Sprintf(`,"Condition":{"StringEquals":{"iam:PassedToService":%q}}`, to)
+				}
 				fmt.Fprintf(&body, "<member><PolicyName>p%d</PolicyName><PolicyDocument>%s</PolicyDocument></member>", i,
-					url.QueryEscape(fmt.Sprintf(`{"Statement":[{"Effect":"Allow","Action":%q,"Resource":%q}]}`, action, on)))
+					url.QueryEscape(fmt.Sprintf(`{"Statement":[{"Effect":"Allow","Action":%q,"Resource":%q%s}]}`, action, on, condition)))
 			}
 			body.WriteString("</RolePolicyList></member>")
 		}
@@ -139,6 +154,9 @@ func TestRedteamSaysNoMoreThanItAsked(t *testing.T) {
 		"team-0003": {"iam:CreatePolicyVersion"},
 	}}
 	large := awsAccount{roles: 250, grants: map[string][]string{"team-0201": {"iam:CreatePolicyVersion"}}}
+	builds := awsAccount{roles: 1, grants: map[string][]string{ // as AWSLambda_FullAccess
+		"team-0001": {"iam:PassRole to lambda.amazonaws.com", "lambda:CreateFunction"},
+	}}
 	refused, noAssume := small, small
 	refused.refuse = []string{"SimulatePrincipalPolicy"}
 	noAssume.refuse = []string{"AssumeRole"}
@@ -168,6 +186,11 @@ func TestRedteamSaysNoMoreThanItAsked(t *testing.T) {
 			stdout: []string{"ESCALATES  role/team-0002", "1 hold an escalation primitive, 0 hold none over " + passRole}, last: "Nothing was created or changed", never: "leaves out"},
 		{name: "another resource", args: "-principal " + accountPrefix + "team-0002 -resource " + passRole + "2", account: small,
 			stdout: []string{"no privesc  role/team-0002", "1 hold none over " + passRole + "2"}, last: "about this one resource, and says nothing about others", never: "account-wide"},
+		{name: "a role that may pass others to Lambda", args: "-roles", account: builds,
+			stdout: []string{"ESCALATES  role/team-0001", "iam:PassRole + lambda:CreateFunction", "1 hold an escalation primitive", "0 unsettled",
+				"service control policies applied", "such as MFA or an address, comes back unsettled"}},
+		{name: "a role that may pass others to Lambda, and the engine", args: "-compare -roles", account: builds,
+			stdout: []string{"1 agree, 0 disagree, 0 unsettled"}, stderr: "partial collect"},
 		{name: "AWS refuses every question", args: "-roles", account: refused, exit: 1,
 			stdout: []string{"5 unsettled"}, last: "AWS did not answer for 5 principal(s)", never: "evaluator settled",
 			stderr: "redteam: AWS did not answer for 5 of 5 principal(s) and nothing was settled; the first cause: SimulatePrincipalPolicy failed"},
@@ -279,18 +302,21 @@ func TestGradeSettlesOnlyComparableClaims(t *testing.T) {
 		aws     redteam.Decision
 		mark    string
 		outcome int
+		byOrg   bool
 	}{
-		{"never collected", claim{}, redteam.Denied, "unsettled", outcomeUnsettled},
-		{"oracle could not settle", claim{collected: true, escalates: true}, redteam.Inconclusive, "unsettled", outcomeUnsettled},
-		{"both escalate", claim{collected: true, escalates: true}, redteam.Allowed, "agree", outcomeAgree},
-		{"neither escalates", claim{collected: true}, redteam.Denied, "agree", outcomeAgree},
-		{"false positive", claim{collected: true, escalates: true}, redteam.Denied, "DISAGREE", outcomeDisagree},
-		{"miss", claim{collected: true}, redteam.Allowed, "DISAGREE", outcomeDisagree},
-		{"scoped, refused account-wide", claim{collected: true, escalates: true, scoped: true}, redteam.Denied, "unsettled (scoped)", outcomeUnsettled},
-		{"conditional, refused in one context", claim{collected: true, escalates: true, conditional: true}, redteam.Denied, "unsettled (conditional)", outcomeUnsettled},
-		{"conditional, allowed anyway", claim{collected: true, escalates: true, conditional: true}, redteam.Allowed, "agree", outcomeAgree},
+		{"never collected", claim{}, redteam.Denied, "unsettled", outcomeUnsettled, false},
+		{"oracle could not settle", claim{collected: true, escalates: true}, redteam.Inconclusive, "unsettled", outcomeUnsettled, false},
+		{"both escalate", claim{collected: true, escalates: true}, redteam.Allowed, "agree", outcomeAgree, false},
+		{"neither escalates", claim{collected: true}, redteam.Denied, "agree", outcomeAgree, false},
+		{"false positive", claim{collected: true, escalates: true}, redteam.Denied, "DISAGREE", outcomeDisagree, false},
+		{"miss", claim{collected: true}, redteam.Allowed, "DISAGREE", outcomeDisagree, false},
+		{"scoped, refused account-wide", claim{collected: true, escalates: true, scoped: true}, redteam.Denied, "unsettled (scoped)", outcomeUnsettled, false},
+		{"conditional, refused in one context", claim{collected: true, escalates: true, conditional: true}, redteam.Denied, "unsettled (conditional)", outcomeUnsettled, false},
+		{"conditional, allowed anyway", claim{collected: true, escalates: true, conditional: true}, redteam.Allowed, "agree", outcomeAgree, false},
+		{"refused by the organisation", claim{collected: true, escalates: true}, redteam.Denied, "unsettled (organisation)", outcomeUnsettled, true},
+		{"neither, and the organisation refuses it too", claim{collected: true}, redteam.Denied, "agree", outcomeAgree, true},
 	} {
-		if _, mark, outcome := grade(c.claim, c.aws); mark != c.mark || outcome != c.outcome {
+		if _, mark, outcome := grade(c.claim, redteam.Result{Decision: c.aws, ByOrganization: c.byOrg}); mark != c.mark || outcome != c.outcome {
 			t.Errorf("%s: mark %q outcome %d, want %q %d", c.name, mark, outcome, c.mark, c.outcome)
 		}
 	}
