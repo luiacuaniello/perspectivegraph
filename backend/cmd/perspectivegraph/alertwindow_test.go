@@ -19,7 +19,7 @@ func TestTheAlertWindowIsTheOneConfigured(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	newAnalyzer(config.Config{AlertWindow: 90 * time.Minute}, mgr, nil, notify.Noop{}, nil, nil, nil)
+	analyzerOf(t, config.Config{AlertWindow: 90 * time.Minute}, mgr, nil, notify.Noop{}, nil)
 
 	fired := time.Now().UTC().Truncate(time.Second)
 	pod := ontology.Node{ID: "pod", Label: ontology.LabelContainer, Properties: map[string]any{

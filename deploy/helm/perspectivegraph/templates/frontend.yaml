@@ -76,8 +76,10 @@
       location /auth/me {
         proxy_pass {{ $scheme }}://{{ include "perspectivegraph.backendHost" . }}:{{ .Values.service.apiPort }}/auth/me;
       }
+      # The engine waits 90 seconds for the model, nginx 60 unless it is told.
       location /ai/ {
         proxy_pass {{ $scheme }}://{{ include "perspectivegraph.backendHost" . }}:{{ .Values.service.apiPort }}/ai/;
+        proxy_read_timeout 100s;
       }
       location /remediation/ {
         proxy_pass {{ $scheme }}://{{ include "perspectivegraph.backendHost" . }}:{{ .Values.service.apiPort }}/remediation/;

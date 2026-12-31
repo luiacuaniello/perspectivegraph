@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/auth"
+	"github.com/luiacuaniello/perspectivegraph/internal/httpx"
 	"github.com/luiacuaniello/perspectivegraph/internal/ingestion"
 )
 
@@ -237,6 +238,9 @@ func sendReport(client *http.Client, base, source, tenant, secret string, q url.
 	endpoint := strings.TrimSuffix(base, "/") + "/ingest/" + url.PathEscape(source)
 	if len(q) > 0 {
 		endpoint += "?" + q.Encode()
+	}
+	if _, err := httpx.Address(endpoint); err != nil {
+		return ingestReply{}, giveUp, fmt.Errorf("POST /ingest/%s: %w", source, err)
 	}
 	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {

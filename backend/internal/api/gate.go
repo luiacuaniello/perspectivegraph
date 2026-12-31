@@ -11,7 +11,6 @@ import (
 	"github.com/luiacuaniello/perspectivegraph/internal/graph"
 	"github.com/luiacuaniello/perspectivegraph/internal/impact"
 	"github.com/luiacuaniello/perspectivegraph/internal/ingestion"
-	"github.com/luiacuaniello/perspectivegraph/internal/metrics"
 	"github.com/luiacuaniello/perspectivegraph/internal/normalization"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
@@ -85,7 +84,7 @@ func (a *API) handleGateImpact(w http.ResponseWriter, r *http.Request) {
 	// A report of any size, run through a full analysis twice: not something to offer the
 	// open internet on a read-only public instance.
 	if a.anonymousCaller(r.Context()) {
-		metrics.AuthDenied.WithLabelValues("api", "anonymous_gate").Inc()
+		a.refused(r, "anonymous_gate")
 		writeJSONError(w, http.StatusForbidden, "the gate needs a credential: each call runs a full analysis of the estate")
 		return
 	}

@@ -36,10 +36,13 @@ The red-team oracle ([`internal/redteam`](../../backend/internal/redteam)) turns
 independently-checkable claim and asks AWS's own policy evaluator, `iam:SimulatePrincipalPolicy`, to settle
 it. That call is a **dry run**: it answers "would this be allowed" without performing anything, costs
 nothing, and needs no vulnerable infrastructure to point at. And it applies what the engine's own
-policy reader deliberately skips - **service control policies and condition keys**. So a principal the
+policy reader deliberately skips - **service control policies**. So a principal the
 engine reports as able to escalate, but that a service control policy stops, comes back **denied**: a real
-false positive, found without exploiting anything. Where a condition key decides, it comes back
-**unsettled**, with the name of the key.
+false positive, found without exploiting anything. Where a condition in the principal's own policies
+decides, and turns on who asks, such as MFA or a source address, it comes back **unsettled**, with the name
+of the key. AWS does not report the conditions of a service control policy. One that only refuses other
+regions, or a session without MFA, refuses this question as well. So a refusal by the organisation is
+marked as such, and does not count against the engine: read the policy to know which it is.
 
 These ask about the account's roles, the first 200 of them; about all of them; about one principal;
 and, last, whether the engine agrees with AWS:
@@ -112,7 +115,9 @@ Two behaviours are worth stating because they are the honest, non-obvious half:
 - A boundary whose document is **not in the input** (an uploaded dump that names it by ARN only) leaves
   the cap uncomputable. The edge is kept - dropping it would turn this false positive into a *miss* on
   every no-op boundary - but marked `permissions_boundary_unresolved` and scored down to `0.5`, so an
-  unverified claim cannot be quoted as an established one.
+  unverified claim cannot be quoted as an established one. The path's page says *Unverified* on that
+  hop, with the reason, and so does the OSCAL export. In GraphQL a step has `unverified`, and `reason`
+  for what gives the hop.
 
 The lab is now the **regression test**. It runs the engine over the account for real (`redteam -compare`
 drives the live connector) alongside `SimulatePrincipalPolicy`, prints the two verdicts side by side, and
@@ -286,7 +291,8 @@ benchmark that settled them (*Checked against KubeHound*), and the GraphQL field
 them, each with its `authority`. So every instance shows how its engine's rules were checked,
 disagreements included - a record with one is still a record. Every instance shows the same records:
 they come from the project's own lab account, not from yours, and each names the engine version it
-was run with, which can be older than the instance's own.
+was run with, which can be older than the instance's own. A lab that is run on code with uncommitted
+changes prints its answers and writes no record, because nobody else could build that engine.
 
 Only the checks AWS answered go into a record: S3's judgement of a policy, the answer a stranger's
 request gets, IAM's policy simulator. The checks the entry-points lab makes against its own
@@ -309,6 +315,9 @@ unverified, the same way an unreadable permissions boundary is. `redteam -compar
 named. (In the same release an `Allow` written with `NotAction` - "everything except…" - started being
 read at all; before, it granted nothing, and every escalation in it was missed.)
 
+An escalation that the policy allows on some resources only is reported at `0.5`, and *Unverified* too:
+nothing in the policy says whether one of those resources is privileged.
+
 Asking AWS about one is subtler than it looks, and getting it wrong quietly corrupts the calibration set.
 Measured against the real API, a grant carrying an unevaluated `Condition` comes back as:
 
@@ -321,6 +330,13 @@ gave me no value for it"*. Whether the claim is actually refuted depends on the 
 `aws:SourceIp` restriction the attacker matches from inside the VPC leaves the escalation entirely real,
 while MFA on a machine identity never holds. The oracle cannot know which, so it reports these
 **unsettled** and names the keys, and they stay out of the dataset.
+
+One key asks nothing of the attacker. `iam:PassedToService` says which service a role is passed to, and
+AWS's own policies grant `iam:PassRole` under it (`AWSLambda_FullAccess`, for one). The technique decides
+its value: `iam:PassRole` with `lambda:CreateFunction` passes the role to Lambda. So where this key is
+missing, the oracle asks again about each technique that has everything else it needs, with the service it
+uses, and the answer is a yes or a no. In the China regions the services have other names, and there it
+stays unsettled.
 
 Two further details, both established by probing the live API rather than assumed:
 
@@ -377,8 +393,9 @@ precision = confirmed / (confirmed + refuted)   # of surfaced+tested paths, how 
 recall    = confirmed / (confirmed + missed)     # of real paths, how many we surfaced
 ```
 
-A BAS run, or a person, posts the result (as an `admin`, when auth is on). The metrics over the tested
-subset are at the same address:
+A BAS run, or a person, posts the result (as an `admin`, when auth is on). A field that the request does
+not have is refused, and the answer lists those it has. The metrics over the tested subset are at the
+same address:
 
 ```bash
 export API_URL=http://localhost:8080
@@ -387,17 +404,52 @@ curl -s -X POST "$API_URL/validations" -H 'Content-Type: application/json' -d '{
 curl -s "$API_URL/validations" | jq .metrics
 ```
 
+What these figures count:
+
+- **Each route once**, with the outcome of its latest test, whoever made it: a BAS tool that runs
+  every week does not make the sample larger. Earlier outcomes stay: the last one of each `source`,
+  every report of a missed route, and with `GOVERNANCE_BACKEND=postgres` every run.
+  `GET /validations` lists them with `"replaced": true`, and no figure counts them. When you delete a
+  verdict, the newest one left on that route counts again: on PostgreSQL, delete all the runs of a
+  test to take it back. A route that was walked in part is in `tested`, and in neither ratio.
+- **The asset, where that is what was tested.** Send `"scope": "target"` for a test that says that
+  the asset was reached, or was not, by whatever route. `pathId` then only says which asset, also when
+  that route is closed by now. It is one more test in these figures, and is graded apart, as
+  `calibration.target`. The route gets no verdict from it and keeps its band. When no listed route
+  reaches the asset any more, the verdict is counted apart (`metrics.unlisted`). An asset counts once,
+  whichever of its routes the tests name: the verdict keeps the asset's id (`asset_id`). If the route
+  was closed before its first test, the id is not known, and the verdict counts by its route.
+- **A missed route once** for each source and `route` text, so the same report can be imported
+  again. Two missed routes need two texts. Each import leaves an entry, and the route counts until
+  you delete them all (`DELETE /validations/<id>`), even when the engine lists the route later.
+- **A route that was walked and closed since**, against the score that it had. Testers often report
+  after the fix. A test of a closed route that does not get through says that the fix holds, and
+  nothing about the engine, so a route that was walked, fixed and tested again stays proven here.
+  That can make these figures a little better than they are: a wrong route that goes before its test
+  comes in is not counted as wrong.
+- **Not a route that the engine never listed**, such as a mistyped id. It had predicted nothing there.
+  Such a verdict is counted apart, in `metrics.unlisted`, as is the test of a fix, and the answer to
+  the request says so in a `warning`. Only when an engine has no other tests are its figures made of
+  these (`unlisted_counted` is `true`). They then show how the report works, and say nothing about the
+  engine. Verdicts recorded before 1.45.0 do not say which they are, and all count.
+- **Not the [KEV forecasts](#kev-holdout-a-calibration-dataset-that-builds-itself-optional)**: they
+  tested no route.
+
 It's deliberately **not** a global precision/recall claim (that needs exhaustive
 ground truth) - it's "here's the evidence on what was actually tested", which is
 how trust is earned. The dashboard's **Accuracy** page leads with the verdict and what it means
 for how to read a score, then lists every recorded outcome - which route, who tested it, when -
 with the statistics (reliability diagram, error scores, ranking quality, diagnosis) closed
 underneath; each tested path shows **Proven by** / **Refuted by** the source that tested it.
+An outcome keeps the names of its route, so the list still names one that was fixed since.
 Before the first outcome it gives no verdict and shows the half of every calibration point that
 already exists: each open route's predicted probability with its 90% interval, on the 0-100% scale
 the reliability diagram will use. It marks one route per score band, the one with the widest
 interval, as **test first**. That is where an outcome moves the estimate most, and spreading the
 first tests across bands keeps the sample from checking only the engine's confident predictions.
+A suppressed route is in neither. With more than 100 open routes, the page looks at the first 100 of
+the list, and says so. Then the low bands can be empty: their routes are further down. **Show 100
+more**, at the end of the list in *Attack paths*, loads the next ones for this page too.
 What the detection stack caught is on **Today**, since it is a fact about the estate rather
 than about the scores. Set `VALIDATIONS_PATH` to persist. `make seed-validation` records synthetic verdicts on part of the live paths the
 way a BAS run would: about 40% of them plus every one a runtime alert fired on, each confirmed
@@ -409,8 +461,11 @@ Those verdicts demonstrate the instrument; they are not evidence about the engin
 precision/recall tell you whether a *surfaced* path was real. Calibration asks the
 harder, production question: does the **number** mean anything - do paths scored
 ~0.8 actually confirm ~80% of the time? Each verdict is captured **with the model's
-predicted score at test time** (server-side, so the tester can't fudge it), turning
-the verdict log into a calibration dataset. From it the engine reports the scoring
+predicted score at test time**, turning
+the verdict log into a calibration dataset. The engine takes that score from its own analysis,
+whatever the request says. Only a verdict on a route it does not list can bring a prediction with
+it, and that one is [counted apart](#validated-against-reality-precision--recall). From the dataset
+the engine reports the scoring
 rules a forecaster is judged by:
 
 ```
@@ -475,6 +530,11 @@ Priority *at verdict time*, captured server-side exactly like the score. A verdi
 recorded before this existed, or against a path that was no longer live, carries none,
 and simply does not count toward the triage-order grade.
 
+A runtime alert on the route is left out of that Priority, and of the evidence basis kept with the
+verdict. A test that works can set the sensor off, and the alert puts the route into P1 before
+anybody records the result: the order would then be graded on the answer. The engine cannot tell
+such an alert from one that was there before the test, so it leaves out both.
+
 - `Partial` verdicts are **excluded** - half credit is not a class to a ranking comparison.
 - Each result carries an approximate **95% interval** (Hanley-McNeil). Perfect separation on
   a small sample would otherwise report zero width, so the error is evaluated at a
@@ -505,7 +565,8 @@ and folds them into one **diagnosis**:
 - **Recalibration** - a **cross-validated** isotonic (monotone) fit gives
   `brierRecalibrated`, the Brier a pure rescale can reach *out-of-sample* (k-fold, so it
   doesn't overfit exactly when data is thin - the real-world case). If it's good, you
-  just apply the published `recalibrationMap` (raw → calibrated); the engine never
+  just apply the published `recalibrationMap` (raw → calibrated), which gives a score one value,
+  whichever of its routes was tested first; the engine never
   silently rewrites scores. A `brierRecalibrated` that stays high means the model lacks
   *resolution* (can't separate real from fake) - the line past which a rescale can't help.
 - **Segments** - calibration split by path structure (`correlated-hops` vs
@@ -519,7 +580,10 @@ and folds them into one **diagnosis**:
 So the gate is honest and self-directing: `recalibrate-first` (apply the map) /
 `structural (#6)` / `detection-axis (#7)` / `per-basis (P1)` / `low-resolution` /
 `inverted-order` - you build #6 or #7 only when the evidence on real verdicts says the
-simpler fixes won't do.
+simpler fixes won't do. `per-basis (P1)` means that the scores are off by another amount for each
+kind of evidence, so that `recalibrationByBasis` repairs what one curve cannot. It is said from 30
+outcomes on, and quotes the Brier of both, each measured on outcomes it was not fitted to: with
+fewer, kinds of evidence that make no difference look as if they did.
 
 Whatever the diagnosis says about the *ranking* is read from
 [discrimination](#discrimination-does-the-order-mean-anything), never inferred from the
@@ -536,6 +600,10 @@ A coin-flip or backwards order is settled before the structural (#6) branch - a
 correlation-aware model on evidence that orders nothing is complexity without a
 foundation - but after detection (#7) and per-basis, which carry their own evidence:
 pooling bases that run hot and cold can flatten an order the per-basis map restores.
+
+The sentence under the headline of the **Accuracy** page follows the same rule. It says what the
+outcomes say about the order, apart from what they say about the scores, and until ten routes are
+confirmed and ten refuted it says that the order has not been graded yet.
 
 If the diagnosis ever points at #6, `make and-probe` (the `andprobe` decision tool)
 answers the question that actually decides a Bayesian Attack Graph: does your
@@ -558,7 +626,7 @@ which is itself the answer: no #6 needed.)
 
 Run as a **program, not a snapshot**: set `VALIDATIONS_PATH` so verdicts survive
 restarts (the report flags an `in-memory` dataset otherwise), and watch the
-`calibrationTrend` (Brier/ECE/sample-count sampled each pass) to see the evidence
+`calibrationTrend` (Brier/ECE/sample-count, at most one point a minute) to see the evidence
 accumulate and the scores improve over time: the Accuracy page draws its Brier score
 under *Calibration details*.
 
@@ -607,8 +675,9 @@ verdicts count in that engine's report, so the command stops, and changes nothin
 finds verdicts there that came from anywhere else. `-reset` first deletes what earlier runs
 posted; with `-count 0` it deletes only that and posts none, also beside other verdicts.
 `-reset-all` first deletes every verdict of the tenant, a red team's included.
-(Synthetic verdicts post their own calibration features; for a *live* path the
-server-captured prediction always wins, so a real tester still can't fudge it.)
+Synthetic verdicts bring their own predictions, for routes that no engine lists. So the report
+they make is about themselves, and says so: in the diagnosis, and above the verdict on the
+**Accuracy** page.
 
 The same scenarios run as a deterministic **in-process CI test**
 (`TestCalibrationScenarioDiagnosesEndToEnd`), so a regression in the gate logic fails
@@ -621,16 +690,57 @@ vulnerable target** (CloudGoat via the AWS connector, a local OWASP Juice Shop, 
 manual pentest) - all authorized, your-own/sandbox infrastructure - and feed the
 results back with zero custom integration. `make import-verdicts FILE=report.json`
 (the `importverdicts` subcommand) reads a **tool-agnostic** attack report and matches
-each finding to a live path by its target (sensitive-asset name) and optional entry, so a
+each finding to a path by its target (sensitive-asset name) and optional entry, so a
 tester reports *"I confirmed a path to account-admin"* without knowing internal ids:
 
 ```jsonc
 { "source": "pacu", "findings": [
   { "target": "account-admin", "from": "public-deployer", "outcome": "confirmed",
     "detected": false, "evidence": "iam privesc via CreatePolicyVersion" },
-  { "target": "cluster-admin", "outcome": "refuted", "evidence": "SG blocks egress" },
+  { "target": "cluster-admin (effective)", "from": "metrics-lb", "outcome": "refuted",
+    "evidence": "SG blocks egress" },
   { "route": "s3-public -> export", "outcome": "missed", "evidence": "not modeled" } ]}
 ```
+
+A part of a name is enough, in upper or lower case: `account-admin` finds `account-admin (effective)`.
+Only a `refuted` finding needs more, see below. Where a name is exactly the one you give, that is the
+one meant. A finding can be about a route that the engine lists, or about a closed one that the same
+`source` has tested before. If a machine on the way was replaced under its old name, it is the same route.
+
+The findings of a report are judged together, in whatever order they come. What one says of a `pathId`
+goes before what others say by name. When several routes match a name:
+
+- A `confirmed` finding goes to a listed one: to the one that this source tested before, or else to the
+  one with the highest priority. A route that another finding says something else about comes last. If
+  that finding gives its `pathId`, the route is left out.
+- A `partial` one goes there too, but it takes no success back. If this source got to the end of one of
+  them, now or before, the finding goes to one that it walked in part, or to no route. The same goes if
+  the report refutes all of them.
+- A `refuted` one takes the priority away from its route, so it is not filed by guess. It goes to the
+  one that this source tested before, if that is closed by now, or if the last test did not get through
+  either. So a report that comes every week says whether a fix holds, and the next route to the same
+  asset keeps its priority. Where that leaves none, or several, the finding goes to no route.
+
+Two more rules keep a `refuted` finding off a route that nobody tried, or that works:
+
+- It needs the whole name of the asset, and of the entry if you give one. A part is enough only for a
+  closed route that this source has tested before.
+- It is not filed on a route that another finding of the same report got through on. The same goes for
+  an asset (`"scope": "target"`) that the report reached, and for the route there if the engine lists
+  only one. To refute that route all the same, give its `pathId`.
+
+Give the entry (`from`) wherever you can. A `refuted` finding that names the asset alone goes to the only
+route there that is listed. If you tried another one, which was closed before your first test, the engine
+cannot know. The answer says so.
+
+The command says why a finding goes to no route, and lists the routes to choose from. Add the whole
+name, the entry (`from`) or the `pathId`, and import the report again: each test counts once. For every
+other finding it prints where it was filed, and why.
+
+Just after a start the engine has listed nothing yet. It then refuses verdicts on routes (503), rather
+than record them as ones it had not predicted. A report is refused too while the earlier verdicts
+cannot be read, and a verdict on a closed route while the history cannot. Send them again a minute
+later.
 
 That's the whole loop closed on reality: **vulnerable target → ingest (AWS connector
 `fixtures`/`sdk`, or a scanner) → live paths → BAS → `import-verdicts` → calibration**.
@@ -666,11 +776,14 @@ score rests on a CVE you can actually exploit, so the verdict calibrates the rea
 **One command that runs the whole loop: `make validate-harness`.** It brings up a
 genuinely-exploitable log4shell app, lets the engine surface the path, then *actually
 exploits the live app* and takes the verdict from an **independent oracle** - did the
-app make the JNDI callback? A callback ⇒ `confirmed`, none (patched / blocked / not
+app make the JNDI callback? A callback ⇒ `confirmed`, none (patched / not
 vulnerable) ⇒ `refuted` - so the outcome is real, not something you asserted (which is
 why building your own vulnerable app is the wrong move: the verdict has to come from an
 exploit that succeeds or fails on its own, and calibration needs the honest `refuted`
-verdicts too). Repeatable; override `TARGET_IMAGE=…` to point at a patched build (to
+verdicts too). It is `refuted` only when a callback could have been heard: a connection from the
+target's own network has to arrive first, and the app has to answer the request. When a firewall on
+your machine stops that connection, or the app has died, the script says `nothing measured` and
+records nothing. Repeatable; override `TARGET_IMAGE=…` to point at a patched build (to
 harvest `refuted`) or another target. The app runs the code of whoever reaches it, so the
 script publishes it on `127.0.0.1` only, and removes it at the end.
 `scripts/validate-harness.sh`; needs docker + the stack up.
@@ -762,7 +875,8 @@ Two things to expect, both structural:
   What survives the mismatch, and what the track is for, is **discrimination**: whether
   higher-scored CVEs really do turn out exploited more often than lower-scored ones.
 
-It appears as its own section on the Accuracy page and as `calibration.edge` in GraphQL,
+It appears as its own section on the Accuracy page, which opens with what the forecasts say about
+that order and its AUC, and as `calibration.edge` in GraphQL,
 never merged into the headline verdict - the same separation the `path` and `target`
 scopes already enforce, for the same reason.
 

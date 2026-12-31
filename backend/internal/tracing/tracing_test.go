@@ -310,6 +310,18 @@ func TestNewRefusesWhatItCannotHonour(t *testing.T) {
 			t.Errorf("%+v: err %v, want one naming %s", c, err, name)
 		}
 	}
+	// The start ends with the error in the log, and these hold a credential.
+	for c, name := range map[tracing.Config]string{
+		{Endpoint: "user:s3cret@c:4318"}:                                       "OTEL_EXPORTER_OTLP_ENDPOINT",
+		{Endpoint: "http://user:s3cret@c:43x18"}:                               "OTEL_EXPORTER_OTLP_ENDPOINT",
+		{Endpoint: "ftp://user:s3cret@c:4318"}:                                 "OTEL_EXPORTER_OTLP_ENDPOINT",
+		{Endpoint: "http://c:4318", Headers: "Authorization: Bearer s3cret"}:   "OTEL_EXPORTER_OTLP_HEADERS",
+		{Endpoint: "http://c:4318", Headers: "Authorization: Bearer s3cret=="}: "OTEL_EXPORTER_OTLP_HEADERS",
+	} {
+		if _, err := tracing.New(c); err == nil || !strings.Contains(err.Error(), name) || strings.Contains(err.Error(), "s3cret") {
+			t.Errorf("%+v: err %v, want %s named and not its value", c, err, name)
+		}
+	}
 	for c, want := range map[tracing.Config]string{
 		{Endpoint: "http://c:4318"}:                                           "http://c:4318/v1/traces",
 		{Endpoint: "https://c/otlp/"}:                                         "https://c/otlp/v1/traces",

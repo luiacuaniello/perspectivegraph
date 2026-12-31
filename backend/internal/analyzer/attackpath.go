@@ -62,6 +62,9 @@ type Step struct {
 	// together, so a path counts that cause once, at its weakest hop: the same coupling
 	// the risk simulation samples. Empty ⇒ the hop is its own cause.
 	WeightCause string `json:"weight_cause,omitempty"`
+	// Via is what the source says gives this hop, for whoever has to take it away: the
+	// properties of the edge named in viaProps. Nil when it says nothing. See Why.
+	Via map[string]string `json:"via,omitempty"`
 }
 
 // AttackPath is a scored route from an exposed seed to a crown jewel.
@@ -102,13 +105,10 @@ type AttackPath struct {
 	// plug-in MixtureScore ignores - and [ScoreCILow, ScoreCIHigh] is its 90% credible
 	// interval, which now brackets that mean rather than the independent product. The
 	// four numbers now cohere around one distribution instead of describing different
-	// quantities: PosteriorMean sits inside its own interval, and with the default
-	// weak-attacker-weighted priors it also stays under ScoreUpperBound (the Fréchet
-	// ceiling) - though APT-heavy priors set via ATTACKER_PROFILE_PRIORS can lift the
-	// attacker-marginal above it. Being the attacker-*marginal*, it can likewise sit
-	// above OR below the bare independent Score depending on the profile priors
-	// (weak-attacker-heavy priors pull it below). "55% [38-71%]" ⇒ soft inputs;
-	// "55% [52-58%]" ⇒ evidence-backed.
+	// quantities: PosteriorMean sits inside its own interval. MixtureScore lies between
+	// Score and ScoreUpperBound (the Fréchet ceiling) for any priors, the profiles being
+	// anchored to each hop's own probability; PosteriorMean, being sampled, can lie outside
+	// the two. "55% [38-71%]" ⇒ soft inputs; "55% [52-58%]" ⇒ evidence-backed.
 	PosteriorMean float64 `json:"posterior_mean,omitempty"`
 	ScoreCILow    float64 `json:"score_ci_low,omitempty"`
 	ScoreCIHigh   float64 `json:"score_ci_high,omitempty"`
@@ -423,13 +423,16 @@ func attackPathFromRaw(rp graph.RawPath) (AttackPath, bool) {
 	steps := make([]Step, 0, len(rp.Edges))
 	nodes := slices.Clone(rp.Nodes)
 	for i, e := range rp.Edges {
+		if !e.Type.Walkable() {
+			return AttackPath{}, false
+		}
 		if e.Type == ontology.EdgeAffects {
 			nodes[i+1], _ = asReported(e, nodes[i+1])
 		}
 		p := graph.ClampProbability(e.ExploitProbability)
 		method, conf := resolutionOf(e.Properties)
 		basis, basisConf, evid := weightBasisOf(e, rp.Nodes[i], rp.Nodes[i+1])
-		steps = append(steps, Step{EdgeType: e.Type, From: e.From, To: e.To, Probability: p, ResolutionMethod: method, ResolutionConfidence: conf, WeightBasis: basis, WeightConfidence: basisConf, EvidenceCount: evid, WeightCause: weightCauseOf(e, rp.Nodes[i+1])})
+		steps = append(steps, Step{EdgeType: e.Type, From: e.From, To: e.To, Probability: p, ResolutionMethod: method, ResolutionConfidence: conf, WeightBasis: basis, WeightConfidence: basisConf, EvidenceCount: evid, WeightCause: weightCauseOf(e, rp.Nodes[i+1]), Via: viaOf(e.Properties)})
 	}
 	return assembleAttackPath(nodes, steps), true
 }
@@ -601,6 +604,27 @@ type outEdge struct {
 	basisConf float64 // how much to trust `prob`, [0,1]
 	evid      int     // independent observations behind `prob` (0 = unknown)
 	cause     string  // shared cause behind `prob` (weight_cause), "" when its own
+	via       map[string]string
+}
+
+// viaProps are the edge properties a generated fix goes by, and Why.
+var viaProps = []string{
+	ontology.PropPrimitives, ontology.PropReason, ontology.PropK8sEscalation,
+	ontology.PropK8sBindings, ontology.PropAWSAuth, ontology.PropAccessPolicy,
+	ontology.PropUnverified,
+}
+
+// viaOf is what an edge's source says gives it (Step.Via).
+func viaOf(props map[string]any) (via map[string]string) {
+	for _, key := range viaProps {
+		if s, _ := props[key].(string); s != "" {
+			if via == nil {
+				via = map[string]string{}
+			}
+			via[key] = s
+		}
+	}
+	return via
 }
 
 // weightCauseOf is an edge's shared weight cause (ontology.PropWeightCause): the one
@@ -640,17 +664,23 @@ func weightBasisOf(e ontology.Edge, from, to ontology.Node) (string, float64, in
 	if b, ok := e.Properties[ontology.PropWeightBasis].(string); ok && b != "" {
 		return b, basisConfidence(b), n
 	}
-	if from.Bool(ontology.PropRuntimeAlert) || to.Bool(ontology.PropRuntimeAlert) {
-		return "runtime", basisConfidence("runtime"), n
+	b := "runtime"
+	if !from.Bool(ontology.PropRuntimeAlert) && !to.Bool(ontology.PropRuntimeAlert) {
+		b = unalertedBasis(e.Type, from, to)
 	}
-	switch e.Type {
+	return b, basisConfidence(b), n
+}
+
+// unalertedBasis is the basis of an edge that no feed stamped one on, without a runtime alert.
+func unalertedBasis(t ontology.EdgeType, from, to ontology.Node) string {
+	switch t {
 	case ontology.EdgeAffects, ontology.EdgeExploits:
 		if to.CVSS() > 0 || from.CVSS() > 0 {
-			return "cvss", basisConfidence("cvss"), n
+			return "cvss"
 		}
-		return "severity", basisConfidence("severity"), n
+		return "severity"
 	default:
-		return "heuristic", basisConfidence("heuristic"), n
+		return "heuristic"
 	}
 }
 
@@ -728,6 +758,9 @@ func pathConfidence(steps []Step) (float64, string) {
 func buildAdjacency(edges []ontology.Edge, nodes map[string]ontology.Node) map[string][]outEdge {
 	adj := make(map[string][]outEdge)
 	for _, e := range edges {
+		if !e.Type.Walkable() {
+			continue
+		}
 		p := graph.ClampProbability(e.ExploitProbability)
 		method, conf := resolutionOf(e.Properties)
 		to := nodes[e.To]
@@ -744,6 +777,7 @@ func buildAdjacency(edges []ontology.Edge, nodes map[string]ontology.Node) map[s
 			basisConf: basisConf,
 			evid:      evid,
 			cause:     weightCauseOf(e, to),
+			via:       viaOf(e.Properties),
 		})
 	}
 	return adj
@@ -916,7 +950,7 @@ func dijkstra(src string, g searchable, sc *scratch) (dist map[string]reach, pre
 			if !better && (next != old || !g.keys.hopFirst(cur.node, e.typ, prev[e.to])) {
 				continue
 			}
-			prev[e.to] = Step{EdgeType: e.typ, From: cur.node, To: e.to, Probability: e.prob, ResolutionMethod: e.resMethod, ResolutionConfidence: e.resConf, WeightBasis: e.basis, WeightConfidence: e.basisConf, EvidenceCount: e.evid, WeightCause: e.cause}
+			prev[e.to] = Step{EdgeType: e.typ, From: cur.node, To: e.to, Probability: e.prob, ResolutionMethod: e.resMethod, ResolutionConfidence: e.resConf, WeightBasis: e.basis, WeightConfidence: e.basisConf, EvidenceCount: e.evid, WeightCause: e.cause, Via: e.via}
 			if better {
 				dist[e.to] = next
 				pq.push(heapItem{node: e.to, at: next})

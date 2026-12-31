@@ -1,7 +1,13 @@
 import { fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import ShortcutsDialog from "./ShortcutsDialog";
 import { isTypingTarget, plainKey } from "../keyboard";
+
+beforeEach(() => {
+  const kept = new Map<string, string>();
+  vi.stubGlobal("localStorage", { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => void kept.set(k, v) });
+});
+afterEach(() => vi.unstubAllGlobals());
 
 describe("ShortcutsDialog", () => {
   it("takes the focus, closes on Esc and on ?, and gives the focus back", () => {
@@ -31,16 +37,47 @@ describe("ShortcutsDialog", () => {
   });
 });
 
-describe("plainKey", () => {
-  const press = (target: EventTarget, init: KeyboardEventInit = {}) => {
-    let seen: KeyboardEvent | null = null;
-    const listen = (e: Event) => (seen = e as KeyboardEvent);
-    window.addEventListener("keydown", listen);
-    target.dispatchEvent(new KeyboardEvent("keydown", { key: "j", bubbles: true, ...init }));
-    window.removeEventListener("keydown", listen);
-    return seen!;
-  };
+const press = (target: EventTarget, init: KeyboardEventInit = {}) => {
+  let seen: KeyboardEvent | null = null;
+  const listen = (e: Event) => (seen = e as KeyboardEvent);
+  window.addEventListener("keydown", listen);
+  target.dispatchEvent(new KeyboardEvent("keydown", { key: "j", bubbles: true, ...init }));
+  window.removeEventListener("keydown", listen);
+  return seen!;
+};
 
+describe("the switch for the single keys", () => {
+  it("is on, and kept in the browser when it is not", () => {
+    const { unmount } = render(<ShortcutsDialog onClose={() => {}} />);
+    const box = screen.getByRole("checkbox", { name: /^Use the keys j, k, t, a and \?/ });
+    expect(box).toBeChecked();
+    expect(plainKey(press(document.body))).toBe(true);
+
+    fireEvent.click(box);
+    expect(plainKey(press(document.body))).toBe(false);
+    unmount();
+    render(<ShortcutsDialog onClose={() => {}} />);
+    expect(screen.getByRole("checkbox")).not.toBeChecked();
+    fireEvent.click(screen.getByRole("checkbox"));
+    expect(plainKey(press(document.body))).toBe(true);
+  });
+
+  it("is reached with Tab, which stays in the window", () => {
+    render(<ShortcutsDialog onClose={() => {}} />);
+    const close = screen.getByRole("button", { name: "Close the keyboard shortcuts" });
+    const tab = (shiftKey = false) => fireEvent.keyDown(document.activeElement!, { key: "Tab", shiftKey });
+    tab();
+    expect(close).toHaveFocus();
+    tab();
+    expect(screen.getByRole("checkbox")).toHaveFocus();
+    tab();
+    expect(close).toHaveFocus();
+    tab(true);
+    expect(screen.getByRole("checkbox")).toHaveFocus();
+  });
+});
+
+describe("plainKey", () => {
   it("takes a bare key on the page and nothing typed into a field", () => {
     const field = document.createElement("textarea");
     const editable = document.createElement("div");

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -344,7 +345,7 @@ func TestSameRegion(t *testing.T) {
 // either, and the roles a policy names reach the data whatever their own policies say.
 func TestBucketPolicyDecidesWhoReachesTheData(t *testing.T) {
 	const public = `"{\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":\"*\",\"Action\":\"s3:GetObject\",\"Resource\":\"arn:aws:s3:::b/*\"}]}"`
-	const crossAccount = `"{\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"AWS\":\"arn:aws:iam::222222222222:role/analytics\"},\"Action\":[\"s3:GetObject\",\"s3:ListBucket\"],\"Resource\":\"*\"}]}"`
+	const crossAccount = `"{\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"AWS\":[\"arn:aws:iam::222222222222:role/analytics\",\"arn:aws:iam::222222222222:user/ada\"]},\"Action\":[\"s3:GetObject\",\"s3:ListBucket\"],\"Resource\":\"*\"}]}"`
 	ev := parseBundle(t, `{"account_id":"`+account+`","policies":[{"resource":"aws.s3","resources":[
 	  {"Name":"open-by-policy","Policy":`+public+`,"Tags":[{"Key":"classification","Value":"pii"}]},
 	  {"Name":"blocked","Policy":`+public+`,"c7n:PublicAccessBlock":{"RestrictPublicBuckets":true,"BlockPublicPolicy":true}},
@@ -367,14 +368,26 @@ func TestBucketPolicyDecidesWhoReachesTheData(t *testing.T) {
 	if ignored := byName["acl-ignored"]; ignored.InternetExposed() || ignored.Properties["public_blocked_by"] != "IgnorePublicAcls (bucket)" {
 		t.Errorf("IgnorePublicAcls voids a public ACL grant, and says so: %+v", ignored.Properties)
 	}
-	analytics := ontology.NewID(ontology.LabelIAMRole, "arn:aws:iam::222222222222:role/analytics")
-	granted := false
-	for _, e := range ev.Edges {
-		granted = granted || (e.Type == ontology.EdgeHasPermission && e.From == analytics &&
-			e.To == ontology.NewID(ontology.LabelBucket, "shared"))
+	for who, id := range map[string]string{
+		"role": ontology.NewID(ontology.LabelIAMRole, "arn:aws:iam::222222222222:role/analytics"),
+		"user": ontology.NewID(ontology.LabelUser, "arn:aws:iam::222222222222:user/ada"),
+	} {
+		if !slices.ContainsFunc(ev.Edges, func(e ontology.Edge) bool {
+			return e.Type == ontology.EdgeHasPermission && e.From == id && e.To == ontology.NewID(ontology.LabelBucket, "shared")
+		}) {
+			t.Errorf("the %s the bucket policy names in another account reaches the bucket", who)
+		}
+		if at := slices.IndexFunc(ev.Nodes, func(n ontology.Node) bool { return n.ID == id }); at < 0 || !strings.HasPrefix(fmt.Sprint(ev.Nodes[at].Properties[ontology.PropARN]), "arn:aws:iam::222222222222:"+who+"/") {
+			t.Errorf("the %s the bucket policy names has no ARN", who)
+		}
 	}
-	if !granted {
-		t.Error("the role the bucket policy names in another account reaches the bucket")
+	for _, n := range ev.Nodes {
+		if n.Label == ontology.LabelIAMRole && n.Name != "analytics" {
+			t.Errorf("a role nobody has: %+v", n)
+		}
+	}
+	if got := byName["shared"].Properties[ontology.PropAccount]; got != account {
+		t.Errorf("the bucket is in account %v, want %v", got, account)
 	}
 }
 

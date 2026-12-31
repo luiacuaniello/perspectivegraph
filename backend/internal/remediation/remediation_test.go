@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/analyzer"
+	"github.com/luiacuaniello/perspectivegraph/internal/graph"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
 
@@ -13,7 +14,7 @@ func TestGenerateNetworkPolicyForExposedContainer(t *testing.T) {
 		Nodes: []ontology.Node{
 			{ID: "lb", Label: ontology.LabelLoadBalancer, Name: "edge-alb"},
 			{ID: "c", Label: ontology.LabelContainer, Name: "payments",
-				Properties: map[string]any{"k8s_ns": "prod"}},
+				Properties: map[string]any{"k8s_ns": "prod", "k8s_labels": "app=payments"}},
 			{ID: "role", Label: ontology.LabelIAMRole, Name: "payments-admin",
 				Properties: map[string]any{ontology.PropCrownJewel: true}},
 		},
@@ -37,18 +38,14 @@ func TestGenerateNetworkPolicyForExposedContainer(t *testing.T) {
 	if !ok {
 		t.Fatal("expected a k8s-networkpolicy suggestion")
 	}
-	for _, want := range []string{"kind: NetworkPolicy", "namespace: prod", "app: payments", "ingress: []"} {
+	for _, want := range []string{"kind: NetworkPolicy", `namespace: "prod"`, `"app": "payments"`, "ingress: []"} {
 		if !strings.Contains(np.Content, want) {
 			t.Errorf("network policy missing %q:\n%s", want, np.Content)
 		}
 	}
 
-	tf, ok := byKind["terraform"]
-	if !ok {
-		t.Fatal("expected a terraform IAM suggestion")
-	}
-	if !strings.Contains(tf.Content, "least-privilege") {
-		t.Errorf("terraform should scope down the role:\n%s", tf.Content)
+	if role := byKind["shell"]; !strings.Contains(role.Content, `--role-name="payments-admin"`) {
+		t.Errorf("expected a script that scopes down the role, got:\n%s", role.Content)
 	}
 }
 
@@ -82,7 +79,8 @@ func TestGeneratePrivescAndLateralPaths(t *testing.T) {
 			{ID: "admin", Label: ontology.LabelIAMRole, Name: "account-admin (effective)",
 				Properties: map[string]any{ontology.PropCrownJewel: true}},
 		},
-		Steps: []analyzer.Step{{EdgeType: ontology.EdgeCanEscalateTo, From: "r", To: "admin"}},
+		Steps: []analyzer.Step{{EdgeType: ontology.EdgeCanEscalateTo, From: "r", To: "admin", Via: map[string]string{
+			ontology.PropPrimitives: "iam:CreatePolicyVersion (rewrite an attached policy); iam:PassRole + lambda:CreateFunction (run code as a passed role)"}}},
 	}
 	sugs := Generate(privesc)
 	if len(sugs) != 1 {
@@ -94,9 +92,8 @@ func TestGeneratePrivescAndLateralPaths(t *testing.T) {
 			t.Errorf("privesc remediation missing %q:\n%s", want, s.Content)
 		}
 	}
-	// Apply-ready: the deny policy must not carry a REPLACE placeholder.
-	if strings.Contains(s.Content, "REPLACE_WITH") {
-		t.Errorf("privesc deny policy should be apply-ready, found a placeholder:\n%s", s.Content)
+	if strings.Contains(s.Content, "REPLACE_WITH") || !s.Complete() {
+		t.Errorf("the deny policy misses something:\n%s", s.Content)
 	}
 
 	// Cloud lateral movement: a CONNECTS_TO edge must produce a segmentation fix.
@@ -117,8 +114,7 @@ func TestGeneratePrivescAndLateralPaths(t *testing.T) {
 
 // The namespace comes from ingested data, and the generated manifest is proposed as a
 // fix - so a value carrying a line break used to insert keys of its own into a
-// NetworkPolicy. Every environment-derived string in a generated file is an RFC 1123
-// label or it does not go in.
+// NetworkPolicy. A namespace is an RFC 1123 label or it does not go in.
 func TestGeneratedManifestCannotBeShapedByTheNamespaceProperty(t *testing.T) {
 	hostile := map[string]string{
 		"yaml break":      "prod\n  hostNetwork: true\n  x: ",
@@ -161,24 +157,12 @@ func TestGeneratedManifestCannotBeShapedByTheNamespaceProperty(t *testing.T) {
 			if got == "" {
 				t.Fatal("no namespace line in the manifest")
 			}
-			if !isRFC1123Label(got) {
-				t.Errorf("namespace %q is not an RFC 1123 label - the property shaped the manifest", got)
+			// What is no namespace is left out, and the policy is no longer one to apply.
+			if got != `"REPLACE_WITH_THE_NAMESPACE"` || !strings.Contains(netpol, "fill in the namespace of the pods") {
+				t.Errorf("namespace %s - the property shaped the manifest:\n%s", got, netpol)
 			}
 		})
 	}
-}
-
-func isRFC1123Label(s string) bool {
-	if s == "" || len(s) > 63 || s[0] == '-' || s[len(s)-1] == '-' {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
-			return false
-		}
-	}
-	return true
 }
 
 // A crown jewel open to anyone has no edge to cut: the fix is to close it. For a bucket
@@ -202,6 +186,11 @@ func TestADirectAccessBucketGetsAPublicAccessBlock(t *testing.T) {
 	}
 	if plan := Plan([]analyzer.AttackPath{p}); len(plan) != 1 || plan[0].CoveragePct != 1 {
 		t.Errorf("the plan should cover the direct-access path with that fix: %+v", plan)
+	}
+	// Once it is applied nobody holds the bucket. The graph it was given stays as it is.
+	snap := graph.Snapshot{Nodes: []ontology.Node{bucket}}
+	if left, was := analyzer.FindCriticalPaths(s.AppliedTo(snap)), analyzer.FindCriticalPaths(snap); len(left) != 0 || len(was) != 1 {
+		t.Errorf("with the block %d paths are open, without it %d; want 0 and 1", len(left), len(was))
 	}
 }
 
@@ -309,7 +298,7 @@ func TestAnECSServiceIsNotFixedWithANetworkPolicy(t *testing.T) {
 	}
 	ecs := kinds(path(ontology.Node{ID: "svc", Label: ontology.LabelContainer, Name: "api",
 		Properties: map[string]any{"ecs_cluster": "prod"}}))
-	if ecs["k8s-networkpolicy"] || !ecs["terraform"] {
+	if ecs["k8s-networkpolicy"] || !ecs["shell"] {
 		t.Errorf("an ECS service behind a load balancer: got %v, want the security-group fix only", ecs)
 	}
 	pod := kinds(path(ontology.Node{ID: "pod", Label: ontology.LabelContainer, Name: "api",
@@ -501,8 +490,8 @@ func TestAnOpenFunctionOfUnknownExposureGetsBothFixes(t *testing.T) {
 		}
 		hasURLFix := strings.Contains(found.Content, `authorization_type = "AWS_IAM"`)
 		hasPolicyFix := strings.Contains(found.Content, "aws_lambda_permission")
-		checks := strings.Contains(found.Content, `aws lambda get-function-url-config --function-name "public-handler"`) &&
-			strings.Contains(found.Content, `aws lambda get-policy --function-name "public-handler"`)
+		checks := strings.Contains(found.Content, `aws lambda get-function-url-config --function-name="public-handler"`) &&
+			strings.Contains(found.Content, `aws lambda get-policy --function-name="public-handler"`)
 		switch {
 		case generic && !(hasURLFix && hasPolicyFix && checks):
 			t.Errorf("exposure %q: want both fixes and the commands that tell them apart:\n%s", exposure, found.Content)

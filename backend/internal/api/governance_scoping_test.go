@@ -13,6 +13,7 @@ import (
 	"github.com/luiacuaniello/perspectivegraph/internal/auth"
 	"github.com/luiacuaniello/perspectivegraph/internal/graph"
 	"github.com/luiacuaniello/perspectivegraph/internal/graph/memory"
+	"github.com/luiacuaniello/perspectivegraph/internal/policy"
 	"github.com/luiacuaniello/perspectivegraph/internal/suppress"
 	"github.com/luiacuaniello/perspectivegraph/internal/ticket"
 	"github.com/luiacuaniello/perspectivegraph/internal/validation"
@@ -47,7 +48,8 @@ func twoAppAPI(t *testing.T) (a *API, paymentsPath, webPath string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a = New(m, analyzer.NewService(m, 50*time.Millisecond, nil), nil).
+	svc := analyzer.NewService(m, 50*time.Millisecond, nil).WithPolicy(policy.NewEngine(policy.Builtins()...))
+	a = New(m, svc, nil).
 		WithSuppress(sup).WithTickets(tk).WithValidation(vs)
 
 	store, err := a.manager.For(ctx, auth.DefaultTenant)
@@ -175,23 +177,30 @@ func TestAppScopedAdminCannotTicketOrValidateAnotherAppsPath(t *testing.T) {
 	}
 }
 
-// matchPath resolves a path id from a SUBSTRING of a crown-jewel name, so unscoped it is
-// an oracle: try one letter at a time and read back the target names of applications the
+// An imported report resolves a path id from a SUBSTRING of a crown-jewel name, so unscoped it
+// is an oracle: try one letter at a time and read back the target names of applications the
 // caller cannot see.
-func TestMatchPathDoesNotResolveAnotherAppsTarget(t *testing.T) {
-	a, paymentsPath, _ := twoAppAPI(t)
+func TestImportDoesNotResolveAnotherAppsTarget(t *testing.T) {
+	a, paymentsPath, webPath := twoAppAPI(t)
 	ctx := scopedAdmin("payments")
 
-	if got := a.matchPath(ctx, "web-secrets", ""); got != "" {
-		t.Errorf("matchPath resolved another app's target: %q", got)
-	}
-	// A single letter matches every target in the tenant; it must still only return one
-	// the caller owns.
-	if got := a.matchPath(ctx, "s", ""); got != "" && got != paymentsPath {
-		t.Errorf("matchPath(%q) = %q, want empty or the payments path", "s", got)
-	}
-	if got := a.matchPath(ctx, "payments-secrets", ""); got != paymentsPath {
-		t.Errorf("matchPath on its own target = %q, want %q", got, paymentsPath)
+	for _, tc := range []struct{ finding, want string }{
+		{`{"target":"web-secrets","outcome":"refuted"}`, ""},
+		{`{"pathId":"` + webPath + `","outcome":"refuted"}`, ""},
+		// A single letter matches every target in the tenant; it must still only return one
+		// the caller owns, or have that one to choose from.
+		{`{"target":"s","outcome":"refuted"}`, ""},
+		{`{"target":"s","outcome":"confirmed"}`, paymentsPath},
+		{`{"target":"payments-secrets","outcome":"confirmed"}`, paymentsPath},
+	} {
+		rec := post(t, a.importValidations, ctx, "/validations/import", `{"findings":[`+tc.finding+`]}`)
+		var got struct{ Results []importResult }
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || len(got.Results) != 1 {
+			t.Fatalf("%s: %v %s", tc.finding, err, rec.Body)
+		}
+		if got.Results[0].PathID != tc.want || strings.Contains(rec.Body.String(), "web") {
+			t.Errorf("%s: filed on %q, want %q, and nothing of the other app: %s", tc.finding, got.Results[0].PathID, tc.want, rec.Body)
+		}
 	}
 }
 
@@ -228,19 +237,20 @@ func TestUnscopedPrincipalSeesAndActsOnEverything(t *testing.T) {
 
 // A verdict names a path id, and the features the server captures describe that path.
 // An app-scoped caller must not be able to read another application's score by naming
-// its id - pathFeatures took the tenant alone, which is exactly what let it.
+// its id - the lookup took the tenant alone, which is exactly what let it.
 func TestPathFeaturesAreScopedToTheCallersApps(t *testing.T) {
 	a, paymentsPath, webPath := twoAppAPI(t)
 	ctx := scopedAdmin("payments")
 
-	if _, _, _, _, _, found := a.pathFeatures(ctx, webPath); found {
-		t.Error("pathFeatures returned another application's path")
-	}
-	if _, _, _, _, _, found := a.pathFeatures(ctx, paymentsPath); !found {
-		t.Error("pathFeatures did not return the caller's OWN path")
-	}
-	if _, found := a.targetCompromise(ctx, webPath); found {
-		t.Error("targetCompromise returned another application's target")
+	for _, scope := range []string{"path", "target"} {
+		theirs, _, _ := a.buildRecord(ctx, verdictFields{pathID: webPath, outcome: "confirmed", scope: scope})
+		if theirs.PredictedScore != 0 || theirs.PredictedCompromise != 0 || theirs.PredictedPriority != nil || theirs.RouteNames != nil {
+			t.Errorf("%s scope: a verdict captured another application's path: %+v", scope, theirs)
+		}
+		own, _, _ := a.buildRecord(ctx, verdictFields{pathID: paymentsPath, outcome: "confirmed", scope: scope})
+		if own.PredictedScore == 0 || own.PredictedPriority == nil || own.RouteNames == nil {
+			t.Errorf("%s scope: a verdict did not capture the caller's OWN path: %+v", scope, own)
+		}
 	}
 }
 

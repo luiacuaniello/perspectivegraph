@@ -205,3 +205,38 @@ func TestAnIdentityIsReadWhenEveryPolicyOfItCame(t *testing.T) {
 		t.Error("the policy of role half that came lets it escalate, and nothing says so")
 	}
 }
+
+// Whether a principal is an administrator is on the principal itself, for a generated fix goes by
+// it. That it is none takes all of its policies to say.
+func TestAPrincipalSaysWhetherItIsAnAdministrator(t *testing.T) {
+	const all, some = `{"Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}`, `{"Statement":[{"Effect":"Allow","Action":"iam:*","Resource":"*"}]}`
+	const unread = `"AttachedManagedPolicies":[{"PolicyArn":"arn:aws:iam::123456789012:policy/unread"}]`
+	events, err := New().Parse(strings.NewReader(`{
+	  "UserDetailList": [
+	    {"UserName": "boss", "Arn": "arn:aws:iam::123456789012:user/boss", "GroupList": ["admins"]},
+	    {"UserName": "dev", "Arn": "arn:aws:iam::123456789012:user/dev"}
+	  ],
+	  "GroupDetailList": [{"GroupName": "admins", "GroupPolicyList": [{"PolicyName": "p", "PolicyDocument": `+all+`}]}],
+	  "RoleDetailList": [
+	    {"RoleName": "boss", "Arn": "arn:aws:iam::123456789012:role/boss", "RolePolicyList": [{"PolicyName": "p", "PolicyDocument": `+all+`}], `+unread+`},
+	    {"RoleName": "app", "Arn": "arn:aws:iam::123456789012:role/app", "RolePolicyList": [{"PolicyName": "p", "PolicyDocument": `+some+`}]},
+	    {"RoleName": "half", "Arn": "arn:aws:iam::123456789012:role/half", "RolePolicyList": [{"PolicyName": "p", "PolicyDocument": `+some+`}], `+unread+`},
+	    {"RoleName": "capped", "Arn": "arn:aws:iam::123456789012:role/capped", "RolePolicyList": [{"PolicyName": "p", "PolicyDocument": `+all+`}],
+	     "PermissionsBoundary": {"PermissionsBoundaryArn": "arn:aws:iam::123456789012:policy/some"}}
+	  ],
+	  "Policies": [{"Arn": "arn:aws:iam::123456789012:policy/some", "PolicyVersionList": [{"IsDefaultVersion": true, "Document": `+some+`}]}]
+	}`), ingestion.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]any{}
+	for _, n := range events[0].Nodes {
+		arn, _ := n.Properties[ontology.PropARN].(string)
+		got[arn[strings.LastIndex(arn, ":")+1:]] = n.Properties["iam_admin"]
+	}
+	for who, want := range map[string]any{"user/boss": true, "user/dev": false, "role/boss": true, "role/app": false, "role/half": nil, "role/capped": false} {
+		if got[who] != want {
+			t.Errorf("%s: iam_admin = %v, want %v", who, got[who], want)
+		}
+	}
+}

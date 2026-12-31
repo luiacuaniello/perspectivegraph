@@ -216,7 +216,7 @@ func (g *wgraph) toAttackPath(seq []string) AttackPath {
 			e := g.adj[id][seq[i+1]]
 			steps = append(steps, Step{EdgeType: e.typ, From: id, To: seq[i+1], Probability: e.prob,
 				ResolutionMethod: e.resMethod, ResolutionConfidence: e.resConf, WeightBasis: e.basis,
-				WeightConfidence: e.basisConf, EvidenceCount: e.evid, WeightCause: e.cause})
+				WeightConfidence: e.basisConf, EvidenceCount: e.evid, WeightCause: e.cause, Via: e.via})
 		}
 	}
 	return assembleAttackPath(g.nodesOf(seq), steps)
@@ -407,6 +407,14 @@ func withBeside(found, beside []AttackPath) []AttackPath {
 	return oncePerID(all)
 }
 
+// Listed is the list a pass makes of a graph (service.go): the likeliest route from each entry
+// to each sensitive asset and, behind one that is decided on, the next. It is for whoever asks
+// what the list would be, of a graph with something taken out of it.
+func Listed(ctx context.Context, snap graph.Snapshot, decided map[string]bool) []AttackPath {
+	found := FindCriticalPaths(snap)
+	return withBeside(oncePerID(slices.Clone(found)), besideDecided(ctx, snap, found, decided))
+}
+
 // besideOf returns the paths that are listed only because a likelier one is decided on.
 func besideOf(paths []AttackPath) []AttackPath {
 	var beside []AttackPath
@@ -485,21 +493,29 @@ func WhatIfFrom(ctx context.Context, snap graph.Snapshot, before RiskSimulation,
 // fix's verification reads only the point estimates, so it passes PointOnly - for before
 // as well - and skips the credible band and the mixture, most of each simulation's cost.
 func WhatIfFromWith(ctx context.Context, snap graph.Snapshot, before RiskSimulation, cuts []EdgeCut, iterations int, seed uint64, opt RiskOptions) (WhatIfResult, error) {
-	reduced := cutEdges(snap, cuts)
+	reduced := Without(snap, cuts)
 	after, err := SimulateRiskWith(ctx, reduced, iterations, seed, opt)
 	if err != nil {
 		return WhatIfResult{}, err
 	}
-	return WhatIfResult{
+	res := WhatIfResult{
 		RemovedEdges: len(snap.Edges) - len(reduced.Edges),
-		Before:       oncePerID(FindCriticalPaths(snap)),
-		After:        oncePerID(FindCriticalPaths(reduced)),
+		Before:       Listed(ctx, snap, opt.Decided),
+		After:        Listed(ctx, reduced, opt.Decided),
 		BeforeRisk:   before,
 		AfterRisk:    after,
-	}, nil
+	}
+	// Out of time, a list is short and does not say so: the missing routes would count as closed.
+	if err := ctx.Err(); err != nil {
+		return WhatIfResult{}, err
+	}
+	return res, nil
 }
 
-func cutEdges(snap graph.Snapshot, cuts []EdgeCut) graph.Snapshot {
+// Without is the graph after a change: without the edges of cuts, and with the assets of closed
+// no longer open to anyone. That last access has no edge that stands for it, a bucket anyone may
+// read is open as it is.
+func Without(snap graph.Snapshot, cuts []EdgeCut, closed ...string) graph.Snapshot {
 	keys := routeKeysOf(snap.NodeByID())
 	matches := func(e ontology.Edge) bool {
 		for _, c := range cuts {
@@ -515,7 +531,19 @@ func cutEdges(snap graph.Snapshot, cuts []EdgeCut) graph.Snapshot {
 			edges = append(edges, e)
 		}
 	}
-	return graph.Snapshot{Nodes: snap.Nodes, Edges: edges}
+	nodes := snap.Nodes
+	if len(closed) > 0 {
+		nodes = slices.Clone(nodes)
+		for i, n := range nodes {
+			if slices.Contains(closed, n.ID) {
+				props := map[string]any{} // the graph's own are shared, and read only
+				maps.Copy(props, n.Properties)
+				props[ontology.PropPublicAccess], props[ontology.PropNetworkExposed] = false, false
+				nodes[i].Properties = props
+			}
+		}
+	}
+	return graph.Snapshot{Nodes: nodes, Edges: edges}
 }
 
 // ── helpers ─────────────────────────────────────────────────────────

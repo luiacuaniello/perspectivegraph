@@ -206,8 +206,8 @@ func TestHeavyAnalysesWaitForAFreeSlot(t *testing.T) {
 // a button that answers 403.
 func TestAIAnswersNeedASignedInCaller(t *testing.T) {
 	a := publicReadOnly(t)
-	fa := &fakeAI{enabled: true}
-	a.WithAI(fa)
+	fa, log := &fakeAI{enabled: true}, &capRecorder{}
+	a.WithAI(fa).audit = log
 	h, err := a.Handler()
 	if err != nil {
 		t.Fatal(err)
@@ -228,15 +228,19 @@ func TestAIAnswersNeedASignedInCaller(t *testing.T) {
 	if fa.calls != 0 {
 		t.Errorf("the model was called %d time(s) for an anonymous visitor", fa.calls)
 	}
+	if r := log.last(t, "auth.deny"); r.Subject != auth.AnonymousSubject || r.Fields["reason"] != "anonymous_ai" {
+		t.Errorf("the refusal was recorded as %+v", r)
+	}
 	if code := ask("Authorization", "Bearer s3cr3t"); code != http.StatusOK {
 		t.Errorf("signed-in /ai/query = %d, want 200", code)
 	}
 
-	if got := postGraphQL(t, h, `{ aiEnabled }`).Data["aiEnabled"]; got != false {
-		t.Errorf("aiEnabled for an anonymous visitor = %v, want false", got)
+	// Which model it is, and so who receives the attack paths, is for those who may ask it.
+	if got := postGraphQL(t, h, `{ aiEnabled aiModel }`).Data; got["aiEnabled"] != false || got["aiModel"] != nil {
+		t.Errorf("an anonymous visitor is told %v, want no assistant and no model", got)
 	}
-	if got := postGraphQL(t, h, `{ aiEnabled }`, "Authorization", "Bearer s3cr3t").Data["aiEnabled"]; got != true {
-		t.Errorf("aiEnabled for a signed-in caller = %v, want true", got)
+	if got := postGraphQL(t, h, `{ aiEnabled aiModel }`, "Authorization", "Bearer s3cr3t").Data; got["aiEnabled"] != true || got["aiModel"] != "test-model" {
+		t.Errorf("a signed-in caller is told %v, want the assistant and its model", got)
 	}
 }
 

@@ -10,8 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math/big"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -75,6 +77,7 @@ type JWTAuthenticator struct {
 	warnedNoTenant atomic.Bool
 	// When explain last wrote, in Unix seconds: of tokens the provider signed, and of others.
 	explainedSigned, explainedOther atomic.Int64
+	explainedNoRole                 atomic.Int64 // and explainNoRole
 }
 
 func NewJWTAuthenticator(cfg JWTConfig) *JWTAuthenticator {
@@ -132,10 +135,16 @@ func (j *JWTAuthenticator) resolve(r *http.Request) (Principal, refusal, bool) {
 		if why == refusedUnknown || why == refusedEarly {
 			j.explain(err, claims)
 		}
+		if errors.Is(err, jwt.ErrTokenInvalidClaims) { // past the signature: the provider says who it is
+			return Principal{Subject: subjectOf(claims)}, why, false
+		}
 		return Principal{}, why, false
 	}
 
 	role := j.roleFrom(claims)
+	if role == RoleNone {
+		j.explainNoRole(claims)
+	}
 	tenant := DefaultTenant
 	if v, ok := claims[j.cfg.TenantClaim].(string); ok && v != "" {
 		tenant = tnt.Normalize(v)
@@ -144,13 +153,18 @@ func (j *JWTAuthenticator) resolve(r *http.Request) (Principal, refusal, bool) {
 			slog.Warn("OIDC token refused: it names no tenant, and this deployment serves several. Set the claim "+
 				"in the IdP for every user - \"default\" for the default tenant's", "claim", j.cfg.TenantClaim)
 		}
-		return Principal{}, refusedNoTenant, false
+		return Principal{Subject: subjectOf(claims)}, refusedNoTenant, false
 	}
+	return Principal{Subject: subjectOf(claims), Role: role, Tenant: tenant, Apps: parseAppsClaim(claims[j.cfg.AppsClaim])}, refusedUnknown, true
+}
+
+// subjectOf is who a signed token is about, as the audit log has it.
+func subjectOf(claims jwt.MapClaims) string {
 	sub, _ := claims["sub"].(string)
 	if sub == "" {
 		sub = "jwt"
 	}
-	return Principal{Subject: "jwt:" + sub, Role: role, Tenant: tenant, Apps: parseAppsClaim(claims[j.cfg.AppsClaim])}, refusedUnknown, true
+	return "jwt:" + sub
 }
 
 // whyRefused reads the reason out of a verification error. The library checks the signature
@@ -187,8 +201,7 @@ func (j *JWTAuthenticator) explain(err error, claims jwt.MapClaims) {
 	if signed {
 		explained = &j.explainedSigned
 	}
-	now, last := time.Now().Unix(), explained.Load()
-	if now-last < 60 || !explained.CompareAndSwap(last, now) {
+	if !onceAMinute(explained) {
 		return
 	}
 	about := []any{"reason", fmt.Sprintf("%.300s", err)}
@@ -197,6 +210,39 @@ func (j *JWTAuthenticator) explain(err error, claims jwt.MapClaims) {
 		about = append(about, "iss", claims["iss"], "want_iss", j.cfg.Issuer, "aud", claims["aud"], "want_aud", j.cfg.Audience)
 	}
 	slog.Warn("OIDC token refused", about...)
+}
+
+// onceAMinute reports whether the last time it said yes is a minute ago.
+func onceAMinute(at *atomic.Int64) bool {
+	now, last := time.Now().Unix(), at.Load()
+	return now-last >= 60 && at.CompareAndSwap(last, now)
+}
+
+// explainNoRole logs why somebody the provider vouches for gets nothing here: what the token has
+// where the role and the groups are looked for, and the names of its claims. Never a value: those
+// are about a person. A list where a role is expected, or a claim of another name, are the usual
+// mistakes of a first SSO setup.
+func (j *JWTAuthenticator) explainNoRole(claims jwt.MapClaims) {
+	if !onceAMinute(&j.explainedNoRole) {
+		return
+	}
+	slog.Warn("OIDC sign-in without a role: the role claim is not the text viewer, operator or admin, and no group is in OIDC_GROUP_ROLES",
+		"role_claim", j.cfg.RoleClaim, "role_claim_is", shapeOf(claims[j.cfg.RoleClaim]),
+		"groups_claim", j.cfg.GroupsClaim, "groups_claim_is", shapeOf(claims[j.cfg.GroupsClaim]),
+		"group_roles", len(j.cfg.GroupRoles), "claims", fmt.Sprintf("%.300s", strings.Join(slices.Sorted(maps.Keys(claims)), " ")))
+}
+
+// shapeOf describes a claim without its value.
+func shapeOf(claim any) string {
+	switch v := claim.(type) {
+	case nil:
+		return "not in the token"
+	case string:
+		return "text"
+	case []any:
+		return fmt.Sprintf("a list of %d", len(v))
+	}
+	return "neither text nor a list"
 }
 
 // roleFrom resolves the role a token grants, from the role claim and the group claim

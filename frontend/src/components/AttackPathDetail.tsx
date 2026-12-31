@@ -36,7 +36,8 @@ import Button from "./ui/Button";
 import { useReadOnly } from "../auth/readOnly";
 import Badge from "./ui/Badge";
 import { ModelAttribution } from "./ModelAttribution";
-import { hopReason, hopVerb, pathSummary, typeName } from "./pathLanguage";
+import { chance, exposureNote, hopReason, hopVerb, notP1, pathSummary, typeName, whichOne } from "./pathLanguage";
+import { decidedBefore, REASONS } from "./routeChannels";
 import { linkToPath } from "../routeHash";
 import OtherRoutes from "./OtherRoutes";
 
@@ -45,20 +46,13 @@ interface Props {
   onShowInGraph?: () => void;
   // Called after a successful suppress / un-suppress so the dashboard can refetch.
   onTriaged?: () => void;
-  // Show the "Explain (AI)" control only when the backend has Claude configured.
+  // Show the "Explain (AI)" control only when the backend has a model configured.
   aiEnabled?: boolean;
   // The other routes to the same asset open here when they are on the list. Without these,
   // that section is not offered.
   isListed?: (id: string) => boolean;
   onOpenPath?: (id: string) => void;
 }
-
-const REASONS: { value: SuppressionReason; label: string; hint: string }[] = [
-  { value: "accept-risk", label: "Accept risk", hint: "A human accepts this exposure, eyes open." },
-  { value: "false-positive", label: "False positive", hint: "The path or correlation isn’t real." },
-  { value: "mitigating-control", label: "Mitigating control", hint: "A control outside the graph already blocks it." },
-  { value: "duplicate", label: "Duplicate", hint: "Tracked under another path or ticket." },
-];
 
 const reasonLabel = (r: string) => REASONS.find((x) => x.value === r)?.label ?? r;
 
@@ -124,7 +118,7 @@ function TriageControl({ path, onTriaged }: { path: AttackPath; onTriaged?: () =
           </Button>
         </div>
         {s.note && <div className="mt-1 italic text-slate-500">“{s.note}”</div>}
-        {err && <div className="mt-1 text-flag">{err}</div>}
+        {err && <div role="alert" className="mt-1 text-flag">{err}</div>}
       </div>
     );
   }
@@ -176,7 +170,7 @@ function TriageControl({ path, onTriaged }: { path: AttackPath; onTriaged?: () =
           <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="why is this being suppressed?" className={fieldClass} />
         </label>
       </div>
-      {err && <div className="mt-2 text-flag">{err}</div>}
+      {err && <div role="alert" className="mt-2 text-flag">{err}</div>}
       <div className="mt-3 flex items-center gap-2">
         <Button variant="primary" onClick={submit} disabled={busy}>
           {busy ? "Suppressing…" : "Suppress path"}
@@ -205,14 +199,14 @@ function TicketControl({ path, onChanged }: { path: AttackPath; onChanged?: () =
   const [err, setErr] = useState<string | null>(null);
   const route = path.nodes.map((n) => n.name).join(" → ");
 
-  const submit = () => {
-    if (!owner.trim()) {
+  const submit = (name: string) => {
+    if (!name) {
       setErr("Owner is required.");
       return;
     }
     setBusy(true);
     setErr(null);
-    createTicket({ pathId: path.id, owner: owner.trim(), route })
+    createTicket({ pathId: path.id, owner: name, route })
       .then(() => {
         setOpen(false);
         onChanged?.();
@@ -241,10 +235,18 @@ function TicketControl({ path, onChanged }: { path: AttackPath; onChanged?: () =
             open ↗
           </a>
         )}
+        {path.ticket.sendError && (
+          <>
+            <span className="text-flag">Not sent to the tracker: {path.ticket.sendError}</span>
+            <Button variant="ghost" onClick={() => submit(path.ticket!.owner)} disabled={busy || !!readOnly} title={readOnly ?? undefined}>
+              Send again
+            </Button>
+          </>
+        )}
         <Button variant="ghost" onClick={close} disabled={busy || !!readOnly} title={readOnly ?? undefined} className="text-emerald-700 hover:bg-emerald-500/10">
           {busy ? "…" : "close"}
         </Button>
-        {err && <span className="text-flag">{err}</span>}
+        {err && <span role="alert" className="text-flag">{err}</span>}
       </div>
     );
   }
@@ -256,12 +258,19 @@ function TicketControl({ path, onChanged }: { path: AttackPath; onChanged?: () =
     );
   }
   return (
-    <div className="inline-flex flex-wrap items-center gap-2">
-      <input value={owner} onChange={(e) => setOwner(e.target.value)} placeholder="owner (you@team)" className={fieldClass} />
-      <Button variant="primary" onClick={submit} disabled={busy}>
+    <form
+      className="inline-flex flex-wrap items-center gap-2"
+      onSubmit={(e) => {
+        e.preventDefault();
+        submit(owner.trim());
+      }}
+    >
+      <input autoFocus aria-label="Ticket owner" value={owner} onChange={(e) => setOwner(e.target.value)} placeholder="owner (you@team)" className={fieldClass} />
+      <Button type="submit" variant="primary" disabled={busy}>
         {busy ? "…" : "Open ticket"}
       </Button>
       <Button
+        type="button"
         variant="ghost"
         onClick={() => {
           setOpen(false);
@@ -270,12 +279,12 @@ function TicketControl({ path, onChanged }: { path: AttackPath; onChanged?: () =
       >
         Cancel
       </Button>
-      {err && <span className="text-[12px] text-flag">{err}</span>}
-    </div>
+      {err && <span role="alert" className="text-[12px] text-flag">{err}</span>}
+    </form>
   );
 }
 
-// AiExplainControl asks Claude to explain this path in plain English. Renders the
+// AiExplainControl asks the model to explain this path in plain English. Renders the
 // button plus a full-width answer block that wraps onto its own line.
 function AiExplainControl({ path }: { path: AttackPath }) {
   const [busy, setBusy] = useState(false);
@@ -293,10 +302,10 @@ function AiExplainControl({ path }: { path: AttackPath }) {
 
   return (
     <>
-      <Button variant="ghost" onClick={explain} disabled={busy} title="Explain this path in plain English with Claude">
+      <Button variant="ghost" onClick={explain} disabled={busy} title="Explain this path in plain English">
         {busy ? "Explaining…" : text ? "Re-explain (AI)" : "Explain (AI)"}
       </Button>
-      {err && <span className="text-[12px] text-flag">{err}</span>}
+      {err && <span role="alert" className="text-[12px] text-flag">{err}</span>}
       {text && (
         <div className="basis-full rounded-lg border border-edge bg-ink px-3 py-2">
           <p className="whitespace-pre-wrap text-[13px] leading-relaxed text-slate-700">{text.answer}</p>
@@ -317,8 +326,9 @@ function CopyLinkControl({ pathId }: { pathId: string }) {
       await navigator.clipboard.writeText(linkToPath(pathId));
       setState("copied");
     } catch {
-      // No clipboard (an insecure origin, a denied permission). The address bar already
-      // holds the same link, so say where it is rather than just that copying failed.
+      // No clipboard (an insecure origin, a denied permission): put the link in the address
+      // bar, which may name the list or a commit, and say that it is there.
+      window.history.replaceState(null, "", linkToPath(pathId));
       setState("failed");
     }
     window.setTimeout(() => setState("idle"), 2500);
@@ -334,7 +344,7 @@ function CopyLinkControl({ pathId }: { pathId: string }) {
         {state === "copied" ? "Link copied" : state === "failed" ? "Copy it from the address bar" : "Copy link"}
       </Button>
       <span role="status" className="sr-only">
-        {state === "copied" ? "Link to this route copied" : ""}
+        {state === "copied" ? "Link to this route copied" : state === "failed" ? "Not copied. The link is in the address bar." : ""}
       </span>
     </>
   );
@@ -345,19 +355,20 @@ function CopyLinkControl({ pathId }: { pathId: string }) {
 // is on. Closes the loop: the fix arrives as a PR to review, not a copy-paste.
 function RemediationPRControl({ path, primary = false }: { path: AttackPath; primary?: boolean }) {
   const readOnly = useReadOnly();
+  const { repository, blocked } = path.fixPullRequest ?? {};
   const [busy, setBusy] = useState(false);
-  const [url, setUrl] = useState<string | null>(null);
+  const [pr, setPr] = useState<{ url: string; existing?: boolean } | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
-  if (url) {
+  if (pr) {
     return (
       <a
-        href={url}
+        href={pr.url}
         target="_blank"
         rel="noreferrer"
         className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-[12px] font-medium text-emerald-700 underline"
       >
-        Fix PR opened ↗
+        {pr.existing ? "Fix PR already open ↗" : "Fix PR opened ↗"}
       </a>
     );
   }
@@ -365,7 +376,7 @@ function RemediationPRControl({ path, primary = false }: { path: AttackPath; pri
     setBusy(true);
     setErr(null);
     openRemediationPR(path.id)
-      .then((r) => setUrl(r.url))
+      .then(setPr)
       .catch((e) => setErr(String(e.message ?? e)))
       .finally(() => setBusy(false));
   };
@@ -375,13 +386,13 @@ function RemediationPRControl({ path, primary = false }: { path: AttackPath; pri
         variant={primary ? "primary" : "secondary"}
         size={primary ? "md" : "sm"}
         onClick={open}
-        disabled={busy || !!readOnly}
+        disabled={busy || !!readOnly || !!blocked}
         icon={<ScissorsIcon className="h-3.5 w-3.5" />}
-        title={readOnly ?? "Open a pull request with the generated fix for this path (needs a GitHub token on the backend)"}
+        title={readOnly ?? blocked ?? `Open a pull request with the generated fix for this path${repository ? `, in ${repository}` : ""}`}
       >
         {busy ? "Opening PR…" : "Open fix PR"}
       </Button>
-      {err && <span className="text-[12px] text-flag">{err}</span>}
+      {err && <span role="alert" className="text-[12px] text-flag">{err}</span>}
     </span>
   );
 }
@@ -449,7 +460,7 @@ function ValidationControl({ path, onChanged }: { path: AttackPath; onChanged?: 
           <input value={evidence} onChange={(e) => setEvidence(e.target.value)} placeholder="link to the run / notes" className={fieldClass} />
         </label>
       </div>
-      {err && <div className="mt-2 text-flag">{err}</div>}
+      {err && <div role="alert" className="mt-2 text-flag">{err}</div>}
       <div className="mt-3 flex items-center gap-2">
         <Button variant="primary" onClick={submit} disabled={busy}>
           {busy ? "Recording…" : "Record verdict"}
@@ -485,11 +496,7 @@ function NodeBadges({ node }: { node: Node }) {
         <Badge
           tone="neutral"
           icon={<GlobeIcon className="h-3 w-3" />}
-          title={
-            node.exposedPorts
-              ? `Reachable from the internet on ${node.exposedPorts}: what its security groups open, with an address to arrive at, a route out and a network ACL that lets it through.`
-              : "Reachable from the internet."
-          }
+          title={exposureNote(node)}
         >
           internet-exposed{node.exposedPorts && node.exposedPorts.length <= 24 ? ` · ${node.exposedPorts}` : ""}
         </Badge>
@@ -497,7 +504,7 @@ function NodeBadges({ node }: { node: Node }) {
       {node.exposedManagementPorts && (
         <Badge
           tone="warn"
-          title={`A remote shell, control plane or database answers the internet on ${node.exposedManagementPorts} - the first thing a scanner finds. Close it, or put it behind a VPN or a bastion.`}
+          title={`${node.exposedManagementPorts} is where a remote shell, a control plane or a database listens, and it is open to the internet. The engine reads the rules and does not try the port. Close it, or put it behind a VPN or a bastion.`}
         >
           management port open · {node.exposedManagementPorts}
         </Badge>
@@ -508,7 +515,7 @@ function NodeBadges({ node }: { node: Node }) {
           sensitive asset{inferredJewel ? " (inferred)" : classifiedJewel ? " (classified)" : ""}
         </Badge>
       )}
-      {node.account && (
+      {node.account && !node.place && (
         <Badge tone="neutral" title={`Cloud account ${node.account}. Identifiers like i-… and sg-… are unique only within an account, so this is what tells two same-named assets apart.`}>
           {node.account}
         </Badge>
@@ -534,7 +541,7 @@ function NodeBadges({ node }: { node: Node }) {
         </Badge>
       )}
       {node.epss != null && node.epss > 0 && (
-        <Badge tone="neutral" title="FIRST EPSS - probability of exploitation within 30 days">
+        <Badge tone="neutral" title="FIRST EPSS - a model's forecast that somebody exploits this CVE within 30 days">
           EPSS {(node.epss * 100).toFixed(0)}%
         </Badge>
       )}
@@ -570,6 +577,8 @@ interface Artifact {
   filename: string;
   content: string;
   rationale: string;
+  complete?: boolean | null;
+  toFill?: string[] | null;
 }
 
 // PREVIEW_LINES is how much of a generated file shows before "Show all". The artifacts
@@ -578,16 +587,19 @@ interface Artifact {
 const PREVIEW_LINES = 12;
 
 function ArtifactCard({ r, tone = "emerald" }: { r: Artifact; tone?: "emerald" | "indigo" }) {
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<"yes" | "failed" | null>(null);
   const [expanded, setExpanded] = useState(false);
   const lines = r.content.split("\n");
   const long = lines.length > PREVIEW_LINES;
   const shown = expanded || !long ? r.content : lines.slice(0, PREVIEW_LINES).join("\n");
-  const copy = () => {
-    navigator.clipboard.writeText(r.content).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    });
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(r.content);
+      setCopied("yes");
+    } catch {
+      setCopied("failed"); // no clipboard, as on a page served without https
+    }
+    setTimeout(() => setCopied(null), 2500);
   };
   const download = () => {
     const url = URL.createObjectURL(new Blob([r.content], { type: "text/plain" }));
@@ -604,19 +616,41 @@ function ArtifactCard({ r, tone = "emerald" }: { r: Artifact; tone?: "emerald" |
       <div className="flex items-center justify-between gap-3 border-b border-edge px-4 py-2.5">
         <div className="flex min-w-0 items-center gap-2.5">
           <span className={`shrink-0 rounded-sm px-2 py-0.5 font-mono text-[12px] font-medium ${badge}`}>{r.kind}</span>
-          <span className="truncate text-sm font-medium text-slate-800">{r.title}</span>
+          {/* Wraps: what tells two titles apart, a namespace or an account, is at the end. */}
+          <span className="min-w-0 text-sm font-medium break-words text-slate-800">{r.title}</span>
+          {r.complete === true && (
+            <Badge
+              className="shrink-0"
+              title="The file does what its title says as it stands. Read it before you apply it: it can take away access that something needs."
+            >
+              complete
+            </Badge>
+          )}
+          {r.complete === false && (
+            <Badge tone="warn" className="shrink-0" title="The file closes nothing until somebody fills in what it misses.">
+              draft
+            </Badge>
+          )}
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
           <Button variant="ghost" onClick={download} title={`Download ${r.filename}`}>
             download
           </Button>
-          <Button variant="secondary" onClick={copy} icon={copied ? <CheckIcon className="h-3.5 w-3.5" /> : undefined}>
-            {copied ? "copied" : "copy"}
+          <Button variant="secondary" onClick={copy} icon={copied === "yes" ? <CheckIcon className="h-3.5 w-3.5" /> : undefined}>
+            {copied === "yes" ? "copied" : copied === "failed" ? "not copied: use download" : "copy"}
           </Button>
+          <span role="status" className="sr-only">
+            {copied === "yes" ? "Copied" : copied === "failed" ? "Not copied. Use download." : ""}
+          </span>
         </div>
       </div>
       <div className="px-4 py-3">
         <p className="mb-2 text-[13px] leading-relaxed text-slate-600">{r.rationale}</p>
+        {r.complete === false && (
+          <p className="mb-2 text-[13px] leading-relaxed text-slate-600">
+            <span className="font-medium">Fill in before you apply it:</span> {(r.toFill ?? []).join("; ")}.
+          </p>
+        )}
         <div className="mb-1 font-mono text-[12px] text-slate-500">{r.filename}</div>
         <div className="relative">
           <pre
@@ -656,8 +690,8 @@ const PRIORITY_TONE: Record<string, string> = {
   P3: "bg-slate-100 text-slate-600",
 };
 
-// BASIS_META maps a hop's weight provenance to a short label and whether it is
-// observed evidence (a firm neutral) or an estimate (a quiet one). It was green for
+// BASIS_META maps a hop's weight provenance to a short label and whether there is
+// evidence behind it (a firm neutral) or an estimate (a quiet one). It was green for
 // evidence, which read as "safe" on the hops that are most certainly exploitable. "assumed" read like an alarm about the
 // attacker; it means the engine used its default weight for this kind of hop.
 const BASIS_META: Record<string, { label: string; evidence: boolean }> = {
@@ -676,8 +710,10 @@ function BasisChip({ basis }: { basis: string }) {
     <Badge
       tone={meta.evidence ? "fact" : "neutral"}
       title={
-        meta.evidence
-          ? "This hop's probability rests on observed exploitation evidence (KEV / EPSS / runtime)."
+        basis === "epss"
+          ? "This hop's probability is a forecast: EPSS, a model of which CVEs are exploited within 30 days."
+          : meta.evidence
+          ? "This hop's probability rests on exploitation that was observed (KEV or a runtime alert)."
           : "This hop's probability is an estimate - derived from CVSS or severity, or the engine's default for this kind of hop - not observed."
       }
     >
@@ -692,11 +728,18 @@ const QUIET_FACTORS = new Set(["sensitive asset target", "runtime-confirmed (act
 
 type Tab = "fix" | "detect" | "evidence";
 
-export default function AttackPathDetail({ path, onShowInGraph, onTriaged, aiEnabled, isListed, onOpenPath }: Props) {
+// Each route gets a page of its own: a form, an answer, a what-if or a link to a pull request
+// that stayed while the route changed was shown, and recorded, as the next route's. The tab is
+// kept, for a reader who goes down the list with one question.
+export default function AttackPathDetail(props: Props) {
+  const [tab, setTab] = useState<Tab>("fix");
+  return <RoutePage key={props.path.id} {...props} tab={tab} setTab={setTab} />;
+}
+
+function RoutePage({ path, onShowInGraph, onTriaged, aiEnabled, isListed, onOpenPath, tab, setTab }: Props & { tab: Tab; setTab: (t: Tab) => void }) {
   const readOnly = useReadOnly();
   const entry = path.nodes[0];
   const target = path.nodes[path.nodes.length - 1];
-  const [tab, setTab] = useState<Tab>("fix");
   const tabId = useId();
 
   // The accounts this route passes through, in order and de-duplicated. Empty or
@@ -710,6 +753,8 @@ export default function AttackPathDetail({ path, onShowInGraph, onTriaged, aiEna
 
   // What-if: cut one edge of this path and show the residual quantified risk.
   const [whatIf, setWhatIf] = useState<{ step: Step; result: WhatIfResult } | null>(null);
+  const [whatIfError, setWhatIfError] = useState<string | null>(null);
+  const remaining = whatIf?.result.after.filter((p) => !p.suppressed).length ?? 0;
   const [cutting, setCutting] = useState<string | null>(null);
   const nameOf = (id: string) => path.nodes.find((n) => n.id === id)?.name ?? id;
   const nodeOf = (id: string) => path.nodes.find((n) => n.id === id);
@@ -718,9 +763,10 @@ export default function AttackPathDetail({ path, onShowInGraph, onTriaged, aiEna
     const key = `${step.from}->${step.to}`;
     setCutting(key);
     setWhatIf(null);
+    setWhatIfError(null);
     runWhatIf([{ from: step.from, to: step.to, type: step.edgeType }])
       .then((result) => setWhatIf({ step, result }))
-      .catch(() => setWhatIf(null))
+      .catch((e) => setWhatIfError(e instanceof Error ? e.message : String(e)))
       .finally(() => setCutting(null));
   };
 
@@ -735,6 +781,8 @@ export default function AttackPathDetail({ path, onShowInGraph, onTriaged, aiEna
   // undo a runtime alert or an asset open to anyone.
   const conflict = (path.runtimeConfirmed || !!path.directAccess) && verdict?.outcome === "refuted";
   const factors = (path.priorityFactors ?? []).filter((f) => !QUIET_FACTORS.has(f));
+  const missing = !path.priorityReason && path.priorityLabel && path.priorityLabel !== "P1" ? notP1(path) : null;
+  const noPR = path.fixPullRequest?.blocked;
 
   const tabs: { id: Tab; label: string }[] = [
     { id: "fix", label: `Fix${path.remediations.length ? ` (${path.remediations.length})` : ""}` },
@@ -760,7 +808,13 @@ export default function AttackPathDetail({ path, onShowInGraph, onTriaged, aiEna
             <div className="text-[12px] font-semibold text-muted">
               Attack path ·{" "}
               {path.directAccess ? (
-                <span title="The sensitive asset is open to anyone - a bucket anyone may read, a role any principal may assume - so no step stands in the way. Closing it is the fix.">
+                <span
+                  title={
+                    path.entry === "credential"
+                      ? "The account is itself a sensitive asset, so with its credentials no step stands in the way. The path supposes that they leak: nobody has seen it."
+                      : "The sensitive asset is open to anyone - a bucket anyone may read, a role any principal may assume - so no step stands in the way. Closing it is the fix."
+                  }
+                >
                   direct access
                 </span>
               ) : (
@@ -782,12 +836,12 @@ export default function AttackPathDetail({ path, onShowInGraph, onTriaged, aiEna
             </div>
             <h2 className="mt-1 flex flex-wrap items-baseline gap-x-2 text-lg font-semibold text-slate-900">
               {path.directAccess ? (
-                <span>{target?.name}</span>
+                <bdi className="min-w-0 break-words">{target?.name}</bdi>
               ) : (
                 <>
-                  <span>{entry?.name}</span>
+                  <bdi className="min-w-0 break-words">{entry?.name}</bdi>
                   <span className="text-muted">→</span>
-                  <span>{target?.name}</span>
+                  <bdi className="min-w-0 break-words">{target?.name}</bdi>
                 </>
               )}
             </h2>
@@ -811,20 +865,20 @@ export default function AttackPathDetail({ path, onShowInGraph, onTriaged, aiEna
                   )}
                   <span>{path.priority.toFixed(0)}</span>
                 </div>
-                <div className="mt-1 text-[12px] text-muted">of 100 · fix first</div>
+                <div className="mt-1 text-[12px] text-muted">of 100{path.priorityLabel === "P1" && " · fix first"}</div>
               </div>
             )}
             <div>
               <div className="flex items-center gap-1 text-[12px] text-muted sm:justify-end">
                 Exploit probability
-                <InfoTip text="How likely an attacker completes the whole route: each hop's probability, multiplied. The range is the 90% credible interval from how much evidence backs each hop; how it varies by attacker is under Evidence." />
+                <InfoTip text="How likely an attacker completes the whole route: each hop's probability, multiplied. The 90% range is wide where little evidence backs a hop. It covers all kinds of attacker, and a strong one does well on every hop at once, so the middle of the range can be above the number. Evidence shows each kind." />
               </div>
               <div
                 className={`mt-1 font-semibold leading-none tabular-nums ${
                   path.priority != null ? "text-2xl text-slate-700" : "text-3xl text-slate-900"
                 }`}
               >
-                {(path.score * 100).toFixed(0)}%
+                {chance(path.score)}
               </div>
               <div className="mt-1 text-[12px] tabular-nums text-muted">
                 {path.directAccess
@@ -838,12 +892,13 @@ export default function AttackPathDetail({ path, onShowInGraph, onTriaged, aiEna
         </div>
 
         {/* Why it is in its band - a fact when a fact put it there, else the factors. */}
-        {(path.priorityReason || factors.length > 0) && (
+        {(path.priorityReason || factors.length > 0 || missing) && (
           <div className="rounded-lg bg-ink/60 px-3 py-2 text-[13px] leading-relaxed text-slate-600">
             <span className="font-semibold text-slate-800">
               Why {path.priorityLabel ?? "this priority"}:{" "}
             </span>
             {path.priorityReason ? `${path.priorityReason}.` : factors.join(" · ")}
+            {missing && (factors.length > 0 ? `. What keeps it out of P1: ${missing}.` : `${missing}.`)}
           </div>
         )}
 
@@ -876,7 +931,9 @@ export default function AttackPathDetail({ path, onShowInGraph, onTriaged, aiEna
                 title={
                   path.runtimeConfirmed
                     ? `A runtime alert fired on this route, but ${verdict!.source} could not walk it. The alert may be that test itself - check before closing either.`
-                    : `The asset is open to anyone, but ${verdict!.source} could not reach it. Check the exposure before trusting the test.`
+                    : path.entry === "credential"
+                      ? `The credentials of this account open the asset, but ${verdict!.source} could not reach it. Check what they allow before trusting the test.`
+                      : `The asset is open to anyone, but ${verdict!.source} could not reach it. Check the exposure before trusting the test.`
                 }
               >
                 Evidence conflicts
@@ -895,21 +952,27 @@ export default function AttackPathDetail({ path, onShowInGraph, onTriaged, aiEna
             {path.suppressed && <Badge tone="neutral">suppressed</Badge>}
           </div>
         )}
+        {decidedBefore(path).map(({ text, note }) => (
+          <p key={text} className="text-[13px] leading-relaxed text-slate-600">
+            {text}
+            {note && <span className="italic">: “{note}”</span>}
+          </p>
+        ))}
 
         {/* Actions: one primary - apply the fix - and the rest quieter, but on screen: on a
             read-only instance they are how a visitor learns what the product does. */}
         <div className="flex flex-wrap items-center gap-2 border-t border-edge pt-3.5">
-          <RemediationPRControl path={path} primary={path.remediations.length > 0} />
+          <RemediationPRControl path={path} primary={path.remediations.length > 0 && !noPR} />
           <span className="mx-auto" />
           <CopyLinkControl pathId={path.id} />
           <ValidationControl path={path} onChanged={onTriaged} />
           {aiEnabled && <AiExplainControl path={path} />}
           <TriageControl path={path} onTriaged={onTriaged} />
           <TicketControl path={path} onChanged={onTriaged} />
-          {readOnly && (
+          {(readOnly || noPR) && (
             <span className="flex w-full items-center justify-end gap-1.5 text-[12px] text-muted">
-              <LockIcon className="h-3.5 w-3.5" />
-              {readOnly}
+              <LockIcon className="h-3.5 w-3.5 shrink-0" />
+              {readOnly ?? `No fix PR here: ${noPR}.`}
             </span>
           )}
         </div>
@@ -922,14 +985,22 @@ export default function AttackPathDetail({ path, onShowInGraph, onTriaged, aiEna
           <InfoTip text="The route step by step: what each asset does to the next, the chance of that hop, and the MITRE ATT&CK technique where the hop is something an attacker does. Scissors mark where the generated fix cuts; any hop can be simulated cut (what-if)." />
         </h3>
 
+        {whatIfError && (
+          <p role="alert" className="mb-3 text-[13px] text-amber-800">
+            Could not simulate this cut: {whatIfError}
+          </p>
+        )}
         {whatIf && (
           <div className="mb-3 rounded-lg border border-accent/30 bg-accent/6 px-3.5 py-2.5 text-[12px] text-slate-700">
             <div className="font-medium text-slate-800">
               What-if · cut “{hopVerb(whatIf.step.edgeType)}” ({nameOf(whatIf.step.from)} → {nameOf(whatIf.step.to)})
             </div>
+            {whatIf.result.removedEdges === 0 ? (
+              <div className="mt-1 text-slate-600">This hop is not in the graph any more, so there was nothing to cut.</div>
+            ) : (
             <div className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1 text-slate-600">
               <span>
-                Account compromise{" "}
+                Any sensitive asset reached{" "}
                 <span className="font-semibold tabular-nums text-slate-800">{(whatIf.result.beforeRisk.anyCompromiseProbability * 100).toFixed(1)}%</span> →{" "}
                 <span className={`font-semibold tabular-nums ${whatIf.result.riskReduction > 0.0005 ? "text-emerald-700" : "text-slate-800"}`}>
                   {(whatIf.result.afterRisk.anyCompromiseProbability * 100).toFixed(1)}%
@@ -939,22 +1010,23 @@ export default function AttackPathDetail({ path, onShowInGraph, onTriaged, aiEna
               <span>
                 {whatIf.result.riskReduction > 0.0005 ? (
                   <span className="text-emerald-700">↓ {(whatIf.result.riskReduction * 100).toFixed(1)} pts removed</span>
-                ) : (whatIf.result.expectedReduction ?? 0) > 0.0005 ? (
+                ) : (whatIf.result.expectedReduction ?? 0) >= 0.005 ? (
                   <span
                     className="text-emerald-700"
-                    title="Account compromise does not move because another sensitive asset stays compromised either way; this cut still protects the ones it closes."
+                    title="The first figure does not move, because another sensitive asset is reached either way. This cut still protects the ones it closes."
                   >
                     ↓ {whatIf.result.expectedReduction!.toFixed(2)} sensitive assets compromised on average
                   </span>
                 ) : (
-                  <span className="text-amber-700">no drop - other paths still reach the same sensitive assets</span>
+                  <span className="text-amber-700">hardly any drop - other paths still reach the same sensitive assets</span>
                 )}
               </span>
               <span className="text-slate-500">·</span>
               <span>
-                {whatIf.result.after.length} attack path{whatIf.result.after.length === 1 ? "" : "s"} remain
+                {remaining} open attack path{remaining === 1 ? " remains" : "s remain"}
               </span>
             </div>
+            )}
           </div>
         )}
 
@@ -971,10 +1043,10 @@ export default function AttackPathDetail({ path, onShowInGraph, onTriaged, aiEna
                   </span>
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-sm font-medium text-slate-800">{node.name}</span>
+                      <bdi className="min-w-0 text-sm font-medium break-words text-slate-800">{node.name}</bdi>
                       <NodeBadges node={node} />
                     </div>
-                    <div className="text-[12px] text-muted">{typeName(node.label)}</div>
+                    <div className="text-[12px] text-muted">{node.place ? whichOne(node) : typeName(node.label, node.k8sKind)}</div>
                   </div>
                 </div>
                 {step && (
@@ -993,7 +1065,7 @@ export default function AttackPathDetail({ path, onShowInGraph, onTriaged, aiEna
                         className="text-[12px] font-semibold tabular-nums text-slate-600"
                         title="The chance an attacker completes this hop."
                       >
-                        {(step.probability * 100).toFixed(0)}%
+                        {chance(step.probability)}
                       </span>
                       {step.attack && (
                         <a
@@ -1041,6 +1113,7 @@ export default function AttackPathDetail({ path, onShowInGraph, onTriaged, aiEna
                       </button>
                     </div>
                     {reason && <div className="text-[12px] text-muted">because {reason}</div>}
+                    {step.unverified && <div className="text-[12px] text-amber-800">Unverified: {step.unverified}.</div>}
                   </div>
                 )}
               </li>
@@ -1133,7 +1206,7 @@ export default function AttackPathDetail({ path, onShowInGraph, onTriaged, aiEna
             <div className="mb-1.5 text-[12px] font-semibold text-muted">How sure the probability is</div>
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] tabular-nums text-muted">
               {ciInforms ? (
-                <span title="90% credible interval from per-edge evidence (epistemic): tight = trust the number, wide = a rough estimate. Distinct from the correlation ceiling.">
+                <span title="The 90% range of the probability, over the mix of attackers below. Narrow: evidence backs every hop. Wide: a rough estimate.">
                   90% CI {(path.scoreCiLow! * 100).toFixed(0)}-{(path.scoreCiHigh! * 100).toFixed(0)}%
                   {path.confidenceLabel ? ` · ${path.confidenceLabel} confidence` : ""}
                 </span>
@@ -1162,7 +1235,7 @@ export default function AttackPathDetail({ path, onShowInGraph, onTriaged, aiEna
                       className="rounded-md border border-edge px-2 py-0.5 text-[12px] tabular-nums text-muted"
                       title={`Threat-model prior ${(p.prior * 100).toFixed(0)}%`}
                     >
-                      {label} <span className="font-medium text-slate-900">{(p.score * 100).toFixed(0)}%</span>
+                      {label} <span className="font-medium text-slate-900">{chance(p.score)}</span>
                     </span>
                   );
                 })}
@@ -1171,7 +1244,7 @@ export default function AttackPathDetail({ path, onShowInGraph, onTriaged, aiEna
                     className="text-[12px] tabular-nums text-muted"
                     title="Threat-model-weighted average across profiles - the correlation-aware counterpart to the plain product."
                   >
-                    blended {(path.mixtureScore * 100).toFixed(0)}%
+                    blended {chance(path.mixtureScore)}
                   </span>
                 )}
               </div>

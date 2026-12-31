@@ -185,7 +185,8 @@ services:
       VALIDATIONS_PATH: ${VALIDATIONS_PATH:-/var/lib/perspectivegraph/validations.json}
       # Tamper-evident audit log (writes AND reads of the attack map). Empty →
       # disabled. A file under /var/lib/perspectivegraph outlives the container; /tmp
-      # does not. Verify the hash chain with: perspectivegraph verify-audit <path>.
+      # does not. Verify the hash chain with:
+      #   docker compose exec backend /perspectivegraph verify-audit <path>
       # Not used with GOVERNANCE_BACKEND=postgres, which keeps the log in the database.
       AUDIT_LOG_PATH: ${AUDIT_LOG_PATH:-}
       # Retention for that chain. Empty → kept forever. Prunes only with

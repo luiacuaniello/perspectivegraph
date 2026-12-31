@@ -5,10 +5,14 @@
 package api
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -78,6 +82,9 @@ type API struct {
 	heavySlots       chan struct{}      // process-wide cap on heavy analyses; see compute.go
 	heavyQueued      func()             // tests: called when a heavy analysis waits for a slot
 	snapFlights      snapshotFlights    // graph reads shared by concurrent requests; see snapflight.go
+	fixRuns          fixRuns            // what the plan's changes leave open, once per pass; see plan.go
+	partRisks        partRisks          // the risk of a limited caller's part, once per pass; see partrisk.go
+	unread           sync.Map           // what could not be read at the last try, by tenant; see logUnread
 	batches          BatchTracker       // ingest batch progress, for the merge gate (nil → none)
 	// The merge gate's POST /gate/impact (gate.go): the collectors that parse a report,
 	// by source, and the normalizer a change goes through. nil collectors → disabled.
@@ -262,6 +269,31 @@ func field[T any](f func(T) any) graphql.FieldResolveFn {
 	return func(p graphql.ResolveParams) (any, error) { return f(p.Source.(T)), nil }
 }
 
+// placeOf says where an asset is, for whoever reads two of one name, and nil when no source says.
+func placeOf(n ontology.Node) any {
+	prop := func(key string) string { s, _ := n.Properties[key].(string); return s }
+	id, arn := prop("instance_id"), prop(ontology.PropARN)
+	if id == n.Name {
+		id = ""
+	}
+	var at []string
+	for _, p := range [][2]string{
+		{"namespace ", prop("k8s_ns")},
+		{"cluster ", cmp.Or(prop("k8s_cluster"), prop("ecs_cluster"))},
+		{"", id},
+		{"account ", cmp.Or(prop(ontology.PropAccount), ingestion.AccountFromARN(arn))},
+		{"", ingestion.RegionFromARN(arn)},
+	} {
+		if p[1] != "" {
+			at = append(at, p[0]+p[1])
+		}
+	}
+	if len(at) == 0 {
+		return nil
+	}
+	return strings.Join(at, ", ")
+}
+
 // maxRiskIterations caps Monte Carlo work per request so a hostile `iterations`
 // can't turn a query into a CPU-exhaustion vector.
 const maxRiskIterations = 50000
@@ -276,17 +308,22 @@ const maxShortestPaths = 200
 // cheap while still giving a meaningful risk delta.
 const verifyIterations = 800
 
-// verifyCut closes the remediation loop: it simulates removing the edge a fix
-// severs (what-if over the current graph) and reports the proven effect - paths
-// eliminated and risk reduction - so the dashboard can show "verified: removes N
-// paths" instead of trusting the generator. Returns nil when the fix carries no
-// structured cut edge.
-func (a *API) verifyCut(ctx context.Context, cut remediation.CutEdge) (any, error) {
-	if cut.From == "" || cut.To == "" {
+// verifyCut closes the remediation loop: it simulates removing the edges a fix
+// severs, all of them together (what-if over the current graph), and reports the
+// effect - paths eliminated and risk reduction. It is about the model: that the
+// route is gone once the hop is, not that the generated file removes the hop. Returns
+// nil when the fix carries no structured cut edge.
+func (a *API) verifyCut(ctx context.Context, fix ...remediation.CutEdge) (any, error) {
+	if len(fix) == 0 {
 		return nil, nil
 	}
+	cuts := remediation.EdgeCuts(fix)
 	// Read outside the analyses below, for the reason given in riskSimulation.
 	snap, err := a.snapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	decided, err := a.view(ctx).decided()
 	if err != nil {
 		return nil, err
 	}
@@ -296,7 +333,7 @@ func (a *API) verifyCut(ctx context.Context, cut remediation.CutEdge) (any, erro
 	//
 	// Point estimates only, here and in the proof: the proof reads nothing else, and the
 	// credible band and attacker mixture were ~96% of each simulation's trials.
-	point := analyzer.RiskOptions{PointOnly: true}
+	point := analyzer.RiskOptions{PointOnly: true, Decided: decided}
 	base, err := a.heavy(ctx, fmt.Sprintf("riskpoint|%d|%d", verifyIterations, 1), func(ctx context.Context) (any, error) {
 		return analyzer.SimulateRiskWith(ctx, snap, verifyIterations, 1, point)
 	})
@@ -305,55 +342,88 @@ func (a *API) verifyCut(ctx context.Context, cut remediation.CutEdge) (any, erro
 	}
 	// Several fixes, and several paths, often cut the same edge: through heavy, the
 	// request proves each distinct cut once.
-	v, err := a.heavy(ctx, "verify|"+cut.Type+"|"+cut.From+"|"+cut.To, func(ctx context.Context) (any, error) {
-		return analyzer.WhatIfFromWith(ctx, snap, base.(analyzer.RiskSimulation),
-			[]analyzer.EdgeCut{{From: cut.From, To: cut.To, Type: ontology.EdgeType(cut.Type)}},
-			verifyIterations, 1, point)
+	v, err := a.heavy(ctx, fmt.Sprintf("verify|%q", cuts), func(ctx context.Context) (any, error) {
+		return analyzer.WhatIfFromWith(ctx, snap, base.(analyzer.RiskSimulation), cuts, verifyIterations, 1, point)
 	})
 	if err != nil {
 		return nil, err
 	}
 	res := v.(analyzer.WhatIfResult)
 	eliminated := len(res.Before) - len(res.After)
-	// Both simulations ran the same trials, so any drop is the cut's doing: a threshold
-	// would only hide a real, small effect. It used to be 0.0005 against two independent
-	// samples whose difference was noise of ±2.5 points - which verified, half the time, a
-	// cut that did nothing.
-	expected := res.ExpectedReduction()
+	// Verified is a route less, not a risk that falls. Where a second route joins the same two
+	// assets the risk falls with the first one, and as many are open as before.
 	return map[string]any{
 		"removedEdges":      res.RemovedEdges,
 		"pathsBefore":       len(res.Before),
 		"pathsAfter":        len(res.After),
 		"pathsEliminated":   eliminated,
 		"riskReductionPct":  res.RiskReduction() * 100,
-		"expectedReduction": expected,
-		"verified":          res.RemovedEdges > 0 && (eliminated > 0 || expected > 0),
+		"expectedReduction": res.ExpectedReduction(),
+		"verified":          res.RemovedEdges > 0 && eliminated > 0,
 	}, nil
 }
 
-// resolveNodeRef maps a user-supplied node reference (id or name) to a node id.
-// An id wins; otherwise the first name match; otherwise the literal is returned
-// so callers may reference ids not present in the current snapshot.
-func resolveNodeRef(snap graph.Snapshot, ref string) string {
+// errNoAsset is the answer to a name or an id that nothing in the caller's graph has.
+var errNoAsset = errors.New("no asset has this name or id (or it is out of your scope)")
+
+// resolveNodeRef maps a user-supplied node reference (id or name) to a node id. An id wins.
+// A name that several assets have - one role in two accounts - is refused, with the ids to
+// choose from: the first one in the store's order was taken, and "no route" was said of all.
+// The replicas of a workload are one asset here, as they are in a route.
+func resolveNodeRef(snap graph.Snapshot, ref string) (string, error) {
 	if ref == "" {
-		return ""
+		return "", nil
 	}
+	named := map[string]ontology.Node{}
 	for _, n := range snap.Nodes {
 		if n.ID == ref {
-			return ref
+			return ref, nil
+		}
+		if key := ontology.RouteKey(n); n.Name == ref && (named[key].ID == "" || n.ID < named[key].ID) {
+			named[key] = n
 		}
 	}
-	for _, n := range snap.Nodes {
-		if n.Name == ref {
-			return n.ID
+	ids := make([]string, 0, len(named))
+	for _, n := range named {
+		if len(named) == 1 {
+			return n.ID, nil
 		}
+		ids = append(ids, n.ID+whereItIs(n))
 	}
-	return ref
+	if len(ids) == 0 {
+		return "", fmt.Errorf("%w: %q", errNoAsset, ref)
+	}
+	slices.Sort(ids)
+	const shown = 10
+	more := ""
+	if len(ids) > shown {
+		more = fmt.Sprintf(" and %d more", len(ids)-shown)
+	}
+	return "", fmt.Errorf("%d assets have the name %q: give the id of the one you mean: %s%s",
+		len(ids), ref, strings.Join(ids[:min(len(ids), shown)], ", "), more)
 }
 
-// parseCuts converts the GraphQL [EdgeCutInput!] argument into analyzer cuts,
-// resolving each endpoint reference (id or name) to a node id.
-func parseCuts(raw any, resolve func(string) string) []analyzer.EdgeCut {
+// whereItIs tells assets of one name apart for a reader, to whom an id says nothing.
+func whereItIs(n ontology.Node) string {
+	if arn, _ := n.Properties[ontology.PropARN].(string); arn != "" {
+		return " (" + arn + ")"
+	}
+	var parts []string
+	for _, key := range []string{ontology.PropAccount, "k8s_cluster", "k8s_ns"} {
+		if v, _ := n.Properties[key].(string); v != "" {
+			parts = append(parts, strings.TrimPrefix(key, "k8s_")+" "+v)
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " (" + strings.Join(parts, ", ") + ")"
+}
+
+// parseCuts converts the GraphQL [EdgeCutInput!] argument into analyzer cuts, resolving each
+// endpoint reference (id or name) to a node id. What no asset has stays as it was written: a
+// cut of it removes nothing, and the result says so (removedEdges).
+func parseCuts(raw any, resolve func(string) (string, error)) ([]analyzer.EdgeCut, error) {
 	list, _ := raw.([]any)
 	cuts := make([]analyzer.EdgeCut, 0, len(list))
 	for _, item := range list {
@@ -364,9 +434,18 @@ func parseCuts(raw any, resolve func(string) string) []analyzer.EdgeCut {
 		from, _ := m["from"].(string)
 		to, _ := m["to"].(string)
 		typ, _ := m["type"].(string)
-		cuts = append(cuts, analyzer.EdgeCut{From: resolve(from), To: resolve(to), Type: ontology.EdgeType(typ)})
+		cut := analyzer.EdgeCut{From: from, To: to, Type: ontology.EdgeType(typ)}
+		for _, end := range []*string{&cut.From, &cut.To} {
+			id, err := resolve(*end)
+			if err == nil {
+				*end = id
+			} else if !errors.Is(err, errNoAsset) {
+				return nil, err
+			}
+		}
+		cuts = append(cuts, cut)
 	}
-	return cuts
+	return cuts, nil
 }
 
 // ── application scoping ─────────────────────────────────────────────
@@ -579,10 +658,11 @@ func stampedWith(props map[string]any, slug, sha string) bool {
 }
 
 // stepView is a path's hop with what can only be read from the whole route: its ATT&CK
-// technique (attck.ForStep).
+// technique (attck.ForStep), and why it is there (AttackPath.Why).
 type stepView struct {
 	analyzer.Step
-	technique *attck.Technique
+	technique          *attck.Technique
+	reason, unverified string
 }
 
 func stepViews(p analyzer.AttackPath) []stepView {
@@ -593,7 +673,11 @@ func stepViews(p analyzer.AttackPath) []stepView {
 	out := make([]stepView, len(p.Steps))
 	for i, st := range p.Steps {
 		out[i] = stepView{Step: st}
+		out[i].reason, out[i].unverified = p.Why(i)
 		if t, ok := attck.ForStep(route, i); ok {
+			if st.Via[ontology.PropK8sEscalation] != "" {
+				t = attck.InCluster
+			}
 			out[i].technique = &t
 		}
 	}

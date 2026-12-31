@@ -5,15 +5,30 @@
 ## Data hygiene: a map of the attack surface, never a vault of secrets
 
 PerspectiveGraph ingests raw scanner output, which can incidentally carry a **live
-credential** - a hardcoded AWS key in a Semgrep snippet, a token on a Falco
+credential** - an AWS key in the message of a finding, a password on a Falco
 command line. The graph is a map of *how to attack the org*, so the one thing it
 must never become is a store of those secrets: a single read of the attack map
-would otherwise hand an attacker working keys. At ingest, high-precision secret
-patterns (AWS/GitHub/Slack/Google tokens, PEM private keys, JWTs, `secret=…`
-assignments) are **redacted out of property values** before they reach the store -
-you still learn *"an AWS key is hardcoded in `config.py:7`"*, you just never store
-the key (`***redacted:aws-access-key***`, node stamped `secrets_scrubbed`).
-Identifiers the graph joins on (ids, names, commit SHAs, image digests, refs) are
+would otherwise hand an attacker working keys. At ingest, secrets in a known form
+are **redacted out of property values**, in lists and objects too, before they reach
+the store. You still learn *"an AWS key is hardcoded in `config.py:7`"*, and the store
+has `***redacted:aws-access-key***` in the place of the key, on a node stamped
+`secrets_scrubbed`. The known forms are:
+
+- the keys and tokens of AWS, GitHub, GitLab, Slack, Google, npm and the AI providers, and JWTs;
+- a PEM private key, the whole block;
+- a value of 8 characters or more beside a word like `password`, `secret`, `token` or
+  `api_key`: in code (`password = '…'`), in JSON (`"password": "…"`), on a command line
+  (`--password …`), or as the key of a property;
+- the token of an `Authorization` header, and the password in a URL.
+
+Three things read like such a value and are left as they are: the ARN of a secret, an image with its
+digest, and a name that ends in `-secret`, `-token`, `-password` or `-api-key` with a version, a date
+or a digest behind it (`acme/rotate-secret:1.4.2-alpine`). Behind a key such as `secret:` they are
+masked all the same, and a property called `secret`, `token` or the like keeps its value only where
+that is an ARN.
+
+This is best-effort. It masks these forms and no others, so do not rely on it as the only
+control. Identifiers the graph joins on (ids, names, commit SHAs, image digests, refs) are
 deliberately left untouched. On by default (`SCRUB_INGEST`); retention of the
 scrubbed findings is governed by `GRAPH_TTL` - the graph is derived and
 re-seedable, so nothing sensitive needs to live there long-term.
@@ -140,14 +155,15 @@ curl -s -H "Authorization: Bearer $OLD_TOKEN" localhost:8080/auth/me
 | `invalid_credential` | 401 | Not one this instance accepts. For an OIDC token, the engine's log says what does not fit: its audience, its issuer, its signature. If the log says nothing, the token was not a JWT, or another was refused within the same minute. |
 | `expired_credential` | 401 | It was good, and its time is over. Right after signing in, it means that the engine's clock is ahead of the provider's. |
 | `early_credential` | 401 | It is genuine, and its time has not come: the engine's clock is behind the provider's. |
-| `insufficient_role` | 403 | The account is known, and nothing gives it a role: see [who gets which role](#choosing-between-sso-and-static-tokens). |
+| `insufficient_role` | 403 | The account is known, and nothing gives it a role. At most once a minute the engine's log says what the token has where it looks for one. See [who gets which role](#choosing-between-sso-and-static-tokens). |
 | `no_tenant` | 403 | The token names no tenant, and this instance serves several. |
 | `unverified_credential` | 503 | The identity provider's signing keys cannot be fetched now. Keys fetched in the last 24 hours stay good meanwhile, unless the backend restarts. |
 | `locked` | 429 | This address sent too many different wrong credentials (`AUTH_LOCKOUT_THRESHOLD`). |
 
 A 403 without a `code` turns no credential away. Either your role does not allow the action,
 or you sent no credential to a published instance, and that call needs one: the gate, say, or
-an AI answer. A 429 without one is the rate limit.
+an AI answer. A 429 without one is the rate limit, and its `Retry-After` header says in how
+many seconds to come back.
 
 ### Trying SSO end-to-end on a laptop (the bundled Keycloak)
 
@@ -233,6 +249,8 @@ Every door is open by default for zero-config local dev - and the backend
   saying how many times it was repeated, and when - so a polling dashboard does not write a
   record every five seconds.
 
+  What it records, and what it does not, is [listed below](#what-the-audit-log-records).
+
   The log is the file `AUDIT_LOG_PATH` names, written by one backend. With
   `GOVERNANCE_BACKEND=postgres` it is in the database, where several replicas can write: a
   chain for each tenant and one for the system. The runbook says how to
@@ -253,6 +271,36 @@ both the API and ingest are authenticated, so the permissive default cannot be
 reached by forgetting to configure it. Same idea as the OIDC check - a
 misconfiguration should be a startup error someone reads, not a warning scrolling
 past in a log.
+
+### What the audit log records
+
+| Record | When |
+|---|---|
+| `api` | With authentication on, every request of a caller the API let in: who, which path, from which address. It is written before the answer, so it does not say how the request ended. |
+| `view.attack_paths`, `view.graph` | Somebody read the attack paths or the graph. |
+| `export.oscal`, `export.ndjson` | Somebody took an export. |
+| `gate.impact` | The merge gate compared a change with the graph. `paths` is how many attack paths count against the change. |
+| `suppress.put`, `suppress.delete`, `ticket.create`, `ticket.close`, `validation.put`, `validation.import`, `validation.delete`, `remediation.pr` | The change was made. |
+| `remediation.branch` | A fix was written to a branch, at least in part, and its pull request could not be opened. |
+| `ai.query`, `ai.summary`, `ai.explain` | Attack paths were sent to the model provider. `outcome` is `ok`, or `error` when no answer came back. |
+| `auth.deny` | A request was refused: for its credential or its signature, for a change asked for without the role `admin`, or because a visitor has to sign in for the assistant and the merge gate. `reason` says which. `subject` is who asked, where the credential says so - also a token that the identity provider signed, and that has expired or has no role. Else it is `unknown`, and `hmac` for a report. |
+| `auth.locked` | A request came from an address that is [locked out](#application-hardening). |
+| `ingest` | A report arrived with a right signature. |
+| `auth.lockout.alert` | The engine locked an address out (`remote`), after too many wrong credentials. |
+| `exfil.alert` | One caller (`principal`) read or exported so much of the attack map within five minutes that [`EXFIL_ALERT_THRESHOLD`](#application-hardening) was reached. |
+| `audit.anchor`, `audit.prune` | With `GOVERNANCE_BACKEND=postgres`: [where each chain ends](../OPERATIONS.md#verifying-the-chain), noted once an hour, and [how many old records were removed](../OPERATIONS.md#retention-and-rotation) after `AUDIT_RETENTION`. |
+| `audit.gap` | In the file of `AUDIT_LOG_PATH`: how many records [could not be written](../OPERATIONS.md#when-the-log-cannot-write), and since when. |
+
+A change refused for another reason - its content is wrong, or its path does not exist - leaves
+only the `api` record. A change that was made always has a record of its own.
+
+Not recorded are:
+
+- requests over a rate limit: `API_RATE_RPS`, `INGEST_RATE_RPS`;
+- the endpoints that need no credential: `/healthz`, `/metrics`, `/auth/config` and
+  `/export/pubkey`;
+- reports sent to an engine that checks no signature, because `INGEST_HMAC_SECRET` is not set;
+- anything at all, when neither `AUDIT_LOG_PATH` nor `GOVERNANCE_BACKEND=postgres` is set.
 
 ### Choosing between SSO and static tokens
 
@@ -300,6 +348,9 @@ pull requests are changes.
 - A `role` claim, if your IdP does mint one, still works and is taken together with the
   groups - the higher of the two wins. Both come from the same signed token, so
   preferring one would buy no security, only surprise.
+- The role claim has to be one text: `viewer`, `operator` or `admin`. A list is read only as
+  groups. An app role in Entra arrives as a list, in the claim `roles`. For one with the value
+  `pg.admin`, set `OIDC_GROUPS_CLAIM=roles` and `OIDC_GROUP_ROLES=pg.admin=admin`.
 - An entry that does not parse is **dropped and logged at error level**. Silently
   ignoring `pg-admins=administrator` would leave the group granting nothing, which reads
   as a working configuration to whoever wrote it and as a broken login to whoever is
@@ -451,9 +502,11 @@ Beyond the container surface, the backend itself is built defensively:
   principal may only act on a path within its own applications. That half was missing
   and a self-assessment found it: the boards were scoped by tenant alone, so one team's
   admin could suppress another team's path - hiding a real finding from the people
-  responsible for it. One residual is deliberate: the tenant-wide **calibration and
-  precision/recall aggregates** are not scoped, because they measure the engine rather
-  than any application and name nothing.
+  responsible for it. The numbers follow the reads: the counts of routes and violations, the plan
+  and the risk, which is simulated on the part of the graph that belongs to those apps or is
+  connected to them. One residual is deliberate: what measures the whole tenant is not scoped, and
+  names nothing. That is the **calibration and precision/recall aggregates**, `status`, and
+  `history` with its trend, repair times and ages.
 - **Fail-loud persistence.** `GRAPH_STRICT=true` refuses to start if the graph's
   PostgreSQL is unreachable instead of silently falling back to the non-persistent in-memory
   store. An event that cannot be written is tried again for an hour, and then goes to a
@@ -494,12 +547,14 @@ Beyond the container surface, the backend itself is built defensively:
   weighted shortest-path it *enumerates* paths (unbounded worst-case), so it's
   safe-railed with a `statement_timeout` + `LIMIT` and falls back to Dijkstra on a
   runaway query. Legacy JSON-blob data is still read, so upgrades don't lose paths.
-- **Replica-safe side-effects.** Run more than one backend replica and each tenant is
-  analysed by one of them, the holder of its lease (a Postgres advisory lock with
-  automatic failover); the others serve the passes it publishes. **At-most-once**
-  external actions - drift webhooks and PR/MR comments - fire only from that replica,
-  and the connectors only from the elected **leader**. No duplicate notifications, no
-  external coordinator.
+- **Replica-safe side-effects.** Run more than one backend replica, and one of them acts for
+  each tenant: it alone sends the drift alerts, and the comments and statuses on pull requests.
+  With `GOVERNANCE_BACKEND=postgres` that is the holder of the tenant's lease (a Postgres
+  advisory lock with automatic failover), which also analyses the tenant while the others serve
+  its passes. Without it, it is the elected **leader**, for every tenant. The connectors always
+  run on the leader alone. No external coordinator. An alert is sent again when the receiver's
+  answer is lost, so it can arrive twice; without a governance database one can also be lost, or
+  come twice, as the lead passes on ([SCALE.md](../SCALE.md#scaling-out-replicas)).
 
 > Hardening is layered, not absolute: the default Postgres password and open
 > auth are deliberate **local-dev** defaults (the backend logs a loud warning).

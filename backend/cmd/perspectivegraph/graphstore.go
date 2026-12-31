@@ -6,15 +6,20 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/lib/pq"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/config"
 	"github.com/luiacuaniello/perspectivegraph/internal/graph"
 	"github.com/luiacuaniello/perspectivegraph/internal/graph/age"
 	"github.com/luiacuaniello/perspectivegraph/internal/graph/memory"
 	"github.com/luiacuaniello/perspectivegraph/internal/graph/relational"
+	"github.com/luiacuaniello/perspectivegraph/internal/httpx"
 	"github.com/luiacuaniello/perspectivegraph/internal/metrics"
 )
 
@@ -227,10 +232,39 @@ func checkGraphStore(ctx context.Context, db *sql.DB, cfg config.Config, store, 
 	return nil
 }
 
+// dsnForm is how a POSTGRES_DSN begins: as an address, or with the first of its key=value pairs.
+var dsnForm = regexp.MustCompile(`^(postgres(ql)?://|\s*([\w.]+\s*=|$))`)
+
+// openPostgres opens a pool on POSTGRES_DSN. The driver reads it when it first connects, and
+// repeats one that it cannot read, with the password in it: so it is read here first.
+func openPostgres(dsn string) (*sql.DB, error) {
+	_, err := pq.NewConfig(dsn)
+	if err = dsnProblem(dsn, err); err != nil {
+		return nil, err
+	}
+	return sql.Open("postgres", dsn)
+}
+
+// dsnProblem says what is wrong with a POSTGRES_DSN, where err is what the driver says of it.
+func dsnProblem(dsn string, err error) error {
+	if u := (*url.Error)(nil); errors.As(err, &u) {
+		return fmt.Errorf("POSTGRES_DSN cannot be read as an address: %s", httpx.Reason(err))
+	}
+	if dsnForm.MatchString(dsn) {
+		switch {
+		case err == nil || strings.HasPrefix(err.Error(), "pq: "):
+			return err // nil, or a value that a setting does not take
+		case strings.HasPrefix(err.Error(), "user: "): // it looked for one of the system to use instead
+			return fmt.Errorf("POSTGRES_DSN names no user, and the system has no name for the account that runs this: %w", err)
+		}
+	}
+	return errors.New("POSTGRES_DSN is neither postgres://user:password@host:port/database nor key=value pairs (a value with a space in it takes single quotes)")
+}
+
 // openGraphPool opens the pool the plain-table graphs share, and that checkGraphStore reads
 // through. It is sized as the AGE store's.
 func openGraphPool(dsn string) (*sql.DB, error) {
-	db, err := sql.Open("postgres", dsn)
+	db, err := openPostgres(dsn)
 	if err != nil {
 		return nil, err
 	}

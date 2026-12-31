@@ -77,6 +77,10 @@ const (
 	EdgeMitigates EdgeType = "MITIGATES"
 )
 
+// Walkable reports whether an attacker can go along a relationship of this type. A control and
+// what it protects are drawn together, and that is no way in.
+func (t EdgeType) Walkable() bool { return t != EdgeMitigates }
+
 // validLabels / validEdgeTypes are the closed sets of the ontology vocabulary.
 // The AGE store interpolates labels and edge types directly into Cypher (they
 // cannot be bound as parameters), so it must validate them against these sets
@@ -210,6 +214,10 @@ const (
 	// not, beside the verdict in PropNetworkExposed. Written by the feeds that decide it
 	// from a resource's own settings: Lambda functions and API Gateway APIs.
 	PropExposure = "exposure"
+	// PropExposureBasis (string) says what the verdict in PropNetworkExposed was decided on:
+	// "security groups, address, route, network ACL", or fewer where the feed did not carry the
+	// others. The security groups alone say what is open, and not that anything arrives there.
+	PropExposureBasis = "exposure_basis"
 	// ExposureFunctionURL and ExposureFunctionPolicy are the two ways the lambda collector
 	// finds a function open to anyone. The remediation package picks its fix by them, so
 	// both read them from here: a wording changed on one side only would quietly turn the
@@ -306,6 +314,17 @@ const (
 	// controller of a pod, the autoscaling group of an instance, qualified by all that makes
 	// it unique in the estate. A route through the asset is named by it (see RouteKey).
 	PropWorkload = "workload" // string - e.g. "cluster=prod/payments/Deployment/api"
+
+	// What gives an identity its next hop, on the edge of that hop and in its source's words. A
+	// generated fix takes it away, so a path carries it (analyzer.Step.Via).
+	PropPrimitives    = "primitives"     // string - CAN_ESCALATE_TO in an account: the IAM techniques, "; " between them
+	PropReason        = "reason"         // string - the same, of a principal that needs no technique
+	PropK8sEscalation = "k8s_escalation" // string - CAN_ESCALATE_TO in a cluster: "pods/exec"
+	PropK8sBindings   = "k8s_bindings"   // string - ASSUMES a role: the bindings, as JSON (k8s.Binding)
+	PropAWSAuth       = "aws_auth"       // string - ASSUMES a role: the ARN that the ConfigMap aws-auth maps
+	PropAccessPolicy  = "access_policy"  // string - ASSUMES a role: the ARN of the EKS access policy
+
+	PropUnverified = "unverified" // string - CAN_ESCALATE_TO: what the source could not settle about it; empty when nothing
 
 	// PropPoliciesRead (bool) says that every policy of an identity was read, so what the
 	// graph draws from it is all that it may do of what the graph follows, and nothing drawn

@@ -3,6 +3,7 @@ package normalization
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -313,6 +314,37 @@ func TestScrubSensitive(t *testing.T) {
 	}
 }
 
+// A raw event may put the environment of a workload into a list, or its settings into an
+// object. What stood in either was stored as it came.
+func TestScrubLooksInsideListsAndObjects(t *testing.T) {
+	const secret = "hunter2hunter2"
+	node := scrubSensitive(ontology.Event{Nodes: []ontology.Node{{ID: "c", Label: ontology.LabelContainer, Name: "web",
+		Properties: map[string]any{
+			"env": []any{"DB_HOST=db", "DB_PASSWORD=" + secret,
+				map[string]any{"name": "API_TOKEN", "value": secret}, map[string]any{"name": "LOG_LEVEL", "value": "information"}},
+			"settings":            map[string]any{"db": map[string]any{"password": secret + " and a second word", "port": 5432.0, "secret": "arn:aws:secretsmanager:eu-north-1:123456789012:secret:prod/db"}},
+			ontology.PropImageRef: "rotate-secret:2024.11.03",
+			ontology.PropARN:      "arn:aws:secretsmanager:eu-north-1:123456789012:secret:a=b,c",
+		}}}}).Nodes[0]
+
+	want := map[string]any{
+		"env": []any{"DB_HOST=db", "DB_PASSWORD=***redacted:secret***",
+			map[string]any{"name": "API_TOKEN", "value": "***redacted:secret***"}, map[string]any{"name": "LOG_LEVEL", "value": "information"}},
+		"settings":                   map[string]any{"db": map[string]any{"password": "***redacted:secret***", "port": 5432.0, "secret": "arn:aws:secretsmanager:eu-north-1:123456789012:secret:prod/db"}},
+		ontology.PropImageRef:        "rotate-secret:2024.11.03",
+		ontology.PropARN:             "arn:aws:secretsmanager:eu-north-1:123456789012:secret:a=b,c",
+		ontology.PropSecretsScrubbed: true,
+	}
+	if !reflect.DeepEqual(node.Properties, want) {
+		t.Errorf("stored %v\nwant   %v", node.Properties, want)
+	}
+
+	clean := ontology.Event{Nodes: []ontology.Node{{ID: "c", Properties: map[string]any{"ports": []any{80.0, "443"}, "labels": map[string]any{"app": "web"}}}}}
+	if n := scrubSensitive(clean).Nodes[0]; n.Properties[ontology.PropSecretsScrubbed] != nil {
+		t.Errorf("a list and an object without a secret were stamped: %v", n.Properties)
+	}
+}
+
 // Pods share images, a pod may name one image twice, and an export may hold the join already.
 func TestEachImageAndEachJoinIsThereOnce(t *testing.T) {
 	pod := func(id, refs string) ontology.Node {
@@ -327,8 +359,9 @@ func TestEachImageAndEachJoinIsThereOnce(t *testing.T) {
 	}
 }
 
-// A classifier takes back what it said itself, of what runs: a pull request's report does not,
-// and neither does a word that says nothing, or a source that speaks for another one.
+// A classifier takes back what it said itself, of what runs or in the same pull request: another
+// pull request's report does not, and neither does a word that says nothing, or a source that speaks
+// for another one.
 func TestWhoTakesAClassificationBack(t *testing.T) {
 	const by = "claim:crown_jewel:classified:macie"
 	bucket := func(props map[string]any) ontology.Node {
@@ -337,16 +370,22 @@ func TestWhoTakesAClassificationBack(t *testing.T) {
 	class := func(kind string) map[string]any {
 		return map[string]any{ontology.PropClassification: kind, ontology.PropCrownJewelBasis: "classified:macie:" + kind}
 	}
+	inPR := func(number int, props map[string]any) map[string]any {
+		return graph.MergeProps(props, map[string]any{ontology.PropRepoSlug: "acme/infra", ontology.PropPRNumber: number, ontology.PropCommitSHA: "c0ffee"})
+	}
 	for _, tc := range []struct {
 		name  string
+		first map[string]any
 		then  map[string]any
 		jewel bool
 	}{
-		{"it says that the data is public", class("public"), false},
-		{"it says that the data is internal", class("Internal"), false},
-		{"a word that nobody knows", class("policy"), true},
-		{"a pull request says so", graph.MergeProps(class("public"), map[string]any{ontology.PropCommitSHA: "c0ffee"}), true},
-		{"somebody answers in its place", map[string]any{by: false}, true},
+		{"it says that the data is public", class("pii"), class("public"), false},
+		{"it says that the data is internal", class("pii"), class("Internal"), false},
+		{"a word that nobody knows", class("pii"), class("policy"), true},
+		{"a pull request says so", class("pii"), inPR(4, class("public")), true},
+		{"somebody answers in its place", class("pii"), map[string]any{by: false}, true},
+		{"the pull request that brought it says so", inPR(4, class("pii")), inPR(4, class("public")), false},
+		{"another pull request says so", inPR(4, class("pii")), inPR(5, class("public")), true},
 	} {
 		ctx, store := context.Background(), memory.New()
 		m, err := graph.NewManager(ctx, func(context.Context, string) (graph.Store, error) { return store, nil })
@@ -354,7 +393,7 @@ func TestWhoTakesAClassificationBack(t *testing.T) {
 			t.Fatal(err)
 		}
 		n := New(m)
-		for i, props := range []map[string]any{class("pii"), tc.then} {
+		for i, props := range []map[string]any{tc.first, tc.then} {
 			if err := n.Handle(ctx, ontology.Event{Source: "dataclass", Received: time.Now().Add(time.Duration(i-5) * time.Minute),
 				Nodes: []ontology.Node{bucket(props)}}); err != nil {
 				t.Fatal(err)

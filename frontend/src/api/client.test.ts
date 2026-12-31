@@ -1,13 +1,23 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  aiExplain,
+  aiQuery,
+  aiSummary,
   ApiError,
   authToken,
   clearAuthToken,
   createSuppression,
   downloadExport,
+  fetchDashboard,
   fetchGraph,
   fetchMe,
+  fetchOtherRoutes,
+  fetchPath,
+  fetchOpenAfter,
   fetchStatus,
+  fetchTickets,
+  fetchValidations,
+  fetchVerdict,
   hasRuntimeToken,
   humanDuration,
   onTurnedAway,
@@ -15,6 +25,7 @@ import {
   signOut,
   statusFingerprint,
   trouble,
+  type Fix,
 } from "./client";
 
 // client.ts is the contract layer between the dashboard and the API. Its pure
@@ -303,7 +314,224 @@ describe("fetchGraph", () => {
     const body = JSON.parse(fetch.mock.calls[1][1].body);
     expect(body.query).not.toContain("around");
     expect(body.query).not.toContain("total");
+    expect(body.query).not.toMatch(/k8sKind|exposureBasis|place/); // nor what it was not asked without
     expect(body.variables).toEqual({ app: "payments-api" });
+  });
+});
+
+describe("fetchDashboard", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const json = (body: unknown) =>
+    new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+
+  // An older engine names one thing that it does not know, and it can be any of them.
+  it.each(["k8sKind", "complete", "entry", "total", "aiModel", "unlisted", "sendError", "suppressed", "closedTicket", "fixPullRequest", "unverified", "exposureBasis", "place", "entryPoints", "failing", "runtimeAlertAt"])("asks an engine too old for %s without what is new", async (name) => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(json({ errors: [{ message: `Cannot query field "${name}" on type "X".` }] }))
+      .mockResolvedValueOnce(json({ data: { attackPaths: [] } }));
+    vi.stubGlobal("fetch", fetch);
+
+    expect(await fetchDashboard("acme/entry")).toEqual({ attackPaths: [] });
+    const [asked, again] = fetch.mock.calls.map(([, init]) => JSON.parse(init.body).query);
+    expect(asked).toMatch(/remediations \{[^}]*\} complete toFill \}/);
+    expect(asked).toMatch(/nodes \{[^}]* k8sKind exposureBasis place runtimeAlertAt \}/);
+    expect(asked).toContain("directAccess entry\n");
+    expect(asked).toContain("invariantViolations(limit: 50) { total\n");
+    expect(asked).toContain("aiEnabled aiModel\n");
+    expect(asked).toMatch(/validation \{[^}]* tested unlisted unlistedCounted \}/);
+    expect(asked).toMatch(/ticket \{[^}]* sendError \}/);
+    expect(asked).toMatch(/posture \{[^}]* nodes edges entryPoints crownJewels \}/);
+    expect(again).toBe(
+      asked
+        .replace(" complete toFill", "")
+        .replace(" k8sKind", "")
+        .replace("directAccess entry", "directAccess")
+        .replace("invariantViolations(limit: 50) { total", "invariantViolations {")
+        .replace("aiEnabled aiModel", "aiEnabled")
+        .replace(" unlisted unlistedCounted", "")
+        .replace(" failing lastError", "")
+        .replace(" sendError", "")
+        .replace("suppressed: false, ", "")
+        .replace("suppressed: true, ", "")
+        .replace(/ lapsedSuppression \{[^}]*\} closedTicket \{[^}]*\}/, "")
+        .replace(" fixPullRequest { repository blocked }", "")
+        .replace(" reason unverified", "")
+        .replace(" exposureBasis", "")
+        .replace(" place", "")
+        .replace(" entryPoints crownJewels", "")
+        .replace(" runtimeAlertAt", ""),
+    );
+    // The Accuracy page leads its per-CVE section with the order, whatever the engine's release.
+    expect(again).toMatch(/edge \{[^}]*discrimination \{[^}]*auc aucLow aucHigh verdict/);
+    expect(again).toContain('attackPaths(app: "acme/entry"');
+  });
+
+  // The engine answers with every part it could read, and an error for each one it could not.
+  it("keeps what arrived of an answer, and names what did not", async () => {
+    const down = (...path: (string | number)[]) => ({ message: "read the verdicts: connection refused", path });
+    const errors = [down("calibration"), down("validation"), down("attackPaths", 0, "validation"), down("attackPaths", 1, "validation"), down("attackPaths", 0, "firstSeen"), down("attackPaths", 0, "reopens"), down("labs")];
+    const data = { attackPaths: [{ id: "r1" }, { id: "r2" }], calibration: null, validation: null };
+    const answers = (body: unknown) => vi.stubGlobal("fetch", vi.fn(async () => json(body)));
+
+    answers({ data, errors });
+    expect(await fetchDashboard()).toEqual({
+      ...data,
+      missing:
+        "Missing here: how accurate the scores are, the test results of the routes, how long the routes have been open, labs. The engine says: read the verdicts: connection refused",
+    });
+    answers({ data: { attackPaths: [{ id: "r1" }], suppressedRoutes: null }, errors: [down("suppressedRoutes")] });
+    expect((await fetchDashboard()).attackPaths).toEqual([{ id: "r1" }]);
+    answers({ data: { ...data, attackPaths: null }, errors }); // no routes: there is nothing to show
+    await expect(fetchDashboard()).rejects.toThrow(/^read the verdicts: connection refused$/);
+  });
+
+  // Any error in the status passed for an engine that does not answer: with the test results out of
+  // reach, the page never asked for the routes.
+  it("does so for the status, for one route, for the other routes and for a commit", async () => {
+    const errors = [{ message: "read the verdicts: connection refused", path: ["validation"] }];
+    const questions: [string, unknown, () => Promise<unknown>][] = [
+      ["status", { version: "7", passes: 3, fingerprint: null, stale: true }, fetchStatus],
+      ["attackPaths", [{ id: "r1", validation: null }], () => fetchPath("r1").then((p) => [p])],
+      ["kShortestPaths", [{ id: "r1", suppressed: null }], () => fetchOtherRoutes("db")],
+      ["prVerdict", { slug: "acme/pay", paths: [{ id: "r1", ticket: null }] }, () => fetchVerdict("acme/pay", "abc1234")],
+    ];
+    for (const [part, came, ask] of questions) {
+      vi.stubGlobal("fetch", vi.fn(async () => json({ data: { [part]: came }, errors })));
+      expect(await ask()).toEqual(came);
+      vi.stubGlobal("fetch", vi.fn(async () => json({ data: { [part]: null }, errors }))); // nothing of what was asked for
+      await expect(ask()).rejects.toThrow("connection refused");
+    }
+  });
+});
+
+describe("fetchDashboard without the decisions", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const down = (...path: (string | number)[]) => ({ message: "read the suppressions: connection refused", path });
+
+  // Without them the engine cannot say which routes are open, and refuses to. The page went blank.
+  it("shows the routes as they rank", async () => {
+    const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(json({ data: { posture: null, attackPaths: null, suppressedRoutes: null }, errors: [down("attackPaths"), down("suppressedRoutes"), down("posture")] }))
+      .mockResolvedValueOnce(json({ data: { posture: null, attackPaths: [{ id: "r1", suppressed: null }, { id: "r2", suppressed: null }] }, errors: [down("attackPaths", 0, "suppressed"), down("posture")] }));
+    vi.stubGlobal("fetch", fetch);
+    expect(await fetchDashboard("shop", 200)).toEqual({
+      posture: null,
+      attackPaths: [{ id: "r1", suppressed: null }, { id: "r2", suppressed: null }],
+      missing: "Missing here: which routes are suppressed, the counts. The engine says: read the suppressions: connection refused",
+    });
+    const again = JSON.parse(fetch.mock.calls[1][1].body as string).query;
+    expect(again).toContain('attackPaths(app: "shop", limit: 200)');
+    expect(again).not.toMatch(/suppressed: |suppressedRoutes/);
+  });
+});
+
+describe("fetchOpenAfter", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("puts the counts into the plan they were made for, and into no other", async () => {
+    const counted = [{ title: "A", openAfter: 5 }, { title: "B", openAfter: null }];
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ data: { remediationPlan: counted } }), { status: 200 })));
+    const plan = (...titles: string[]) => titles.map((title) => ({ title, pathCount: 1 })) as Fix[];
+    expect(await fetchOpenAfter(plan("A", "B"))).toEqual([{ title: "A", pathCount: 1, openAfter: 5 }, { title: "B", pathCount: 1, openAfter: null }]);
+    // Another first change, or fewer of them: each count is of all the changes above it.
+    for (const other of [plan("C", "B"), plan("A")]) expect(await fetchOpenAfter(other)).toBe(other);
+  });
+});
+
+// The suppressed routes come apart from the open ones, so a hundred decisions do not leave a
+// page with no open route on it. The page reads one list.
+describe("fetchDashboard's list of routes", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const answer = (attackPaths: unknown[], suppressedRoutes?: unknown[]) =>
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ data: { attackPaths, suppressedRoutes } }), { status: 200 })));
+  const ids = async (limit?: number) => (await fetchDashboard(undefined, limit)).attackPaths.map((p) => p.id);
+
+  it("is one, in the engine's order", async () => {
+    answer([{ id: "a", priority: 90 }, { id: "c", priority: 40 }, { id: "b", priority: 40 }], [{ id: "x", priority: 95 }, { id: "y", priority: 41 }]);
+    expect(await ids()).toEqual(["x", "a", "y", "c", "b"]);
+    const { query } = JSON.parse(vi.mocked(fetch).mock.calls[0][1]!.body as string);
+    expect(query).toContain("attackPaths(suppressed: false, limit: 100)");
+    expect(query).toContain("suppressedRoutes: attackPaths(suppressed: true, limit: 100)");
+  });
+
+  it("has each route once when an older engine sends the same ones twice", async () => {
+    const mixed = [{ id: "a", priority: 90 }, { id: "x", priority: 80, suppressed: true }];
+    answer(mixed, mixed);
+    expect(await ids()).toEqual(["a", "x"]);
+  });
+
+  it("says that there can be more when the open ones fill it", async () => {
+    answer([{ id: "a" }, { id: "b" }], [{ id: "x" }]);
+    expect((await fetchDashboard(undefined, 2)).pathsCut).toBe(true);
+    expect((await fetchDashboard(undefined, 3)).pathsCut).toBeUndefined();
+  });
+});
+
+describe("the name of an asset", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("shows the characters that would turn its text round, and leaves the id to send back", async () => {
+    const node = { id: "container:app-\u202Edeifirev\u202C-pod", name: "app-\u202Edeifirev\u202C-pod" };
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ data: { attackPaths: [{ id: "p", nodes: [node] }] } }))));
+    expect((await fetchPath("p"))?.nodes).toEqual([{ ...node, name: "app-⟨U+202E⟩deifirev⟨U+202C⟩-pod" }]);
+  });
+
+  // These two do not come by GraphQL, and printed the name as it is, beside a button that closes a ticket.
+  it("does the same in the lists of the tickets and of the outcomes", async () => {
+    const [raw, spelt] = ["app-\u202Edeifirev\u202C-pod", "app-⟨U+202E⟩deifirev⟨U+202C⟩-pod"];
+    const answers = (body: unknown) => vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(body))));
+    answers({ tickets: [{ id: "tk-1", path_id: `ap-${raw}`, route: `lb → ${raw}`, title: raw, owner: "ana", status: "open" }] });
+    expect((await fetchTickets()).tickets[0]).toMatchObject({ pathId: `ap-${raw}`, route: `lb → ${spelt}`, title: spelt });
+    answers({ validations: [{ id: "vd-1", outcome: "missed", path_id: `ap-${raw}`, route: `lb → ${raw}`, route_names: ["lb", raw] }] });
+    expect((await fetchValidations()).validations[0]).toMatchObject({ path_id: `ap-${raw}`, route: `lb → ${spelt}`, route_names: ["lb", spelt] });
+  });
+
+  it("does the same in what the assistant writes", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ answer: "Start with app-\u202Edeifirev.", provider: "anthropic", model: "m" }))));
+    for (const ask of [aiSummary, () => aiQuery("what first?"), () => aiExplain("ap-1")]) {
+      expect(await ask()).toEqual({ answer: "Start with app-⟨U+202E⟩deifirev.", provider: "anthropic", model: "m" });
+    }
+  });
+});
+
+describe("fetchPath", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
+  const tooOld = json({ errors: [{ message: 'Unknown argument "id" on field "attackPaths" of type "Query".' }] });
+
+  it("asks for one route by its id", async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(json({ data: { attackPaths: [{ id: "far" }] } })).mockResolvedValueOnce(json({ data: { attackPaths: [] } }));
+    vi.stubGlobal("fetch", fetch);
+    expect(await fetchPath("far")).toEqual({ id: "far" });
+    expect(JSON.parse(fetch.mock.calls[0][1].body).variables).toEqual({ id: "far" });
+    expect(await fetchPath("gone")).toBeNull();
+  });
+
+  it("finds it by its place in an engine too old for that", async () => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(tooOld.clone())
+      .mockResolvedValueOnce(json({ data: { attackPaths: [{ id: "near" }, { id: "far" }] } }))
+      .mockResolvedValueOnce(json({ data: { attackPaths: [{ id: "far", score: 0.1 }] } }));
+    vi.stubGlobal("fetch", fetch);
+    expect(await fetchPath("far")).toEqual({ id: "far", score: 0.1 });
+    expect(JSON.parse(fetch.mock.calls[2][1].body).query).toContain("attackPaths(limit: 1, offset: 1)");
+  });
+
+  it.each([
+    { came: "in full", errors: undefined },
+    { came: "in part", errors: [{ message: "read the tickets: connection refused" }] },
+  ])("does not take another route for it when the order moved in between, and the answer came $came", async ({ errors }) => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(tooOld.clone())
+      .mockResolvedValueOnce(json({ data: { attackPaths: [{ id: "far" }] } }))
+      .mockResolvedValueOnce(json({ data: { attackPaths: [{ id: "new" }] }, errors }));
+    vi.stubGlobal("fetch", fetch);
+    await expect(fetchPath("far")).rejects.toThrow("the list moved");
   });
 });
 
@@ -349,7 +577,21 @@ describe("fetchStatus", () => {
 
     expect(statusFingerprint(await fetchStatus())).toBe("7:3");
     expect(fetch).toHaveBeenCalledTimes(2);
-    expect(JSON.parse(fetch.mock.calls[1][1].body).query).not.toContain("fingerprint");
+    expect(JSON.parse(fetch.mock.calls[1][1].body).query).not.toMatch(/fingerprint|stale/);
+  });
+
+  // The fingerprint stays: without it, each poll behind a load balancer loads everything again.
+  it("keeps the fingerprint of an engine that only does not say whether its analysis is overdue", async () => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(json({ errors: [{ message: 'Cannot query field "stale" on type "Status".' }] }))
+      .mockResolvedValueOnce(json({ data: { status: { ...status, fingerprint: "7" } } }));
+    vi.stubGlobal("fetch", fetch);
+
+    expect(statusFingerprint(await fetchStatus())).toBe("7");
+    const [first, second] = fetch.mock.calls.map((c) => JSON.parse(c[1].body).query as string);
+    expect(first).toContain("fingerprint stale ");
+    expect(second).toBe(first.replace(" stale", ""));
   });
 
   it("does not hide any other error", async () => {

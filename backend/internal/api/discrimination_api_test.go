@@ -2,13 +2,20 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"github.com/luiacuaniello/perspectivegraph/internal/analyzer"
 	"github.com/luiacuaniello/perspectivegraph/internal/auth"
+	"github.com/luiacuaniello/perspectivegraph/internal/graph"
 	"github.com/luiacuaniello/perspectivegraph/internal/validation"
+	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
 
 // The order is graded against the Priority the operator actually saw, so a tester must not
@@ -52,19 +59,91 @@ func TestVerdictCapturesTheLivePriorityNotTheClaimedOne(t *testing.T) {
 	}
 }
 
+// A test that works sets off the runtime sensor, and its result is recorded afterwards. Two
+// routes that nothing told apart before the test must not differ in what they are graded on:
+// ten pairs of them made the triage order "discriminate" with an AUC of 1.
+func TestAnAlertRaisedByTheTestIsNotThePrediction(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, _ := testAPI(t)
+		vs, err := validation.New("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.WithValidation(vs)
+		ctx, stop := context.WithCancel(unscopedAdmin())
+		store, err := a.manager.For(ctx, auth.DefaultTenant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const pairs = 10
+		pod := func(i int, props map[string]any) ontology.Node {
+			return ontology.Node{ID: fmt.Sprintf("web-%d", i), Label: ontology.LabelContainer, Name: fmt.Sprintf("web-%d", i), Properties: props}
+		}
+		for i := range 2 * pairs {
+			lb := ontology.Node{ID: fmt.Sprintf("lb-%d", i), Label: ontology.LabelLoadBalancer, Name: "lb", Properties: map[string]any{ontology.PropInternetExposed: true}}
+			db := ontology.Node{ID: fmt.Sprintf("db-%d", i), Label: ontology.LabelDatabase, Name: "db", Properties: map[string]any{ontology.PropCrownJewel: true}}
+			if err := graph.ApplyEvent(ctx, store, ontology.Event{Source: "cloudnet", ObservedAt: time.Now(), Nodes: []ontology.Node{lb, pod(i, nil), db}, Edges: []ontology.Edge{
+				{Type: ontology.EdgeExposes, From: lb.ID, To: pod(i, nil).ID, ExploitProbability: 0.9},
+				{Type: ontology.EdgeAssumes, From: pod(i, nil).ID, To: db.ID, ExploitProbability: 0.8}}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		done := make(chan struct{})
+		go func() { defer close(done); _ = a.analyzer.Run(ctx) }()
+		defer func() { stop(); <-done }()
+		pass := func() []analyzer.AttackPath {
+			time.Sleep(2 * time.Second) // a pass runs every second
+			synctest.Wait()
+			return a.analyzer.Latest(auth.DefaultTenant)
+		}
+		before := pass()
+		if len(before) != 2*pairs || before[0].Priority != before[2*pairs-1].Priority {
+			t.Fatalf("%d paths, want %d that nothing tells apart", len(before), 2*pairs)
+		}
+
+		// Ten of the tests work, and Falco sees them.
+		for i := range pairs {
+			if err := store.UpsertNode(ctx, pod(i, map[string]any{
+				ontology.PropRuntimeAlert: true, ontology.PropRuntimeAlertAt: time.Now().UTC().Format(time.RFC3339)})); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, p := range pass() {
+			outcome := "refuted"
+			if p.RuntimeConfirmed {
+				outcome = "confirmed"
+			}
+			if rec := post(t, a.putValidation, ctx, "/validations", `{"pathId":"`+p.ID+`","outcome":"`+outcome+`","source":"caldera"}`); rec.Code != http.StatusOK {
+				t.Fatalf("status %d: %s", rec.Code, rec.Body)
+			}
+		}
+		recs, _ := vs.List(ctx, auth.DefaultTenant)
+		for _, r := range recs {
+			if *r.PredictedPriority != before[0].Priority || r.WeightBasis != "heuristic" {
+				t.Errorf("a %s path is recorded with priority %v and basis %q, want the %v and heuristic it had before the test", r.Outcome, *r.PredictedPriority, r.WeightBasis, before[0].Priority)
+				break
+			}
+		}
+		cal, _ := vs.Calibration(ctx, auth.DefaultTenant)
+		if d := cal.PriorityDiscrimination; d.Positives != pairs || d.Negatives != pairs || d.AUC != 0.5 {
+			t.Errorf("the triage order of twins: %+v, want an AUC of 0.5", *d)
+		}
+	})
+}
+
 // A synthetic or offline verdict has no live path to read, so the supplied value is the
 // only evidence there is; that is the one case the client value is used.
 func TestOfflineVerdictUsesTheSuppliedPriority(t *testing.T) {
 	a, _ := testAPI(t)
 	supplied := 12.5
-	r := a.buildRecord(context.Background(), verdictFields{
+	r, _, _ := a.buildRecord(context.Background(), verdictFields{
 		pathID: "not-a-live-path", outcome: "refuted", source: "genverdicts", predictedPriority: &supplied,
 	})
 	if r.PredictedPriority == nil || *r.PredictedPriority != supplied {
 		t.Fatalf("offline verdict priority %v, want the supplied %v", r.PredictedPriority, supplied)
 	}
 
-	r = a.buildRecord(context.Background(), verdictFields{pathID: "not-a-live-path", outcome: "refuted", source: "genverdicts"})
+	r, _, _ = a.buildRecord(context.Background(), verdictFields{pathID: "not-a-live-path", outcome: "refuted", source: "genverdicts"})
 	if r.PredictedPriority != nil {
 		t.Fatalf("no live path and nothing supplied, yet priority %v was recorded", *r.PredictedPriority)
 	}
@@ -135,6 +214,8 @@ func TestDiscriminationResolvesANumberOnceBothClassesExist(t *testing.T) {
 // P1 - but the Priority captured with the NEXT verdict is still the analyzer's, with no
 // verdict in it. Otherwise re-validating a confirmed path would grade the triage order on
 // a ranking the first verdict had already moved, and the AUC would reward itself.
+//
+// The page of a commit lists the same path, and gave it the priority from before the test.
 func TestAVerdictReBandsTheListButNotWhatItIsGradedAgainst(t *testing.T) {
 	a, _ := testAPI(t)
 	vs, err := validation.New("")
@@ -152,30 +233,48 @@ func TestAVerdictReBandsTheListButNotWhatItIsGradedAgainst(t *testing.T) {
 	if live >= 70 {
 		t.Fatalf("the seeded path is already P1 (%.1f); this test needs one a verdict moves", live)
 	}
-	record := func() {
+	record := func(scope string) {
 		t.Helper()
-		body := `{"pathId":"` + pathID + `","outcome":"confirmed","source":"caldera"}`
+		body := `{"pathId":"` + pathID + `","outcome":"confirmed","source":"caldera","scope":"` + scope + `"}`
 		rec := httptest.NewRecorder()
 		a.putValidation(rec, httptest.NewRequest(http.MethodPost, "/validations", strings.NewReader(body)))
 		if rec.Code != http.StatusCreated && rec.Code != http.StatusOK {
 			t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
 		}
 	}
-	record()
-
-	data := query(t, a, `{ attackPaths { id priority priorityLabel priorityReason priorityFactors } }`)
-	paths, _ := data["attackPaths"].([]any)
-	var shown map[string]any
-	for _, p := range paths {
-		if m := p.(map[string]any); m["id"] == pathID {
-			shown = m
+	listed := func() map[string]any {
+		t.Helper()
+		data := query(t, a, `query { attackPaths { ...P } prVerdict(slug: "acme/web", sha: "abc123") { paths { ...P } } }
+			fragment P on AttackPath { id priority priorityLabel priorityReason priorityFactors validation { outcome } }`)
+		of := func(from any) map[string]any {
+			paths, _ := from.([]any)
+			for _, p := range paths {
+				if m := p.(map[string]any); m["id"] == pathID {
+					return m
+				}
+			}
+			t.Fatal("the path is not listed")
+			return nil
 		}
+		m := of(data["attackPaths"])
+		if commit := of(data["prVerdict"].(map[string]any)["paths"]); !reflect.DeepEqual(commit, m) {
+			t.Errorf("the page of the commit has %v, the list %v", commit, m)
+		}
+		return m
 	}
-	if shown == nil || shown["priorityLabel"] != "P1" || !strings.Contains(shown["priorityReason"].(string), "caldera") {
+
+	// That its asset was reached, by whatever route, is no test of this one.
+	record("target")
+	if shown := listed(); shown["priority"] != live || shown["validation"] != nil {
+		t.Fatalf("a verdict on the asset moved the path from %.1f, or is shown as its own: %v", live, shown)
+	}
+
+	record("path")
+	if shown := listed(); shown["priorityLabel"] != "P1" || !strings.Contains(shown["priorityReason"].(string), "caldera") {
 		t.Fatalf("a confirmed path is listed as %v", shown)
 	}
 
-	record() // re-validation
+	record("path") // re-validation
 	got, _, _ := vs.Get(context.Background(), auth.DefaultTenant, pathID)
 	if got.PredictedPriority == nil {
 		t.Fatal("re-validation captured no priority")

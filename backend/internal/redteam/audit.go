@@ -19,7 +19,7 @@ import (
 //
 // The escalation claim is different. "This principal holds a privilege-escalation
 // primitive" is a claim AWS answers both ways, on demand, for free, applying the SCPs
-// and condition keys the engine's own evaluator skips. Both outcomes are observable,
+// the engine's own evaluator skips. Both outcomes are observable,
 // so the sample is uncensored and the resulting precision is a real number about a
 // real weakness in the engine.
 //
@@ -101,10 +101,10 @@ func AuditEscalations(ctx context.Context, o Oracle, paths []analyzer.AttackPath
 			if err != nil {
 				return EscalationAudit{}, fmt.Errorf("oracle check %s: %w", a.Key(), err)
 			}
-			switch res.Decision {
-			case Allowed:
+			switch {
+			case res.Decision == Allowed:
 				audit.Confirmed++
-			case Denied:
+			case res.Refutes():
 				audit.Refuted++
 				audit.Findings = append(audit.Findings, EscalationFinding{
 					PathID: p.ID, Principal: a.Principal, Evidence: res.Evidence,

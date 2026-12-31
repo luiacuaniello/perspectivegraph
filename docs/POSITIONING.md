@@ -144,11 +144,16 @@ chosen so that the profiles, averaged, give back `p(e)` itself (Σ_c P(c)·p(e|c
 
     p(e|c) = sigmoid( logit p(e) + δ(e) + skill(c)·sensitivity(basis(e)) )
     S_c(P) = ∏ p(e|c)
-    S(P)   = Σ_c P(c)·S_c(P)
+    M(P)   = Σ_c P(c)·S_c(P)
+    S(P)   = ∏ p(e)
 
 A path score is therefore: **the probability that this route can be traversed end to
-end, by an attacker of the mixture's capability, starting from an internet-exposed seed,
-in the environment as it was observed - given that the route is attempted.**
+end, starting from an internet-exposed seed, in the environment as it was observed - given
+that the route is attempted.** There are two readings of it. `S(P)` takes the hops as independent.
+It is `Score`: the figure that is shown, that goes into `Priority`, and that verdicts grade.
+`M(P)` is for an attacker of the mixture's capability, whose skill counts on every hop. It is
+`MixtureScore`, *blended* on the route's Evidence tab, and it is never lower than `S(P)` nor higher
+than the weakest hop.
 
 Three things it deliberately is not:
 
@@ -166,12 +171,14 @@ Three things it deliberately is not:
   the product of the path scores.
 
 And there is more than one number, so a measurement has to say which one it grades:
-`Score` (the naive ∏p baseline), `MixtureScore` and `ProfileScores` (the
+`Score` (the naive ∏p baseline, `S(P)`), `MixtureScore` (`M(P)`) and `ProfileScores` (the
 correlation-aware lens), `PosteriorMean` with its credible band (the epistemic
 counterpart), `Priority` in [0,100] (the triage axis, which blends corroboration and
 target sensitivity and is *not* a probability at all), and the environment-level
 compromise probability. A verdict's `Scope` fixes which quantity the calibration grades
-it against; a calibration report that does not name the quantity is not a measurement.
+it against: `Score` when a route was tested (`path`), the risk simulation's chance that the asset
+falls by any route when only the asset was (`target`). A calibration report that does not name the
+quantity is not a measurement.
 
 ## Keeping the measurement out of the model
 
@@ -187,9 +194,10 @@ than procedural - there is no step anyone has to remember.
   them. On a thin sample, silently rescaling is fitting noise - and it would also make
   every later verdict circular.
 - **The recalibrated Brier is measured on outcomes the correction has not seen.** That holds
-  for the single map at any number of outcomes, and for the one per evidence basis
-  (`brierRecalibratedByBasis`) from 20 outcomes on. With fewer, the second is measured on
-  the outcomes it was fitted to: do not read it on a small store.
+  for the single map and for the one per evidence basis (`brierRecalibratedByBasis`), at any
+  number of outcomes: with fewer than 20, each is predicted by a correction fitted without it.
+  The report advises a correction per basis from 30 outcomes on, when it beats the same kind
+  of curve fitted to all of them.
 - **The KEV track breaks a circle with time.** A CVE in KEV is assigned its probability
   *by the formula that reads KEV*, so grading against KEV membership today would score
   the formula against its own input. `internal/kevholdout` seals a forecast for a CVE
@@ -200,10 +208,10 @@ than procedural - there is no step anyone has to remember.
 The three tracks are also never merged: path-scoped, target-scoped and edge-scoped
 verdicts grade different events, and pooling them would bias the report.
 
-Two residues are open rather than closed. The per-basis figure above says nothing while
-the store is small. And the exploitation lab specified in `deploy/redteam-lab` will need its
-own separation once it is built: if the scenarios that shape the heuristics are the
-scenarios that get exploited, the resulting calibration measures the fit, not the model.
+One residue is open rather than closed: the exploitation lab specified in
+`deploy/redteam-lab` will need its own separation once it is built. If the scenarios that
+shape the heuristics are the scenarios that get exploited, the resulting calibration measures
+the fit, not the model.
 
 ## Verifying the claims
 
@@ -221,5 +229,5 @@ make test
 make bench-cloudgoat
 make seed-validation
 (cd backend && go run golang.org/x/vuln/cmd/govulncheck@latest ./...)
-(cd backend && go run github.com/securego/gosec/v2/cmd/gosec@v2.29.0 -quiet -exclude=G104 ./...)
+(cd backend && go run github.com/securego/gosec/v2/cmd/gosec@v2.31.0 -exclude=G104 ./...)
 ```

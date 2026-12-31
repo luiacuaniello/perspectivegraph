@@ -11,9 +11,12 @@ import (
 
 	"github.com/luiacuaniello/perspectivegraph/internal/graph"
 	"github.com/luiacuaniello/perspectivegraph/internal/history"
+	"github.com/luiacuaniello/perspectivegraph/internal/httpx"
 	"github.com/luiacuaniello/perspectivegraph/internal/metrics"
 	"github.com/luiacuaniello/perspectivegraph/internal/notify"
+	"github.com/luiacuaniello/perspectivegraph/internal/outbound"
 	"github.com/luiacuaniello/perspectivegraph/internal/policy"
+	"github.com/luiacuaniello/perspectivegraph/internal/suppress"
 	"github.com/luiacuaniello/perspectivegraph/internal/tracing"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
@@ -64,6 +67,15 @@ const forceRescanEvery = 10
 // safety net - against a graph changed behind the store's back - and an hour at 30 s.
 const forceRescanShared = 120
 
+// lateTicks is how many intervals later than the forced rescan a pass may come before the
+// analysis counts as stopped (Status.Stale). A round over the tenants takes its time too: see overdue.
+const lateTicks = 10
+
+// owedFor is how long, at least, a replica that led for all tenants keeps what it could not tell, in case
+// it leads again soon (see expired). The server takes half a minute to free the lead of a session that is
+// gone, and a pass that was cut runs again after 1, 2 and 4 ticks.
+const owedFor = 5 * time.Minute
+
 // A graph kept in memory is empty after a restart, and its feeds come back one at a time: a
 // daily scan within a day. So a route that is missing from it is closed only refillTime after
 // the start - or once it has not been listed for unseenTime, since an engine on a laptop may
@@ -94,10 +106,15 @@ type tenantState struct {
 	risk       RiskSimulation
 	violations []policy.Violation
 	analyzedAt time.Time
+	assets     int   // how many the published pass read (Status.Assets)
 	version    int64 // the store version the published pass read
 	shared     bool  // version is the store's own, the same on every replica
 	passes     int64
 	alertEnd   time.Time // when the first live alert the pass saw stops counting; change detection's too
+	// How long that pass took, and when the ticks bring the next one if nobody writes and nothing
+	// holds them up (see overdue).
+	took  time.Duration
+	dueBy time.Time
 
 	// What the merge gate reads (see Pass): the latest pass's paths, published before its
 	// simulation runs. Its commit index is replaced each pass, never mutated.
@@ -106,6 +123,13 @@ type tenantState struct {
 	lastVersion int64 // the version the latest analysed pass read, for change detection
 	skips       int   // consecutive version-unchanged ticks skipped
 	hasRun      bool
+
+	// The session that says that this replica holds the tenant can drop during a pass, or while a
+	// message waits, and come back at the next tick. Another pass runs then (dropped).
+	again bool      // since the last pass began, something that one found did not get out
+	tries int       // the passes in a row that this happened to: the pause before the next doubles each time
+	owed  time.Time // since when what the passes found is not told, nor in the history; zero: it is
+	acts  bool      // this replica held the tenant when it was to tell the last pass
 
 	decided          map[string]bool // the ids in latest that a decision covered: change detection's too
 	decisions        map[string]bool // every id one covers, as last read (WithDecisions)
@@ -133,6 +157,15 @@ type tenantState struct {
 	removalEpoch    int64 // the store's removal epoch the cache was built at
 }
 
+// dropped has another pass run, though nobody writes, for something that did not get out: to the
+// chat, a forge, the history or the other replicas. Caller holds the lock.
+func (st *tenantState) dropped() {
+	if !st.again {
+		st.again = true
+		st.tries++
+	}
+}
+
 // edgeID keys an edge in the incremental cache by its identity (type + endpoints),
 // matching the stores' upsert key so a delta overwrites the right entry.
 type edgeID struct {
@@ -148,7 +181,7 @@ type Service struct {
 	interval time.Duration
 	sink     Sink
 	policy   *policy.Engine
-	notifier notify.Notifier
+	alerts   *outbound.Line[notify.DriftEvent]
 	leader   Leader
 	part     Partition // which tenants this replica analyses (nil: every one)
 	passes   PassStore // where the passes are shared among the replicas (nil: not shared)
@@ -170,9 +203,16 @@ type Service struct {
 	// decisions, when set, returns the ids of the routes somebody has decided on, so the
 	// pass lists what such a decision would hide. Injected, like calibrator.
 	decisions func(ctx context.Context, tenant string) (map[string]bool, error)
+	// suppressed, when set, returns the suppressions in force: no drift alert names their routes.
+	suppressed func(ctx context.Context, tenant string) (map[string]suppress.Record, error)
 
 	followEvery   time.Duration
 	followFailing bool // the last look for shared passes failed; read by the following goroutine only
+
+	// Of the analysing goroutine, for all the tenants.
+	next string    // the first tenant that the last round left out, and the first of the next one; "": none
+	away bool      // the database did not answer when a pass last asked for the version of a graph
+	back time.Time // when it answered again
 
 	mu     sync.RWMutex
 	states map[string]*tenantState
@@ -204,9 +244,11 @@ func NewService(manager *graph.Manager, interval time.Duration, sink Sink) *Serv
 		// too, but guard here so no caller can crash the analyzer loop.
 		interval = 30 * time.Second
 	}
-	return &Service{manager: manager, started: time.Now(), interval: interval, sink: sink,
-		notifier: notify.Noop{}, leader: alwaysLeader{}, maxHops: DefaultMaxHops,
+	own, _ := history.New("") // in memory, which cannot fail
+	s := &Service{manager: manager, started: time.Now(), interval: interval, sink: sink,
+		history: own, leader: alwaysLeader{}, maxHops: DefaultMaxHops,
 		followEvery: followEvery, states: map[string]*tenantState{}, owned: map[string]bool{}}
+	return s.WithNotifier(notify.Noop{})
 }
 
 // WithMaxHops bounds the length of the attack paths that the DB-side finder looks for
@@ -242,10 +284,13 @@ func (s *Service) WithTTL(d time.Duration) *Service {
 }
 
 // WithHistory attaches the temporal store; each pass records the open paths'
-// lifecycle (for age/MTTR/reopens) and a posture sample (for the trend). A nil
-// store is a no-op. Returns the service for chaining.
+// lifecycle (for age/MTTR/reopens) and a posture sample (for the trend). What is
+// recorded as open is also what the drift alerts have told: without a store, the
+// service keeps one in memory. Returns the service for chaining.
 func (s *Service) WithHistory(h history.Temporal) *Service {
-	s.history = h
+	if h != nil {
+		s.history = h
+	}
 	return s
 }
 
@@ -273,6 +318,15 @@ func (s *Service) WithCalibrator(f func(tenant string) (brier, ece float64, samp
 func (s *Service) WithDecisions(f func(ctx context.Context, tenant string) (map[string]bool, error)) *Service {
 	s.decisions = f
 	return s
+}
+
+// Decided returns the ids of a tenant's routes that somebody has decided on, by the rule the
+// passes list routes by (WithDecisions).
+func (s *Service) Decided(ctx context.Context, tenant string) (map[string]bool, error) {
+	if s.decisions == nil {
+		return nil, nil
+	}
+	return s.decisions(ctx, tenant)
 }
 
 // WithDBPaths opts into computing critical paths in the database (AGE Cypher)
@@ -331,12 +385,35 @@ func (s *Service) WithPolicy(e *policy.Engine) *Service {
 	return s
 }
 
-// WithNotifier attaches a drift-alert notifier (e.g. a Slack webhook). Returns
-// the service for chaining.
+// WithNotifier attaches a drift-alert notifier (e.g. a Slack webhook). An alert that does not get
+// through is carried by the next. Returns the service for chaining.
 func (s *Service) WithNotifier(n notify.Notifier) *Service {
-	if n != nil {
-		s.notifier = n
+	if n == nil {
+		return s
 	}
+	s.alerts = outbound.New("drift alert", notify.Join, func(ctx context.Context, tenant string, ev notify.DriftEvent) error {
+		ev = s.unsuppressed(ctx, ev)
+		// One that is on its way when the engine stops is not called back.
+		err := n.Notify(context.WithoutCancel(ctx), ev)
+		if err != nil {
+			metrics.OutboundFailures.WithLabelValues("alert").Inc()
+		}
+		if httpx.Refused(err) {
+			// For what it says, and not for the moment. Kept, it would be refused each time,
+			// longer by the news of the day, and hold up what comes after it.
+			slog.Error("the drift webhook refuses the alert, also without names: nobody is told of these paths, and the dashboard has them",
+				"tenant", tenant, "appeared", len(ev.Appeared), "resolved", len(ev.Resolved), "err", httpx.Reason(err))
+			return nil
+		}
+		return err
+	})
+	return s
+}
+
+// WithSuppressed injects a function returning a tenant's suppressions in force, whose routes
+// the drift alerts leave out. Nil disables it. Returns the service for chaining.
+func (s *Service) WithSuppressed(f func(ctx context.Context, tenant string) (map[string]suppress.Record, error)) *Service {
+	s.suppressed = f
 	return s
 }
 
@@ -470,8 +547,14 @@ type Status struct {
 	// process ran, so it is "version:passes" - one replica's. Empty before the first pass.
 	Fingerprint string
 	Paths       int
-	// AnalyzedAt is when the pass read the graph (see Pass).
+	// AnalyzedAt is when the pass read the graph (see Pass), and Assets how many it read: -1
+	// when that is not known, of a pass that a replica of an earlier release shared.
 	AnalyzedAt time.Time
+	Assets     int
+	// Stale is true when the next pass is overdue: a pass follows within a known time even on a
+	// graph nobody writes to, so an older one means that the analysis fails, or that no replica
+	// runs it. Every replica says the same: they work it out from the passes, which all of them have.
+	Stale bool
 	// Staleness pruning visibility (zero values when TTL pruning is off).
 	PrunedNodes  int
 	PrunedEdges  int
@@ -483,9 +566,11 @@ func (s *Service) Status(tenant string) Status {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if st := s.states[graph.NormalizeTenant(tenant)]; st != nil {
+		_, late := s.overdue(st)
 		return Status{
 			Version: st.version, Passes: st.passes, Fingerprint: st.fingerprint(),
-			Paths: len(st.latest), AnalyzedAt: st.analyzedAt,
+			Paths: len(st.latest), AnalyzedAt: st.analyzedAt, Assets: st.assets,
+			Stale:       late,
 			PrunedNodes: st.prunedNodes, PrunedEdges: st.prunedEdges, LastPrunedAt: st.lastPrunedAt,
 		}
 	}
@@ -551,9 +636,46 @@ func (s *Service) Run(ctx context.Context) error {
 }
 
 func (s *Service) runOnce(ctx context.Context) {
-	for _, tenant := range s.assign(ctx) {
+	tenants := s.assign(ctx)
+	if len(tenants) == 0 {
+		return // with no session either: it goes on where it stopped once there is one
+	}
+	from, _ := slices.BinarySearch(tenants, s.next)
+	s.next = ""
+	for _, tenant := range slices.Concat(tenants[from:], tenants[:from]) {
 		s.runTenant(ctx, tenant)
 	}
+}
+
+// leftOut has the next round begin with the first tenant whose turn came to nothing in this one, since
+// the session with the leases had dropped by then. If every round began from the start, a tenant whose
+// pass drops the session each time would keep those after it waiting for good.
+func (s *Service) leftOut(tenant string) {
+	if s.next == "" {
+		s.next = tenant
+	}
+}
+
+// overdue says whether the forced rescan of a tenant is due by the clock, and whether it is late.
+// The ticks bring it at dueBy, or later by the time that a round over the tenants held them up. So
+// the clock leaves them the longest round there is, in which every tenant is analysed as its last
+// pass was. The pass can wait for its turn as long again; and once more if the replica stops
+// meanwhile, for the one that takes the tenant over first ends its own round. Caller holds the lock.
+func (s *Service) overdue(st *tenantState) (due, late bool) {
+	over := time.Since(st.dueBy)
+	if st.dueBy.IsZero() || over <= 0 {
+		return false, false
+	}
+	round := s.round()
+	return over > round, over > 3*round+lateTicks*s.interval
+}
+
+// round is how long the longest round over the tenants takes. Caller holds the lock.
+func (s *Service) round() (long time.Duration) {
+	for _, st := range s.states {
+		long += st.took
+	}
+	return long
 }
 
 func (s *Service) runTenant(ctx context.Context, tenant string) {
@@ -584,6 +706,9 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 	// Trend and calibration samples go to the history only from a replica that records it
 	// (recordsHistory): on a store every replica shares, the one that holds the tenant.
 	records := s.recordsHistory(ctx, tenant)
+	if !records {
+		s.leftOut(tenant)
+	}
 
 	// Calibration trend: sample each pass (verdicts change independently of the graph,
 	// so record it before change-detection can skip the rest of the work).
@@ -594,8 +719,8 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 	}
 
 	// Change detection: skip when nothing was written since the last pass, no alert has
-	// stopped counting since - time does that, not a write - and no decision on a route it
-	// listed was taken or has ended. A store that
+	// stopped counting since - time does that, not a write - no decision on a route it
+	// listed was taken or has ended, and what it found got out. A store that
 	// keeps its version itself says so for every replica's writes; otherwise the version
 	// counts this process's, and a periodic rescan bounds how long a replica that did not
 	// ingest a change can serve a stale cache. The version is taken before the graph is
@@ -603,6 +728,12 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 	// recomputes; it is recorded only when the pass publishes, so a pass that fails is
 	// retried at the next tick rather than skipped.
 	version, versioned, shared := s.graphVersion(ctx, tenant, store)
+	if shared {
+		if s.away && versioned {
+			s.back = time.Now()
+		}
+		s.away = !versioned
+	}
 	// A graph in memory that nothing was written to since the start says nothing about the
 	// routes, and there is nothing to record.
 	blank := versioned && !shared && version == 0
@@ -610,13 +741,21 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 	if shared {
 		rescanEvery = forceRescanShared
 	}
-	decided := s.decidedRoutes(ctx, tenant, st)
+	decided, expired := s.decidedRoutes(ctx, tenant, st), s.expired(st)
 	if versioned {
 		s.mu.RLock()
 		ended := !st.alertEnd.IsZero() && !time.Now().Before(st.alertEnd)
 		redecided := !maps.Equal(decidedAmong(st.latest, decided), st.decided)
+		// The rescan comes by the clock too: where a round outlasts the interval, or the machine
+		// slept, the ticks alone would bring it after the time at which readers are told that
+		// the analysis has stopped.
+		rescan, _ := s.overdue(st)
+		due := !st.hasRun || version != st.lastVersion || st.skips >= rescanEvery || rescan || pruned > 0 || ended || redecided
+		// What did not get out is handed over again after 1, 2, 4... ticks, if this replica can now. If
+		// it is too late to tell it, the history has to get it all the same.
+		again := st.again && (st.skips+1)>>(st.tries-1) > 0
 		s.mu.RUnlock()
-		if st.hasRun && version == st.lastVersion && st.skips < rescanEvery && pruned == 0 && !ended && !redecided {
+		if !due && !(again && (expired || s.Holds(ctx, tenant))) {
 			st.skips++
 			metrics.AnalyzerChecks.WithLabelValues(tenant).Inc()
 			// The graph is steady, so don't recompute - but keep the exposure trend
@@ -629,6 +768,13 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 			}
 			return
 		}
+	}
+	// The session with the leases can drop inside a round over many tenants, and those left in it are
+	// nobody's until the next tick. A pass could not be told, shared or recorded: it runs then.
+	held := s.Holds(ctx, tenant)
+	if s.part != nil && !held {
+		s.leftOut(tenant)
+		return
 	}
 
 	// The pass is dated here, before the graph is read: every write that committed by
@@ -693,9 +839,11 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 	// dashboard loaded in between would otherwise show this pass's routes beside the last
 	// pass's risk, or on the first pass beside no risk at all.
 	s.mu.Lock()
-	prev, wereDecided := slices.Concat(st.gate.Paths, besideOf(st.latest)), st.decided
-	// A tenant taken over has the previous holder's last pass to compare with.
-	firstPass := !st.hasRun && st.gateSeq == 0
+	first, prev, decidedBefore := st.gate.AnalyzedAt.IsZero(), slices.Concat(st.gate.Paths, besideOf(st.latest)), st.decided
+	if !st.again || version != st.lastVersion {
+		st.tries = 0 // all got out, or somebody wrote: the pauses begin again
+	}
+	st.again = false
 	st.gate = Pass{Paths: gated, AnalyzedAt: dated, commits: commitIndex(snap)}
 	st.hasRun = true
 	if versioned {
@@ -755,28 +903,79 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 	metrics.AnalyzerPathfindSeconds.Observe((pathfind + time.Since(besideStart)).Seconds())
 
 	// What the history has as open says which of them are new, and which of those not listed
-	// are closed. Without one, the last pass's list is all there is to compare with.
-	var recorded []history.PathRecord
-	known := false
-	if records {
-		if recorded, err = s.history.Open(tenant); err != nil {
-			slog.Warn("analyzer: the routes recorded as open cannot be read; this pass is not recorded", "tenant", tenant, "err", err)
-		}
-		known = err == nil
+	// are closed. The pass is recorded and then told, before its simulation, which can take
+	// minutes: so the history says what the chat knows, and the next pass tells what changed
+	// since, on whichever replica it runs, and whatever became of this one.
+	if ctx.Err() != nil {
+		return // stopping: the next run tells it, if the history is kept
 	}
-	var awaited map[string]bool
-	if !shared {
-		awaited = s.awaited(recorded)
+	// The pass is this replica's to tell if it held the tenant when the pass began, or was to tell the
+	// one before. If it holds it no more, a later pass tells the news, and so has to find it unrecorded.
+	// A history that the replicas share is the holder's alone to write.
+	tell, mine := holder && s.Holds(ctx, tenant), held || st.acts || !st.owed.IsZero()
+	if expired {
+		tell, mine = false, false // the history catches up, and nobody is told
 	}
-	drift, hidden := driftOf(tenant, snap, prev, listed, recorded, wereDecided, awaited)
-	if !firstPass && holder && !drift.Empty() {
-		notify.LogDrift(drift)
-		go func() {
-			if err := s.notifier.Notify(context.WithoutCancel(ctx), drift); err != nil {
-				slog.Warn("drift alert failed", "tenant", tenant, "err", err)
+	settled := tell || !mine
+	if !settled && st.owed.IsZero() {
+		slog.Warn("analyzer: this replica stopped holding the tenant during the pass, so nobody was told what it found; if it holds it again soon, its next pass tells it",
+			"tenant", tenant)
+	}
+	if !blank && (tell || !s.sharesHistory()) {
+		recorded, known, err := s.wasOpen(tenant, prev, decidedBefore)
+		if err == nil {
+			var awaited map[string]bool
+			if !shared {
+				awaited = s.awaited(recorded)
 			}
-		}()
+			drift, hidden := driftOf(tenant, snap, prev, listed, recorded, awaited)
+			// The first pass of all has none before it. That of a later run does: a route that opened
+			// while the engine was down is news.
+			news := !drift.Empty() && (known || !first)
+			if settled || !news {
+				decidedOn := decided
+				if decidedOn == nil { // nobody could say since the start: what the history has of it stands
+					decidedOn = map[string]bool{}
+					for _, r := range recorded {
+						decidedOn[r.ID] = r.Decided
+					}
+				}
+				obs := make([]history.Observation, 0, len(listed)+len(hidden))
+				for _, p := range listed {
+					obs = append(obs, history.Observation{ID: p.ID, Route: p.Route(), Score: p.Score,
+						Legs: legsOf(p), Beside: p.Beside != "", Decided: decidedOn[p.ID]})
+				}
+				for id := range hidden {
+					obs = append(obs, history.Observation{ID: id, Hidden: true})
+				}
+				err = s.history.ObservePass(tenant, obs, history.RiskLater)
+			}
+			switch {
+			case err != nil || !news:
+			case tell:
+				notify.LogDrift(s.unsuppressed(ctx, drift))
+				s.alerts.Put(ctx, tenant, drift)
+			case expired:
+				slog.Warn("analyzer: this replica did not lead again soon enough, and tells nobody what it had found; the dashboard shows it",
+					"tenant", tenant, "appeared", len(drift.Appeared), "resolved", len(drift.Resolved))
+			}
+		}
+		if err != nil {
+			settled = false
+			slog.Warn("analyzer: the pass cannot be recorded in the history, so nobody was told what it found; the next one tells it", "tenant", tenant, "err", err)
+		}
 	}
+	s.mu.Lock()
+	st.acts = holder
+	if settled {
+		st.owed = time.Time{}
+	} else {
+		st.dropped()
+		if st.owed.IsZero() {
+			st.owed = time.Now()
+		}
+	}
+	s.mu.Unlock()
 
 	// Then the risk, computed once per pass and cached, so the dashboard reads it without
 	// triggering a fresh Monte Carlo on every poll. It runs on the analyzer's workers
@@ -797,18 +996,20 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 		return
 	}
 	metrics.AnalyzerRiskSeconds.Observe(time.Since(riskStart).Seconds())
-	alertEnd := graph.NextAlertEnd(snap.Nodes)
+	alertEnd, assets := graph.NextAlertEnd(snap.Nodes), len(snap.Nodes)
 	// Then the API's, all at once: the paths, the violations and the risk of this pass.
 	s.mu.Lock()
 	st.latest = listed
 	st.decided = decidedAmong(listed, decided)
 	st.violations = violations
 	st.risk = risk
-	st.analyzedAt = dated
+	st.analyzedAt, st.assets = dated, assets
 	st.version, st.shared = version, versioned && shared
 	st.passes++
 	st.alertEnd = alertEnd
-	rest := restPayload{Violations: violations, Risk: risk, Shared: st.shared, Passes: st.passes, AlertEnd: alertEnd,
+	st.took, st.dueBy = time.Since(start), dated.Add(time.Duration(rescanEvery+1)*s.interval)
+	rest := restPayload{Violations: violations, Risk: risk, Shared: st.shared, Passes: st.passes, Assets: &assets, AlertEnd: alertEnd,
+		Took: st.took, DueBy: st.dueBy,
 		PrunedNodes: st.prunedNodes, PrunedEdges: st.prunedEdges, LastPrunedAt: st.lastPrunedAt,
 		Beside: besideOf(listed), Decided: slices.Sorted(maps.Keys(st.decided))}
 	s.mu.Unlock()
@@ -817,39 +1018,58 @@ func (s *Service) runTenant(ctx context.Context, tenant string) {
 	metrics.AnalyzerChecks.WithLabelValues(tenant).Inc()
 	metrics.AnalyzerPassSeconds.Observe(time.Since(start).Seconds())
 
-	if seq > 0 && s.Holds(ctx, tenant) {
-		s.saveComplete(ctx, tenant, seq, rest)
+	// Whether the tenant is held still does not matter to the second step: it goes with the first,
+	// or nowhere, once a later pass has completed (PassStore.Complete).
+	if s.passes != nil && holder {
+		saved := seq > 0 && s.saveComplete(ctx, tenant, seq, rest)
 		s.mu.Lock()
-		st.apiSeq = seq
+		if saved {
+			st.apiSeq = seq
+		} else {
+			st.dropped() // or the others would serve the pass before it, and call it late
+		}
 		s.mu.Unlock()
 	}
 
-	// Temporal history: fold this pass into the per-path lifecycle (age, MTTR, reopens)
-	// and the posture trend, which carries the risk - so it waits for it. Asked again: the
-	// simulation can take minutes, and the tenant another replica's by now.
+	// The posture trend carries the risk, so it waits for it. Asked again: the simulation can
+	// take minutes, and the tenant another replica's by now.
 	if !blank && s.recordsHistory(ctx, tenant) {
-		if known {
-			obs := make([]history.Observation, 0, len(listed)+len(hidden))
-			for _, p := range listed {
-				obs = append(obs, history.Observation{ID: p.ID, Route: p.Route(), Score: p.Score,
-					Legs: legsOf(p), Beside: p.Beside != ""})
-			}
-			for id := range hidden {
-				obs = append(obs, history.Observation{ID: id, Hidden: true})
-			}
-			s.history.ObservePass(tenant, obs, risk.AnyCompromiseProbability*100)
-		} else {
-			s.history.SampleTrend(tenant, len(paths), risk.AnyCompromiseProbability*100)
-		}
+		s.history.SampleTrend(tenant, len(paths), risk.AnyCompromiseProbability*100)
 	}
 
 	slog.Info("analyzer pass complete", "tenant", tenant,
 		"nodes", len(snap.Nodes), "edges", len(snap.Edges),
 		"critical_paths", len(paths), "policy_violations", len(violations))
 
+	// One line per invariant, not per violation: an estate can have thousands, on every pass.
+	broken := map[string]int{}
 	for _, v := range violations {
-		slog.Warn("policy invariant violated", "tenant", tenant, "id", v.InvariantID, "severity", v.Severity)
+		broken[v.InvariantID]++
 	}
+	for _, v := range violations {
+		if n := broken[v.InvariantID]; n > 0 {
+			slog.Warn("policy invariant violated", "tenant", tenant, "id", v.InvariantID, "severity", v.Severity, "violations", n)
+			delete(broken, v.InvariantID)
+		}
+	}
+}
+
+// expired reports whether this replica owes what it found for so long that it is not to tell it any
+// more, should it lead again: another one leads by now, and tells what it finds itself. It had the time
+// for a few ticks and, since a tenant waits for its turn, for a round. The time in which the database is
+// away does not count, for nobody leads without it. Where the replicas share the history nothing
+// expires: it says what nobody was told, whoever is next.
+func (s *Service) expired(st *tenantState) bool {
+	if st.owed.IsZero() || s.away || s.sharesHistory() {
+		return false
+	}
+	since := st.owed
+	if s.back.After(since) {
+		since = s.back
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return time.Since(since) > max(owedFor, lateTicks*s.interval)+s.round()
 }
 
 // sharedHistory is implemented by a temporal store every replica writes to and reads
@@ -863,13 +1083,12 @@ type sharedHistory interface{ Shared() bool }
 // has not yet - would otherwise close and reopen each other's paths on every pass: reopens
 // counted that never happened, resolution times reset, an MTTR that is wrong.
 func (s *Service) recordsHistory(ctx context.Context, tenant string) bool {
-	if s.history == nil {
-		return false
-	}
-	if sh, ok := s.history.(sharedHistory); ok && sh.Shared() {
-		return s.Holds(ctx, tenant)
-	}
-	return true
+	return !s.sharesHistory() || s.Holds(ctx, tenant)
+}
+
+func (s *Service) sharesHistory() bool {
+	sh, ok := s.history.(sharedHistory)
+	return ok && sh.Shared()
 }
 
 // fullSnapshotEvery bounds how many consecutive incremental passes run before a
@@ -1015,7 +1234,7 @@ func (s *Service) maybePrune(ctx context.Context, tenant string, store graph.Sto
 
 // decidedRoutes returns the ids of the routes somebody has decided on. When they cannot be
 // read the last answer holds: an empty one would take off the list the routes it is there to
-// keep on it.
+// keep on it. nil is no answer: there was none since the start.
 func (s *Service) decidedRoutes(ctx context.Context, tenant string, st *tenantState) map[string]bool {
 	if s.decisions == nil {
 		return nil
@@ -1031,8 +1250,28 @@ func (s *Service) decidedRoutes(ctx context.Context, tenant string, st *tenantSt
 	if st.decisionsFailing {
 		slog.Info("analyzer: the suppressions and test verdicts can be read again", "tenant", tenant)
 	}
+	if decided == nil {
+		decided = map[string]bool{} // an answer: there are none
+	}
 	st.decisions, st.decisionsFailing = decided, false
 	return decided
+}
+
+// wasOpen returns the routes that a pass is compared with: those recorded as open, which are the ones
+// that people were told of. known is false while no pass of the tenant is recorded. Then they are those
+// that the pass before this one listed, on whichever replica: it could not be recorded, and what was open
+// from the start is no news.
+func (s *Service) wasOpen(tenant string, prev []AttackPath, decided map[string]bool) (open []history.PathRecord, known bool, err error) {
+	if open, err = s.history.Open(tenant); err != nil || len(open) > 0 {
+		return open, true, err
+	}
+	if known, err = s.history.Known(tenant); err != nil || known {
+		return nil, known, err
+	}
+	for _, p := range prev {
+		open = append(open, history.PathRecord{ID: p.ID, Route: p.Route(), Score: p.Score, Legs: legsOf(p), Decided: decided[p.ID]})
+	}
+	return open, false, nil
 }
 
 // decidedAmong returns the ids of paths that are among those decided.
@@ -1062,31 +1301,39 @@ func (s *Service) awaited(recorded []history.PathRecord) map[string]bool {
 }
 
 // driftOf tells what a pass changed for whoever follows the routes: which appeared and which
-// were resolved. It compares the list with the last one, prev, and with the routes recorded as
-// open. A route that is not listed is resolved only if the graph no longer holds it: otherwise
-// it is hidden - by a likelier one, or since a decision was taken back - and hidden has its id.
-// It has those of the routes awaited too, about which the graph cannot tell yet.
-// And one that comes into the list is no news if it was open before: recorded so, or listed
-// because the route it stands behind was decided on since the last pass (decided).
-func driftOf(tenant string, snap graph.Snapshot, prev, listed []AttackPath, recorded []history.PathRecord, decided, awaited map[string]bool) (ev notify.DriftEvent, hidden map[string]bool) {
+// were resolved. It compares the list with the routes recorded as open; prev, the last list, only
+// has more to say of them. A route that is not listed is resolved only if the graph no longer
+// holds it: otherwise it is hidden - by a likelier one, or since a decision was taken back - and
+// hidden has its id. It has those of the routes awaited too, about which the graph cannot tell yet.
+//
+// And one that comes into the list is no news if it was open before: recorded so, or listed because of a
+// decision taken since. That is so when a route in front of it was listed by the pass that is recorded,
+// and nobody had decided on it then. It may have opened since all the same: nobody looked behind that one.
+func driftOf(tenant string, snap graph.Snapshot, prev, listed []AttackPath, recorded []history.PathRecord, awaited map[string]bool) (ev notify.DriftEvent, hidden map[string]bool) {
 	ev.Tenant = tenant
 	now, before := map[string]bool{}, map[string]bool{}
+	front, undecided := map[string]string{}, map[string]bool{}
 	for _, p := range listed {
-		now[p.ID] = true
+		now[p.ID], front[p.ID] = true, p.Beside
+	}
+	for _, r := range recorded {
+		before[r.ID] = true
+	}
+	for _, r := range history.Listed(recorded) {
+		undecided[r.ID] = !r.Decided
 	}
 	var left []notify.PathSummary // no longer listed
 	legs := map[string]string{}
-	for _, p := range prev {
-		if !now[p.ID] && !before[p.ID] {
-			left, legs[p.ID] = append(left, pathSummary(p)), legsOf(p)
+	leave := func(p notify.PathSummary, its string) {
+		if _, twice := legs[p.ID]; before[p.ID] && !now[p.ID] && !twice {
+			left, legs[p.ID] = append(left, p), its
 		}
-		before[p.ID] = true
+	}
+	for _, p := range prev {
+		leave(pathSummary(p), legsOf(p))
 	}
 	for _, r := range recorded {
-		if !now[r.ID] && !before[r.ID] {
-			left, legs[r.ID] = append(left, notify.PathSummary{ID: r.ID, Route: r.Route, Score: r.Score}), r.Legs
-		}
-		before[r.ID] = true
+		leave(notify.PathSummary{ID: r.ID, Route: r.Route, Score: r.Score}, r.Legs)
 	}
 
 	hidden = openIn(snap, legs)
@@ -1098,12 +1345,38 @@ func driftOf(tenant string, snap graph.Snapshot, prev, listed []AttackPath, reco
 			ev.Resolved = append(ev.Resolved, p)
 		}
 	}
+	revealed := func(id string) bool {
+		for range maxBeside { // no row is longer, but two can cross, of two replicas of an asset
+			if id = front[id]; id == "" || undecided[id] {
+				return id != ""
+			}
+		}
+		return false
+	}
 	for _, p := range listed {
-		if !before[p.ID] && (p.Beside == "" || decided[p.Beside]) {
+		if !before[p.ID] && !revealed(p.ID) {
 			ev.Appeared = append(ev.Appeared, pathSummary(p))
 		}
 	}
 	return ev, hidden
+}
+
+// unsuppressed is a drift without the routes suppressed now: the team has decided about them,
+// so that one of them is gone or back is no news. A drift whose suppressions cannot be read
+// is told whole.
+func (s *Service) unsuppressed(ctx context.Context, ev notify.DriftEvent) notify.DriftEvent {
+	if s.suppressed == nil || ev.Empty() {
+		return ev
+	}
+	active, err := s.suppressed(ctx, ev.Tenant)
+	if err != nil {
+		slog.Warn("analyzer: the suppressions cannot be read; the drift alert may name suppressed routes", "tenant", ev.Tenant, "err", err)
+		return ev
+	}
+	decided := func(p notify.PathSummary) bool { _, ok := active[p.ID]; return ok }
+	ev.Appeared = slices.DeleteFunc(slices.Clone(ev.Appeared), decided)
+	ev.Resolved = slices.DeleteFunc(slices.Clone(ev.Resolved), decided)
+	return ev
 }
 
 func pathSummary(p AttackPath) notify.PathSummary {

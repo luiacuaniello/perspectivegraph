@@ -3,6 +3,7 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import LoginGate from "./LoginGate";
 import * as client from "../api/client";
+import { useApps } from "../auth/apps";
 import { READ_ONLY_REASON, roleReason, useReadOnly } from "../auth/readOnly";
 
 // The banner is the only place an unauthenticated instance says so to a human. The
@@ -112,10 +113,16 @@ describe("LoginGate", () => {
       subject: "token:1a2b3c4d",
       role: "viewer",
       tenant: "default",
+      apps: ["acme/pay", "acme/web"],
       anonymous: false,
       canWrite: false,
     });
-    const Probe = () => <p>{useReadOnly() ?? "writable"}</p>;
+    const Probe = () => (
+      <>
+        <p>{useReadOnly() ?? "writable"}</p>
+        <p>limited to {useApps().join(", ")}</p>
+      </>
+    );
 
     render(
       <LoginGate>
@@ -125,6 +132,7 @@ describe("LoginGate", () => {
 
     expect(await screen.findByText(roleReason("viewer"))).toBeInTheDocument();
     expect(screen.queryByText(READ_ONLY_REASON)).not.toBeInTheDocument();
+    expect(screen.getByText("limited to acme/pay, acme/web")).toBeInTheDocument();
   });
 
   // From here on the API is the stub: what matters is what the page does with its answers.

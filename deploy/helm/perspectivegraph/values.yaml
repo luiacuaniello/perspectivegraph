@@ -418,9 +418,10 @@ crypto:
   exportSigningKey: ""
   sealExisting: false
 
-# Remediation ticketing: dispatch each new ticket to an external tracker
-# (Jira/GitHub/SOAR) over a webhook. Empty → local/dry-run (logged, tracked
-# in-cluster). The URL is a secret (it can embed a token), so it lands in the Secret.
+# Remediation ticketing: also POST each new ticket, as the engine's own JSON, to a SOAR, an
+# automation hook, or a relay in front of a tracker with its own API (Jira, GitHub). Empty →
+# local/dry-run (logged, tracked in-cluster). The URL is a secret (it can embed a token), so
+# it lands in the Secret.
 ticket:
   webhookUrl: ""
 

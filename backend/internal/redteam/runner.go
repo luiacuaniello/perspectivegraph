@@ -21,7 +21,8 @@ const Source = "redteam-oracle"
 //	any hop Denied                         -> Refuted  (surfaced, but reality blocks it)
 //	every hop Testable and Allowed         -> Confirmed (proven end-to-end)
 //	otherwise (an untestable/inconclusive
-//	           hop, with no denial)         -> Partial  (could not prove or disprove)
+//	           hop, with no denial, or one
+//	           that does not refute it)     -> Partial  (could not prove or disprove)
 //
 // CALLERS MUST gate `store.Put` on [CalibrationGrade]. A Partial verdict from this
 // harness is an audit trail, not evidence: the store scores Partial as the label 0.5,
@@ -50,11 +51,11 @@ func Attempt(ctx context.Context, o Oracle, p analyzer.AttackPath, tenant string
 		if err != nil {
 			return validation.Record{}, fmt.Errorf("oracle check %s: %w", a.Key(), err)
 		}
-		switch res.Decision {
-		case Allowed:
+		switch {
+		case res.Decision == Allowed:
 			allowed++
 			notes = append(notes, fmt.Sprintf("%s: allowed (%s)", a.Key(), res.Evidence))
-		case Denied:
+		case res.Refutes():
 			if firstDenied == nil {
 				firstDenied = &assertions[i]
 				deniedEvidence = res.Evidence

@@ -47,6 +47,10 @@ const (
 	defaultMaxClosed = 10000
 )
 
+// RiskLater is given for the risk of a pass that is recorded before it is known. The pass adds no
+// point to the trend then: SampleTrend does, once it is.
+const RiskLater = -1
+
 // Observation is one open attack path seen on a pass.
 type Observation struct {
 	ID    string
@@ -61,6 +65,8 @@ type Observation struct {
 	// Beside is a path listed only because a likelier one between the same two assets is
 	// suppressed or refuted. It is recorded like any other.
 	Beside bool
+	// Decided is a path that is suppressed or refuted itself: the pass listed what is open behind it.
+	Decided bool
 }
 
 // exposure counts the paths the trend draws: one between two assets, whatever somebody
@@ -85,8 +91,10 @@ type PathRecord struct {
 	Open       bool       `json:"open"`
 	ResolvedAt *time.Time `json:"resolved_at,omitempty"`
 	Reopens    int        `json:"reopens"`
-	// Legs is kept while the path is open. A record an earlier release wrote has none.
-	Legs string `json:"legs,omitempty"`
+	// Legs and Decided are those of the last pass that listed the path, and are kept while it is open.
+	// A record an earlier release wrote has neither.
+	Legs    string `json:"legs,omitempty"`
+	Decided bool   `json:"decided,omitempty"`
 }
 
 // PosturePoint is one sample of the exposure trend.
@@ -129,6 +137,7 @@ type Stats struct {
 }
 
 type tenantHistory struct {
+	known       bool // a pass was recorded
 	paths       map[string]*PathRecord
 	repairs     repairs
 	posture     []PosturePoint
@@ -232,14 +241,16 @@ func (s *Store) clock(th *tenantHistory) time.Time {
 // ObservePass folds one analyzer pass into the history: it ages the still-open
 // paths, opens new ones, reopens ones that came back, resolves ones that vanished
 // (feeding MTTR), and appends a downsampled posture sample. A hidden path neither ages
-// nor counts in the sample; it is only not resolved. It then persists.
-func (s *Store) ObservePass(tenant string, open []Observation, riskPct float64) {
+// nor counts in the sample; it is only not resolved. It then persists. It does not fail: what
+// cannot be saved now is kept in memory (flush).
+func (s *Store) ObservePass(tenant string, open []Observation, riskPct float64) error {
 	if s == nil {
-		return
+		return nil
 	}
 
 	s.mu.Lock()
 	th := s.tenant(tenant)
+	th.known = true
 	now := s.clock(th)
 	seen := make(map[string]bool, len(open))
 	for _, o := range open {
@@ -270,7 +281,7 @@ func (s *Store) ObservePass(tenant string, open []Observation, riskPct float64) 
 			rec.Route = o.Route
 			rec.Score = o.Score
 		}
-		rec.Legs = o.Legs
+		rec.Legs, rec.Decided = o.Legs, o.Decided
 	}
 	// Anything open last pass but gone now is resolved → contributes to MTTR.
 	for id, rec := range th.paths {
@@ -281,16 +292,19 @@ func (s *Store) ObservePass(tenant string, open []Observation, riskPct float64) 
 				t = rec.FirstSeen
 			}
 			rec.ResolvedAt = &t
-			rec.Legs = ""
+			rec.Legs, rec.Decided = "", false
 			th.repairs.add(t.Sub(rec.FirstSeen))
 		}
 	}
 	s.forget(th)
-	s.appendPosture(th, PosturePoint{At: now, CriticalPaths: exposure(open), RiskPct: riskPct})
+	if riskPct != RiskLater {
+		s.appendPosture(th, PosturePoint{At: now, CriticalPaths: exposure(open), RiskPct: riskPct})
+	}
 	s.mu.Unlock()
 
 	// Lifecycle changed, so always flush.
 	s.flush()
+	return nil
 }
 
 // forget drops the closed paths resolved before the last maxClosed of them. What their
@@ -392,19 +406,30 @@ func (s *Store) Open(tenant string) ([]PathRecord, error) {
 	return th.open(), nil
 }
 
-// Get returns the lifecycle record for a path, if tracked.
-func (s *Store) Get(tenant, id string) (PathRecord, bool) {
+// Known reports whether a pass of the tenant was ever recorded.
+func (s *Store) Known(tenant string) (bool, error) {
 	if s == nil {
-		return PathRecord{}, false
+		return false, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	th := s.byTenant[tenantKey(tenant)]
+	return th != nil && th.known, nil
+}
+
+// Get returns the lifecycle record for a path, if tracked.
+func (s *Store) Get(tenant, id string) (PathRecord, bool, error) {
+	if s == nil {
+		return PathRecord{}, false, nil
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if th := s.byTenant[tenantKey(tenant)]; th != nil {
 		if rec, ok := th.paths[id]; ok {
-			return *rec, true
+			return *rec, true, nil
 		}
 	}
-	return PathRecord{}, false
+	return PathRecord{}, false, nil
 }
 
 // Trend returns the most recent posture samples (oldest first), capped to limit
@@ -457,14 +482,19 @@ func (s *Store) CalibrationTrend(tenant string, limit int) []CalibrationSample {
 // stores. That difference is deliberate: history is observability. A blank trend chart
 // is a visibly missing chart, not a decision an analyst might act on - whereas an empty
 // suppression list reads as "nothing is suppressed" and would have them re-triage work
-// they already did. Open is the exception: the analyzer writes by what it reads there, and
-// would resolve every hidden path on an empty answer.
+// they already did. Open, ObservePass, Known and Get are the exceptions. The analyzer writes by what
+// it reads in the first, and would resolve every hidden path on an empty answer; and it tells what is
+// new against that, so only what the second has recorded. The third says whether there is anything to
+// compare with: where the first is empty, either no path was open or nobody has looked yet. By the
+// last a verdict on a path that is closed is told from one on a path that nobody has heard of, and is
+// kept as such for good.
 type Temporal interface {
-	ObservePass(tenant string, open []Observation, riskPct float64)
+	ObservePass(tenant string, open []Observation, riskPct float64) error
 	Open(tenant string) ([]PathRecord, error)
+	Known(tenant string) (bool, error)
 	SampleTrend(tenant string, criticalPaths int, riskPct float64)
 	SampleCalibration(tenant string, brier, ece float64, samples int)
-	Get(tenant, id string) (PathRecord, bool)
+	Get(tenant, id string) (PathRecord, bool, error)
 	Trend(tenant string, limit int) []PosturePoint
 	CalibrationTrend(tenant string, limit int) []CalibrationSample
 	Stats(tenant string) Stats
@@ -491,22 +521,26 @@ func statsOf(open []PathRecord, done repairs) Stats {
 	if done.Count > 0 {
 		st.MTTRSeconds = done.Seconds / float64(done.Count)
 	}
-	var last time.Time // the last pass: every path it listed was last seen then
+	st.OpenPaths = len(Listed(open))
 	for _, rec := range open {
-		if rec.LastSeen.After(last) {
-			last = rec.LastSeen
-		}
-	}
-	for _, rec := range open {
-		if rec.LastSeen.Equal(last) {
-			st.OpenPaths++
-		}
 		if st.OldestOpenSince == nil || rec.FirstSeen.Before(*st.OldestOpenSince) {
 			fs := rec.FirstSeen
 			st.OldestOpenSince = &fs
 		}
 	}
 	return st
+}
+
+// Listed returns those of a tenant's open paths that its last pass listed: each of them was last seen
+// then. The others are hidden.
+func Listed(open []PathRecord) []PathRecord {
+	var last time.Time
+	for _, rec := range open {
+		if rec.LastSeen.After(last) {
+			last = rec.LastSeen
+		}
+	}
+	return slices.DeleteFunc(slices.Clone(open), func(rec PathRecord) bool { return !rec.LastSeen.Equal(last) })
 }
 
 // Timeouts for the Postgres backend. History is observability: a slow database must
@@ -548,7 +582,7 @@ type repairsRow struct {
 
 type fileShape struct {
 	Paths       []PathRecord     `json:"paths"`
-	Repairs     []repairsRow     `json:"repairs"`
+	Repairs     []repairsRow     `json:"repairs"` // one for each tenant with a pass, also at 0
 	Posture     []postureRow     `json:"posture"`
 	Calibration []calibrationRow `json:"calibration,omitempty"`
 }
@@ -571,6 +605,7 @@ func (s *Store) load() error {
 	for i := range f.Paths {
 		rec := f.Paths[i]
 		th := s.tenant(rec.Tenant)
+		th.known = true
 		r := rec
 		th.paths[rec.ID] = &r
 		// A file that an earlier release wrote has the closed paths and no count of the repairs.
@@ -580,10 +615,12 @@ func (s *Store) load() error {
 		}
 	}
 	for _, row := range f.Repairs {
-		s.tenant(row.Tenant).repairs = row.repairs
+		th := s.tenant(row.Tenant)
+		th.known, th.repairs = true, row.repairs
 	}
 	for _, row := range f.Posture {
 		th := s.tenant(row.Tenant)
+		th.known = th.known || f.Repairs == nil // an earlier release: every point is of a pass it recorded
 		th.posture = append(th.posture, row.PosturePoint)
 	}
 	for _, row := range f.Calibration {
@@ -610,12 +647,14 @@ func (s *Store) persist() error {
 		return nil
 	}
 	s.mu.RLock()
-	var f fileShape
+	f := fileShape{Repairs: []repairsRow{}} // none is not the same as no list, which load takes for an earlier release's
 	for tenant, th := range s.byTenant {
 		for _, rec := range th.paths {
 			f.Paths = append(f.Paths, *rec)
 		}
-		f.Repairs = append(f.Repairs, repairsRow{Tenant: tenant, repairs: th.repairs})
+		if th.known {
+			f.Repairs = append(f.Repairs, repairsRow{Tenant: tenant, repairs: th.repairs})
+		}
 		for _, pt := range th.posture {
 			f.Posture = append(f.Posture, postureRow{Tenant: tenant, PosturePoint: pt})
 		}

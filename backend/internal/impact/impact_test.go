@@ -237,10 +237,12 @@ func TestAReportOfAnotherCommitIsNotAnalysed(t *testing.T) {
 }
 
 // An image that nothing runs is analysed but not reachable - usually a naming mismatch
-// between the scan and the workload, which the gate points out.
+// between the scan and the workload, which the gate points out. A control that protects it does
+// not lead to it.
 func TestAnImageNothingRunsIsNotReachable(t *testing.T) {
 	res := evaluate(t, estate(t), []ontology.Event{{Source: "trivy", Kind: ontology.KindFinding,
-		Nodes: []ontology.Node{{ID: "orphan", Label: ontology.LabelImage, Name: "orphan:1.0", Properties: stamp}}}})
+		Nodes: []ontology.Node{{ID: "orphan", Label: ontology.LabelImage, Name: "orphan:1.0", Properties: stamp}},
+		Edges: []ontology.Edge{edge("lb", "orphan", ontology.EdgeMitigates, 0.9)}}})
 	if !res.Analysed || res.Reachable || len(res.Blocking) != 0 {
 		t.Errorf("analysed=%v reachable=%v blocking=%d, want true false 0", res.Analysed, res.Reachable, len(res.Blocking))
 	}

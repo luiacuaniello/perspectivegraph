@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -214,4 +216,50 @@ func TestDeleteIsIdempotent(t *testing.T) {
 	if err := s.Delete(ctx, "acme", "never-existed"); err != nil {
 		t.Errorf("deleting an absent suppression failed: %v", err)
 	}
+}
+
+// The names of a path are kept with the decision on it, in both backends: its id says nothing once
+// the path is closed. A new decision has the names of its own time. One on a path that is gone by
+// then has none to give, and keeps those there are.
+func TestADecisionKeepsTheNamesOnItsPath(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "suppressions.json")
+	open := func(t *testing.T) Suppressions {
+		s, err := New(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	check := func(t *testing.T, reopen func(t *testing.T) Suppressions) {
+		ctx := context.Background()
+		first, later := []string{"edge-alb", "a\x00b", "payments-db"}, []string{"edge-alb", "payments-db"}
+		for _, c := range []struct{ given, want []string }{{nil, nil}, {first, first}, {nil, first}, {later, later}} {
+			r, want := rec("acme", "ap-1"), c.want
+			r.RouteNames = c.given
+			stored, err := reopen(t).Put(ctx, r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(stored.RouteNames, want) {
+				t.Errorf("Put: the names %q, want %q", stored.RouteNames, want)
+			}
+			s := reopen(t)
+			one, _, err := s.Get(ctx, "acme", "ap-1")
+			list, lerr := s.List(ctx, "acme")
+			active, aerr := s.ActiveSet(ctx, "acme")
+			if err != nil || lerr != nil || aerr != nil || len(list) != 1 {
+				t.Fatalf("reading it back: %v, %v, %v, %d decisions", err, lerr, aerr, len(list))
+			}
+			for from, got := range map[string][]string{"Get": one.RouteNames, "List": list[0].RouteNames, "ActiveSet": active["ap-1"].RouteNames} {
+				if !slices.Equal(got, want) {
+					t.Errorf("%s: the names %q, want %q", from, got, want)
+				}
+			}
+		}
+	}
+	t.Run("file", func(t *testing.T) { check(t, open) })
+	t.Run("postgres", func(t *testing.T) {
+		s := pgStore(t)
+		check(t, func(*testing.T) Suppressions { return s })
+	})
 }

@@ -284,7 +284,7 @@ func (s *Span) encode() []byte {
 		b = appendBytes(b, 4, s.parent[:])
 	}
 	b = appendString(b, 5, s.name)
-	b = appendVarint(b, 6, uint64(s.kind))
+	b = appendVarint(b, 6, uint64(s.kind)) // #nosec G115 -- how protobuf writes a signed number
 	b = appendFixed64(b, 7, uint64(s.start.UnixNano()))
 	b = appendFixed64(b, 8, uint64(s.end.UnixNano()))
 	for _, a := range s.attrs {
@@ -323,9 +323,9 @@ func (a Attr) encode() []byte {
 	case attrString:
 		v = appendString(v, 1, a.str)
 	case attrBool:
-		v = appendVarint(v, 2, uint64(a.num))
+		v = appendVarint(v, 2, uint64(a.num)) // #nosec G115 -- how protobuf writes a signed number
 	case attrInt:
-		v = appendVarint(v, 3, uint64(a.num))
+		v = appendVarint(v, 3, uint64(a.num)) // #nosec G115 -- how protobuf writes a signed number
 	}
 	kv := appendString(nil, 1, a.Key)
 	return appendMessage(kv, 2, v)

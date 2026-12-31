@@ -24,6 +24,7 @@ import (
 	"github.com/luiacuaniello/perspectivegraph/internal/exportsign"
 	"github.com/luiacuaniello/perspectivegraph/internal/graph"
 	"github.com/luiacuaniello/perspectivegraph/internal/history"
+	"github.com/luiacuaniello/perspectivegraph/internal/httpx"
 	"github.com/luiacuaniello/perspectivegraph/internal/impact"
 	"github.com/luiacuaniello/perspectivegraph/internal/ingestion"
 	"github.com/luiacuaniello/perspectivegraph/internal/ingestion/iam"
@@ -35,6 +36,7 @@ import (
 	"github.com/luiacuaniello/perspectivegraph/internal/pgmigrate"
 	"github.com/luiacuaniello/perspectivegraph/internal/policy"
 	"github.com/luiacuaniello/perspectivegraph/internal/ratelimit"
+	"github.com/luiacuaniello/perspectivegraph/internal/search"
 	"github.com/luiacuaniello/perspectivegraph/internal/secwatch"
 	"github.com/luiacuaniello/perspectivegraph/internal/suppress"
 	"github.com/luiacuaniello/perspectivegraph/internal/threatintel"
@@ -231,7 +233,7 @@ func openGovernancePool(ctx context.Context, cfg config.Config, cl *closers) (*s
 	var govDB *sql.DB
 	if cfg.GovernanceBackend == "postgres" {
 
-		db, derr := sql.Open("postgres", cfg.PostgresDSN)
+		db, derr := openPostgres(cfg.PostgresDSN)
 		if derr != nil {
 			return nil, fmt.Errorf("governance store: %w", derr)
 		}
@@ -345,8 +347,9 @@ func restoreLedger(ctx context.Context, ledger *impact.Ledger, govDB *sql.DB) {
 	slog.Info("impact ledger: postgres-backed", "tenants_restored", n)
 }
 
-// newAnalyzer builds the attack-path analyzer and sets the model knobs it reads.
-func newAnalyzer(cfg config.Config, manager *graph.Manager, sinks action.MultiSink, notifier notify.Notifier, elector analyzer.Leader, historyStore history.Temporal, attribution *impact.Ledger) *analyzer.Service {
+// newAnalyzer builds the attack-path analyzer, sets the model knobs it reads, and tells it what
+// people have decided.
+func newAnalyzer(ctx context.Context, cfg config.Config, manager *graph.Manager, sinks action.MultiSink, notifier notify.Notifier, elector analyzer.Leader, historyStore history.Temporal, attribution *impact.Ledger, suppressions suppress.Suppressions, verdicts validation.Verdicts) *analyzer.Service {
 	// Threat-model priors for the attacker-profile mixture score (package-level, read
 	// lock-free by the per-path scoring). Empty config keeps the built-in defaults.
 	analyzer.SetAttackerProfilePriors(cfg.AttackerProfilePriors)
@@ -366,6 +369,8 @@ func newAnalyzer(cfg config.Config, manager *graph.Manager, sinks action.MultiSi
 		WithWorkers(cfg.AnalyzerWorkers).
 		WithTTL(cfg.GraphTTL).
 		WithHistory(historyStore)
+	sinks.WhileHeld(analyzerSvc.HoldsForSink)
+	tellDecisions(ctx, analyzerSvc, suppressions, verdicts)
 	if attribution != nil {
 		// Not passed when nil: a nil *Ledger in the interface would be a non-nil observer.
 		analyzerSvc.WithPassObserver(attribution)
@@ -458,8 +463,9 @@ func openAuditLog(ctx context.Context, cfg config.Config, govDB *sql.DB, sealer 
 }
 
 // readActions are the audit records of reads, which a window folds (AUDIT_READS_WINDOW):
-// the API's record of every request, and the views of the attack map and of the graph.
-// Writes, exports, denials and ingests are recorded one by one, always.
+// the API's record of every request, and the views of the attack map and of the graph. The
+// repeats of a refused write are folded too (audit.Reads). What was written, exported or
+// ingested, and every credential turned away, is recorded one by one, always.
 var readActions = []string{"api", "view.attack_paths", "view.graph"}
 
 // newWatchers builds the abuse watchers: exfiltration of the attack map, and auth brute force.
@@ -627,9 +633,9 @@ func newLimiters(cfg config.Config, ips *clientip.Resolver) (forIngest, forAPI, 
 	if ingestLimiter.Enabled() || apiLimiter.Enabled() {
 		slog.Info("rate limiting enabled", "ingest_rps", cfg.IngestRateRPS, "api_rps", cfg.APIRateRPS)
 	}
-	// The AI endpoints get their own, much lower cap: each call is paid for. A burst of
-	// a fifth of the minute's allowance lets someone ask a follow-up without waiting.
-	aiLimiter := ratelimit.New(cfg.AIRatePerMin/60, max(1, int(cfg.AIRatePerMin/5))).WithClientIP(ips)
+	// The AI endpoints get their own, much lower cap: each call is paid for. The whole minute's
+	// allowance may be spent at once: a summary and a few questions come one after the other.
+	aiLimiter := ratelimit.New(cfg.AIRatePerMin/60, max(1, int(cfg.AIRatePerMin))).WithClientIP(ips)
 	return ingestLimiter, apiLimiter, aiLimiter
 }
 
@@ -686,7 +692,7 @@ func openGovernanceStores(cfg config.Config, govDB *sql.DB, sealer cryptostore.S
 		ticketStore = fileTickets
 	}
 	if ticketStore.Dispatches() {
-		slog.Info("ticketing: dispatching new tickets to external tracker", "webhook", cfg.TicketWebhookURL)
+		slog.Info("ticketing: new tickets are sent to TICKET_WEBHOOK_URL") // its address is a credential
 	} else {
 		slog.Warn("ticketing: dry-run - tickets are tracked locally only (set TICKET_WEBHOOK_URL to dispatch)")
 	}
@@ -711,6 +717,22 @@ func openGovernanceStores(cfg config.Config, govDB *sql.DB, sealer cryptostore.S
 		slog.Warn("validation store: in-memory only - red-team/BAS verdicts (and the calibration dataset built from them) reset on restart; set VALIDATIONS_PATH to persist for a real calibration program")
 	}
 	return suppressStore, ticketStore, validationStore, nil
+}
+
+// tellDecisions gives the analyzer what people have decided: it lists what is open behind the routes
+// that a decision covers, names no suppressed one in an alert, and samples the calibration of the
+// verdicts at each pass, so that the dashboard shows the evidence as it grows.
+func tellDecisions(ctx context.Context, svc *analyzer.Service, suppressions suppress.Suppressions, verdicts validation.Verdicts) {
+	svc.WithDecisions(decidedRoutes(suppressions, verdicts)).
+		WithSuppressed(suppressions.ActiveSet).
+		WithCalibrator(func(tenant string) (float64, float64, int) {
+			c, err := verdicts.Calibration(ctx, tenant)
+			if err != nil {
+				slog.Warn("calibration sample skipped", "tenant", tenant, "err", err)
+				return 0, 0, 0
+			}
+			return c.Brier, c.ECE, c.Samples
+		})
 }
 
 // decidedRoutes tells the analyzer which routes somebody has decided on: the ones a
@@ -881,4 +903,18 @@ func servedScheme(certFile, keyFile string) string {
 		slog.Warn("only one of TLS_CERT_FILE and TLS_KEY_FILE is set: the API and ingest speak plain HTTP, HTTPS needs both")
 	}
 	return "http"
+}
+
+// newIndexer opens the full-text index. The address can hold the password of the user that writes.
+func newIndexer(address string) search.Indexer {
+	indexer := search.New(address)
+	if indexer.Enabled() {
+		if u, err := httpx.Address(address); err != nil {
+			slog.Error("full-text index: OPENSEARCH_URL cannot be read as an address", "err", err)
+		} else {
+			// Not what follows: it can be the rest of a password with a slash in it.
+			slog.Info("full-text index: OpenSearch", "url", u.Scheme+"://"+u.Host)
+		}
+	}
+	return indexer
 }

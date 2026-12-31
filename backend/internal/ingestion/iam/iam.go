@@ -304,6 +304,7 @@ func (c *Collector) Parse(r io.Reader, _ ingestion.Options) ([]ontology.Event, e
 		}
 		props[ontology.PropPoliciesRead] = read
 		effective := capByBoundary(allowedActions(docs), u.PermissionsBoundary, managed, props)
+		markAdmin(props, effective, read)
 
 		g.upsert(ontology.Node{ID: id, Label: ontology.LabelUser, Name: u.UserName, Properties: props})
 		g.escalation(id, effective, adminID, asUser)
@@ -337,6 +338,7 @@ func (c *Collector) Parse(r io.Reader, _ ingestion.Options) ([]ontology.Event, e
 		docs, read := documents(ro.RolePolicyList, ro.AttachedManagedPolicies, managed)
 		props[ontology.PropPoliciesRead] = read
 		effective := capByBoundary(allowedActions(docs), ro.PermissionsBoundary, managed, props)
+		markAdmin(props, effective, read)
 
 		// A trust in a public OIDC issuer is a door from wherever that issuer's users are.
 		// Open - no subject pinned to an owner - it is a door from the internet.
@@ -478,6 +480,17 @@ func capByBoundary(identity actionSet, pb *permissionsBoundary, managed map[stri
 	return identity.cappedBy(allowedActions([]policyDoc{doc}))
 }
 
+// markAdmin says on the node whether a principal is an administrator: a generated fix denies one
+// nothing, for it can take the Deny off. That it is none takes all of its policies to say.
+//
+// It is not the property "admin" of the Custodian reader, which goes by the names of the attached
+// policies: in one for both, the report that comes last would count.
+func markAdmin(props map[string]any, actions actionSet, read bool) {
+	if admin := actions.IsAdmin(); admin || read {
+		props["iam_admin"] = admin
+	}
+}
+
 // resourceIsBroad reports whether a statement's Resource covers the account at
 // large. A missing Resource is treated as broad, preserving the behaviour for
 // inputs that omit it. Any '*' wildcard counts as broad: it can still be narrower
@@ -540,6 +553,10 @@ const (
 	adminProb = 0.99
 )
 
+// AlreadyAdmin is the reason of an edge to account-admin that takes no technique: the
+// principal is allowed everything as it stands. A generated fix tells the two apart by it.
+const AlreadyAdmin = "already administrator-equivalent (Allow *:*)"
+
 // escalation draws the principal's edge to account-admin, if any: a direct edge
 // when it is already admin, or one labelled with the matched privesc primitives.
 func (b *builder) escalation(principalID string, actions actionSet, adminID string, kind principalKind) {
@@ -547,7 +564,7 @@ func (b *builder) escalation(principalID string, actions actionSet, adminID stri
 		return
 	}
 	if actions.IsAdmin() {
-		props := map[string]any{"reason": "already administrator-equivalent (Allow *:*)"}
+		props := map[string]any{ontology.PropReason: AlreadyAdmin, ontology.PropPrimitives: "", ontology.PropUnverified: ""}
 		prob := noteBoundary(props, actions, adminProb)
 		if actions.conditionallyDenied("*") {
 			prob = noteCondition(props, prob)
@@ -571,7 +588,7 @@ func (b *builder) escalation(principalID string, actions actionSet, adminID stri
 		}
 	}
 	prob := privescProb
-	props := map[string]any{"primitives": strings.Join(names, "; "), "primitive_count": len(names)}
+	props := map[string]any{ontology.PropPrimitives: strings.Join(names, "; "), "primitive_count": len(names), ontology.PropReason: "", ontology.PropUnverified: ""}
 	if scopedOnly {
 		// Every match rests on a resource-scoped grant, so the escalation lands only
 		// if those specific targets are themselves privileged. Report it - dropping it
@@ -579,6 +596,7 @@ func (b *builder) escalation(principalID string, actions actionSet, adminID stri
 		prob = scopedPrivescProb
 		props["resource_scoped"] = true
 		props["scope_note"] = "granted only on specific resources; escalation depends on those targets being privileged"
+		doubt(props, "it is allowed on some resources only, and nothing says whether one of them is privileged")
 	}
 	prob = noteBoundary(props, actions, prob)
 	if conditionalOnly {
@@ -590,12 +608,22 @@ func (b *builder) escalation(principalID string, actions actionSet, adminID stri
 	b.edgeWith(ontology.EdgeCanEscalateTo, principalID, adminID, prob, props)
 }
 
+// doubt adds to what the policies leave open about the escalation (ontology.PropUnverified). An
+// edge without a doubt has the property too, empty: a store keeps what an earlier report wrote.
+func doubt(props map[string]any, why string) {
+	if already, _ := props[ontology.PropUnverified].(string); already != "" {
+		why = already + "; " + why
+	}
+	props[ontology.PropUnverified] = why
+}
+
 // noteCondition records that a Deny the engine cannot evaluate might block the
 // escalation, and returns the probability to score it at.
 func noteCondition(props map[string]any, prob float64) float64 {
 	props[propDenyConditional] = true
 	props["condition_note"] = "a Deny on the actions this needs applies only under a condition the policy cannot settle " +
 		"(MFA, source address, a tag); the escalation holds when that condition is not met, so it is reported unverified"
+	doubt(props, "a Deny blocks it under a condition (MFA, source address, a tag), and the policy does not say whether the condition is met")
 	return min(prob, conditionalDenyProb)
 }
 
@@ -613,6 +641,7 @@ func noteBoundary(props map[string]any, actions actionSet, prob float64) float64
 		props[propBoundaryUnresolved] = true
 		props["boundary_note"] = "a permissions boundary is attached but its policy document was not in the input; " +
 			"the cap could not be computed, so this escalation is reported unverified"
+		doubt(props, "its permissions boundary was not in the input, so what the boundary allows is not known")
 		return min(prob, unresolvedBoundaryProb)
 	case actions.boundary != nil:
 		props["boundary_evaluated"] = true

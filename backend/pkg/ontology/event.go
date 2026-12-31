@@ -213,6 +213,20 @@ func (n Node) Bool(key string) bool {
 	return ok && v && (key != PropCrownJewel || !n.guessDenied())
 }
 
+// KubernetesRole reports whether a role is one of a cluster. It has the label of a cloud
+// account's role, and nothing that is done in the account changes it.
+func (n Node) KubernetesRole() bool {
+	if n.Label != LabelIAMRole {
+		return false
+	}
+	for _, key := range []string{"k8s_kind", "k8s_cluster", "k8s_synthetic", PropK8sEscalation} {
+		if _, ok := n.Properties[key]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // CVSS is the base score of a vulnerability, 0 when none is known - which a graph can also hold
 // as a score of 0, for it was written so once.
 func (n Node) CVSS() float64 {

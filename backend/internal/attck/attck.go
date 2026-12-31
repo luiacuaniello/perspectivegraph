@@ -34,6 +34,11 @@ var (
 	exploitRemote       = Technique{"T1210", "Exploitation of Remote Services", "Lateral Movement", "TA0008"}
 )
 
+// InCluster is the technique of a CAN_ESCALATE_TO hop that a Kubernetes role gives, where the
+// one below is that of a cloud role. The type of the edge does not tell the two apart: whoever
+// has the edge does, by what is on it (ontology.PropK8sEscalation).
+var InCluster = Technique{"T1098.006", "Account Manipulation: Additional Container Cluster Roles", "Privilege Escalation", "TA0004"}
+
 // byEdge is the heuristic edge-type → technique mapping, for an edge seen on its own.
 //
 // Only edges that are something an attacker DOES carry a technique. A library that has a

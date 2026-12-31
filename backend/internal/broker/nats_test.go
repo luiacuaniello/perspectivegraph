@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -190,5 +191,13 @@ func TestConnectPresentsTheCredentials(t *testing.T) {
 	}
 	if got := apply(Options{}); got.User != "" || got.Password != "" {
 		t.Fatalf("no user configured, yet the client sends %q/%q", got.User, got.Password)
+	}
+}
+
+// The start ends with this error in the log.
+func TestAnAddressThatCannotBeReadIsNotShown(t *testing.T) {
+	_, err := Connect(context.Background(), "nats://a:4222,nats://writer:s3cret@127.0.0.1:42x2", "S", "s", Options{})
+	if err == nil || !strings.Contains(err.Error(), "NATS_URL") || !strings.Contains(err.Error(), "invalid port") || strings.Contains(err.Error(), "s3cret") {
+		t.Errorf("the error is %v, want the setting and the reason, and not the password", err)
 	}
 }

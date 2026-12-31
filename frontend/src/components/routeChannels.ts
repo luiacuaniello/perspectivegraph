@@ -1,4 +1,4 @@
-import type { AttackPath } from "../api/client";
+import type { AttackPath, SuppressionReason } from "../api/client";
 
 // Three separate visual channels, one fact each.
 //
@@ -14,13 +14,19 @@ import type { AttackPath } from "../api/client";
 // still ranks correctly for someone who cannot separate a red from a green - and so that
 // colour is free to say the thing colour is actually good at: state.
 
-export type RouteStatus = "new" | "triaged" | "fixing" | "proven" | "refuted" | "conflict";
+export type RouteStatus = "new" | "back" | "triaged" | "fixing" | "proven" | "partly" | "refuted" | "conflict";
 
 export const STATUS_META: Record<RouteStatus, { label: string; className: string; hint: string; glyph?: string }> = {
   new: {
     label: "New",
     className: "text-status-new",
-    hint: "Nobody has looked at this route yet.",
+    hint: "No decision in force: not triaged yet, or an acceptance has lapsed or its ticket was closed.",
+  },
+  // As urgent as New, and not new: see decidedBefore.
+  back: {
+    label: "Back",
+    className: "text-status-new",
+    hint: "A decision on this route has expired, or its ticket was closed, and the route is open.",
   },
   triaged: {
     label: "Triaged",
@@ -46,6 +52,12 @@ export const STATUS_META: Record<RouteStatus, { label: string; className: string
     hint: "A red-team or BAS run walked this route end to end. Not a model estimate - it was done.",
     glyph: "✓",
   },
+  // As strong as Proven, without its check mark: nobody has walked this one to its end.
+  partly: {
+    label: "Partly walked",
+    className: "text-slate-800",
+    hint: "A red-team or BAS run got part of the way along this route, and not to its end. The route's detail says who, and what they noted.",
+  },
   // Neutral, not green. Green reads as "defended", and a refuted route is not defended - a
   // tester failed to walk it, which is evidence against the engine's claim, no more.
   refuted: {
@@ -67,16 +79,30 @@ export const STATUS_META: Record<RouteStatus, { label: string; className: string
 // stores validation verdicts. The UI simply never showed them as a state, so the same
 // route looked identical whether it had been triaged an hour ago or never touched.
 //
-// The verdict outcome is read, not just its existence: "partial" counts as proven,
-// because a route an attacker got part way along is a route that works well enough to
-// matter, and treating it as unproven would be the flattering reading.
+// The verdict outcome is read, not just its existence: "partial" goes before the ticket and
+// the decision, as "confirmed" does, because a route an attacker got part way along works well
+// enough to matter. It is not called proven: that says that somebody walked all of it.
 export function routeStatus(path: AttackPath): RouteStatus {
   const outcome = path.validation?.outcome;
-  if (outcome === "confirmed" || outcome === "partial") return "proven";
+  if (outcome === "confirmed") return "proven";
+  if (outcome === "partial") return "partly";
   if (outcome === "refuted") return path.runtimeConfirmed || path.directAccess ? "conflict" : "refuted";
   if (path.ticket) return "fixing";
   if (path.suppressed || path.suppression) return "triaged";
-  return "new";
+  return decidedBefore(path).length > 0 ? "back" : "new";
+}
+
+// What was decided on a route and holds no longer, the latest first. Without it, a route that
+// comes back to the list reads as one that nobody has seen.
+export function decidedBefore({ lapsedSuppression: lapsed, closedTicket: closed }: AttackPath): { text: string; note?: string | null }[] {
+  const day = (at: string) => new Date(at).toLocaleDateString();
+  const past: { at: string; text: string; note?: string | null }[] = [];
+  if (lapsed?.expiresAt) {
+    const why = lapsed.reason.replace("-", " ");
+    past.push({ at: lapsed.expiresAt, text: `Suppression expired ${day(lapsed.expiresAt)} (${why}, ${lapsed.owner})`, note: lapsed.note });
+  }
+  if (closed?.closedAt) past.push({ at: closed.closedAt, text: `Ticket closed ${day(closed.closedAt)} (${closed.owner}), but the route is open` });
+  return past.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
 }
 
 // The list's shape: one group per sensitive asset, in the engine's order, and the routes a
@@ -119,17 +145,23 @@ export function groupByTarget(paths: AttackPath[]): { groups: TargetGroup[]; ref
   return { groups, refuted };
 }
 
-// Who recorded the verdict, for the briefing to say whether live traffic on a route is
-// an intruder or your own exercise.
-export function verdictSource(path: AttackPath): string | undefined {
-  return path.validation?.source || undefined;
-}
+// Why no step stands between an attacker and the asset of a direct-access path.
+export const nothingBetween = (path: Pick<AttackPath, "entry">): string =>
+  path.entry === "credential" ? "if its credentials leak" : "open to anyone";
 
 // routeLabel names a route in one line: "entry → target", or, for a sensitive asset
 // open to anyone - a direct-access path, the asset alone - the asset and why, since
 // "customer-exports → customer-exports" reads as a route from itself.
 export function routeLabel(path: AttackPath): string {
   const to = path.nodes[path.nodes.length - 1]?.name ?? "?";
-  if (path.directAccess) return `${to} (open to anyone)`;
+  if (path.directAccess) return `${to} (${nothingBetween(path)})`;
   return `${path.nodes[0]?.name ?? "?"} → ${to}`;
 }
+
+// Why a path is suppressed, as the list and the page of the path offer it.
+export const REASONS: { value: SuppressionReason; label: string; hint: string }[] = [
+  { value: "accept-risk", label: "Accept risk", hint: "A human accepts this exposure, eyes open." },
+  { value: "false-positive", label: "False positive", hint: "The path or correlation is not real." },
+  { value: "mitigating-control", label: "Mitigating control", hint: "A control outside the graph already blocks it." },
+  { value: "duplicate", label: "Duplicate", hint: "Tracked under another path or ticket." },
+];

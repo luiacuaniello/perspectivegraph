@@ -546,3 +546,93 @@ func TestTheLogSaysWhyATokenWasRefused(t *testing.T) {
 		t.Errorf("an expired token was logged: %q", got)
 	}
 }
+
+// heardFrom is a recorder that keeps the subject of every denial.
+type heardFrom struct {
+	audit.Nop
+	subjects []string
+}
+
+func (h *heardFrom) Record(_ context.Context, _, subject, _, _ string, _ map[string]any) {
+	h.subjects = append(h.subjects, subject)
+}
+
+// Every refusal was recorded as "unknown", also when the identity provider's signature said who
+// it was. A name that no signature vouches for is anybody's, and is not written down.
+func TestARefusalNamesWhomTheProviderVouchesFor(t *testing.T) {
+	idp := newTestIdP(t)
+	past := time.Now().Add(-time.Hour).Unix()
+	good := idp.token(nil)
+	for name, c := range map[string]struct {
+		token  string
+		tenant bool // several tenants are served
+		down   bool
+		want   string
+	}{
+		"no role":                  {token: idp.token(jwt.MapClaims{"role": nil}), want: "jwt:alice"},
+		"expired":                  {token: idp.token(jwt.MapClaims{"exp": past}), want: "jwt:alice"},
+		"for another application":  {token: idp.token(jwt.MapClaims{"aud": "account"}), want: "jwt:alice"},
+		"no tenant":                {token: good, tenant: true, want: "jwt:alice"},
+		"no name":                  {token: idp.token(jwt.MapClaims{"role": nil, "sub": nil}), want: "jwt:jwt"},
+		"signed by somebody else":  {token: newTestIdP(t).token(nil), want: "unknown"},
+		"a signature cut short":    {token: good[:len(good)-8] + "AAAAAAAA", want: "unknown"},
+		"the keys out of reach":    {token: good, down: true, want: "unknown"},
+		"not a token of any kind":  {token: "nope", want: "unknown"},
+		"no credential on the way": {want: "unknown"},
+	} {
+		idp.down.Store(c.down)
+		rec := &heardFrom{}
+		authn := NewJWTAuthenticator(JWTConfig{JWKSURL: idp.URL, Issuer: "https://idp.example", Audience: "perspectivegraph", RequireTenant: c.tenant})
+		w := httptest.NewRecorder()
+		RequireRole(Chain{NewTokenStore("s3cret:admin"), authn}, RoleViewer, rec, nil, nil, http.NotFoundHandler()).ServeHTTP(w, asking(c.token))
+		if w.Code == http.StatusNotFound || len(rec.subjects) != 1 || rec.subjects[0] != c.want {
+			t.Errorf("%s: answered %d, recorded %q, want one refusal of %q", name, w.Code, rec.subjects, c.want)
+		}
+	}
+}
+
+// Somebody who signed in and has no role is told so, and whoever set it up has to find out why:
+// the provider sends the role as a list, or the groups with another name, or nothing. The log
+// says what the token has in those places, and no value of it: they are about a person.
+func TestTheLogSaysWhyASignInHasNoRole(t *testing.T) {
+	var log bytes.Buffer
+	was := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	t.Cleanup(func() { slog.SetDefault(was) })
+	idp := newTestIdP(t)
+	for name, c := range map[string]struct {
+		cfg  JWTConfig
+		over jwt.MapClaims
+		want string
+	}{
+		"nothing": {over: jwt.MapClaims{"role": nil},
+			want: `role_claim=role role_claim_is="not in the token" groups_claim=groups groups_claim_is="not in the token" group_roles=0 claims="aud email exp iss sub"`},
+		"a list of roles": {cfg: JWTConfig{RoleClaim: "roles"}, over: jwt.MapClaims{"roles": []string{"Secret.Admin"}},
+			want: `role_claim=roles role_claim_is="a list of 1" groups_claim=groups groups_claim_is="not in the token" group_roles=0 claims="aud email exp iss role roles sub"`},
+		"a role and groups that say nothing here": {cfg: JWTConfig{GroupRoles: map[string]Role{"pg-admins": RoleAdmin}},
+			over: jwt.MapClaims{"role": "Secret.Admin", "groups": []string{"/pg-admins", "secret-team"}},
+			want: `role_claim=role role_claim_is=text groups_claim=groups groups_claim_is="a list of 2" group_roles=1 claims="aud email exp groups iss role sub"`},
+		"an object": {over: jwt.MapClaims{"role": map[string]any{"secret": true}},
+			want: `role_claim=role role_claim_is="neither text nor a list" `},
+	} {
+		c.cfg.JWKSURL, c.cfg.Issuer, c.cfg.Audience = idp.URL, "https://idp.example", "perspectivegraph"
+		c.over["email"] = "alice@secret.example"
+		authn, token := NewJWTAuthenticator(c.cfg), idp.token(c.over)
+		log.Reset()
+		for range 3 {
+			if p, ok := authn.Authenticate(asking(token)); !ok || p.Role != RoleNone {
+				t.Fatalf("%s: %+v, %v; want a sign-in without a role", name, p, ok)
+			}
+		}
+		if got := log.String(); strings.Count(got, "\n") != 1 || !strings.Contains(got, c.want) ||
+			strings.Contains(strings.ToLower(got), "secret") || strings.Contains(got, "alice") || strings.Contains(got, "/pg-") {
+			t.Errorf("%s, three times: the log has %q, want one line with %q and no value", name, got, c.want)
+		}
+	}
+
+	// A sign-in with a role is no news.
+	log.Reset()
+	if p, ok := idp.authn().Authenticate(asking(idp.token(nil))); !ok || p.Role != RoleViewer || log.Len() != 0 {
+		t.Errorf("a sign-in with a role: %+v, %v, the log has %q", p, ok, log.String())
+	}
+}

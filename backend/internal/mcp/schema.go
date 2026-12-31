@@ -47,6 +47,12 @@ const estimate = " A modelled estimate, not a measured rate: see get_score_trust
 // shown the mark presents as open work something an analyst has already decided about.
 const suppressedNote = "True when an analyst has triaged the route off the board (accepted risk, false positive). It still exists, but do not present it as open work."
 
+// A generated fix is a file, and not every file can be applied as it is.
+const (
+	completeNote = "True when the generated file does what the title says as it stands. It can still take away access that something needs. False for a draft: it closes nothing until somebody fills in what toFill lists, so say that with it."
+	toFillNote   = "What is missing from a draft, one short phrase each. Empty when the file is complete."
+)
+
 // routeSummary is the part of a route every listing tool returns.
 func routeSummary() map[string]any {
 	return map[string]any{
@@ -77,15 +83,19 @@ func postureOutput() map[string]any {
 			"runtimeConfirmed": count("Open routes with a recent runtime alert on them: an attack may be in progress."),
 			"kevOnPaths":       count("Distinct known-exploited vulnerabilities (CISA KEV) sitting on a route."),
 			"policyViolations": count("Violations of the policy invariants: rules the environment is never meant to break."),
+			"entryPoints":      count("Assets a route can start from: exposed to the internet, open to anyone, or with credentials assumed to have leaked. Missing from an engine before 1.45.0, as crownJewels and notAllClear are."),
+			"crownJewels":      count("Assets marked sensitive, whether or not a route reaches them."),
+			"notAllClear":      text("Why it is not an all-clear that activePaths is 0, as the end of a sentence: nothing was searched for, the analysis has not finished, or a sensitive asset can be reached all the same - from the internet directly, without any route, or, with a token limited to some applications, by a route that is not listed for it. Null when it is one, and while a route is open."),
 			"nodes":            count("Assets in the graph."),
 			"edges":            count("Relationships in the graph."),
 		}),
 		"riskSimulation": record("The environment's overall risk, simulated over every route at once.", map[string]any{
 			"anyCompromiseProbability": number("Probability that at least one sensitive asset is reached, 0-1." + estimate),
-			"sensitivityLow":           number("Low end of that probability when every hop is resampled within its uncertainty."),
+			"sensitivityLow":           number("Low end of that probability when every hop is resampled within its uncertainty. Null with a token limited to some applications."),
 			"sensitivityHigh":          number("High end of the same band."),
 			"crownJewels": list("The sensitive assets, each with the probability that an attacker reaches it.", record("", map[string]any{
-				"name":                  text("Asset name. Pass it to routes_to_target as `target`."),
+				"id":                    text("Node id. Pass it to routes_to_target as `target`: it is exact, and a name may belong to several assets."),
+				"name":                  text("Asset name."),
 				"label":                 text("Asset type, e.g. IAM_Role, Bucket, Database."),
 				"compromiseProbability": number("Probability this asset is reached, 0-1." + estimate),
 			})),
@@ -157,9 +167,11 @@ func explainPathOutput() map[string]any {
 	}))
 	route["remediations"] = list("Ways to close the route.", record("", map[string]any{
 		"title":     text("What to change, in a line."),
-		"kind":      text("The form the fix takes, e.g. terraform."),
+		"kind":      text("What the file is: k8s-networkpolicy, terraform, or shell (a script of aws or kubectl commands, for a person to run)."),
 		"rationale": text("Why this closes the route."),
 		"content":   text("The fix itself: the code or the policy to apply."),
+		"complete":  flag(completeNote),
+		"toFill":    list(toFillNote, text("")),
 		"cut": record("The relationship this fix removes; null when it removes none. Pass it to simulate_fix as one of `cuts` to see what the fix would do.", map[string]any{
 			"from": text("Node id the relationship starts at."),
 			"to":   text("Node id it ends at."),
@@ -192,14 +204,17 @@ func routesOutput() map[string]any {
 
 func fixesOutput() map[string]any {
 	return obj(map[string]any{
-		"remediationPlan": list("The changes, the one that removes the most risk first.", record("", map[string]any{
+		"remediationPlan": list("The changes, the one that touches the most risk first.", record("", map[string]any{
 			"title":       text("What to change, in a line."),
-			"kind":        text("The form the fix takes, e.g. terraform."),
+			"kind":        text("What the file is: k8s-networkpolicy, terraform, or shell (a script of aws or kubectl commands, for a person to run)."),
 			"filename":    text("A suggested file name for the fix."),
 			"rationale":   text("Why this change closes the routes it closes."),
-			"pathCount":   count("How many routes this change cuts."),
+			"complete":    flag(completeNote),
+			"toFill":      list(toFillNote, text("")),
+			"pathCount":   count("How many open routes this change cuts, those of a change above it left out. Another route between the same two assets can stay open: see openAfter."),
 			"riskCovered": number("The summed score of the routes it cuts."),
-			"coveragePct": number("That sum as a share of the risk on all routes, 0-1."),
+			"coveragePct": number("That sum as a share of the risk on all open routes, 0-1."),
+			"openAfter":   count("How many routes are left open once this change and every change above it are made; get_posture's activePaths is how many are open now. null when it was not counted: it is for the first ten changes."),
 		})),
 	})
 }
@@ -212,7 +227,7 @@ func simulateOutput() map[string]any {
 	}
 	return obj(map[string]any{
 		"whatIf": record("The same environment with the cuts applied, compared with it as it is.", map[string]any{
-			"removedEdges":  count("How many relationships the cuts matched. 0 means they matched nothing: check the node ids and the type."),
+			"removedEdges":  count("How many relationships the cuts matched. 0 means they matched nothing: check the node ids, the names and the type."),
 			"riskReduction": number("How much the probability that any sensitive asset is reached drops, 0-1. It stays 0 while one asset is still reached in every trial."),
 			"beforeRisk":    risk("as things are"),
 			"afterRisk":     risk("with the cuts applied"),

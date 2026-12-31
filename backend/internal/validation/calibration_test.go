@@ -3,6 +3,7 @@ package validation
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -236,12 +237,14 @@ func TestPerBasisRecalibrationBeatsGlobal(t *testing.T) {
 	if cal.BrierRecalibratedByBasis <= 0 {
 		t.Fatal("per-basis recalibration was not computed")
 	}
-	if cal.BrierRecalibratedByBasis >= cal.BrierRecalibrated-basisImprovementThreshold {
+	if cal.BrierRecalibratedByBasis >= cal.brierOneCurve-basisImprovementThreshold {
 		t.Errorf("per-basis Brier %.3f should beat the global %.3f by > %.2f (bias is provenance-structured)",
-			cal.BrierRecalibratedByBasis, cal.BrierRecalibrated, basisImprovementThreshold)
+			cal.BrierRecalibratedByBasis, cal.brierOneCurve, basisImprovementThreshold)
 	}
-	if !strings.Contains(cal.Diagnosis, "per-basis") {
-		t.Errorf("diagnosis = %q, want the per-basis recalibration recommendation", cal.Diagnosis)
+	// The advice comes with the two figures it rests on.
+	both := fmt.Sprintf("Brier %.3f with a curve per basis, %.3f with one for all", cal.BrierRecalibratedByBasis, cal.brierOneCurve)
+	if !strings.Contains(cal.Diagnosis, "per-basis") || !strings.Contains(cal.Diagnosis, both) {
+		t.Errorf("diagnosis = %q, want the per-basis recalibration recommendation and %q", cal.Diagnosis, both)
 	}
 	if len(cal.BasisSegments) != 2 {
 		t.Errorf("basis segments = %d, want 2 (epss, heuristic)", len(cal.BasisSegments))

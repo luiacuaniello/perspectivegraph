@@ -5,7 +5,6 @@
 package graph
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -512,9 +511,9 @@ func ApplyEvent(ctx context.Context, s Store, ev ontology.Event) error {
 	// one IS worth redelivering - the node it waits for is still arriving.
 	dropped := map[string]bool{}
 	proposal := ev.CarriesPRContext() && !ev.Merged
-	number := "" // of the pull request, which not every node of its report carries
+	var of change // the pull request, which not every node of its report carries
 	for _, n := range ev.Nodes {
-		number = cmp.Or(number, changeNumber(n.Properties))
+		of = of.or(changeOf(n.Properties))
 	}
 	nodes := make([]ontology.Node, 0, len(ev.Nodes))
 	for _, n := range ev.Nodes {
@@ -525,7 +524,7 @@ func ApplyEvent(ctx context.Context, s Store, ev ontology.Event) error {
 			continue
 		}
 		n.Properties = withLastSeen(n.Properties, ts)
-		claim(n.Properties, ev.Source, number, proposal, ev.Merged)
+		claim(n.Properties, ev.Source, of, proposal, ev.Merged)
 		dateAlert(n.Properties, received)
 		nodes = append(nodes, n)
 	}

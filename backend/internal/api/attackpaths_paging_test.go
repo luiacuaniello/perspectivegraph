@@ -9,6 +9,8 @@ import (
 	"github.com/luiacuaniello/perspectivegraph/internal/analyzer"
 	"github.com/luiacuaniello/perspectivegraph/internal/graph"
 	"github.com/luiacuaniello/perspectivegraph/internal/graph/memory"
+	"github.com/luiacuaniello/perspectivegraph/internal/policy"
+	"github.com/luiacuaniello/perspectivegraph/internal/suppress"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
 
@@ -41,7 +43,7 @@ func estateAPI(t *testing.T, routes int, build func(node func(ontology.Node), ex
 
 	runCtx, stop := context.WithCancel(ctx)
 	t.Cleanup(stop)
-	svc := analyzer.NewService(mgr, 5*time.Millisecond, nil)
+	svc := analyzer.NewService(mgr, 5*time.Millisecond, nil).WithPolicy(policy.NewEngine(policy.Builtins()...))
 	go func() { _ = svc.Run(runCtx) }()
 	deadline := time.Now().Add(10 * time.Second)
 	for len(svc.Latest(graph.DefaultTenant)) < routes {
@@ -143,5 +145,48 @@ func TestAttackPathsOffsetCountsWithinTheApplication(t *testing.T) {
 	got := pathIDs(t, a, `app: "payments-api", limit: 2, offset: 2`)
 	if fmt.Sprint(got) != fmt.Sprint(scoped[2:4]) {
 		t.Errorf("the second page of payments-api's routes is %v, want %v", got, scoped[2:4])
+	}
+}
+
+// A path taken off the board must not use up the page. The paths people decide on are the
+// first ones, so with both kinds in one window each decision left a page shorter, until it
+// showed none while hundreds were open below it.
+func TestAttackPathsPageCountsOpenPathsOnly(t *testing.T) {
+	a := fanInAPI(t, 5)
+	all := pathIDs(t, a, "")
+	for _, id := range all[:3] {
+		if _, err := a.suppress.Put(context.Background(), suppress.Record{
+			Tenant: graph.DefaultTenant, PathID: id, Reason: suppress.ReasonAcceptRisk, Owner: "secops",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for args, want := range map[string][]string{
+		"suppressed: false":                     all[3:],
+		"suppressed: false, limit: 1":           all[3:4],
+		"suppressed: true":                      all[:3],
+		"suppressed: true, offset: 2":           all[2:3],
+		"":                                      all,
+		`app: "payments-api", suppressed: true`: all[1:3], // the first is edge-team's
+	} {
+		if got := pathIDs(t, a, args); fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Errorf("attackPaths(%s) = %v, want %v", args, got, want)
+		}
+	}
+}
+
+// A link names a path, not its place: the last of the ranking is found as the first is.
+func TestAttackPathsFindsOnePathByID(t *testing.T) {
+	a := fanInAPI(t, 5)
+	all := pathIDs(t, a, "")
+	for _, id := range all {
+		if got := pathIDs(t, a, fmt.Sprintf("id: %q", id)); len(got) != 1 || got[0] != id {
+			t.Errorf("attackPaths(id: %q) = %v, want that path alone", id, got)
+		}
+	}
+	for _, args := range []string{`id: "ap-gone"`, `id: ""`, fmt.Sprintf(`app: "payments-api", id: %q`, all[0])} {
+		if got := pathIDs(t, a, args); len(got) != 0 {
+			t.Errorf("attackPaths(%s) = %v, want none", args, got)
+		}
 	}
 }

@@ -208,6 +208,9 @@ func TestUnresolvedBoundaryIsReportedUnverified(t *testing.T) {
 	if e.Properties[propBoundaryUnresolved] != true {
 		t.Errorf("the edge must carry %s so the claim cannot be quoted as verified", propBoundaryUnresolved)
 	}
+	if got, _ := e.Properties[ontology.PropUnverified].(string); !strings.HasPrefix(got, "its permissions boundary was not in the input") {
+		t.Errorf("what is open about the edge reads %q", got)
+	}
 	if nodes["bounded"].Properties[propBoundaryUnresolved] != true {
 		t.Errorf("the node must carry %s too", propBoundaryUnresolved)
 	}
@@ -242,6 +245,10 @@ func TestResolvedBoundaryOnASurvivingEscalationIsEvidence(t *testing.T) {
 	}
 	if e.Properties[propBoundaryUnresolved] == true {
 		t.Error("the boundary was resolved; it must not be reported unresolved")
+	}
+	// Written, and empty: the store keeps the mark of an earlier report otherwise.
+	if got, ok := e.Properties[ontology.PropUnverified]; !ok || got != "" {
+		t.Errorf("nothing is open about this edge, and its mark is %v", got)
 	}
 }
 

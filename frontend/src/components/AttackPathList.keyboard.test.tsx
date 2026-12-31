@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import AttackPathList from "./AttackPathList";
 import { createSuppression, createTicket, type AttackPath } from "../api/client";
 import { READ_ONLY_REASON, ReadOnlyContext } from "../auth/readOnly";
+import { asset } from "../test/asset";
 
 vi.mock("../api/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../api/client")>()),
@@ -17,8 +18,8 @@ const route = (id: string, target: string, priority: number): AttackPath => ({
   priorityLabel: "P1",
   runtimeConfirmed: false,
   nodes: [
-    { id: `${id}-lb`, label: "LoadBalancer", name: "edge-alb", properties: {} },
-    { id: `${id}-t`, label: "IAM_Role", name: target, properties: {} },
+    asset({ id: `${id}-lb`, label: "LoadBalancer", name: "edge-alb" }),
+    asset({ id: `${id}-t`, label: "IAM_Role", name: target }),
   ],
   steps: [{ edgeType: "EXPOSES", from: `${id}-lb`, to: `${id}-t`, probability: 0.5 }],
   remediations: [],
@@ -102,11 +103,68 @@ describe("AttackPathList from the keyboard", () => {
   });
 
   it("puts the focus on the options, not on the first of them", () => {
-    localStorage.setItem("pg-owner", "dana");
+    localStorage.setItem("pg-decided-by", "dana");
     const { container } = render(<AttackPathList paths={paths} selectedId="first" onSelect={() => {}} />);
     fireEvent.keyDown(window, { key: "t" });
     const group = within(line(container, "first").parentElement!).getByRole("group", { name: /^Triage/ });
     expect(group).toHaveFocus();
+  });
+
+  // The letters go where the focus is, one by one, as from a keyboard.
+  const type = (text: string) => {
+    for (const key of text) {
+      const at = document.activeElement ?? document.body;
+      fireEvent.keyDown(at, { key });
+      if (at instanceof HTMLInputElement) fireEvent.change(at, { target: { value: at.value + key } });
+    }
+  };
+
+  it("keeps the whole name that is typed, and says how long the decision holds", async () => {
+    vi.mocked(createSuppression).mockResolvedValue({} as never);
+    const { container } = render(<AttackPathList paths={paths} selectedId="first" onSelect={() => {}} />);
+    const row = (id: string) => within(line(container, id).parentElement!);
+    fireEvent.click(row("second").getByRole("button", { name: "Triage" }));
+    type("stan");
+    expect(screen.getAllByRole("group")).toHaveLength(1); // no letter opened the selected line's
+    expect(row("second").getByText("for 30 days:")).toBeInTheDocument();
+    fireEvent.click(row("second").getByRole("button", { name: "Accept risk" }));
+    await vi.waitFor(() => expect(screen.queryByRole("group")).not.toBeInTheDocument());
+    expect(createSuppression).toHaveBeenCalledWith({ pathId: "second", reason: "accept-risk", owner: "stan", ttlDays: 30 });
+
+    // The next one does not ask, shows the name, and takes another.
+    fireEvent.click(row("first").getByRole("button", { name: "Triage" }));
+    const field = row("first").getByLabelText("Who is accepting this");
+    expect(field).toHaveValue("stan");
+    fireEvent.change(field, { target: { value: "ana" } });
+    fireEvent.click(row("first").getByRole("button", { name: "Duplicate" }));
+    await vi.waitFor(() => expect(createSuppression).toHaveBeenLastCalledWith(expect.objectContaining({ owner: "ana" })));
+  });
+
+  it("does not accept a risk in the name of who got the last ticket", async () => {
+    vi.mocked(createTicket).mockResolvedValue({ owner: "bob" } as never);
+    const { container } = render(<AttackPathList paths={paths} selectedId="first" onSelect={() => {}} />);
+    const row = within(line(container, "first").parentElement!);
+    fireEvent.keyDown(window, { key: "a" });
+    type("bob");
+    fireEvent.click(row.getByRole("button", { name: "Open" }));
+    await vi.waitFor(() => expect(screen.queryByRole("group")).not.toBeInTheDocument());
+    expect(createTicket).toHaveBeenCalledWith(expect.objectContaining({ owner: "bob" }));
+
+    fireEvent.keyDown(window, { key: "t" });
+    expect(row.getByLabelText("Who is accepting this")).toHaveValue("");
+    fireEvent.click(row.getByRole("button", { name: "Accept risk" }));
+    expect(createSuppression).not.toHaveBeenCalled();
+    expect(row.getByText(/who is accepting this\?/)).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "a" });
+    expect(row.getByLabelText("Ticket owner")).toHaveValue("bob");
+  });
+
+  it("works in a browser that keeps nothing", () => {
+    vi.stubGlobal("localStorage", undefined);
+    const { container } = render(<AttackPathList paths={paths} selectedId="first" onSelect={() => {}} />);
+    fireEvent.keyDown(window, { key: "t" });
+    expect(within(line(container, "first").parentElement!).getByLabelText("Who is accepting this")).toHaveFocus();
   });
 
   it("offers no actions to a read-only session", () => {

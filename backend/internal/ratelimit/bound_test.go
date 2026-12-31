@@ -14,7 +14,7 @@ func TestClientTableIsBoundedUnderIPFlood(t *testing.T) {
 	l := New(100, 10).WithMaxClients(500)
 
 	for i := 0; i < 100_000; i++ {
-		l.allow(fmt.Sprintf("2001:db8::%x", i))
+		l.spend(fmt.Sprintf("2001:db8::%x", i))
 	}
 
 	if got := l.TrackedClients(); got > 500 {
@@ -28,18 +28,18 @@ func TestKnownClientsKeepTheirOwnBudget(t *testing.T) {
 	l := New(1, 5).WithMaxClients(10)
 
 	for i := 0; i < 5; i++ {
-		if !l.allow("10.0.0.1") {
+		if l.spend("10.0.0.1") != 0 {
 			t.Fatalf("burst request %d denied to a known client", i)
 		}
 	}
-	if l.allow("10.0.0.1") {
+	if l.spend("10.0.0.1") == 0 {
 		t.Error("a known client was served past its burst")
 	}
 
 	for i := 0; i < 1000; i++ { // flood past the cap
-		l.allow(fmt.Sprintf("10.9.%d.%d", i/256, i%256))
+		l.spend(fmt.Sprintf("10.9.%d.%d", i/256, i%256))
 	}
-	if l.allow("10.0.0.1") {
+	if l.spend("10.0.0.1") == 0 {
 		t.Error("the flood refilled a known client's bucket")
 	}
 }
@@ -51,12 +51,12 @@ func TestKnownClientsKeepTheirOwnBudget(t *testing.T) {
 func TestOverflowTrafficIsStillLimited(t *testing.T) {
 	l := New(1, 3).WithMaxClients(2)
 
-	l.allow("known-1")
-	l.allow("known-2")
+	l.spend("known-1")
+	l.spend("known-2")
 
 	allowed := 0
 	for i := 0; i < 500; i++ {
-		if l.allow(fmt.Sprintf("flood-%d", i)) {
+		if l.spend(fmt.Sprintf("flood-%d", i)) == 0 {
 			allowed++
 		}
 	}

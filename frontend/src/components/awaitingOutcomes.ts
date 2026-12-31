@@ -16,12 +16,14 @@ export interface Prediction {
   // access with no hops) is drawn as a point.
   low: number;
   high: number;
-  // At least one hop rests on observed evidence rather than an estimate.
+  // At least one hop rests on evidence (KEV, EPSS, a runtime alert) rather than an estimate.
   evidenced: boolean;
 }
 
+// A suppressed route waits for nothing: somebody has decided on it.
 export function predictions(paths: AttackPath[]): Prediction[] {
   return paths
+    .filter((path) => !path.suppressed)
     .map((path) => {
       const score = path.score;
       const low = Math.min(score, path.scoreCiLow ?? score);

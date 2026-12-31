@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -16,8 +19,8 @@ import (
 // mockGH is a tiny stand-in for the GitHub issues-comments API.
 type mockGH struct {
 	mu                   sync.Mutex
-	comments             []ghComment
-	nextID               int64
+	comments             []ghComment // the id is the place, from 1
+	hidden               int64       // one that is not shown
 	gets, posts, patches int
 }
 
@@ -28,13 +31,20 @@ func (m *mockGH) handler() http.Handler {
 		switch {
 		case r.Method == http.MethodGet && strings.HasSuffix(strings.Split(r.URL.Path, "?")[0], "/comments"):
 			m.gets++
-			_ = json.NewEncoder(w).Encode(m.comments)
+			page, next := cutPage(slices.Clone(m.comments), r)
+			if len(page) < len(m.comments) { // no links where one page has them all
+				links := `<https://api.github.com/comments?page=1>; rel="first"`
+				if next != "" {
+					links += `, <https://api.github.com/comments?page=` + next + `>; rel="next"`
+				}
+				w.Header().Set("Link", links)
+			}
+			_ = json.NewEncoder(w).Encode(slices.DeleteFunc(page, func(c ghComment) bool { return c.ID == m.hidden }))
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/comments"):
 			m.posts++
 			var in map[string]string
 			_ = json.NewDecoder(r.Body).Decode(&in)
-			m.nextID++
-			c := ghComment{ID: m.nextID, Body: in["body"]}
+			c := ghComment{ID: int64(len(m.comments) + 1), Body: in["body"]}
 			m.comments = append(m.comments, c)
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(c)
@@ -42,12 +52,10 @@ func (m *mockGH) handler() http.Handler {
 			m.patches++
 			var in map[string]string
 			_ = json.NewDecoder(r.Body).Decode(&in)
-			// last path segment is the comment id; just update the only comment
-			for i := range m.comments {
-				m.comments[i].Body = in["body"]
-			}
+			id, _ := strconv.Atoi(path.Base(r.URL.Path))
+			m.comments[id-1].Body = in["body"]
 			w.WriteHeader(http.StatusOK)
-			_ = json.NewEncoder(w).Encode(m.comments[0])
+			_ = json.NewEncoder(w).Encode(m.comments[id-1])
 		default:
 			http.Error(w, "unexpected "+r.Method+" "+r.URL.Path, http.StatusTeapot)
 		}
@@ -86,7 +94,7 @@ func TestGitHubCommenterCreateDedupUpdate(t *testing.T) {
 	path := samplePath(0.58)
 
 	// 1. First pass → one comment created.
-	c.OnCriticalPaths(ctx, "default", []analyzer.AttackPath{path})
+	c.pass(ctx, "default", []analyzer.AttackPath{path})
 	if mock.posts != 1 {
 		t.Fatalf("expected 1 POST, got %d", mock.posts)
 	}
@@ -101,7 +109,7 @@ func TestGitHubCommenterCreateDedupUpdate(t *testing.T) {
 	}
 
 	// 2. Same path again → in-memory dedup skips the API entirely.
-	c.OnCriticalPaths(ctx, "default", []analyzer.AttackPath{path})
+	c.pass(ctx, "default", []analyzer.AttackPath{path})
 	if mock.posts != 1 || mock.gets != 1 {
 		t.Errorf("identical pass should hit no API: posts=%d gets=%d", mock.posts, mock.gets)
 	}
@@ -109,7 +117,7 @@ func TestGitHubCommenterCreateDedupUpdate(t *testing.T) {
 	// 3. A fresh commenter (cold cache) with a changed body must UPDATE the
 	//    existing comment (found by marker), not create a new one.
 	c2 := NewGitHubCommenter(GitHubConfig{Token: "test-token", BaseURL: srv.URL, Allow: mustAllow(t, "acme/*")})
-	c2.OnCriticalPaths(ctx, "default", []analyzer.AttackPath{samplePath(0.42)})
+	c2.pass(ctx, "default", []analyzer.AttackPath{samplePath(0.42)})
 	if mock.posts != 1 {
 		t.Errorf("expected no new POST, got posts=%d", mock.posts)
 	}
@@ -124,6 +132,32 @@ func TestGitHubCommenterCreateDedupUpdate(t *testing.T) {
 	}
 }
 
+// A page can be short though another follows, and one page can be full with none after it.
+func TestGitHubCommentsAreFoundOnEveryPage(t *testing.T) {
+	for _, tc := range []struct {
+		what     string
+		comments int
+		hidden   int64
+	}{
+		{"one is not shown", 130, 11},
+		{"the first page is full", 100, 0},
+	} {
+		mock := &mockGH{hidden: tc.hidden}
+		for i := range tc.comments {
+			mock.comments = append(mock.comments, ghComment{ID: int64(i + 1), Body: "a comment"})
+		}
+		srv := httptest.NewServer(mock.handler())
+		for _, score := range []float64{0.9, 0.8, 0.7} {
+			c := NewGitHubCommenter(GitHubConfig{Token: "test-token", BaseURL: srv.URL, Allow: mustAllow(t, "acme/*")})
+			c.pass(context.Background(), "default", []analyzer.AttackPath{samplePath(score)})
+		}
+		if mock.posts != 1 || mock.patches != 2 {
+			t.Errorf("%s: %d comments made and %d written again, want 1 and 2", tc.what, mock.posts, mock.patches)
+		}
+		srv.Close()
+	}
+}
+
 func TestGitHubCommenterSkipsWhenNoPRContext(t *testing.T) {
 	mock := &mockGH{}
 	srv := httptest.NewServer(mock.handler())
@@ -133,7 +167,7 @@ func TestGitHubCommenterSkipsWhenNoPRContext(t *testing.T) {
 	path := samplePath(0.58)
 	path.Nodes[1].Properties = nil // strip PR context from the image node
 
-	c.OnCriticalPaths(context.Background(), "default", []analyzer.AttackPath{path})
+	c.pass(context.Background(), "default", []analyzer.AttackPath{path})
 	if mock.posts != 0 || mock.gets != 0 {
 		t.Errorf("no PR context should mean no API calls: posts=%d gets=%d", mock.posts, mock.gets)
 	}

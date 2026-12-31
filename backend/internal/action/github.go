@@ -64,38 +64,33 @@ func githubHeaders(token string) map[string]string {
 	}
 }
 
-// find pages through every comment on the PR looking for the marker: stopping
-// at the first page would re-create (duplicate) the comment on busy PRs where
-// the marker sits beyond the first 100.
-func (g *githubPoster) find(ctx context.Context, ref prRef, marker string) (string, error) {
+// list pages through every comment on the PR: stopping at the first page would
+// re-create (duplicate) the comment on busy PRs where the marker sits beyond the
+// first 100.
+func (g *githubPoster) list(ctx context.Context, ref prRef, each func(commentID, body string)) error {
 	owner, repo, ok := splitSlug(ref.slug)
 	if !ok {
-		return "", fmt.Errorf("invalid github slug %q", ref.slug)
+		return fmt.Errorf("invalid github slug %q", ref.slug)
 	}
-	for page := 1; page <= maxCommentPages; page++ {
-		url := fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments?per_page=100&page=%d",
-			g.cfg.BaseURL, neturl.PathEscape(owner), neturl.PathEscape(repo), ref.number, page)
-		var comments []ghComment
-		if err := requestJSON(ctx, g.http, http.MethodGet, url, g.headers(), nil, &comments); err != nil {
-			return "", err
-		}
-		for _, c := range comments {
-			if strings.Contains(c.Body, marker) {
-				return strconv.FormatInt(c.ID, 10), nil
+	url := fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments?per_page=100",
+		g.cfg.BaseURL, neturl.PathEscape(owner), neturl.PathEscape(repo), ref.number)
+	return pages(ctx, g.http, url, g.headers(),
+		func(h http.Header, comments int) bool {
+			if links := h.Get("Link"); links != "" {
+				return strings.Contains(links, `rel="next"`)
 			}
-		}
-		if len(comments) < 100 {
-			break // last page
-		}
-	}
-	return "", nil
+			return comments == 100 // there are no links where one page has them all
+		},
+		func(c ghComment) { each(strconv.FormatInt(c.ID, 10), c.Body) })
 }
 
-func (g *githubPoster) create(ctx context.Context, ref prRef, body string) error {
+func (g *githubPoster) create(ctx context.Context, ref prRef, body string) (string, error) {
 	owner, repo, _ := splitSlug(ref.slug)
 	url := fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments",
 		g.cfg.BaseURL, neturl.PathEscape(owner), neturl.PathEscape(repo), ref.number)
-	return requestJSON(ctx, g.http, http.MethodPost, url, g.headers(), map[string]string{"body": body}, nil)
+	var made ghComment
+	err := requestJSON(ctx, g.http, http.MethodPost, url, g.headers(), map[string]string{"body": body}, &made)
+	return strconv.FormatInt(made.ID, 10), err
 }
 
 func (g *githubPoster) update(ctx context.Context, ref prRef, commentID, body string) error {

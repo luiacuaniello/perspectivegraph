@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/ingestion"
+	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
 
 // endsAt is what a plan is read for - a request to the gate - when its deadline passes
@@ -199,4 +200,19 @@ func blockPerRoute(t *testing.T, n int) []byte {
 		root.declare("aws_apigatewayv2_route", rt, map[string]any{"target": map[string]any{"references": refsTo("aws_apigatewayv2_integration", g)}})
 	}
 	return testPlanJSON(t, root, "", planParts{})
+}
+
+// What the verdict was decided on is no part of it: a plan that brings a network ACL into view,
+// and opens nothing, has not changed what the internet reaches.
+func TestReadingMoreOfTheNetworkIsNoOtherExposure(t *testing.T) {
+	vm := func(ports, basis string) []ontology.Event {
+		return []ontology.Event{{Nodes: []ontology.Node{{ID: "vm", Properties: map[string]any{
+			ontology.PropNetworkExposed: true, "exposed_ports": ports, ontology.PropExposureBasis: basis}}}}}
+	}
+	if got := changedNodes(vm("tcp/443", "security groups"), vm("tcp/443", "security groups, network ACL")); len(got) != 0 {
+		t.Errorf("the same exposure counts as another one: %v", got)
+	}
+	if got := changedNodes(vm("tcp/443", "security groups"), vm("tcp/22, tcp/443", "security groups")); !got["vm"] {
+		t.Error("a port that opened does not count")
+	}
 }

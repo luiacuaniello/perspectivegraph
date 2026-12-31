@@ -76,9 +76,9 @@ func TestAHiddenPathStaysOpenWithItsAge(t *testing.T) {
 		}
 		get := func(id string) PathRecord {
 			t.Helper()
-			rec, ok := s.Get(tenant, id)
-			if !ok {
-				t.Fatalf("no record of %s", id)
+			rec, ok, err := s.Get(tenant, id)
+			if !ok || err != nil {
+				t.Fatalf("no record of %s: %v", id, err)
 			}
 			return rec
 		}
@@ -130,7 +130,7 @@ func TestAPathListedForADecisionIsNotInTheTrend(t *testing.T) {
 	onBothBackends(t, func(t *testing.T, s Temporal, now *time.Time) {
 		const tenant = "acme"
 		s.ObservePass(tenant, []Observation{{ID: "a"}, {ID: "b", Beside: true}}, 30)
-		if rec, ok := s.Get(tenant, "b"); !ok || !rec.Open || !rec.FirstSeen.Equal(*now) {
+		if rec, ok, _ := s.Get(tenant, "b"); !ok || !rec.Open || !rec.FirstSeen.Equal(*now) {
 			t.Errorf("the record of the path is %+v (%v), want it open since %v", rec, ok, *now)
 		}
 		if st := s.Stats(tenant); st.OpenPaths != 2 {
@@ -138,6 +138,103 @@ func TestAPathListedForADecisionIsNotInTheTrend(t *testing.T) {
 		}
 		if trend := s.Trend(tenant, 0); len(trend) != 1 || trend[0].CriticalPaths != 1 {
 			t.Errorf("the trend is %+v, want 1 path in its one point", trend)
+		}
+	})
+}
+
+// A pass is recorded before its simulation, which can take minutes. The trend has no point for it
+// until its risk is known: one that carried another pass's would show a risk that never was.
+func TestAPassIsRecordedBeforeItsRiskIsKnown(t *testing.T) {
+	onBothBackends(t, func(t *testing.T, s Temporal, now *time.Time) {
+		const tenant = "acme"
+		if err := s.ObservePass(tenant, obs("a"), RiskLater); err != nil {
+			t.Fatal(err)
+		}
+		if rec, ok, err := s.Get(tenant, "a"); err != nil || !ok || !rec.Open || !rec.FirstSeen.Equal(*now) {
+			t.Errorf("the record of the path is %+v (%v, %v), want it open since %v", rec, ok, err, *now)
+		}
+		if trend := s.Trend(tenant, 0); len(trend) != 0 {
+			t.Errorf("the trend is %+v before the risk is known, want no point", trend)
+		}
+		*now = now.Add(5 * time.Minute)
+		s.SampleTrend(tenant, 1, 40)
+		if trend := s.Trend(tenant, 0); len(trend) != 1 || trend[0].CriticalPaths != 1 || trend[0].RiskPct != 40 {
+			t.Errorf("the trend is %+v, want 1 path at 40%% in its one point", trend)
+		}
+	})
+}
+
+// Where no path is open, a pass found none or there was no pass yet: the paths of the next one are news
+// after the first, and none after the second. The trend cannot tell the two apart. It has points of
+// passes that were not recorded, and forgets the oldest.
+func TestATenantIsKnownFromItsFirstPassOn(t *testing.T) {
+	onBothBackends(t, func(t *testing.T, s Temporal, _ *time.Time) {
+		known := func(when, tenant string, want bool) {
+			t.Helper()
+			if got, err := s.Known(tenant); err != nil || got != want {
+				t.Errorf("%s: %q is known: %v (%v), want %v", when, tenant, got, err, want)
+			}
+		}
+		known("nothing recorded", "acme", false)
+		s.SampleTrend("acme", 3, 40)
+		s.SampleCalibration("acme", 0.2, 0.1, 5)
+		known("a point of the trends alone", "acme", false)
+		s = restarted(t, s)
+		known("and after a restart", "acme", false)
+		if err := s.ObservePass("acme", nil, RiskLater); err != nil {
+			t.Fatal(err)
+		}
+		known("a pass that found no path", "acme", true)
+		known("the pass of another tenant", "globex", false)
+		if err := s.ObservePass("", obs("a"), RiskLater); err != nil {
+			t.Fatal(err)
+		}
+		known("the default tenant", "default", true)
+		s = restarted(t, s)
+		known("a restart after the pass", "acme", true)
+		known("and the other tenant", "globex", false)
+	})
+}
+
+// The record of a path says whether it was suppressed or refuted when a pass last listed it. Hidden, it
+// keeps that; closed, it says nothing.
+func TestAnOpenPathIsRecordedAsDecidedOn(t *testing.T) {
+	onBothBackends(t, func(t *testing.T, s Temporal, now *time.Time) {
+		pass := func(when, want string, open ...Observation) {
+			t.Helper()
+			*now = now.Add(time.Hour)
+			if err := s.ObservePass("acme", open, RiskLater); err != nil {
+				t.Fatal(err)
+			}
+			s = restarted(t, s)
+			recs, err := s.Open("acme")
+			if err != nil {
+				t.Fatal(err)
+			}
+			listed, got := Listed(recs), ""
+			for _, rec := range recs {
+				got += rec.ID
+				if rec.Decided {
+					got += " decided"
+				}
+				if !slices.ContainsFunc(listed, func(l PathRecord) bool { return l.ID == rec.ID }) {
+					got += " hidden"
+				}
+				got += ", "
+			}
+			if got != want {
+				t.Errorf("%s: open are %q, want %q", when, got, want)
+			}
+		}
+		a, b, hiddenA := Observation{ID: "a", Decided: true}, Observation{ID: "b", Beside: true}, Observation{ID: "a", Hidden: true}
+		pass("a is suppressed, and b behind it is not", "a decided, b, ", a, b)
+		pass("c hides a", "a decided hidden, c, ", hiddenA, Observation{ID: "c"})
+		pass("a is back", "a decided, ", a)
+		pass("the suppression ended", "a, ", Observation{ID: "a"})
+		pass("a is suppressed again, and named twice", "a decided, ", Observation{ID: "a"}, a)
+		pass("a is closed", "")
+		if rec, ok, err := s.Get("acme", "a"); !ok || err != nil || rec.Decided {
+			t.Errorf("the closed path is %+v (%v, %v), want it recorded and not as decided on", rec, ok, err)
 		}
 	})
 }
@@ -186,11 +283,11 @@ func TestAClockThatIsSetBack(t *testing.T) {
 			s.SampleCalibration(tenant, 0.2, 0.1, 5)
 			s.ObservePass(tenant, o, 50)
 		}
-		a, b, hidden := Observation{ID: "a"}, Observation{ID: "b"}, Observation{ID: "c", Hidden: true}
+		a, b, c, hidden := Observation{ID: "a"}, Observation{ID: "b"}, Observation{ID: "c", Decided: true}, Observation{ID: "c", Hidden: true}
 		start := *now
-		later(0, a, Observation{ID: "c"})
-		later(10*time.Hour, a, Observation{ID: "c"})
-		later(2*time.Minute, a, b, Observation{ID: "c"})
+		later(0, a, c)
+		later(10*time.Hour, a, c)
+		later(2*time.Minute, a, b, c)
 		later(2*time.Minute, a, b, hidden)
 
 		later(-time.Hour, a, b, hidden)
@@ -201,6 +298,9 @@ func TestAClockThatIsSetBack(t *testing.T) {
 		if st := s.Stats(tenant); st.OpenPaths != 2 || st.OldestOpenSince == nil || !st.OldestOpenSince.Equal(start) {
 			t.Errorf("with the clock right again: %+v, want the 2 paths listed, and the oldest open since %v", st, start)
 		}
+		if rec, _, err := s.Get(tenant, "c"); err != nil || !rec.Open || !rec.Decided || rec.LastSeen.After(back) {
+			t.Errorf("the hidden path is %+v (%v), want it open, decided on as when it was listed, and not seen later than now", rec, err)
+		}
 		trend, calibration := s.Trend(tenant, 0), s.CalibrationTrend(tenant, 0)
 		if len(trend) != 12 || !trend[1].At.Equal(back) || !trend[11].At.Equal(*now) {
 			t.Errorf("the trend is %+v, want its first point, none that lies ahead, and one for each of the 11 passes since the clock was set", trend)
@@ -210,7 +310,7 @@ func TestAClockThatIsSetBack(t *testing.T) {
 		}
 
 		later(2*time.Minute, a, hidden)
-		rec, _ := s.Get(tenant, "b")
+		rec, _, _ := s.Get(tenant, "b")
 		if rec.ResolvedAt == nil || rec.ResolvedAt.Before(rec.FirstSeen) || rec.LastSeen.Before(rec.FirstSeen) {
 			t.Fatalf("the path opened by the fast clock and closed by the right one is %+v, want it resolved after it was seen, and seen after it was opened", rec)
 		}
@@ -241,7 +341,7 @@ func TestAClockThatIsNotSetYet(t *testing.T) {
 		s.ObservePass(tenant, obs("a"), 50)
 		s.SampleCalibration(tenant, 0.2, 0.1, 7)
 
-		if rec, _ := s.Get(tenant, "a"); !rec.Open || !rec.FirstSeen.Equal(start) || !rec.LastSeen.Equal(*now) {
+		if rec, _, _ := s.Get(tenant, "a"); !rec.Open || !rec.FirstSeen.Equal(start) || !rec.LastSeen.Equal(*now) {
 			t.Errorf("the open path is %+v, want it open since %v and seen now", rec, start)
 		}
 		if st := s.Stats(tenant); st.ResolvedPaths != 1 || st.MTTRSeconds != 0 || st.OpenPaths != 1 {
@@ -273,7 +373,7 @@ func TestOnlyTheLastClosedPathsAreKept(t *testing.T) {
 			t.Helper()
 			got := ""
 			for _, id := range strings.Split("abcdefgh", "") {
-				if _, ok := s.Get(tenant, id); ok {
+				if _, ok, _ := s.Get(tenant, id); ok {
 					got += id
 				}
 			}
@@ -294,7 +394,7 @@ func TestOnlyTheLastClosedPathsAreKept(t *testing.T) {
 		s.ObservePass(tenant, obs("b", "d", "g", "h"), 10)
 		kept("b and d are back", "bcdefgh")
 		for id, reopens := range map[string]int{"b": 0, "d": 1} {
-			if rec, _ := s.Get(tenant, id); !rec.Open || rec.Reopens != reopens {
+			if rec, _, _ := s.Get(tenant, id); !rec.Open || rec.Reopens != reopens {
 				t.Errorf("%s is back with the record %+v, want it open and reopened %d times", id, rec, reopens)
 			}
 		}

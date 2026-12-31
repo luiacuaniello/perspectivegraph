@@ -159,7 +159,10 @@ func (c Chain) Authenticate(r *http.Request) (Principal, bool) {
 	return p, ok
 }
 
+// resolve gives a refused request a Principal too, with nothing but the subject, when an identity
+// provider's signature says who is asking.
 func (c Chain) resolve(r *http.Request) (Principal, refusal, bool) {
+	var who Principal
 	why := refusedUnknown
 	for _, a := range c {
 		if a == nil || !a.Enabled() {
@@ -172,8 +175,11 @@ func (c Chain) resolve(r *http.Request) (Principal, refusal, bool) {
 		if w != refusedUnknown {
 			why = w
 		}
+		if p.Subject != "" {
+			who.Subject = p.Subject
+		}
 	}
-	return Principal{}, why, false
+	return who, why, false
 }
 
 // refusal is why a presented credential was not accepted. Only refusedUnknown looks like
@@ -404,7 +410,11 @@ func RequireRole(authn Authenticator, min Role, rec audit.Recorder, guard *secwa
 		if !ok || p.Role < min {
 			no := denialFor(ok, why, bearer(r) != "")
 			metrics.AuthDenied.WithLabelValues("api", no.reason).Inc()
-			rec.Record(r.Context(), "auth.deny", "unknown", "", "",
+			subject := p.Subject
+			if subject == "" {
+				subject = "unknown"
+			}
+			rec.Record(r.Context(), "auth.deny", subject, "", "",
 				map[string]any{"path": r.URL.Path, "remote": ip, "reason": no.reason})
 			if no.guess {
 				guard.ObserveDistinct(ip, distinct(bearer(r))) // may trip the lockout + alert

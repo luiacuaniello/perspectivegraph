@@ -3,6 +3,7 @@ package validation
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -41,7 +42,8 @@ func (p *PGStore) Persistent() bool { return p != nil && p.db != nil }
 
 // Put records a verdict. Evidence is append-only in spirit: a verdict is an observation
 // somebody made at a point in time, so re-recording the same id replaces it rather than
-// creating a second copy of the same test.
+// creating a second copy of the same test. A later test of the same thing is a row of its
+// own, and the earlier one stays as history: InForce leaves it out of every figure.
 func (p *PGStore) Put(ctx context.Context, r Record) (Record, error) {
 	if p == nil || p.db == nil {
 		return Record{}, errors.New("validation: store not configured")
@@ -54,19 +56,27 @@ func (p *PGStore) Put(ctx context.Context, r Record) (Record, error) {
 	const q = `
 		INSERT INTO validations (tenant, id, path_id, outcome, source, evidence, route, tested_at,
 			predicted_score, scope, predicted_compromise, hops, correlated_hops, weight_basis, detected,
-			predicted_priority)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+			predicted_priority, predicted_by, route_names, asset_id)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
 		ON CONFLICT (tenant, id) DO UPDATE SET
 			path_id = EXCLUDED.path_id, outcome = EXCLUDED.outcome, source = EXCLUDED.source,
 			evidence = EXCLUDED.evidence, route = EXCLUDED.route, tested_at = EXCLUDED.tested_at,
 			predicted_score = EXCLUDED.predicted_score, scope = EXCLUDED.scope,
 			predicted_compromise = EXCLUDED.predicted_compromise, hops = EXCLUDED.hops,
 			correlated_hops = EXCLUDED.correlated_hops, weight_basis = EXCLUDED.weight_basis,
-			detected = EXCLUDED.detected, predicted_priority = EXCLUDED.predicted_priority`
+			detected = EXCLUDED.detected, predicted_priority = EXCLUDED.predicted_priority,
+			predicted_by = EXCLUDED.predicted_by, route_names = EXCLUDED.route_names,
+			asset_id = EXCLUDED.asset_id`
+	names, err := namesArg(r.RouteNames)
+	if err != nil {
+		return Record{}, fmt.Errorf("validation: put %s: %w", r.ID, err)
+	}
 	if _, err := p.db.ExecContext(ctx, q,
 		r.Tenant, r.ID, r.PathID, string(r.Outcome), r.Source, r.Evidence, r.Route, r.TestedAt,
 		r.PredictedScore, string(r.Scope), r.PredictedCompromise, r.Hops, r.CorrelatedHops,
-		r.WeightBasis, detectedArg(r.Detected), priorityArg(r.PredictedPriority)); err != nil {
+		r.WeightBasis, detectedArg(r.Detected), priorityArg(r.PredictedPriority),
+		sql.NullString{String: r.PredictedBy, Valid: r.PredictedBy != ""}, names,
+		sql.NullString{String: r.AssetID, Valid: r.AssetID != ""}); err != nil {
 		return Record{}, fmt.Errorf("validation: put %s: %w", r.ID, err)
 	}
 	return r, nil
@@ -90,13 +100,17 @@ func (p *PGStore) Delete(ctx context.Context, tenant, id string) error {
 	return nil
 }
 
-// Get returns the most recent verdict recorded for a path.
+// Get returns the most recent verdict on a path, if the path itself was tested: the query
+// asks for what testsRoute does.
 func (p *PGStore) Get(ctx context.Context, tenant, pathID string) (Record, bool, error) {
 	if p == nil || p.db == nil {
 		return Record{}, false, errors.New("validation: store not configured")
 	}
 	const q = selectCols + `
-		FROM validations WHERE tenant = $1 AND path_id = $2 ORDER BY tested_at DESC, id LIMIT 1`
+		FROM validations WHERE tenant = $1 AND path_id = $2 AND outcome <> 'missed'
+			AND scope IN ('', 'path')
+			AND (outcome <> 'refuted' OR predicted_by IS DISTINCT FROM 'sender')
+		ORDER BY tested_at DESC, id LIMIT 1`
 	r, err := scanRecord(p.db.QueryRowContext(ctx, q, tenantKey(tenant), pathID))
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -113,6 +127,29 @@ func (p *PGStore) List(ctx context.Context, tenant string) ([]Record, error) {
 		return nil, errors.New("validation: store not configured")
 	}
 	return p.records(ctx, tenant)
+}
+
+// Mark reads one short row, however many verdicts there are: how many, a sum over their ids and one
+// over their times. The first sum moves where one was deleted and another recorded in between, the
+// second where one was written again under its id.
+func (p *PGStore) Mark(ctx context.Context, tenant string) (string, error) {
+	if p == nil || p.db == nil {
+		return "", errors.New("validation: store not configured")
+	}
+	var (
+		n          int64
+		ids, times sql.NullString
+	)
+	const q = `
+		SELECT count(*), sum(hashtext(id)), sum((extract(epoch FROM tested_at) * 1000000)::bigint)
+		FROM validations WHERE tenant = $1`
+	if err := p.db.QueryRowContext(ctx, q, tenantKey(tenant)).Scan(&n, &ids, &times); err != nil {
+		return "", fmt.Errorf("validation: mark of %s: %w", tenant, err)
+	}
+	if n == 0 {
+		return "", nil
+	}
+	return fmt.Sprintf("%d %s %s", n, ids.String, times.String), nil
 }
 
 // Metrics reports precision/recall over the recorded verdicts.
@@ -162,7 +199,7 @@ func (p *PGStore) records(ctx context.Context, tenant string) ([]Record, error) 
 const selectCols = `
 	SELECT tenant, id, path_id, outcome, source, evidence, route, tested_at,
 	       predicted_score, scope, predicted_compromise, hops, correlated_hops,
-	       weight_basis, detected, predicted_priority`
+	       weight_basis, detected, predicted_priority, predicted_by, route_names, asset_id`
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -175,10 +212,13 @@ func scanRecord(row rowScanner) (Record, error) {
 		scope    string
 		detected sql.NullBool
 		priority sql.NullFloat64
+		by       sql.NullString
+		names    sql.NullString
+		asset    sql.NullString
 	)
 	if err := row.Scan(&r.Tenant, &r.ID, &r.PathID, &outcome, &r.Source, &r.Evidence, &r.Route,
 		&r.TestedAt, &r.PredictedScore, &scope, &r.PredictedCompromise, &r.Hops,
-		&r.CorrelatedHops, &r.WeightBasis, &detected, &priority); err != nil {
+		&r.CorrelatedHops, &r.WeightBasis, &detected, &priority, &by, &names, &asset); err != nil {
 		return Record{}, err
 	}
 	r.Outcome = Outcome(outcome)
@@ -195,7 +235,22 @@ func scanRecord(row rowScanner) (Record, error) {
 		v := priority.Float64
 		r.PredictedPriority = &v
 	}
+	r.PredictedBy, r.AssetID = by.String, asset.String
+	if names.Valid {
+		if err := json.Unmarshal([]byte(names.String), &r.RouteNames); err != nil {
+			return Record{}, fmt.Errorf("names of the route of %s: %w", r.ID, err)
+		}
+	}
 	return r, nil
+}
+
+// namesArg is a route's names as the column holds them: a JSON list, or NULL for none.
+func namesArg(names []string) (any, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	b, err := json.Marshal(names)
+	return string(b), err
 }
 
 func priorityArg(p *float64) any {

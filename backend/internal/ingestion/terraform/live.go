@@ -1633,7 +1633,9 @@ var networkEdge = map[ontology.EdgeType]bool{ontology.EdgeConnectsTo: true, onto
 func exposureOf(props map[string]any) string {
 	var b strings.Builder
 	for _, k := range ingestion.ReachProps {
-		fmt.Fprintf(&b, "%s=%v;", k, props[k])
+		if k != ontology.PropExposureBasis { // more was read, and the exposure is the same
+			fmt.Fprintf(&b, "%s=%v;", k, props[k])
+		}
 	}
 	return b.String()
 }

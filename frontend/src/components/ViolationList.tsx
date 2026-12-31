@@ -1,4 +1,4 @@
-import type { Violation } from "../api/client";
+import { type Violation, violationTotals } from "../api/client";
 import { CheckIcon, GemIcon, GlobeIcon } from "./icons";
 import Badge, { type Tone } from "./ui/Badge";
 
@@ -28,6 +28,7 @@ export default function ViolationList({ violations }: { violations: Violation[] 
   // list repeats the rule name and description N times and the only thing that
   // differs - the offending nodes - is buried. One card per rule, described once,
   // with the instances listed compactly beneath it.
+  const totals = violationTotals(violations);
   const groups = new Map<string, Violation[]>();
   for (const v of violations) {
     const arr = groups.get(v.invariantId) ?? [];
@@ -39,6 +40,7 @@ export default function ViolationList({ violations }: { violations: Violation[] 
     <div className="flex flex-col gap-3">
       {[...groups.values()].map((group) => {
         const head = group[0];
+        const total = totals.get(head.invariantId) ?? group.length;
         return (
           <div key={head.invariantId} className="rounded-xl border border-edge bg-panel p-4">
             <div className="flex flex-wrap items-center gap-2.5">
@@ -46,9 +48,7 @@ export default function ViolationList({ violations }: { violations: Violation[] 
                 {head.severity.charAt(0).toUpperCase() + head.severity.slice(1).toLowerCase()}
               </Badge>
               <code className="text-sm font-medium text-slate-800">{head.invariantId}</code>
-              {group.length > 1 && (
-                <span className="text-[12px] tabular-nums text-muted">{group.length} instances</span>
-              )}
+              {total > 1 && <span className="text-[12px] tabular-nums text-muted">{total} instances</span>}
             </div>
             {head.description && <p className="mt-2 text-xs leading-relaxed text-muted">{head.description}</p>}
             <div className="mt-3 flex flex-col">
@@ -73,6 +73,11 @@ export default function ViolationList({ violations }: { violations: Violation[] 
                   ))}
                 </div>
               ))}
+              {total > group.length && (
+                <p className="border-t border-edge/60 pt-2 text-[12px] text-muted">
+                  The first {group.length} are listed. The API has them all.
+                </p>
+              )}
             </div>
           </div>
         );

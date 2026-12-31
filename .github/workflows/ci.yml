@@ -53,8 +53,18 @@ jobs:
       # G304 operator-configured paths) now each carry a justified `// #nosec` at the
       # call site, so a plain `gosec ./...` is clean and NEW unjustified uses still
       # fail. Only G104 (unchecked cleanup Close() errors) stays globally excluded.
+      #
+      # Where gosec cannot read a package's types it goes on without them, drops the rules that
+      # need them, and exits 0; with -quiet it does not even say so. v2.29.0 did that for every
+      # package from the move to Go 1.27 on. So its errors count here.
       - name: gosec (SAST)
-        run: go run github.com/securego/gosec/v2/cmd/gosec@v2.29.0 -quiet -exclude=G104 ./...
+        shell: bash # for pipefail
+        run: |
+          go run github.com/securego/gosec/v2/cmd/gosec@v2.31.0 -exclude=G104 ./... | tee "$RUNNER_TEMP/gosec.txt"
+          if grep -q 'Golang errors in file' "$RUNNER_TEMP/gosec.txt"; then
+            echo '::error::gosec could not read the types of some packages, so it checked them in part. Does a newer release know this version of Go?'
+            exit 1
+          fi
       # Correctness gate, orthogonal to the three above: vet catches a fixed set of
       # suspicious constructs, gosec looks for security patterns and govulncheck for
       # known-vulnerable dependencies - none of them find dead code, redundant

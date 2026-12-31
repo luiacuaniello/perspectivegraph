@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/auth"
+	"github.com/luiacuaniello/perspectivegraph/internal/httpx"
 	"github.com/luiacuaniello/perspectivegraph/internal/impact"
 	"github.com/luiacuaniello/perspectivegraph/internal/ingestion"
 	"github.com/luiacuaniello/perspectivegraph/internal/ingestion/terraform"
@@ -348,6 +349,9 @@ func postImpact(o serverOpts) (gateVerdict, error) {
 		q.Set("pr", strconv.Itoa(o.pr))
 	}
 	endpoint := strings.TrimSuffix(o.api, "/") + "/gate/impact?" + q.Encode()
+	if _, err := httpx.Address(endpoint); err != nil {
+		return gateVerdict{}, fmt.Errorf("POST /gate/impact: %w", err)
+	}
 	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(o.report))
 	if err != nil {
 		return gateVerdict{}, err
@@ -469,6 +473,9 @@ func postGateReport(o serverOpts) (string, error) {
 	}
 	path := "/ingest/" + url.PathEscape(o.source)
 	endpoint := strings.TrimSuffix(o.ingest, "/") + path + "?" + q.Encode()
+	if _, err := httpx.Address(endpoint); err != nil {
+		return "", fmt.Errorf("POST /ingest/%s: %w", o.source, err)
+	}
 
 	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(o.report))
 	if err != nil {

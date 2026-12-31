@@ -14,6 +14,11 @@ export function ModelAttribution({ answer }: { answer: AIAnswer }) {
   if (!answer.model) return null;
   return (
     <p className="mt-2 text-[12px] text-slate-500">
+      {answer.truncated && (
+        <span className="block font-medium text-flag">
+          The end of this answer is missing: it reached a length limit (AI_MAX_TOKENS on the engine).
+        </span>
+      )}
       Written by <span className="font-medium text-slate-600">{answer.model}</span>
       {answer.provider && <span className="text-slate-500"> · {answer.provider}</span>} · grounded in your current
       attack paths, and an estimate rather than a measurement

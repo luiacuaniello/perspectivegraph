@@ -777,7 +777,9 @@ func anyReachable(snap graph.Snapshot, targets map[string]bool) bool {
 	}
 	adj := map[string][]string{}
 	for _, e := range snap.Edges {
-		adj[e.From] = append(adj[e.From], e.To)
+		if e.Type.Walkable() {
+			adj[e.From] = append(adj[e.From], e.To)
+		}
 	}
 	seen := map[string]bool{}
 	var stack []string

@@ -257,11 +257,16 @@ func TestARecordCutShortByACrashDoesNotStopTheNextStart(t *testing.T) {
 }
 
 // Nothing else is taken for a record cut short, and what stops the start leaves the file as
-// it was: a damaged line that has its newline, and a last line the key did not seal. A file
-// with another system's line endings is whole, and nothing is cut from it.
+// it was: a damaged line that has its newline, and a last line the key did not seal. The engine
+// is down then, so the error names the file, the line and the way out. A file with another
+// system's line endings is whole, and nothing is cut from it.
 func TestOnlyALineWithoutItsEndIsCutOff(t *testing.T) {
 	ctx := context.Background()
 	key, err := cryptostore.New(strings.Repeat("ab", 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := cryptostore.New(strings.Repeat("cd", 32))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,23 +290,32 @@ func TestOnlyALineWithoutItsEndIsCutOff(t *testing.T) {
 	whole, sealed := records(cryptostore.Nop()), records(key)
 	second := func(log []byte) []byte { return log[bytes.IndexByte(log, '\n')+1 : len(log)-1] }
 	then := func(log, line []byte) []byte { return append(bytes.Clone(log[:bytes.IndexByte(log, '\n')+1]), line...) }
+	const newLog = "move the file to a safe place and start again"
 	for _, tc := range []struct {
 		name   string
 		data   []byte
 		sealer cryptostore.Sealer
-		opens  bool
+		says   []string // nothing for a log that opens
 	}{
-		{"half a line and a newline", append(bytes.Clone(whole[:len(whole)-20]), '\n'), cryptostore.Nop(), false},
-		{"a last line the key did not seal", then(sealed, second(whole)), key, false},
-		{"a sealed last line, without the key", then(whole, second(sealed)), cryptostore.Nop(), false},
-		{"other line endings", bytes.ReplaceAll(whole, []byte("\n"), []byte("\r\n")), cryptostore.Nop(), true},
+		{"half a line and a newline", append(bytes.Clone(whole[:len(whole)-20]), '\n'), cryptostore.Nop(), []string{"line 2: ", newLog}},
+		{"a damaged line before a whole one", append([]byte("{}}\n"), whole...), cryptostore.Nop(), []string{"line 1: ", newLog}},
+		{"a line longer than any record", append(bytes.Clone(whole), bytes.Repeat([]byte("x"), 9<<20)...), cryptostore.Nop(), []string{"line 3: ", newLog}},
+		{"another key", sealed, other, []string{"line 1: ", "if STORE_ENCRYPTION_KEY was changed, set the one before"}},
+		{"a last line the key did not seal", then(sealed, second(whole)), key, []string{"line 2: ", "not sealed with STORE_ENCRYPTION_KEY"}},
+		{"a sealed last line, without the key", then(whole, second(sealed)), cryptostore.Nop(), []string{"line 2: ", "set STORE_ENCRYPTION_KEY"}},
+		{"other line endings", bytes.ReplaceAll(whole, []byte("\n"), []byte("\r\n")), cryptostore.Nop(), nil},
 	} {
 		if err := os.WriteFile(path, tc.data, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		l, err := Open(path, WithSealer(tc.sealer))
-		if (err == nil) != tc.opens {
-			t.Errorf("%s: Open = %v, want it to open: %v", tc.name, err, tc.opens)
+		if (err == nil) != (tc.says == nil) {
+			t.Errorf("%s: Open = %v, want it to open: %v", tc.name, err, tc.says == nil)
+		}
+		for _, want := range tc.says {
+			if err != nil && (!strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), path)) {
+				t.Errorf("%s: %v\nwant the file, and %q", tc.name, err, want)
+			}
 		}
 		if l != nil {
 			_ = l.Close()

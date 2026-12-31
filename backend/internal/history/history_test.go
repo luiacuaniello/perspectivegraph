@@ -33,7 +33,7 @@ func TestPathAgeAndResolution(t *testing.T) {
 	s, cur := newAt(t, "", start)
 
 	s.ObservePass("default", obs("p1", "p2"), 80)
-	if rec, ok := s.Get("default", "p1"); !ok || !rec.Open || !rec.FirstSeen.Equal(start) {
+	if rec, ok, _ := s.Get("default", "p1"); !ok || !rec.Open || !rec.FirstSeen.Equal(start) {
 		t.Fatalf("p1 should be open with first_seen=start, got %+v", rec)
 	}
 
@@ -41,7 +41,7 @@ func TestPathAgeAndResolution(t *testing.T) {
 	*cur = start.Add(72 * time.Hour)
 	s.ObservePass("default", obs("p2"), 60)
 
-	p1, _ := s.Get("default", "p1")
+	p1, _, _ := s.Get("default", "p1")
 	if p1.Open || p1.ResolvedAt == nil {
 		t.Fatalf("p1 should be resolved, got %+v", p1)
 	}
@@ -67,7 +67,7 @@ func TestReopenIsARegression(t *testing.T) {
 	*cur = start.Add(2 * time.Hour)
 	s.ObservePass("default", obs("p1"), 50) // p1 back
 
-	rec, _ := s.Get("default", "p1")
+	rec, _, _ := s.Get("default", "p1")
 	if !rec.Open || rec.Reopens != 1 {
 		t.Fatalf("p1 should be reopened once, got open=%v reopens=%d", rec.Open, rec.Reopens)
 	}
@@ -134,7 +134,7 @@ func TestPersistenceRoundtrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec, ok := s2.Get("globex", "p9")
+	rec, ok, _ := s2.Get("globex", "p9")
 	if !ok || !rec.Open || !rec.FirstSeen.Equal(start) {
 		t.Fatalf("p9 should survive reload with its first_seen, got %+v ok=%v", rec, ok)
 	}
@@ -174,10 +174,37 @@ func TestTheRepairsSurviveARestart(t *testing.T) {
 	stats("after a restart", 3, 5)
 }
 
+// A file that an earlier release wrote does not say which tenants had a pass. Those with a path or a
+// point of the trend had one: there it recorded both together.
+func TestTheTenantsOfAnEarlierReleaseAreKnown(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.json")
+	if err := os.WriteFile(path, []byte(`{"paths": [
+		{"id": "p1", "tenant": "acme", "open": false, "first_seen": "2026-06-01T00:00:00Z", "last_seen": "2026-06-01T01:00:00Z", "resolved_at": "2026-06-01T02:00:00Z"}
+	], "posture": [
+		{"tenant": "globex", "at": "2026-06-01T00:00:00Z", "critical_paths": 0, "risk_pct": 0}
+	], "calibration": [
+		{"tenant": "initech", "at": "2026-06-01T00:00:00Z", "brier": 0.2, "ece": 0.1, "samples": 5}
+	]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, when := range []string{"the first start", "a restart"} {
+		s, err := New(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for tenant, want := range map[string]bool{"acme": true, "globex": true, "initech": false, "umbrella": false} {
+			if known, err := s.Known(tenant); err != nil || known != want {
+				t.Errorf("%s: %s is known: %v (%v), want %v", when, tenant, known, err, want)
+			}
+		}
+		s.SampleTrend("umbrella", 1, 1) // it saves the file, and records no pass
+	}
+}
+
 func TestNilStoreIsNoop(t *testing.T) {
 	var s *Store
 	s.ObservePass("default", obs("p1"), 1) // must not panic
-	if _, ok := s.Get("default", "p1"); ok {
+	if _, ok, _ := s.Get("default", "p1"); ok {
 		t.Error("nil store Get should be false")
 	}
 	if s.Trend("default", 0) != nil || s.Persistent() {
@@ -185,5 +212,8 @@ func TestNilStoreIsNoop(t *testing.T) {
 	}
 	if st := s.Stats("default"); st.OpenPaths != 0 {
 		t.Error("nil store Stats should be zero")
+	}
+	if known, err := s.Known("default"); known || err != nil {
+		t.Errorf("nil store Known = %v, %v, want no tenant and no error", known, err)
 	}
 }

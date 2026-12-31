@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { AttackPath } from "../api/client";
 import { bandOf, predictions, testFirst } from "./awaitingOutcomes";
+import { asset } from "../test/asset";
 
 function route(id: string, score: number, low?: number, high?: number, over: Partial<AttackPath> = {}): AttackPath {
   return {
@@ -10,8 +11,8 @@ function route(id: string, score: number, low?: number, high?: number, over: Par
     scoreCiHigh: high,
     runtimeConfirmed: false,
     nodes: [
-      { id: "a", label: "LoadBalancer", name: `${id}-entry`, properties: {} },
-      { id: "b", label: "IAM_Role", name: `${id}-target`, properties: {} },
+      asset({ id: "a", label: "LoadBalancer", name: `${id}-entry` }),
+      asset({ id: "b", label: "IAM_Role", name: `${id}-target` }),
     ],
     steps: [{ edgeType: "EXPOSES", from: "a", to: "b", probability: score, weightBasis: "heuristic" }],
     remediations: [],
@@ -27,7 +28,13 @@ describe("predictions", () => {
     expect(got[0]).toMatchObject({ low: 0.9, high: 0.9 });
   });
 
-  // The split the path detail draws: observed evidence (KEV, EPSS, runtime) against a
+  it("leaves out the routes somebody has suppressed, so none of them is a pick", () => {
+    const preds = predictions([route("off", 0.9, 0.1, 1, { suppressed: true }), route("on", 0.85, 0.8, 0.9)]);
+    expect(preds.map((p) => p.path.id)).toEqual(["on"]);
+    expect([...testFirst(preds)]).toEqual(["on"]);
+  });
+
+  // The split the path detail draws: evidence (KEV, EPSS, runtime) against a
   // derived estimate (CVSS, severity, heuristic). One observed hop is enough.
   it("counts a route as evidenced when any hop was observed", () => {
     const observed = route("rt", 0.5, 0.4, 0.6, {

@@ -90,7 +90,15 @@ type Result struct {
 	// Err says that no answer came back at all: AWS refused the call, throttled it, or was
 	// not reached. An Inconclusive result without it is an answer that settles nothing.
 	Err error `json:"-"`
+	// ByOrganization marks a Denied that the policies of the AWS organisation decided. AWS applies
+	// the conditions of those policies and reports neither them nor the values it had none for. One
+	// that only refuses other regions, or a session without MFA, refuses a simulation too.
+	ByOrganization bool `json:"by_organization,omitempty"`
 }
+
+// Refutes reports whether the answer contradicts somebody who says that the step works. A refusal
+// by the organisation does not: it can be of the simulation alone.
+func (r Result) Refutes() bool { return r.Decision == Denied && !r.ByOrganization }
 
 // Oracle settles a single assertion against reality. Implementations MUST be
 // independent of the engine's scoring, and MUST return Inconclusive (never Denied)

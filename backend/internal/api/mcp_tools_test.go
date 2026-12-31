@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -33,7 +35,7 @@ func TestEveryMCPToolIsAcceptedByTheRealEngine(t *testing.T) {
 	// Search ON, so search_assets is exercised on the path that returns hits. Set before
 	// the handler serves anything. With search off the tool answers differently, and
 	// that answer has its own test below.
-	a.search = enabledSearch{hits: []search.Hit{{ID: "n1", Name: "payments-api", Label: "Container", Score: 1}}}
+	a.search = enabledSearch{hits: []search.Hit{{ID: "svc", Name: "payments", Label: "Container", Score: 1}}}
 	eng := recordingEngine(t, a)
 
 	paths, _ := query(t, a, `{ attackPaths(limit: 1) { id } }`)["attackPaths"].([]any)
@@ -81,7 +83,7 @@ func TestEveryMCPToolIsAcceptedByTheRealEngine(t *testing.T) {
 	// The hit has to come back as a hit: this is the path that returned `{"search":null}`
 	// - read by an agent as "nothing by that name" - on every deployment without OpenSearch.
 	out, err := toolNamed(t, tools, "search_assets").Call(context.Background(), map[string]any{"query": "payments"})
-	if err != nil || !strings.Contains(out, "payments-api") {
+	if err != nil || !strings.Contains(out, `"svc"`) {
 		t.Errorf("search on: output %q, error %v - want the indexed hit", out, err)
 	}
 }
@@ -116,7 +118,7 @@ func mcpSamples(pathID string) map[string][]map[string]any {
 // is not returned.
 func TestEveryMCPToolReturnsWhatItDeclares(t *testing.T) {
 	a := seededAPI(t)
-	a.search = enabledSearch{hits: []search.Hit{{ID: "n1", Name: "payments-api", Label: "Container", Score: 1}}}
+	a.search = enabledSearch{hits: []search.Hit{{ID: "svc", Name: "payments", Label: "Container", Score: 1}}}
 	eng := recordingEngine(t, a)
 
 	paths, _ := query(t, a, `{ attackPaths(limit: 1) { id } }`)["attackPaths"].([]any)
@@ -165,8 +167,8 @@ func TestEveryMCPToolReturnsWhatItDeclares(t *testing.T) {
 // also returns the alternates, which are in no ranking - so explain_attack_path, which
 // reads the ranking, cannot find them, and said such a route was "not currently open"
 // while the other tool was showing it. An alternate therefore comes with its own hops, and
-// the refusal says where they are. It also came with a priority of 0 on every route: the
-// engine computes none here, and the tool was passing the zero through as a fact.
+// the refusal says where they are. The tool asks for no priority: an alternate has none, and
+// an engine before 1.45.0 answers 0 for every route here.
 func TestMCPAlternateRouteCarriesItsOwnHops(t *testing.T) {
 	// One entry point, two ways to the role: through `a` (likely) and through `b` (less).
 	a := estateAPI(t, 1, func(node func(ontology.Node), exposes func(from, to string, p float64)) {
@@ -181,6 +183,16 @@ func TestMCPAlternateRouteCarriesItsOwnHops(t *testing.T) {
 		exposes("lb", "b", 0.5)
 		exposes("b", "role", 0.5)
 	})
+	// Asked of the API: the ranked route has the priority of the list, the alternate none. Both
+	// had 0, the least urgent there is.
+	listed := query(t, a, `{ attackPaths { id priority priorityLabel priorityReason } }`)["attackPaths"].([]any)
+	ways := query(t, a, `{ kShortestPaths(target: "payments-admin") { id priority priorityLabel priorityReason } }`)["kShortestPaths"].([]any)
+	if len(listed) != 1 || len(ways) != 2 || !reflect.DeepEqual(ways[0], listed[0]) {
+		t.Errorf("the ranked route reads %v in the list and %v among the ways to its target", listed, ways)
+	}
+	if other := ways[1].(map[string]any); other["priority"] != nil || other["priorityLabel"] != nil {
+		t.Errorf("an alternate is in no ranking, and says %v", other)
+	}
 	tools := mcp.Tools(mcp.NewAPI(recordingEngine(t, a).url, ""))
 	ctx := context.Background()
 
@@ -384,13 +396,13 @@ func toolNamed(t *testing.T, tools []mcp.Tool, name string) mcp.Tool {
 	return mcp.Tool{}
 }
 
-// enabledSearch is an indexer that is switched on and returns fixed hits.
+// enabledSearch is an indexer that is switched on and returns fixed hits, the first size of them.
 type enabledSearch struct{ hits []search.Hit }
 
 func (enabledSearch) Enabled() bool                                        { return true }
 func (enabledSearch) Index(context.Context, string, []ontology.Node) error { return nil }
-func (s enabledSearch) Search(context.Context, string, string, int) ([]search.Hit, error) {
-	return s.hits, nil
+func (s enabledSearch) Search(_ context.Context, _, _ string, size int) ([]search.Hit, error) {
+	return slices.Clone(s.hits[:min(size, len(s.hits))]), nil
 }
 
 func truncate(s string, n int) string {

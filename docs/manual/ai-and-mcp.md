@@ -5,7 +5,7 @@
 ## Ask your attack surface (AI-native - Claude or HuggingFace)
 
 Set `ANTHROPIC_API_KEY` and the dashboard grows an **AI assistant** powered by
-Claude (`claude-opus-5`):
+Claude (`claude-opus-5`, or the model in `ANTHROPIC_MODEL`):
 
 - **Natural-language Q&A** - *"which internet-exposed path reaches customer PII
   fastest?"* - answered from the live graph.
@@ -16,8 +16,20 @@ Claude (`claude-opus-5`):
 
 Every answer is **grounded** in the tenant's actual attack paths - the model is
 handed a compact, capped context, so it summarizes your data rather than inventing
-assets. The transport is a **hand-rolled** call to Anthropic's `/v1/messages` (no
-SDK, no new dependencies - the engine stays pure-Go and auditable).
+assets. The questions and the summary get what the board shows: the first of the open paths,
+what a test found on them, and the first three fixes of the plan. Suppressed paths are counted
+there, not described. The transport is a **hand-rolled** call to Anthropic's `/v1/messages` (no
+SDK, no new dependencies - the engine stays pure-Go and auditable). Before the first analysis
+there is nothing to summarize, and the questions and the summary answer 503 with the reason.
+
+With each fix the model gets how many paths stay open after it, and what is still to fill in if it
+is a draft. Where no path is open, the model is told whether that is an all-clear. It is not one when
+no asset is marked sensitive, for example: then there was nothing to search a path to.
+
+The engine asks for an answer without thinking, because it hands the model all the data. Some
+models cannot turn thinking off, Opus 5.5 and later among them. Those are asked at the lowest
+effort, and what they think counts against `AI_MAX_TOKENS`: raise it if answers come back cut, or
+not at all.
 
 **Who may ask, and how often.** Each answer is a paid call to the model provider, so
 the `/ai/*` endpoints need a signed-in caller: on a read-only public instance
@@ -25,6 +37,10 @@ the `/ai/*` endpoints need a signed-in caller: on a read-only public instance
 `false` for them so the dashboard does not offer the buttons. They also have a rate limit
 of their own, `AI_RATE_PER_MIN` (default 10 per client per minute), on top of
 `API_RATE_RPS`. With auth off entirely - the local demo - everyone may ask.
+
+You may ask that many questions one after the other. After that there is one more every six seconds
+(60 divided by the limit), and a refused call (429) says in `Retry-After` in how many seconds to come
+back. A client is an address, so an office behind one address shares the limit.
 
 **Prefer a free model?** If you don't set `ANTHROPIC_API_KEY` but set `HF_TOKEN`
 (a free [HuggingFace](https://huggingface.co/settings/tokens) access token), the
@@ -34,8 +50,13 @@ and point `HF_BASE_URL` at any OpenAI-compatible endpoint (Together, Groq, a loc
 Ollama, …) to use those. Anthropic takes precedence when both are set; everything
 else (grounding, audit, the dashboard UI) is identical.
 
+A model on a CPU can be slow. The engine waits 90 seconds for its answer, and an ingress or a load
+balancer in front may give up sooner: ingress-nginx does after 60 seconds, unless it has the
+annotation `nginx.ingress.kubernetes.io/proxy-read-timeout: "100"` (Helm: `ingress.annotations`).
+
 **Every answer names the model that wrote it.** The `/ai/*` responses carry `provider`
-and `model` alongside `answer`, and the dashboard prints them under the text. This is
+and `model` alongside `answer`, and the dashboard prints them under the text. It names the model
+above the first question too, because the attack paths are sent to it (`aiModel` in GraphQL). This is
 not decoration: prose reads with the same authority whichever backend produced it, and
 these two are not interchangeable — an 8B model writing a board-level risk brief is a
 different thing from Opus writing one, and only the reader can decide what that is worth
@@ -45,10 +66,18 @@ prompt, that the probabilities in its context are the engine's own estimates rat
 measurements — the caveat the MCP tool descriptions already give an agent, said here to
 the layer that writes for humans.
 
+**An answer can be cut.** `AI_MAX_TOKENS` (default 4096) is the longest answer the engine asks for.
+One that reaches it, or the end of what the model can hold, stops in the middle. It comes with
+`"truncated": true`, and the dashboard says under the text that the end is missing. Ask for less, or
+raise the limit. A model that thinks first can reach the limit before it writes a word: then there is
+no answer, and the error (502) says to raise `AI_MAX_TOKENS`.
+
 Because the graph *is* the org's attack map, sending a compacted view of it to an
 external model is a deliberate opt-in: the feature is off until you set the key,
 and **every AI call is audited** (`ai.query` / `ai.summary` / `ai.explain`) into
-the same tamper-evident log as the rest of the read path.
+the same tamper-evident log as the rest of the read path. The record says who asked, which
+model, and the `outcome`. A call that failed (`error`) is recorded too, because the paths
+were in the request.
 
 ## Letting an agent query it (MCP)
 
@@ -83,8 +112,11 @@ result to it, and an agent does not plan its next call on a field name it guesse
 are kept by hand next to the queries, so a test runs each tool against the real engine and fails
 on a field returned and not declared, or declared and not returned.
 
-Three things an agent would otherwise find out by getting them wrong:
+Five things an agent would otherwise find out by getting them wrong:
 
+- **No open route is not always good news.** `get_posture` says in `notAllClear` when nothing was
+  searched for, when a sensitive asset is itself open to the internet, and when a route that your
+  token does not list leads to one. An engine before 1.45.0 does not have the field.
 - **`list_attack_paths` returns a page.** `nextOffset` is set when more routes exist, and passed
   back as `offset` it returns the next ones. Suppressed routes are listed too, marked
   `suppressed`. An engine that predates paging still serves the first page, and says so when
@@ -93,6 +125,9 @@ Three things an agent would otherwise find out by getting them wrong:
   each entry point to each target, and after a suppressed or refuted one the next best; the
   other alternates this tool finds are in no ranking, so
   `explain_attack_path` cannot look them up. Their hops go straight to `simulate_fix`.
+- **An id is exact, a name may not be.** Two accounts can each have a role `platform-admin`.
+  `routes_to_target` and `simulate_fix` refuse a name that several assets have, and the error lists
+  their ids. `get_posture` gives the id of each sensitive asset beside its name.
 - **A failed call says whether to try again.** A refused token will be refused again and only
   whoever launched the server can change it; a rate limit and an engine that is down pass.
 

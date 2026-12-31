@@ -870,11 +870,11 @@
 						"body": {
 							"mode": "graphql",
 							"graphql": {
-								"query": "query Dashboard {\n  posture { criticalPaths runtimeConfirmed policyViolations nodes edges }\n  attackPaths {\n    id\n    score\n    runtimeConfirmed\n    directAccess\n    nodes { id label name internetExposed crownJewel crownJewelBasis classification secretsScrubbed runtimeAlert severity cvss }\n    priority\n    priorityLabel\n    priorityReason\n    steps { edgeType from to probability attack { id name tactic } }\n    remediations { title kind filename rationale content cut { from to type } }\n  }\n  invariantViolations { invariantId description severity nodes { id label name } }\n  graph {\n    nodes { id label name internetExposed crownJewel runtimeAlert }\n    edges { type from to probability attack { id tactic } }\n    total\n  }\n}",
+								"query": "query Dashboard {\n  posture { criticalPaths runtimeConfirmed policyViolations nodes edges }\n  attackPaths {\n    id\n    score\n    runtimeConfirmed\n    directAccess\n    nodes { id label name internetExposed crownJewel crownJewelBasis classification secretsScrubbed runtimeAlert severity cvss }\n    priority\n    priorityLabel\n    priorityReason\n    steps { edgeType from to probability attack { id name tactic } }\n    remediations { title kind filename rationale content complete toFill cut { from to type } }\n  }\n  invariantViolations { invariantId description severity nodes { id label name } }\n  graph {\n    nodes { id label name internetExposed crownJewel runtimeAlert }\n    edges { type from to probability attack { id tactic } }\n    total\n  }\n}",
 								"variables": ""
 							}
 						},
-						"description": "Everything the dashboard polls: posture, ranked attack paths with kill chain + generated remediations, policy violations, and the graph - at most 10,000 nodes a page, with `total` saying how many there are (see 'Environment graph'). Paths are computed by an in-process Dijkstra by default; set ANALYZER_DB_PATHS=true to compute them in-database (AGE Cypher, safe-railed, bounded by ANALYZER_MAX_HOPS)."
+						"description": "Everything the dashboard polls: posture, ranked attack paths with kill chain + generated remediations, policy violations, and the graph - at most 10,000 nodes a page, with `total` saying how many there are (see 'Environment graph'). `entry` on a path says how an attack gets in at its first asset: internet, public (open to anyone) or credential (its credentials have to leak first). Paths are computed by an in-process Dijkstra by default; set ANALYZER_DB_PATHS=true to compute them in-database (AGE Cypher, safe-railed, bounded by ANALYZER_MAX_HOPS)."
 					}
 				},
 				{
@@ -899,11 +899,11 @@
 						"body": {
 							"mode": "graphql",
 							"graphql": {
-								"query": "{ status { version passes fingerprint paths analyzedAt prunedNodes prunedEdges lastPrunedAt } }",
+								"query": "{ status { version passes fingerprint paths analyzedAt stale prunedNodes prunedEdges lastPrunedAt } }",
 								"variables": ""
 							}
 						},
-						"description": "Cheap analysis fingerprint. Clients poll this every few seconds and only refetch the full dashboard when fingerprint changes, instead of re-pulling the whole graph. On a database-backed graph fingerprint is the graph version the served pass read, the same on every replica serving it, so a client behind a load balancer does not refetch on every poll; it is empty before the first pass, and version:passes is the fallback then. It describes the latest complete pass and moves once per pass, when its risk simulation lands, so a refetch gets paths, violations and risk from one pass. prVerdict gets each pass before its simulation, so its analysedAt can be one pass ahead of analyzedAt here."
+						"description": "Cheap analysis fingerprint. Clients poll this every few seconds and only refetch the full dashboard when fingerprint changes, instead of re-pulling the whole graph. On a database-backed graph fingerprint is the graph version the served pass read, the same on every replica serving it, so a client behind a load balancer does not refetch on every poll; it is empty before the first pass, and version:passes is the fallback then. A mark of the suppressions, the tickets and the test results follows it, so it moves too when one of them is recorded, changed or taken back. While one of the three cannot be read, it ends in :unread, and there is no error. It describes the latest complete pass and moves once per pass, when its risk simulation lands, so a refetch gets paths, violations and risk from one pass. prVerdict gets each pass before its simulation, so its analysedAt can be one pass ahead of analyzedAt here. stale is true when the next analysis is overdue: what is served is of analyzedAt, and later changes are not in it."
 					},
 					"response": []
 				},
@@ -1096,7 +1096,7 @@
 						"body": {
 							"mode": "graphql",
 							"graphql": {
-								"query": "{ history(points: 200) { openPaths resolvedPaths mttrSeconds oldestOpenSince persistent trend { at criticalPaths riskPct } } attackPaths { id openForSeconds firstSeen reopens } }",
+								"query": "{ history(points: 200) { openPaths activePaths resolvedPaths mttrSeconds oldestOpenSince persistent trend { at criticalPaths riskPct } } attackPaths { id openForSeconds firstSeen reopens } }",
 								"variables": ""
 							}
 						},
@@ -1129,7 +1129,7 @@
 								"variables": ""
 							}
 						},
-						"description": "Honest probabilities. Every path reports a confidence (high|medium|low) and every hop a weightBasis - kev|epss|runtime (observed evidence) vs cvss|severity|heuristic (estimate). It also exposes three views of uncertainty: (1) the independence assumption - score is the product of the hops (independent), scoreUpperBound is the weakest hop (the score if they share a common cause), correlatedHops flags when >=2 hops rest on the same basis, so the true exploitability lies in [score, scoreUpperBound]; (2) one coherent posterior (P2) - posteriorMean with scoreCiLow/scoreCiHigh is a single Monte Carlo that composes epistemic uncertainty (each edge a Beta posterior whose width reflects its evidence, or its evidence_count directly when known) with the attacker-capability mixture; posteriorMean is the coherent point estimate the 90% credible interval brackets (it even corrects the Jensen gap the plug-in mixtureScore ignores), so a wide CI means soft inputs; (3) the per-profile breakdown - mixtureScore = sum over profiles P(c)*prod p(e|c) and profileScores breaks it down per profile (commodity/criminal/apt), the '72% vs an APT, 18% vs commodity' read. posteriorMean is the attacker-marginal so it can sit above or below the bare score; tune the priors with ATTACKER_PROFILE_PRIORS."
+						"description": "Honest probabilities. Every path reports a confidence (high|medium|low) and every hop a weightBasis - kev|runtime (observed), epss (a forecast) or cvss|severity|heuristic (an estimate). It also exposes three views of uncertainty: (1) the independence assumption - score is the product of the hops (independent), scoreUpperBound is the weakest hop (the score if they share a common cause), correlatedHops flags when >=2 hops rest on the same basis, so the true exploitability lies in [score, scoreUpperBound]; (2) one coherent posterior (P2) - posteriorMean with scoreCiLow/scoreCiHigh is a single Monte Carlo that composes epistemic uncertainty (each edge a Beta posterior whose width reflects its evidence, or its evidence_count directly when known) with the attacker-capability mixture; posteriorMean is the coherent point estimate the 90% credible interval brackets (it even corrects the Jensen gap the plug-in mixtureScore ignores), so a wide CI means soft inputs; (3) the per-profile breakdown - mixtureScore = sum over profiles P(c)*prod p(e|c) and profileScores breaks it down per profile (commodity/criminal/apt), the '72% vs an APT, 18% vs commodity' read. posteriorMean is the attacker-marginal so it can sit above or below the bare score; tune the priors with ATTACKER_PROFILE_PRIORS."
 					}
 				},
 				{
@@ -1158,7 +1158,7 @@
 								"variables": ""
 							}
 						},
-						"description": "The graph is environment-wide; `app` scopes paths and the graph view to one application (repo slug or cloud `app` tag). `applications` lists the available identifiers. Paths are computed by an in-process Dijkstra by default; set ANALYZER_DB_PATHS=true to compute them in-database (AGE Cypher, safe-railed, bounded by ANALYZER_MAX_HOPS)."
+						"description": "The graph is environment-wide; `app` scopes paths and the graph view to one application (repo slug or cloud `app` tag). `applications` lists the available identifiers. `attackPaths` also takes `limit` and `offset` to page through the ranking, `suppressed: false` for the open paths only (`true` for those with a triage decision), and `id` for one path wherever it ranks. Paths are computed by an in-process Dijkstra by default; set ANALYZER_DB_PATHS=true to compute them in-database (AGE Cypher, safe-railed, bounded by ANALYZER_MAX_HOPS)."
 					}
 				},
 				{
@@ -1183,11 +1183,11 @@
 						"body": {
 							"mode": "graphql",
 							"graphql": {
-								"query": "{ remediationPlan { title kind pathCount coveragePct } }",
+								"query": "{ posture { activePaths } remediationPlan { title kind pathCount coveragePct openAfter complete toFill } }",
 								"variables": ""
 							}
 						},
-						"description": "The fewest fixes that eliminate the most critical-path risk, ranked by a greedy choke-point set-cover. Each fix carries the ready-to-apply artifact (content) and the paths it cuts. Add (app: \"...\") to scope to one application. Ask for a fix's verification with the next request, one fix at a time: each proof is a full what-if, and one request may run at most 20 of them."
+						"description": "The fewest fixes that touch the most critical-path risk, ranked by a greedy choke-point set-cover. A suppressed path has no fix here. pathCount and coveragePct count the listed paths a fix cuts; openAfter is how many of posture.activePaths are left once it and every fix above it are made - counted for the first ten fixes, null for the others and when there was no time to count. Each fix carries the generated file (content) and the paths it cuts. complete is false for a draft, and toFill says what to fill in before you apply it. Add (app: \"...\") to scope to one application. Ask for a fix's verification with the next request, one fix at a time: each proof is a full what-if, and one request may run at most 20 of them."
 					},
 					"event": [
 						{
@@ -1229,7 +1229,7 @@
 								"variables": "{\"title\": \"{{fixTitle}}\"}"
 							}
 						},
-						"description": "Simulate removing one fix's edge over the current graph and report what it provably eliminates - on the same trials before and after, so verified means it removes a path or lowers expectedReduction (the expected number of sensitive assets compromised). title: picks the fix (the previous request stores the top one in fixTitle), so only that fix's what-if runs - asking for verification across the whole plan runs one per fix, and a request past 20 of these analyses gets errors for the rest."
+						"description": "Simulate the current graph without the edges one fix cuts and report what that eliminates, on the same trials before and after. verified means fewer paths are left. It is false when another path takes the place of the one that is closed; expectedReduction (the drop in the expected number of sensitive assets compromised) then says how much risk goes all the same. title: picks the fix (the previous request stores the top one in fixTitle), so only that fix's what-if runs - asking for verification across the whole plan runs one per fix, and a request past 20 of these analyses gets errors for the rest."
 					}
 				},
 				{
@@ -1283,11 +1283,11 @@
 						"body": {
 							"mode": "graphql",
 							"graphql": {
-								"query": "{ attackPaths { id score steps { edgeType from to probability attack { id name tactic } } nodes { name label internetExposed exposedPorts crownJewel } } }",
+								"query": "{ attackPaths { id score steps { edgeType from to probability reason unverified attack { id name tactic } } nodes { name label internetExposed exposedPorts crownJewel } } }",
 								"variables": ""
 							}
 						},
-						"description": "After POST /ingest/iam, paths whose steps include a CAN_ESCALATE_TO edge are IAM privilege-escalation chains, e.g. internet → public-deployer (trust *) → CAN_ESCALATE_TO → account-admin (effective). Filter client-side on steps[].edgeType == \"CAN_ESCALATE_TO\"."
+						"description": "After POST /ingest/iam, paths whose steps include a CAN_ESCALATE_TO edge are IAM privilege-escalation chains, e.g. internet → public-deployer (trust *) → CAN_ESCALATE_TO → account-admin (effective). Filter client-side on steps[].edgeType == \"CAN_ESCALATE_TO\". reason names the techniques that the policies allow; unverified says what could not be settled, for example a permissions boundary that was not in the input, and is null when nothing is open."
 					},
 					"response": []
 				},
@@ -1317,7 +1317,7 @@
 								"variables": ""
 							}
 						},
-						"description": "Per-trial edge realization -> P(crown jewel compromised) with a 95% Wilson CI, plus P(at least one compromised) and the expected count. Captures path multiplicity that the per-path product cannot. Edges sharing a weight_cause (declared by the feed, or - for every edge into a CVE - that CVE) are coupled comonotonically - one draw per cause per trial, so routes resting on the same weakness fail together instead of counting as independent redundancy (P3); mixtureCompromiseProbability additionally marginalizes over the attacker profiles. Reproducible per seed."
+						"description": "Per-trial edge realization -> P(crown jewel compromised) with a 95% Wilson CI, plus P(at least one compromised) and the expected count. Captures path multiplicity that the per-path product cannot. Edges sharing a weight_cause (declared by the feed, or - for every edge into a CVE - that CVE) are coupled comonotonically - one draw per cause per trial, so routes resting on the same weakness fail together instead of counting as independent redundancy (P3); mixtureCompromiseProbability additionally marginalizes over the attacker profiles. Reproducible per seed. With a token limited to some applications it is about their part of the graph; without `iterations` such a token gets null for the credible band, the mixture and the profiles."
 					},
 					"response": []
 				},
@@ -1347,7 +1347,7 @@
 								"variables": ""
 							}
 						},
-						"description": "Yen's algorithm: the top-k highest-probability routes to a crown jewel (target accepts a node id or name), best first - so cutting the single best edge doesn't hide the alternates."
+						"description": "Yen's algorithm: the top-k highest-probability routes to a crown jewel, best first (target accepts a node id or a name; a name that several assets have is refused with their ids, and one that no asset has is refused too) - so cutting the single best edge doesn't hide the alternates. A route that attackPaths lists too comes as it stands there; another one is in no ranking, and its priority and priorityLabel are null."
 					},
 					"response": []
 				},
@@ -1377,7 +1377,7 @@
 								"variables": ""
 							}
 						},
-						"description": "Simulate cutting a set of edges (proposed remediation). from/to accept id or name; type is optional. Returns surviving paths and the quantified risk reduction, with common random numbers so the before/after delta is the cut's effect, not noise."
+						"description": "Simulate cutting a set of edges (proposed remediation). from/to accept an id or a name (one that several assets have is refused, with their ids); type is optional. removedEdges is 0 when there is no such edge. Returns surviving paths and the quantified risk reduction, with common random numbers so the before/after delta is the cut's effect, not noise."
 					},
 					"response": []
 				},
@@ -1432,11 +1432,11 @@
 						"body": {
 							"mode": "graphql",
 							"graphql": {
-								"query": "{ attackPaths { id score runtimeConfirmed nodes { name label } steps { edgeType from to probability attack { id name tactic } } remediations { title kind filename rationale content } } }",
+								"query": "{ attackPaths { id score runtimeConfirmed nodes { name label } steps { edgeType from to probability attack { id name tactic } } remediations { title kind filename rationale content complete toFill } } }",
 								"variables": ""
 							}
 						},
-						"description": "Ranked paths (runtime-confirmed first). `remediations.content` holds the generated artifact (K8s NetworkPolicy / Terraform). Paths are computed by an in-process Dijkstra by default; set ANALYZER_DB_PATHS=true to compute them in-database (AGE Cypher, safe-railed, bounded by ANALYZER_MAX_HOPS)."
+						"description": "Ranked paths (runtime-confirmed first). `remediations.content` holds the generated file, and `kind` says what it is: `k8s-networkpolicy`, `terraform` or `shell` (a script of aws or kubectl commands). `complete` is true when it does what its title says as it stands; for a draft, `toFill` lists what to fill in before you apply it. Paths are computed by an in-process Dijkstra by default; set ANALYZER_DB_PATHS=true to compute them in-database (AGE Cypher, safe-railed, bounded by ANALYZER_MAX_HOPS)."
 					}
 				},
 				{
@@ -1461,11 +1461,11 @@
 						"body": {
 							"mode": "graphql",
 							"graphql": {
-								"query": "{ posture { nodes edges criticalPaths runtimeConfirmed policyViolations } }",
+								"query": "{ posture { nodes edges entryPoints crownJewels criticalPaths activePaths notAllClear runtimeConfirmed policyViolations } }",
 								"variables": ""
 							}
 						},
-						"description": "High-level counters for the overview cards."
+						"description": "High-level counters for the overview cards. `entryPoints` and `crownJewels` count the assets a path can start from and those it can lead to: when one of the two is 0, there is no path to look for. `notAllClear` says why it is not an all-clear that no path is open, and is null when it is one."
 					}
 				},
 				{
@@ -1549,11 +1549,11 @@
 						"body": {
 							"mode": "graphql",
 							"graphql": {
-								"query": "{ invariantViolations { invariantId description severity nodes { id label name } } }",
+								"query": "{ invariantViolations { invariantId description severity total nodes { id label name } } }",
 								"variables": ""
 							}
 						},
-						"description": "Architectural invariants currently broken (e.g. no-internet-to-sensitive-asset)."
+						"description": "Architectural invariants currently broken (e.g. no-internet-to-sensitive-asset): each asset that breaks one, once per invariant, with the way to it from the nearest entry. `invariantViolations(limit: 50)` returns the first 50 of each invariant, and `total` says how many there are."
 					}
 				},
 				{
@@ -1692,7 +1692,7 @@
 								"summary"
 							]
 						},
-						"description": "Board-level brief of the current posture, grounded in the live attack paths. Provider is server-configured: Anthropic (Claude, ANTHROPIC_API_KEY) by default, or HuggingFace / any OpenAI-compatible endpoint (HF_TOKEN) when no Anthropic key is set. 503 when neither is configured (aiEnabled=false). Viewer role when auth is enabled. Audited as ai.summary. Every answer also carries `provider` and `model` - the backend that actually wrote it - so a reader can weigh prose from a small self-hosted model differently from Opus."
+						"description": "Board-level brief of the current posture, grounded in the live attack paths. Provider is server-configured: Anthropic (Claude, ANTHROPIC_API_KEY) by default, or HuggingFace / any OpenAI-compatible endpoint (HF_TOKEN) when no Anthropic key is set. 503 when neither is configured (aiEnabled=false); `aiModel` in GraphQL names the model that would answer. Viewer role when auth is enabled. Audited as ai.summary. Every answer also carries `provider` and `model` - the backend that actually wrote it - so a reader can weigh prose from a small self-hosted model differently from Opus. `truncated` is true when a length limit (AI_MAX_TOKENS) cut the answer, so its end is missing. 502 when no answer came back; when the model had used up that limit before it wrote one, the error says so."
 					}
 				},
 				{
@@ -1724,7 +1724,7 @@
 								"query"
 							]
 						},
-						"description": "Ask a question about your attack surface; answered from the tenant's real, capped attack-path context (the model summarizes your data, it doesn't invent assets). Audited as ai.query. Every answer also carries `provider` and `model` - the backend that actually wrote it - so a reader can weigh prose from a small self-hosted model differently from Opus."
+						"description": "Ask a question about your attack surface; answered from the tenant's real, capped attack-path context (the model summarizes your data, it doesn't invent assets). Audited as ai.query. Every answer also carries `provider` and `model` - the backend that actually wrote it - so a reader can weigh prose from a small self-hosted model differently from Opus. `truncated` is true when a length limit (AI_MAX_TOKENS) cut the answer, so its end is missing. 502 when no answer came back; when the model had used up that limit before it wrote one, the error says so."
 					}
 				},
 				{
@@ -1756,7 +1756,7 @@
 								"explain"
 							]
 						},
-						"description": "Plain-English walk-through of one attack path and the most effective remediation. pathId = attackPaths { id }. Audited as ai.explain. Every answer also carries `provider` and `model` - the backend that actually wrote it - so a reader can weigh prose from a small self-hosted model differently from Opus."
+						"description": "Plain-English walk-through of one attack path and the most effective remediation. pathId = attackPaths { id }. Audited as ai.explain. Every answer also carries `provider` and `model` - the backend that actually wrote it - so a reader can weigh prose from a small self-hosted model differently from Opus. `truncated` is true when a length limit (AI_MAX_TOKENS) cut the answer, so its end is missing. 502 when no answer came back; when the model had used up that limit before it wrote one, the error says so."
 					}
 				}
 			]
@@ -1779,7 +1779,7 @@
 								"ndjson"
 							]
 						},
-						"description": "One NDJSON record per asset on a critical path (on_critical_path, max_path_score, kev, runtime_confirmed, …) - the enrichment feed a SIEM (Splunk/Elastic/Sentinel) pulls to prioritize alerts. Tenant-scoped + auth-gated like GraphQL."
+						"description": "One NDJSON record per asset on a critical path (on_critical_path, max_path_score, kev_on_path, runtime_confirmed, …) - the enrichment feed a SIEM (Splunk/Elastic/Sentinel) pulls to prioritize alerts. Tenant-scoped + auth-gated like GraphQL. entries says how an attack gets in on the asset's paths: internet, public (open to anyone) or credential (credentials have to leak first). A suppressed path is in it too: suppressed is true when every path through the asset is, and suppressions has the reason, the owner and the expiry of each decision.\n\nThe response headers X-PerspectiveGraph-AssetsRead and X-PerspectiveGraph-AnalysedAt say how many assets the analysis behind it read, and when. Without a path the body is empty. When that is not an all-clear, as with no asset marked sensitive, the header X-PerspectiveGraph-NotAllClear says why. 503 with the reason while nothing has been analysed for the tenant."
 					}
 				},
 				{
@@ -1797,7 +1797,7 @@
 								"oscal"
 							]
 						},
-						"description": "Renders the tenant's attack-path posture as a NIST OSCAL 1.1.2 assessment-results document: each path -> observation + risk, each undermined NIST 800-53 control -> not-satisfied finding. The artifact GRC tooling consumes."
+						"description": "Renders the tenant's attack-path posture as a NIST OSCAL 1.1.2 assessment-results document: each path -> observation + risk, each undermined NIST 800-53 control -> not-satisfied finding. The artifact GRC tooling consumes. The risk of a suppressed path has the status deviation-approved, with the reason, the owner and the expiry of the decision.\n\nThe result says how many assets the analysis read, and when (assets-read, analysed-at), and so do the response headers. When no path is open and that is not an all-clear, the result's description ends with the reason, which is in the header X-PerspectiveGraph-NotAllClear too. 503 with the reason while nothing has been analysed for the tenant."
 					},
 					"response": []
 				},
@@ -1854,7 +1854,7 @@
 								"suppressions"
 							]
 						},
-						"description": "Take one attack path off the active board with an accountable triage decision. reason ∈ accept-risk | false-positive | mitigating-control | duplicate; owner is required; ttlDays (or expiresAt, RFC3339) is an optional auto-expiry after which the path returns to the board. Admin role when auth is enabled."
+						"description": "Take one attack path off the active board with an accountable triage decision. reason ∈ accept-risk | false-positive | mitigating-control | duplicate; owner is required; ttlDays (or expiresAt, RFC3339) is an optional auto-expiry after which the path returns to the board. Without one the decision does not end. A negative ttlDays, a date in the past and an unknown field are refused, with what is accepted. When no attack path has the id now, the decision is recorded and the answer has a warning. The merge gate goes on counting the path. Admin role when auth is enabled."
 					}
 				},
 				{
@@ -1871,7 +1871,7 @@
 								"suppressions"
 							]
 						},
-						"description": "The tenant’s triage board, including lapsed (expired) decisions so they stay visible. Viewer role when auth is enabled."
+						"description": "The tenant’s triage board, including lapsed (expired) decisions so they stay visible. route_names are the names on the path when it was suppressed, entry first. Viewer role when auth is enabled."
 					}
 				},
 				{
@@ -1926,7 +1926,7 @@
 								"tickets"
 							]
 						},
-						"description": "Open an owned, tracked remediation ticket for a path (idempotent per open path). pathId = attackPaths { id }; owner required. Admin role when auth is enabled. With TICKET_WEBHOOK_URL set, the ticket is also dispatched to an external tracker. Tip: copy the returned id into the ticketId collection variable to close it below."
+						"description": "Open an owned, tracked remediation ticket for a path (idempotent per open path). pathId = attackPaths { id }; owner required. Admin role when auth is enabled. A path that has an open ticket keeps it: the answer is that ticket, with existing: true. With TICKET_WEBHOOK_URL set, the ticket is also dispatched to an external tracker: the answer has sent_at when the tracker took it, and send_error when it did not. The same request then sends it again. An unknown field is refused, and an id that no attack path has now is answered with a warning. Tip: copy the returned id into the ticketId collection variable to close it below."
 					},
 					"event": [
 						{
@@ -1956,7 +1956,7 @@
 								"tickets"
 							]
 						},
-						"description": "The tenant’s remediation work board. Viewer role when auth is enabled."
+						"description": "The tenant’s remediation work board. Each open ticket has route_state: open, resolved (with route_resolved_at), or unlisted when the path is no attack path now and the history does not know it. It is missing while the history cannot be read. A ticket stays open until it is closed. Viewer role when auth is enabled."
 					}
 				},
 				{
@@ -2012,7 +2012,7 @@
 								"pr"
 							]
 						},
-						"description": "Open a branch + commit the generated fix (K8s NetworkPolicy / Terraform) + raise a pull request for an attack path. pathId = attackPaths { id }. Needs GITHUB_TOKEN (dry-run when unset) AND REPO_ALLOWLIST naming the repository (e.g. acme/*): the target repo is read from the path's repo_slug, which is ingested data, so a repo outside the allowlist returns 422 rather than being written to. Admin role when auth is enabled."
+						"description": "Open a branch + commit the generated fix (a NetworkPolicy, Terraform or a script) + raise a pull request for an attack path. pathId = attackPaths { id }. Answers `url`, `files` (how many it was opened with) and `existing`: true, with 0 files, when the pull request was open already. 422 when the default branch has every file of the fix. Needs GITHUB_TOKEN (503 when unset, and with GITHUB_DRY_RUN=true) AND REPO_ALLOWLIST naming the repository (e.g. acme/*): the target repo is read from the path's repo_slug, which is ingested data, so a repo outside the allowlist returns 422 rather than being written to. `attackPaths { fixPullRequest { repository blocked } }` tells it before you ask. Admin role when auth is enabled."
 					}
 				}
 			]
@@ -2033,7 +2033,7 @@
 						],
 						"body": {
 							"mode": "raw",
-							"raw": "{\n  \"pathId\": \"{{suppressPathId}}\",\n  \"outcome\": \"confirmed\",\n  \"scope\": \"target\",\n  \"source\": \"caldera\",\n  \"evidence\": \"atomic test T1190 reached the crown jewel\",\n  \"detected\": false\n}",
+							"raw": "{\n  \"pathId\": \"{{suppressPathId}}\",\n  \"outcome\": \"confirmed\",\n  \"scope\": \"path\",\n  \"source\": \"caldera\",\n  \"evidence\": \"atomic test T1190 walked this path end to end\",\n  \"detected\": false\n}",
 							"options": {
 								"raw": {
 									"language": "json"
@@ -2049,7 +2049,7 @@
 								"validations"
 							]
 						},
-						"description": "Record a red-team/BAS verdict on a path: outcome ∈ confirmed | refuted | partial (references a path id from attackPaths) | missed (a real path the engine did NOT surface - needs route, not pathId). source required. Admin role when auth is on. The server captures the path's predicted score and structure at verdict time, so this feeds precision/recall AND the calibration diagnostics. Optional `detected` (true/false) on a confirmed verdict reports whether the attempt was caught/blocked - the evidence for the detection axis (#7). For OFFLINE/synthetic verdicts whose path isn't live (e.g. those `genverdicts` posts), you may also supply `predictedScore`/`hops`/`correlatedHops`/`predictedPriority` (and `predictedCompromise` for target scope) as a fallback; for a live path the server-captured values always win. The path's triage Priority is captured the same way, so the verdict log can grade the ORDER an operator works through, not only S(P). Optional `scope`: `path` (default) grades this path's S(P); `target` grades the per-target compromise probability - use it when the verdict means \"the crown jewel was reached (by any route)\" rather than \"this exact path works\". The two scopes calibrate as separate tracks (`calibration` vs `calibration.target`)."
+						"description": "Record a red-team/BAS verdict on a path: outcome ∈ confirmed | refuted | partial (references a path id from attackPaths) | missed (a real path the engine did NOT surface - needs route, not pathId). source required. An unknown field is refused, with those that the request takes. Admin role when auth is on. The server captures the path's predicted score and structure at verdict time, so this feeds precision/recall AND the calibration diagnostics. Optional `detected` (true/false) on a confirmed verdict reports whether the attempt was caught/blocked - the evidence for the detection axis (#7). For OFFLINE/synthetic verdicts whose path isn't live (e.g. those `genverdicts` posts), you may also supply `predictedScore`/`hops`/`correlatedHops`/`predictedPriority` (and `predictedCompromise` for target scope) as a fallback; for a live path the server-captured values always win. A verdict on a path the engine has never listed is recorded with `predicted_by: sender`, answered with a `warning`, and counted apart from the figures (`metrics.unlisted`), unless there are no others. On a path that is closed, `confirmed` and `partial` count against the score that it had, and `refuted` is counted apart: it says that the fix holds. Until the first analysis after a start has finished, a verdict on a path is answered with 503 and `Retry-After`, and nothing is recorded. The same goes for one on a path that is not listed, while the history cannot be read. The path's triage Priority is captured the same way, so the verdict log can grade the ORDER an operator works through, not only S(P). Optional `scope`: `path` (default) grades this path's S(P); `target` grades the per-target compromise probability - use it when the verdict means \"the crown jewel was reached (by any route)\" rather than \"this exact path works\". The pathId then only says which asset, also when the path is closed by now: the path keeps its band and gets no verdict of its own. The asset counts once, whichever of its paths the tests name. When no listed path reaches it any more, the verdict is counted apart too. The two scopes calibrate as separate tracks (`calibration` vs `calibration.target`)."
 					}
 				},
 				{
@@ -2080,7 +2080,7 @@
 								"validations"
 							]
 						},
-						"description": "A real path the tester found that the engine did not surface - a false negative that lowers recall. No pathId; describe it in route."
+						"description": "A real path the tester found that the engine did not surface - a false negative that lowers recall. No pathId; describe it in route. The same route from the same source counts once, however often it is sent."
 					}
 				},
 				{
@@ -2112,7 +2112,7 @@
 								"import"
 							]
 						},
-						"description": "Push path for automatic BAS ingestion: a red-team/BAS platform's post-run webhook posts a whole report (source + findings) and the server matches each finding to a live path server-side - by pathId, or by crown-jewel `target` (+ optional `from` entry) - captures the prediction, and records it with the finding's `scope` (path | target). Returns {recorded, unmatched, rejected}: unmatched = a non-missed finding matched no live path (a legitimate gap), rejected = the record itself was invalid (e.g. a bad outcome/scope). If nothing recorded and everything was rejected it answers 400 rather than a cheerful 200. Admin role when auth is on. The two scopes feed the two calibration tracks (calibration vs calibration.target)."
+						"description": "Push path for automatic BAS ingestion: a red-team/BAS platform's post-run webhook posts a whole report (source + findings) and the server matches each finding to a path server-side - by pathId, or by crown-jewel `target` (+ optional `from` entry) - captures the prediction, and records it with the finding's `scope` (path | target). Returns {recorded, unmatched, rejected, results}: unmatched = a non-missed finding matched no path (a legitimate gap), or nothing says which path it is about, rejected = the record itself was invalid (e.g. a bad outcome/scope). `results` has one entry for each finding, in order: its status, the path it was filed on (pathId, route), the reason, and for one that is filed on none the first five paths to choose from (candidates) - add the whole name, `from` or `pathId` and send the report again. A finding can also be about a closed path that the same source has tested before. The findings of a report are judged together, in whatever order they come, and what one says of a `pathId` goes before what others say by name. Where several match, `confirmed` goes to a listed one: to the one that this source tested before, or else to the one with the highest priority; a path that another finding says something else about comes last, or is left out if that finding gives its `pathId`. `partial` goes there too, but takes no success back: where this source got to the end of one of them, it goes to one that it walked in part, or to none. `refuted` goes to the one that this source tested before, if that is closed by now or was refuted the last time too, and else to none: a weekly report says whether a fix holds, and takes nothing from the next path. It needs the whole name of the asset, and of the entry if it gives one, unless it is about a closed path that this source tested before. And it is not filed on a path that another finding of the same report got through on, nor on an asset (scope `target`) that the report reached, nor on the path there if only one is listed: to refute that one, give its `pathId`. `unlisted` counts the recorded ones that no figure uses, because the engine has no prediction to compare them with (see Record a verdict). Until the first analysis after a start has finished, a report that names paths is answered with 503 and `Retry-After`, and nothing is recorded. The same goes for any report while the earlier verdicts cannot be read. If nothing recorded and everything was rejected it answers 400 rather than a cheerful 200. When the server cannot save a verdict it stops there and answers 500, or 503 when it cannot look up a path that is not listed: `error` says at which finding, `results` has the ones before it; send the whole report again, each test counts once. Admin role when auth is on. The two scopes feed the two calibration tracks (calibration vs calibration.target)."
 					}
 				},
 				{
@@ -2129,7 +2129,7 @@
 								"validations"
 							]
 						},
-						"description": "All verdicts for the tenant plus the rolled-up metrics: precision = confirmed/(confirmed+refuted), recall = confirmed/(confirmed+missed) - over the tested subset, not a global claim. The response also carries `calibration` (Brier/ECE, reliability bins, verdict): each verdict was captured with the path's predicted score, so the log doubles as a calibration dataset."
+						"description": "All verdicts for the tenant plus the rolled-up metrics: precision = confirmed/(confirmed+refuted), recall = confirmed/(confirmed+missed) - over the tested subset, not a global claim. A path counts once, with the outcome of its latest test, and so does an asset (scope `target`), whichever of its paths the tests name. The list keeps the last outcome of each source, every report of a missed path, and on PostgreSQL every run, and marks those that do not count any more as `replaced`. A verdict on a path the engine did not list (`predicted_by: sender`) is counted in `metrics.unlisted` only, unless there are no others (`metrics.unlisted_counted`). `route_names` are the names on the path when the verdict was recorded, entry first, and `asset_id` is the asset at its end, if the engine listed the path then. The response also carries `calibration` (Brier/ECE, reliability bins, verdict): each verdict was captured with the path's predicted score, so the log doubles as a calibration dataset."
 					}
 				},
 				{

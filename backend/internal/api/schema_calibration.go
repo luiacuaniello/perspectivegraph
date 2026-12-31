@@ -15,13 +15,13 @@ import (
 func (a *API) calibrationTypes(t *schemaTypes) {
 	validationMetricsType := graphql.NewObject(graphql.ObjectConfig{
 		Name:        "ValidationMetrics",
-		Description: "Evidence-based trust over the *validated* subset of paths (NOT a global claim): precision = confirmed/(confirmed+refuted), recall = confirmed/(confirmed+missed).",
+		Description: "Evidence-based trust over the *validated* subset of paths (NOT a global claim): precision = confirmed/(confirmed+refuted), recall = confirmed/(confirmed+missed). Counts the paths that were tested, and the assets tested as reached or not by any route (scope target), each once with its latest outcome, however often it was tested. The graded KEV forecasts (scope edge) tested no path and are not in it, and verdicts on paths the engine did not list are counted apart (unlisted).",
 		Fields: graphql.Fields{
-			"confirmed": &graphql.Field{Type: graphql.Int, Resolve: field[validation.Metrics](func(m validation.Metrics) any { return m.Confirmed })},
-			"refuted":   &graphql.Field{Type: graphql.Int, Resolve: field[validation.Metrics](func(m validation.Metrics) any { return m.Refuted })},
-			"partial":   &graphql.Field{Type: graphql.Int, Resolve: field[validation.Metrics](func(m validation.Metrics) any { return m.Partial })},
-			"missed":    &graphql.Field{Type: graphql.Int, Description: "Real paths a tester found that the engine did NOT surface (false negatives).", Resolve: field[validation.Metrics](func(m validation.Metrics) any { return m.Missed })},
-			"tested":    &graphql.Field{Type: graphql.Int, Description: "Paths the engine surfaced and that were tested (confirmed+refuted+partial).", Resolve: field[validation.Metrics](func(m validation.Metrics) any { return m.Tested })},
+			"confirmed": &graphql.Field{Type: graphql.Int, Description: "Paths walked end to end, and assets that were reached.", Resolve: field[validation.Metrics](func(m validation.Metrics) any { return m.Confirmed })},
+			"refuted":   &graphql.Field{Type: graphql.Int, Description: "Paths that could not be walked, and assets that were not reached.", Resolve: field[validation.Metrics](func(m validation.Metrics) any { return m.Refuted })},
+			"partial":   &graphql.Field{Type: graphql.Int, Description: "Walked in part, or inconclusive: in tested, and in neither precision nor recall.", Resolve: field[validation.Metrics](func(m validation.Metrics) any { return m.Partial })},
+			"missed":    &graphql.Field{Type: graphql.Int, Description: "Real paths a tester found that the engine did NOT surface (false negatives). The same path from the same source counts once: it is known by the text that describes it.", Resolve: field[validation.Metrics](func(m validation.Metrics) any { return m.Missed })},
+			"tested":    &graphql.Field{Type: graphql.Int, Description: "Paths the engine surfaced and that were tested, and assets tested as reached or not (confirmed+refuted+partial).", Resolve: field[validation.Metrics](func(m validation.Metrics) any { return m.Tested })},
 			"precision": &graphql.Field{Type: graphql.Float, Description: "confirmed/(confirmed+refuted); null until any path is confirmed or refuted.", Resolve: field[validation.Metrics](func(m validation.Metrics) any {
 				if m.Confirmed+m.Refuted == 0 {
 					return nil
@@ -34,6 +34,8 @@ func (a *API) calibrationTypes(t *schemaTypes) {
 				}
 				return m.Recall
 			})},
+			"unlisted":        &graphql.Field{Type: graphql.Int, Description: "Verdicts that no prediction of the engine can be compared with: on an id that it never listed (a typing error, the self-test), of a test that did not get through on a path that was already closed, which says that the fix holds, and of a test of an asset (scope target) that no listed path reached any more. They are in none of the figures here, nor in the calibration - unless there are no others (unlistedCounted).", Resolve: field[validation.Metrics](func(m validation.Metrics) any { return m.Unlisted })},
+			"unlistedCounted": &graphql.Field{Type: graphql.Boolean, Description: "True when every test on record is one that unlisted counts. The figures here and the calibration are then made of those, whose predictions came with the verdicts: they show how the report works, as after a self-test, and say nothing about this engine.", Resolve: field[validation.Metrics](func(m validation.Metrics) any { return m.UnlistedCounted })},
 		},
 	})
 
@@ -126,9 +128,9 @@ func (a *API) calibrationTypes(t *schemaTypes) {
 
 	calibrationType := graphql.NewObject(graphql.ObjectConfig{
 		Name:        "Calibration",
-		Description: "Does the number mean anything? Pairs each tested path's predicted score with its observed outcome (confirmed→1, refuted→0, partial→0.5) and grades the forecast: Brier/log-loss/ECE plus a reliability diagram. The production artifact that lets you stand behind \"55%\" as a probability, not a vibe.",
+		Description: "Does the number mean anything? Pairs each tested path's predicted score (AttackPath.score, not mixtureScore or posteriorMean) with its observed outcome (confirmed→1, refuted→0, partial→0.5) and grades the forecast: Brier/log-loss/ECE plus a reliability diagram. The production artifact that lets you stand behind \"55%\" as a probability, not a vibe.",
 		Fields: graphql.Fields{
-			"samples":       &graphql.Field{Type: graphql.Int, Description: "Tested verdicts carrying a predicted score (the calibration sample size).", Resolve: field[validation.Calibration](func(c validation.Calibration) any { return c.Samples })},
+			"samples":       &graphql.Field{Type: graphql.Int, Description: "How many outcomes this report grades: tests with a predicted score, each path (or asset, or forecast) once, with its latest outcome. Those that validation.unlisted counts are left out, unless there are no others (unlistedCounted).", Resolve: field[validation.Calibration](func(c validation.Calibration) any { return c.Samples })},
 			"brier":         &graphql.Field{Type: graphql.Float, Description: "Mean (predicted-observed)², in [0,1]; lower is better (0 = perfect).", Resolve: field[validation.Calibration](func(c validation.Calibration) any { return c.Brier })},
 			"logLoss":       &graphql.Field{Type: graphql.Float, Description: "Mean cross-entropy; punishes confident misses harder than Brier.", Resolve: field[validation.Calibration](func(c validation.Calibration) any { return c.LogLoss })},
 			"ece":           &graphql.Field{Type: graphql.Float, Description: "Expected calibration error: the sample-weighted gap between predicted and observed across bins, in [0,1]; lower is better.", Resolve: field[validation.Calibration](func(c validation.Calibration) any { return c.ECE })},
@@ -144,11 +146,11 @@ func (a *API) calibrationTypes(t *schemaTypes) {
 			"hasData":                  &graphql.Field{Type: graphql.Boolean, Resolve: field[validation.Calibration](func(c validation.Calibration) any { return c.HasData })},
 			"bins":                     &graphql.Field{Type: graphql.NewList(reliabilityBinType), Description: "The reliability diagram, fixed buckets over [0,1] (empty buckets have count 0).", Resolve: field[validation.Calibration](func(c validation.Calibration) any { return c.Bins })},
 			"brierRecalibrated":        &graphql.Field{Type: graphql.Float, Description: "Brier after an isotonic recalibration - the floor a monotone rescale can reach. If it's good, recalibration suffices (apply recalibrationMap); if it's still high, the model lacks resolution and no rescale fixes it (the line past which #6/#7 are warranted).", Resolve: field[validation.Calibration](func(c validation.Calibration) any { return c.BrierRecalibrated })},
-			"recalibrationMap":         &graphql.Field{Type: graphql.NewList(calibrationPointType), Description: "The learned monotone curve (raw score → calibrated probability) a consumer can apply out-of-band. The engine never silently rewrites scores.", Resolve: field[validation.Calibration](func(c validation.Calibration) any { return c.RecalibrationMap })},
+			"recalibrationMap":         &graphql.Field{Type: graphql.NewList(calibrationPointType), Description: "The learned monotone curve (raw score → calibrated probability) a consumer can apply out-of-band. A score is in it once at most. The engine never silently rewrites scores.", Resolve: field[validation.Calibration](func(c validation.Calibration) any { return c.RecalibrationMap })},
 			"segments":                 &graphql.Field{Type: graphql.NewList(calibrationSegmentType), Description: "Calibration split by path structure (correlated/independent hops, long/short), so a residual error can be attributed to a structural cause (#6).", Resolve: field[validation.Calibration](func(c validation.Calibration) any { return c.Segments })},
 			"basisSegments":            &graphql.Field{Type: graphql.NewList(calibrationSegmentType), Description: "Calibration split by the path's weakest evidence basis (kev/epss/cvss/severity/heuristic), so a residual error can be attributed to a provenance class - the diagnostic behind per-basis recalibration (P1).", Resolve: field[validation.Calibration](func(c validation.Calibration) any { return c.BasisSegments })},
-			"brierRecalibratedByBasis": &graphql.Field{Type: graphql.Float, Description: "Brier after a *per-basis* Platt recalibration, cross-validated from 20 samples on; with fewer it is measured on the samples it was fitted to, so do not read it there. When it beats brierRecalibrated (the global monotone floor) by a material margin, the miscalibration is structured by evidence provenance and a single global rescale is not enough - apply recalibrationByBasis.", Resolve: field[validation.Calibration](func(c validation.Calibration) any { return c.BrierRecalibratedByBasis })},
-			"recalibrationByBasis":     &graphql.Field{Type: graphql.NewList(basisRecalibrationType), Description: "The learned per-basis correction (P1), applied out-of-band per the path's weakest basis.", Resolve: field[validation.Calibration](func(c validation.Calibration) any { return c.RecalibrationByBasis })},
+			"brierRecalibratedByBasis": &graphql.Field{Type: graphql.Float, Description: "Brier after a *per-basis* Platt recalibration, measured on samples it was not fitted to. When it beats one Platt curve for all samples by a material margin, on at least 30 of them, the miscalibration is structured by evidence provenance and a single global rescale is not enough: the diagnosis then says so, with both figures. Do not compare it with brierRecalibrated, which is of another kind of fit.", Resolve: field[validation.Calibration](func(c validation.Calibration) any { return c.BrierRecalibratedByBasis })},
+			"recalibrationByBasis":     &graphql.Field{Type: graphql.NewList(basisRecalibrationType), Description: "The learned per-basis correction (P1), applied out-of-band per the path's weakest basis. It is there from 8 samples on, needed or not: apply it when the diagnosis says per-basis.", Resolve: field[validation.Calibration](func(c validation.Calibration) any { return c.RecalibrationByBasis })},
 			"detection": &graphql.Field{Type: detectionStatsType, Description: "Detection-axis summary (#7): how often reachable paths were caught. Null until a confirmed verdict carries a detection report.", Resolve: field[validation.Calibration](func(c validation.Calibration) any {
 				if c.Detection == nil {
 					return nil
@@ -156,13 +158,13 @@ func (a *API) calibrationTypes(t *schemaTypes) {
 				return *c.Detection
 			})},
 			"discrimination": &graphql.Field{Type: graphql.NewNonNull(discriminationType), Description: "Whether this track's own predicted score orders confirmed verdicts above refuted ones (AUC).", Resolve: field[validation.Calibration](func(c validation.Calibration) any { return c.Discrimination })},
-			"priorityDiscrimination": &graphql.Field{Type: discriminationType, Description: "Whether the triage ORDER - Priority, the axis an operator sorts by - puts confirmed paths above refuted ones. Path-scoped track only; null until a verdict carries a Priority captured at verdict time. It grades the order against an exploitability outcome while Priority also weighs target sensitivity and blast radius by design, so read a modest value as \"the order is not only about reachability\", not as a defect on its own.", Resolve: field[validation.Calibration](func(c validation.Calibration) any {
+			"priorityDiscrimination": &graphql.Field{Type: discriminationType, Description: "Whether the triage ORDER - Priority, the axis an operator sorts by - puts confirmed paths above refuted ones. Path-scoped track only; null until a verdict carries a Priority captured at verdict time, without the runtime alerts on the path, since a test that works raises them. It grades the order against an exploitability outcome while Priority also weighs target sensitivity and blast radius by design, so read a modest value as \"the order is not only about reachability\", not as a defect on its own.", Resolve: field[validation.Calibration](func(c validation.Calibration) any {
 				if c.PriorityDiscrimination == nil {
 					return nil
 				}
 				return *c.PriorityDiscrimination
 			})},
-			"diagnosis":  &graphql.Field{Type: graphql.String, Description: "The one-line gate recommendation derived from all of the above: calibrated / recalibrate-first / structural (#6) / detection-axis (#7) / per-basis recalibration (P1) / low-resolution / inverted-order. The answer to \"and therefore what should we build?\". Any claim it makes about the ranking is read from discrimination, and quotes its AUC.", Resolve: field[validation.Calibration](func(c validation.Calibration) any { return c.Diagnosis })},
+			"diagnosis":  &graphql.Field{Type: graphql.String, Description: "The one-line gate recommendation derived from all of the above: calibrated / recalibrate-first / structural (#6) / detection-axis (#7) / per-basis recalibration (P1) / low-resolution / inverted-order. The answer to \"and therefore what should we build?\". Any claim it makes about the ranking is read from discrimination, and quotes its AUC. It says so when the predictions are not the engine's (unlistedCounted).", Resolve: field[validation.Calibration](func(c validation.Calibration) any { return c.Diagnosis })},
 			"persistent": &graphql.Field{Type: graphql.Boolean, Description: "Whether the verdict store survives a restart (VALIDATIONS_PATH set). False ⇒ the calibration dataset is in-memory and lost on restart - fine for a demo, but set it for a real calibration program.", Resolve: field[validation.Calibration](func(c validation.Calibration) any { return c.Persistent })},
 		},
 	})
@@ -314,7 +316,7 @@ func (a *API) calibrationQueries(t *schemaTypes) graphql.Fields {
 		},
 		"calibrationTrend": &graphql.Field{
 			Type:        graphql.NewList(calibrationTrendPointType),
-			Description: "Calibration headline (Brier/ECE/samples) over time, sampled each analysis pass - so a calibration program can watch the evidence accumulate and the scores improve.",
+			Description: "Calibration headline (Brier/ECE/samples) over time, one point a minute at most, taken when an analysis ends - so a calibration program can watch the evidence accumulate and the scores improve.",
 			Args: graphql.FieldConfigArgument{
 				"points": &graphql.ArgumentConfig{Type: graphql.Int, DefaultValue: 200, Description: "How many recent samples to return (most recent last)."},
 			},

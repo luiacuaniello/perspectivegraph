@@ -3,8 +3,10 @@ package ticket
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	_ "github.com/lib/pq"
@@ -55,24 +57,42 @@ func (p *PGStore) Create(ctx context.Context, t Ticket) (Ticket, error) {
 	if existing, ok, err := p.OpenForPath(ctx, t.Tenant, t.PathID); err != nil {
 		return Ticket{}, err
 	} else if ok {
+		if unsent(existing, p.now()) {
+			return p.dispatch(ctx, existing), nil
+		}
 		return existing, nil
 	}
 
-	t.ID = "tk-" + randHex()
-	t.Status = StatusOpen
-	t.CreatedAt = p.now().UTC()
-	t.ClosedAt = nil
-
+	t = opened(t, p.webhookURL, p.now())
+	apps, err := json.Marshal(t.Apps)
+	if err != nil {
+		return Ticket{}, err
+	}
 	const q = `
-		INSERT INTO tickets (id, tenant, path_id, title, route, owner, status, external_url, created_at, closed_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL)`
+		INSERT INTO tickets (id, tenant, path_id, title, route, owner, status, external_url, created_at, send_error, apps)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULLIF($10, ''), NULLIF($11, 'null'))`
 	if _, err := p.db.ExecContext(ctx, q,
-		t.ID, t.Tenant, t.PathID, t.Title, t.Route, t.Owner, string(t.Status), t.ExternalURL, t.CreatedAt); err != nil {
+		t.ID, t.Tenant, t.PathID, t.Title, t.Route, t.Owner, string(t.Status), t.ExternalURL, t.CreatedAt, t.SendError, string(apps)); err != nil {
 		return Ticket{}, fmt.Errorf("ticket: create for %s: %w", t.PathID, err)
 	}
+	return p.dispatch(ctx, t), nil
+}
 
-	dispatchTicket(ctx, p.webhookURL, t)
-	return t, nil
+// dispatch sends a saved ticket to the tracker and saves what came of it.
+func (p *PGStore) dispatch(ctx context.Context, t Ticket) Ticket {
+	if p.webhookURL == "" {
+		return dryRun(t)
+	}
+	t = dispatched(ctx, p.webhookURL, t, p.now)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dispatchClient.Timeout)
+	defer cancel()
+	const q = `
+		UPDATE tickets SET sent_at = $1, send_error = NULLIF($2, ''), external_url = $3
+		WHERE tenant = $4 AND id = $5`
+	if _, err := p.db.ExecContext(ctx, q, t.SentAt, t.SendError, t.ExternalURL, t.Tenant, t.ID); err != nil {
+		slog.Warn(notNoted, "id", t.ID, "err", err)
+	}
+	return t
 }
 
 // Close marks a ticket done. Closing one that is already closed is not an error - the
@@ -85,7 +105,7 @@ func (p *PGStore) Close(ctx context.Context, tenant, id string) (Ticket, error) 
 	const q = `
 		UPDATE tickets SET status = $1, closed_at = COALESCE(closed_at, $2)
 		WHERE tenant = $3 AND id = $4
-		RETURNING id, tenant, path_id, title, route, owner, status, external_url, created_at, closed_at`
+		RETURNING ` + columns
 	t, err := scanTicket(p.db.QueryRowContext(ctx, q, string(StatusClosed), p.now().UTC(), tenantKey(tenant), id))
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -104,7 +124,7 @@ func (p *PGStore) List(ctx context.Context, tenant string) ([]Ticket, error) {
 		return nil, errors.New("ticket: store not configured")
 	}
 	const q = `
-		SELECT id, tenant, path_id, title, route, owner, status, external_url, created_at, closed_at
+		SELECT ` + columns + `
 		FROM tickets WHERE tenant = $1 ORDER BY created_at DESC`
 	rows, err := p.db.QueryContext(ctx, q, tenantKey(tenant))
 	if err != nil {
@@ -131,7 +151,7 @@ func (p *PGStore) OpenForPath(ctx context.Context, tenant, pathID string) (Ticke
 		return Ticket{}, false, errors.New("ticket: store not configured")
 	}
 	const q = `
-		SELECT id, tenant, path_id, title, route, owner, status, external_url, created_at, closed_at
+		SELECT ` + columns + `
 		FROM tickets
 		WHERE tenant = $1 AND path_id = $2 AND status = 'open'
 		ORDER BY created_at DESC LIMIT 1`
@@ -149,15 +169,30 @@ type rowScanner interface {
 	Scan(dest ...any) error
 }
 
+// columns are what scanTicket reads.
+const columns = `id, tenant, path_id, title, route, owner, status, external_url, created_at, closed_at,
+		       sent_at, send_error, apps`
+
 func scanTicket(row rowScanner) (Ticket, error) {
 	var (
-		t      Ticket
-		status string
-		closed sql.NullTime
+		t               Ticket
+		status          string
+		closed, sent    sql.NullTime
+		sendError, apps sql.NullString
 	)
 	if err := row.Scan(&t.ID, &t.Tenant, &t.PathID, &t.Title, &t.Route, &t.Owner,
-		&status, &t.ExternalURL, &t.CreatedAt, &closed); err != nil {
+		&status, &t.ExternalURL, &t.CreatedAt, &closed, &sent, &sendError, &apps); err != nil {
 		return Ticket{}, err
+	}
+	if apps.Valid {
+		if err := json.Unmarshal([]byte(apps.String), &t.Apps); err != nil {
+			return Ticket{}, fmt.Errorf("applications of %s: %w", t.ID, err)
+		}
+	}
+	t.SendError = sendError.String
+	if sent.Valid {
+		at := sent.Time.UTC()
+		t.SentAt = &at
 	}
 	t.Status = Status(status)
 	t.CreatedAt = t.CreatedAt.UTC()

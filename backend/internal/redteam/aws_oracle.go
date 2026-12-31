@@ -3,10 +3,12 @@ package redteam
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
@@ -25,10 +27,12 @@ import (
 // it means the calibration evidence can be gathered against a real account without
 // standing up something exploitable.
 //
-// Crucially it evaluates what the engine does not: SCPs and condition keys both
-// participate in the simulation. So a principal the engine reports as escalating, but
+// Crucially it evaluates what the engine does not: SCPs participate in the simulation, and
+// a condition is seen. So a principal the engine reports as escalating, but
 // that reality actually stops, comes back DENIED - which is exactly the refuted
-// verdict the calibration flywheel has no other honest way to obtain. Permissions
+// verdict the calibration flywheel has no other honest way to obtain. A condition of its own
+// policies that turns on who asks and from where comes back Inconclusive. AWS does not report
+// those of an SCP, so a denial by one says that it is (Result.ByOrganization). Permissions
 // boundaries used to be on that list, and the refutation this oracle produced for one
 // is why the engine now evaluates them itself.
 //
@@ -138,8 +142,11 @@ func (o *AWSOracle) checkAction(ctx context.Context, a Assertion) (Result, error
 			Evidence: fmt.Sprintf("SimulatePrincipalPolicy: %s turns on request context not supplied (%s), so neither permitted nor refused",
 				a.Action, strings.Join(e.missing, ", "))}, nil
 	default:
-		return Result{Decision: Denied,
-			Evidence: fmt.Sprintf("SimulatePrincipalPolicy: %s %s", a.Action, orUnknown(e.decision))}, nil
+		evidence := fmt.Sprintf("SimulatePrincipalPolicy: %s %s", a.Action, orUnknown(e.decision))
+		if e.byOrg {
+			evidence += ", " + byOrganization
+		}
+		return Result{Decision: Denied, Evidence: evidence, ByOrganization: e.byOrg}, nil
 	}
 }
 
@@ -196,6 +203,13 @@ func (o *AWSOracle) checkEscalation(ctx context.Context, a Assertion) (Result, e
 	if err != nil {
 		return Result{Decision: Inconclusive, Evidence: err.Error(), Err: err}, nil
 	}
+	// A request carries iam:PassedToService when it is iam:PassRole, and never otherwise: about
+	// any other action, the answer without the key is the answer.
+	for act, e := range evals {
+		if act != passRole {
+			evals[act] = e.without(isPassedToService)
+		}
+	}
 
 	// Collect every primitive that holds outright. An unconditional grant is reported
 	// cleanly even when other statements on the principal carry Conditions - verified
@@ -215,6 +229,12 @@ func (o *AWSOracle) checkEscalation(ctx context.Context, a Assertion) (Result, e
 		if holds {
 			holding = append(holding, p.Name)
 		}
+	}
+	if len(holding) == 0 && slices.ContainsFunc(evals[passRole].missing, isPassedToService) && !strings.HasPrefix(a.Principal, "arn:aws-cn:") {
+		if holding, err = o.passToEach(ctx, in, prims, evals); err != nil {
+			return Result{Decision: Inconclusive, Evidence: err.Error(), Err: err}, nil
+		}
+		evals[passRole] = evals[passRole].without(isPassedToService)
 	}
 	if len(holding) > 0 {
 		return Result{Decision: Allowed,
@@ -245,6 +265,16 @@ func (o *AWSOracle) checkEscalation(ctx context.Context, a Assertion) (Result, e
 				namedKeys(missingKeys))}, nil
 	}
 
+	// The organisation's policies refuse a primitive that nothing says the principal's own ones
+	// refuse as well. AWS names the organisation, and not the condition.
+	if i := slices.IndexFunc(prims, func(p pgiam.PrivescPrimitive) bool {
+		return len(p.Actions) > 0 && !slices.ContainsFunc(p.Actions, func(act string) bool { return !evals[act].allowed() && !evals[act].byOrg })
+	}); i >= 0 {
+		return Result{Decision: Denied, ByOrganization: true,
+			Evidence: fmt.Sprintf("SimulatePrincipalPolicy: no escalation primitive is permitted %s (%d actions evaluated), and %s is refused %s",
+				scope, len(actions), prims[i].Name, byOrganization)}, nil
+	}
+
 	// Be precise about what was established. With no resource named, AWS evaluated the
 	// question against `*`, so this refutes an ACCOUNT-WIDE escalation and nothing more:
 	// a grant confined to specific resources answers implicitDeny here and is
@@ -261,6 +291,45 @@ func (o *AWSOracle) checkEscalation(ctx context.Context, a Assertion) (Result, e
 			scope, len(actions))}, nil
 }
 
+const passRole = "iam:PassRole"
+
+// byOrganization is what the evidence says of a refusal that the organisation's policies decided.
+const byOrganization = "by the policies of the AWS organisation, whose conditions AWS does not report: one that only refuses other regions, or a session without MFA, refuses this too"
+
+// isPassedToService reports whether a condition key is the one that says which service a role is
+// passed to.
+func isPassedToService(key string) bool { return strings.EqualFold(key, "iam:PassedToService") }
+
+// passToEach asks again about iam:PassRole, once for each technique that has everything else it
+// needs, with the service that the technique passes the role to. It returns those that hold.
+//
+// AWS grants iam:PassRole under iam:PassedToService in policies of its own
+// (AWSLambda_FullAccess), and unlike a source address or MFA the attacker has nothing to
+// satisfy: passing the role to Lambda is what the technique does. In the China partition the
+// services go by other names, so there the question stays open.
+func (o *AWSOracle) passToEach(ctx context.Context, in *iam.SimulatePrincipalPolicyInput, prims []pgiam.PrivescPrimitive, evals map[string]evaluation) (holding []string, err error) {
+	for _, p := range prims {
+		if p.PassedTo == "" || slices.ContainsFunc(p.Actions, func(act string) bool { return act != passRole && !evals[act].allowed() }) {
+			continue
+		}
+		again, err := o.simulate(ctx, &iam.SimulatePrincipalPolicyInput{
+			PolicySourceArn: in.PolicySourceArn, ActionNames: []string{passRole}, ResourceArns: in.ResourceArns,
+			ContextEntries: []iamtypes.ContextEntry{{ContextKeyName: aws.String("iam:PassedToService"),
+				ContextKeyType: iamtypes.ContextKeyTypeEnumString, ContextKeyValues: []string{p.PassedTo}}},
+		})
+		if err != nil && len(holding) > 0 {
+			break // one that holds settles the claim
+		}
+		if err != nil {
+			return nil, err
+		}
+		if again[passRole].allowed() {
+			holding = append(holding, p.Name)
+		}
+	}
+	return holding, nil
+}
+
 // evaluation is one action's simulated outcome, plus the request-context keys the
 // policy's Condition blocks needed and the simulation could not supply.
 type evaluation struct {
@@ -269,11 +338,20 @@ type evaluation struct {
 	// non-empty the decision is NOT a finding: AWS is saying "a Condition applies and I
 	// was not given the value", which reads as implicitDeny but means "unknown".
 	missing []string
+	// byOrg: the policies of the AWS organisation do not permit it. missing never has a key of
+	// theirs.
+	byOrg bool
 }
 
 // allowed reports a conclusive permit: allowed, with no unevaluated Condition.
 func (e evaluation) allowed() bool {
 	return e.decision == string(iamtypes.PolicyEvaluationDecisionTypeAllowed) && len(e.missing) == 0
+}
+
+// without is the evaluation with the matching keys no longer missing.
+func (e evaluation) without(key func(string) bool) evaluation {
+	e.missing = slices.DeleteFunc(slices.Clone(e.missing), key)
+	return e
 }
 
 // conditional reports that the outcome turns on request context the simulation lacked,
@@ -292,6 +370,7 @@ func (o *AWSOracle) simulate(ctx context.Context, in *iam.SimulatePrincipalPolic
 			evals[*r.EvalActionName] = evaluation{
 				decision: string(r.EvalDecision),
 				missing:  append([]string(nil), r.MissingContextValues...),
+				byOrg:    r.OrganizationsDecisionDetail != nil && !r.OrganizationsDecisionDetail.AllowedByOrganizations,
 			}
 		}
 	}

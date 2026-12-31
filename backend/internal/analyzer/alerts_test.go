@@ -70,8 +70,8 @@ func TestAnAlertStopsRaisingItsRouteWithTime(t *testing.T) {
 				_, during := pass()
 
 				time.Sleep(23*time.Hour - time.Minute - time.Second)
-				if p, st := pass(); !p.RuntimeConfirmed || st.Passes != during.Passes {
-					t.Errorf("a second before it ends, 24 hours after it fired: confirmed %v, after %d passes, want %d", p.RuntimeConfirmed, st.Passes, during.Passes)
+				if p, _ := pass(); !p.RuntimeConfirmed { // a pass is due after so long without a tick
+					t.Error("a second before it ends, 24 hours after it fired: not confirmed any more")
 				}
 				time.Sleep(time.Second)
 				over, after := pass()

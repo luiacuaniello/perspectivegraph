@@ -4,7 +4,8 @@ import type { Edge, Node } from "../api/client";
 import { useTheme } from "../theme";
 import { category, CATEGORY_STYLE, labelColor, type Category } from "./graphColors";
 import { routeLayout } from "./graphLayout";
-import { hopVerb } from "./pathLanguage";
+import { edgeKey, MARK, MARK_RULES, marksOf } from "./graphMarks";
+import { chance, hopVerb } from "./pathLanguage";
 
 
 // Small SVG glyph matching each category's node shape, for the legend.
@@ -128,40 +129,7 @@ function buildStyle(p: GraphPalette): StylesheetJson {
         "text-margin-y": -9,
       },
     },
-    // ── The map's four colours, one meaning each ────────────────────────────────
-    // Order matters: Cytoscape applies later rules over earlier ones, so this reads
-    // runtime < entry < jewel - a crown jewel that is also an entry point shows as a
-    // jewel, which is the fact that decides what you do about it.
-    {
-      // Being walked right now (Falco). The product's one red, same as the flag in the
-      // lists - so "this is live" looks identical wherever you meet it.
-      selector: "node.runtime",
-      style: { "border-color": "#e2685f", "border-width": 2.4, "background-color": "#2a1c1c" },
-    },
-    {
-      // Where an attack starts: internet-exposed.
-      selector: "node.seed",
-      style: { "border-color": "#35c5e8", "border-width": 2.4, "background-color": "#12303c" },
-    },
-    {
-      // Where it aims. The heaviest ring on the canvas: the jewel is the only node whose
-      // loss is the thing being prevented.
-      selector: "node.jewel",
-      style: {
-        "border-color": "#e3a33a",
-        "border-width": 2.6,
-        "background-color": "#2b2213",
-        // The jewel is the only node whose label is coloured: it names the thing whose
-        // loss is what all of this exists to prevent.
-        color: "#e3c48a",
-      },
-    },
-    {
-      // Known exploited in the wild. Not a jewel and not live, but not theoretical
-      // either - it keeps the red, at a lighter weight than an active runtime hit.
-      selector: "node.kev",
-      style: { "border-color": "#e2685f", "border-width": 1.8 },
-    },
+    ...MARK_RULES,
     // The route under inspection is marked by LIGHT, not by hue.
     //
     // It used to be drawn in red - the same red that means "being walked in runtime" -
@@ -223,7 +191,7 @@ interface Props {
   nodes: Node[];
   edges: Edge[];
   highlightNodes: Set<string>;
-  highlightEdges: Set<string>; // keys: `${from}->${to}`
+  highlightEdges: Set<string>; // see edgeKey
   onSelectNode?: (id: string) => void;
   // The selected route's node ids, entry first. Given, the route is laid out as a line
   // read left to right, its neighbours above and below the hop they hang off; without it
@@ -258,7 +226,7 @@ export default function GraphCanvas({ nodes, edges, highlightNodes, highlightEdg
     if (!containerRef.current) return;
 
     const signature = JSON.stringify([
-      nodes.map((n) => [n.id, n.name, n.label, n.internetExposed, n.crownJewel, n.runtimeAlert]),
+      nodes.map((n) => [n.id, n.name, n.label, marksOf(n)]),
       edges.map((e) => [e.from, e.to, e.type, e.probability]),
       route ?? [],
     ]);
@@ -276,14 +244,7 @@ export default function GraphCanvas({ nodes, edges, highlightNodes, highlightEdg
           color: labelColor(n.label),
           shape: CATEGORY_STYLE[category(n.label)].shape,
         },
-        classes: [
-          n.kev ? "kev" : "",
-          n.internetExposed ? "seed" : "",
-          n.crownJewel ? "jewel" : "",
-          n.runtimeAlert ? "runtime" : "",
-        ]
-          .filter(Boolean)
-          .join(" "),
+        classes: marksOf(n),
       })),
       // Skip edges whose endpoints are missing: cytoscape throws on dangling
       // edges and a single bad one would blank the whole canvas.
@@ -291,13 +252,13 @@ export default function GraphCanvas({ nodes, edges, highlightNodes, highlightEdg
         .filter((e) => nodeIds.has(e.from) && nodeIds.has(e.to))
         .map((e) => ({
           data: {
-            id: `${e.from}->${e.to}`,
+            id: edgeKey(e.from, e.to, e.type),
             source: e.from,
             target: e.to,
             // What the hop does, in words, and its chance - the same reading as the kill
             // chain beside it. "T1190 · EXPOSES (0.90)" was the ontology, rotated along
             // the edge and printed across the node names.
-            label: `${hopVerb(e.type)} ${(e.probability * 100).toFixed(0)}%`,
+            label: `${hopVerb(e.type)} ${chance(e.probability)}`,
           },
         })),
     ];
@@ -426,20 +387,27 @@ export default function GraphCanvas({ nodes, edges, highlightNodes, highlightEdg
             </span>
           ))}
         </div>
-        {/* The rings, in the order they override each other on the canvas. A legend that
-            names a colour the canvas no longer draws is worse than no legend. */}
+        {/* The marks, as the canvas draws them (graphMarks.ts). A legend that names a colour
+            the canvas no longer draws is worse than no legend. */}
         <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 border-t border-[#1c2632] pt-1.5">
           <span className="flex items-center gap-1.5">
-            <span className="h-3 w-3 rounded-full border-2" style={{ borderColor: "#35c5e8" }} />
+            <span className="h-3 w-3 rounded-full border-2" style={{ borderColor: MARK.entry }} />
             entry
           </span>
           <span className="flex items-center gap-1.5">
-            <span className="h-3 w-3 rounded-full border-2" style={{ borderColor: "#e3a33a" }} />
+            <span className="h-3 w-3 rounded-full border-2" style={{ borderColor: MARK.jewel }} />
             sensitive asset
           </span>
           <span className="flex items-center gap-1.5">
-            <span className="h-3 w-3 rounded-full border-2" style={{ borderColor: "#e2685f" }} />
-            runtime
+            <span
+              className="mx-1 h-2 w-2 rounded-full border border-[#3d4c5c]"
+              style={{ outline: `2px solid ${MARK.runtime}`, outlineOffset: 2 }}
+            />
+            runtime alert
+          </span>
+          <span className="flex items-center gap-1.5">
+            <span className="h-3.5 w-3.5 rounded-full border-4 border-double" style={{ borderColor: MARK.kev }} />
+            known exploited
           </span>
         </div>
       </div>

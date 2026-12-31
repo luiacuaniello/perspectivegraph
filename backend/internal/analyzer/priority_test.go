@@ -1,9 +1,18 @@
 package analyzer
 
 import (
+	"fmt"
+	"maps"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 
+	"github.com/luiacuaniello/perspectivegraph/internal/graph"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
 
@@ -96,6 +105,27 @@ func hasFactor(factors []string, want string) bool {
 	return false
 }
 
+// An account that is a sensitive asset itself, and whose credentials may leak, is not open to
+// anyone: that sent whoever read it to look for a public asset.
+func TestDirectAccessSaysHow(t *testing.T) {
+	for prop, want := range map[string]string{ontology.PropPublicAccess: "open to anyone", ontology.PropCredentialExposed: "credentials"} {
+		p := pathTo("a", 1, 0.5, false, false, "low", map[string]any{
+			ontology.PropCrownJewel: true, ontology.PropCrownJewelBasis: "tagged", prop: true})
+		p.DirectAccess, p.Nodes = true, p.Nodes[1:]
+		p.setPriority(1)
+		tested := ApplyVerdicts([]AttackPath{p}, func(string) (Verdict, bool) { return Verdict{Outcome: "refuted", Source: "bas"}, true })
+		texts := []string{p.PriorityReason, strings.Join(p.PriorityFactors, "; "), tested[0].PriorityReason}
+		if p.PriorityLabel != "P1" || texts[2] == texts[0] {
+			t.Errorf("%s: %s, and with a failed test %q", prop, p.PriorityLabel, texts[2])
+		}
+		for _, text := range texts {
+			if !strings.Contains(text, want) || (want == "credentials" && strings.Contains(text, "anyone")) {
+				t.Errorf("%s: %q, want a word on %s", prop, text, want)
+			}
+		}
+	}
+}
+
 // A fact about the route puts it in P1 whatever the blend says: the blend weighs
 // exploitability at a third, and without a KEV entry an attacker walking into
 // AdministratorAccess at that very moment read P2.
@@ -127,7 +157,59 @@ func TestAFactPutsARouteInP1(t *testing.T) {
 			if tc.p1 && (got.Priority < P1Floor || got.PriorityReason == "") {
 				t.Errorf("a P1 by fact must carry the floor and say why: priority %.1f, reason %q", got.Priority, got.PriorityReason)
 			}
+			// A CVSS score is enough for a medium confidence, and the manual files it under estimates.
+			if strings.Contains(got.PriorityReason, "evidence") {
+				t.Errorf("the rule asks for no evidence, and the reason claims it: %q", got.PriorityReason)
+			}
 		})
+	}
+}
+
+// The manual prints the shares and the bands: who asks why one route stands above another does
+// the sum. Each is measured here, on a route that has one signal and no other.
+func TestTheManualPrintsTheSharesOfThePriority(t *testing.T) {
+	alone := func(p AttackPath, jewel map[string]any, blast int) float64 {
+		p.Nodes = append(p.Nodes, ontology.Node{ID: "entry"}, ontology.Node{ID: "asset", Properties: jewel})
+		p.setPriority(blast)
+		if p.PriorityLabel == "P1" {
+			return (p.Priority - liftToP1(0)) * 100 / (liftToP1(100) - liftToP1(0))
+		}
+		return p.Priority
+	}
+	jewel := func(basis string) map[string]any {
+		return map[string]any{ontology.PropCrownJewel: true, ontology.PropCrownJewelBasis: basis}
+	}
+	kev := AttackPath{Nodes: []ontology.Node{{ID: "cve", Properties: map[string]any{ontology.PropKEV: true}}}}
+	classified, entry := alone(AttackPath{}, jewel("classified:macie:pii"), 1), alone(AttackPath{}, nil, 50)
+	if live, open := alone(AttackPath{RuntimeConfirmed: true}, nil, 1), alone(AttackPath{DirectAccess: true}, nil, 1); live != open {
+		t.Errorf("an alert weighs %v and open access %v: the manual gives them one row", live, open)
+	}
+	bandFrom := func(label string) int {
+		return sort.Search(100, func(priority int) bool { return bandOf(float64(priority)) <= label })
+	}
+	page, err := os.ReadFile(filepath.Join("..", "..", "..", "docs", "manual", "scoring.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	manual := strings.Join(strings.Fields(string(page)), " ")
+	for _, want := range []string{
+		fmt.Sprintf("| Exploitability (`score`) | %.0f%% |", alone(AttackPath{Score: 1}, nil, 1)),
+		fmt.Sprintf("| How much to trust it (`confidence`) | %.0f%% |", alone(AttackPath{Confidence: 1}, nil, 1)),
+		fmt.Sprintf("weighted like a live alert) | %.0f%% |", alone(AttackPath{RuntimeConfirmed: true}, nil, 1)),
+		fmt.Sprintf("| **Target sensitivity** | %.0f%% | all of it for an asset with a data classification, %.0f%% for a tagged one, %.0f%% for an administrator role, %.0f%% for one guessed from its name |",
+			classified, 100*alone(AttackPath{}, jewel("tagged"), 1)/classified,
+			100*alone(AttackPath{}, map[string]any{ontology.PropCrownJewel: true}, 1)/classified, 100*alone(AttackPath{}, jewel("inferred:customer"), 1)/classified),
+		fmt.Sprintf("(known-exploited in the wild) | %.0f%% |", alone(kev, nil, 1)),
+		fmt.Sprintf("counts for more) | %.0f%% | a quarter for each sensitive asset", entry),
+		fmt.Sprintf("From %d it is **P1**, from %d **P2**, below that **P3**.", bandFrom("P1"), bandFrom("P2")),
+		fmt.Sprintf("every P1 path sits at %.0f plus %.0f%% of its blend", liftToP1(0), liftToP1(100)-liftToP1(0)),
+	} {
+		if !strings.Contains(manual, want) {
+			t.Errorf("docs/manual/scoring.md does not say what the engine does: %s", want)
+		}
+	}
+	if half, full := alone(AttackPath{}, nil, 3), alone(AttackPath{}, nil, 5); half != entry/2 || full != entry {
+		t.Errorf("an entry that reaches 3 assets gets %v and one that reaches 5 %v of the %v: the manual says a quarter for each beyond the first", half, full, entry)
 	}
 }
 
@@ -199,5 +281,71 @@ func TestP1KeepsAnOrder(t *testing.T) {
 		if p.PriorityLabel != "P1" || p.Priority < P1Floor || p.Priority > 100 {
 			t.Errorf("%s: %s %.1f", p.Source().ID, p.PriorityLabel, p.Priority)
 		}
+	}
+}
+
+// A verdict is graded against BeforeAlert, so that has to be the rank that the same graph gives
+// when no alert is on it: its priority, the reasons, and the evidence behind the score.
+func TestBeforeAlertIsTheRankWithoutTheAlerts(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	lifted := 0
+	ranked := func(snap graph.Snapshot) map[string]AttackPath {
+		paths := FindCriticalPaths(snap)
+		Prioritize(paths)
+		out := map[string]AttackPath{}
+		for _, p := range paths {
+			steps := slices.Clone(p.Steps)
+			out[p.ID] = BeforeAlert(p, paths)
+			if !reflect.DeepEqual(p.Steps, steps) {
+				t.Fatalf("%s: the analysis that everybody reads was changed", p.Route())
+			}
+			if p.Priority > out[p.ID].Priority {
+				lifted++
+			}
+		}
+		return out
+	}
+	type rank struct {
+		Priority, Confidence   float64
+		Label, Reason, HowSure string
+		Factors                []string
+		Steps                  []Step
+		Correlated, Alerted    bool
+	}
+	of := func(p AttackPath) rank {
+		return rank{p.Priority, p.Confidence, p.PriorityLabel, p.PriorityReason, p.ConfidenceLabel, p.PriorityFactors, p.Steps, p.CorrelatedHops, p.RuntimeConfirmed}
+	}
+	for range 200 {
+		quiet := randomSnapshot(rng, 8, 14)
+		for i := range quiet.Nodes {
+			if rng.Intn(3) == 0 {
+				quiet.Nodes[i].Properties[ontology.PropCVSS] = 9.8
+			}
+		}
+		for i := range quiet.Edges {
+			switch rng.Intn(5) {
+			case 0, 1:
+				quiet.Edges[i].Type = ontology.EdgeAffects
+			case 2:
+				quiet.Edges[i].Properties[ontology.PropWeightBasis] = []string{"kev", "epss"}[rng.Intn(2)]
+			}
+		}
+		loud := graph.Snapshot{Edges: quiet.Edges}
+		for _, n := range quiet.Nodes {
+			if rng.Intn(3) == 0 {
+				n.Properties = maps.Clone(n.Properties)
+				n.Properties[ontology.PropRuntimeAlert] = true
+			}
+			loud.Nodes = append(loud.Nodes, n)
+		}
+		before := ranked(quiet)
+		for id, p := range ranked(loud) {
+			if !reflect.DeepEqual(of(p), of(before[id])) {
+				t.Fatalf("%s without its alerts:\n%+v\nthe same graph without them:\n%+v", p.Route(), of(p), of(before[id]))
+			}
+		}
+	}
+	if lifted < 100 {
+		t.Errorf("an alert lifted %d paths in 200 graphs: too few to say anything", lifted)
 	}
 }

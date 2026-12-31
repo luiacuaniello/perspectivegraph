@@ -4,10 +4,11 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/analyzer"
@@ -39,14 +40,15 @@ type statusPoster interface {
 // touched. Without a ledger, every route through the commit counts - the rule before
 // 1.22, kept by PR_ATTRIBUTION=commit.
 type StatusReporter struct {
+	*delivery[map[string]*tally]
 	p         statusPoster
 	allow     *RepoAllow     // where writes are permitted; nil denies everything
 	dashboard string         // the dashboard's address; each status links to its commit there
 	judge     *impact.Ledger // nil: every route through a commit counts against it
-	mu        sync.Mutex
 	// failing holds the commits currently red, per tenant, with the description posted -
 	// so they can be cleared, and so an unchanged verdict is not posted again on every
-	// pass (GitHub keeps at most 1,000 statuses per commit and context).
+	// pass (GitHub keeps at most 1,000 statuses per commit and context). One that got no
+	// answer is among them, without a description: it may be red, and is posted again.
 	failing map[string]failingStatus
 }
 
@@ -58,7 +60,9 @@ type failingStatus struct {
 }
 
 func newStatusReporter(p statusPoster, allow *RepoAllow, dashboard string) *StatusReporter {
-	return &StatusReporter{p: p, allow: allow, dashboard: dashboard, failing: map[string]failingStatus{}}
+	s := &StatusReporter{p: p, allow: allow, dashboard: dashboard, failing: map[string]failingStatus{}}
+	s.delivery = newDelivery("status", s.errands)
+	return s
 }
 
 // verdictLink is the address a commit status's "Details" opens: the dashboard's page for
@@ -103,6 +107,12 @@ type tally struct {
 }
 
 func (s *StatusReporter) OnCriticalPaths(ctx context.Context, tenant string, paths []analyzer.AttackPath) {
+	s.hear(ctx, tenant, s.judged(tenant, paths), !s.p.enabled())
+}
+
+// judged is each commit's standing, by tenant and commit. It is settled during the pass: the
+// ledger judges by the latest one, and by the time the forge listens there may be another.
+func (s *StatusReporter) judged(tenant string, paths []analyzer.AttackPath) map[string]*tally {
 	// Judge every path against every commit it runs through. A route through two
 	// changes - an image from one repository, a deployment from another - is a question
 	// for each of them: the one that opened it may well be the second.
@@ -134,59 +144,60 @@ func (s *StatusReporter) OnCriticalPaths(ctx context.Context, tenant string, pat
 		}
 	}
 
-	for key, t := range tallies {
+	return tallies
+}
+
+// errands are the statuses that the pass changes: red first, then the ones that turn green.
+func (s *StatusReporter) errands(tenant string, tallies map[string]*tally) []errand {
+	var errands []errand
+	for _, key := range slices.Sorted(maps.Keys(tallies)) {
+		t := tallies[key]
 		if t.counted == 0 {
 			continue
 		}
 		desc := s.failureDescription(t)
-		s.mu.Lock()
-		unchanged := s.failing[key].desc == desc
-		s.mu.Unlock()
-		if unchanged {
+		if s.failing[key].desc == desc {
 			continue
 		}
-		if err := s.p.postStatus(ctx, t.ref.slug, t.ref.sha, "failure", desc, verdictLink(s.dashboard, t.ref.slug, t.ref.sha)); err != nil {
-			slog.Error("pr check failed", "forge", s.p.forge(), "slug", t.ref.slug, "sha", short(t.ref.sha), "err", err)
-			continue
-		}
-		s.mu.Lock()
-		s.failing[key] = failingStatus{ref: t.ref, desc: desc}
-		s.mu.Unlock()
+		errands = append(errands, errand{key, func(ctx context.Context) error {
+			err := s.p.postStatus(ctx, t.ref.slug, t.ref.sha, "failure", desc, verdictLink(s.dashboard, t.ref.slug, t.ref.sha))
+			if err == nil {
+				s.failing[key] = failingStatus{ref: t.ref, desc: desc}
+			} else if away(err) {
+				s.failing[key] = failingStatus{ref: t.ref}
+			}
+			return err
+		}})
 	}
 
 	// Clear: a commit of this tenant that was red and no longer has a route counting
 	// against it goes green. Another tenant's commits are not this pass's to judge.
-	s.mu.Lock()
-	var resolved []string
-	for key := range s.failing {
+	for _, key := range slices.Sorted(maps.Keys(s.failing)) {
 		if !strings.HasPrefix(key, tenant+"\x00") {
 			continue
 		}
-		if t := tallies[key]; t == nil || t.counted == 0 {
-			resolved = append(resolved, key)
+		t := tallies[key]
+		if t != nil && t.counted > 0 {
+			continue
 		}
-	}
-	s.mu.Unlock()
-	for _, key := range resolved {
-		s.mu.Lock()
 		ref := s.failing[key].ref
-		s.mu.Unlock()
 		desc := "No critical attack path from this change"
 		if s.judge.Enabled() {
 			desc = "No critical attack path opened by this change"
-			if t := tallies[key]; t != nil && t.preexisting > 0 {
+			if t != nil && t.preexisting > 0 {
 				desc += fmt.Sprintf(" (%d already there pass through it)", t.preexisting)
 			}
 		}
-		if err := s.p.postStatus(ctx, ref.slug, ref.sha, "success", desc, verdictLink(s.dashboard, ref.slug, ref.sha)); err != nil {
-			slog.Error("pr check resolve failed", "forge", s.p.forge(), "slug", ref.slug, "err", err)
-			continue
-		}
-		s.mu.Lock()
-		delete(s.failing, key)
-		s.mu.Unlock()
-		slog.Info("pr check cleared (now green)", "forge", s.p.forge(), "slug", ref.slug, "sha", short(ref.sha))
+		errands = append(errands, errand{key, func(ctx context.Context) error {
+			if err := s.p.postStatus(ctx, ref.slug, ref.sha, "success", desc, verdictLink(s.dashboard, ref.slug, ref.sha)); err != nil {
+				return err
+			}
+			delete(s.failing, key)
+			slog.Info("pr check cleared (now green)", "forge", s.p.forge(), "slug", ref.slug, "sha", short(ref.sha))
+			return nil
+		}})
 	}
+	return errands
 }
 
 // failureDescription says why a commit is red, in the words of the rule that made it so.

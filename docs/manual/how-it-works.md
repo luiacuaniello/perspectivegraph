@@ -25,15 +25,18 @@ priority.
 is the crisp "reachable from the internet -> sensitive asset" story. A second, opt-in lens
 (`SEED_IAM_USERS=true`) also treats IAM users as seeds, on the premise a long-lived credential could
 leak - which surfaces "if this credential leaks, what does it reach" (leaked key -> IAM privesc ->
-admin) as scored paths. The two origins stay separable: credential-origin seeds are marked
-`credential_exposed`, and the default stays internet-origin so the headline is not diluted.
+admin) as scored paths. The two origins stay separable: the dashboard says of such a path *if its
+credentials leak*, and its `entry` in GraphQL is `credential`, where that of the others is `internet`,
+or `public` for an asset open to anyone. The exports and the pull request comment tell them apart too.
+The default stays internet-origin so the headline is not diluted.
 Every engine starts from the same seeds - the path list, the risk simulation, the alternative
 routes and the database path finder - so turning the lens on moves the risk figure too.
 
 **An exposed sensitive asset: reachable is not compromised.** A crown jewel that is itself a
 seed is compromised only when something stands open: a database or a VM reachable from the
 internet still wants a password or an exploit, so it counts when an edge reaches it, and it is
-reported on its own by the `no-internet-exposed-sensitive-asset` invariant (CRITICAL). One that
+reported on its own by the `no-internet-exposed-sensitive-asset` invariant (CRITICAL). There is no
+route to show for it, so **Today** counts it and names it in the headline. One that
 is **open to anyone** - `public_access`: a bucket whose ACL lets anyone read, a role whose trust
 admits `"*"` without a condition - is compromised as it stands. It is listed as a
 **direct-access path** (`directAccess: true`): the asset alone, no steps, score 1, priority P1,
@@ -50,7 +53,7 @@ it a risk tool rather than a number generator (see [Honest probabilities](scorin
   composes the two uncertainties that used to be separate, non-nesting numbers: **epistemic** (each `p`
   is a **Beta posterior** whose width reflects its evidence - KEV/runtime tight, heuristic wide; a real
   `evidence_count` adds its observations to it when known) and **attacker capability** (the score is
-  marginalized over a latent attacker, `S(P) = Σ_c P(c)·∏ p(e|c)` over commodity/criminal/APT,
+  marginalized over a latent attacker, `M(P) = Σ_c P(c)·∏ p(e|c)` over commodity/criminal/APT,
   anchored so the profiles average back to each hop's own probability - which leaves the correlation
   the bare product drops as the only thing it adds, so `score ≤ mixtureScore ≤ scoreUpperBound`). `posteriorMean` is the coherent point estimate the credible
   interval brackets (it even corrects the Jensen gap the plug-in `mixtureScore` ignores); `profileScores`
@@ -104,6 +107,9 @@ The common vocabulary every collector maps onto. Defined in
 `CVE` is a known vulnerability in a dependency (from Trivy); `Weakness` is a
 SAST/code-level finding, CWE-classified (from Semgrep); `Misconfiguration` is an
 IaC/cloud misconfiguration; `Secret` is an exposed credential.
+
+`MITIGATES` joins a control to what it protects. It is drawn, not walked: no route goes along it,
+and it lowers no score.
 
 `CAN_ESCALATE_TO` is an IAM **privilege-escalation** edge: a principal that can,
 through its effective permissions, gain another's privileges (the "BloodHound
@@ -161,7 +167,7 @@ contract collectors must satisfy - everything downstream consumes it:
 | Coverage | `internal/coverage` | which sources have reported, how recently and how much, so that "no route found" is not taken for "nothing was read" |
 | Action | `internal/action` | what goes out to the forges: comments on a pull request (GitHub) or merge request (GitLab) and, on GitHub, the merge gate's commit status and pull requests that carry a generated fix. It writes only to the repositories in `REPO_ALLOWLIST` |
 | Alerts | `internal/notify` | tells a chat or SOAR webhook that a new attack path appeared |
-| Remediation | `internal/remediation` | generate K8s NetworkPolicy / Terraform to cut an edge; each fix records the structured edge it cuts so the API can *verify* it via what-if |
+| Remediation | `internal/remediation` | generates a NetworkPolicy, Terraform or a script that cuts an edge, and says when it is a draft; each fix records the edges it cuts, so the API can *verify* the cut via what-if |
 | Detection | `internal/detection` | Falco and Sigma rules generated for a route, to notice somebody who uses it |
 | Ticketing | `internal/ticket` | owned, tracked remediation tickets per path (one open per path), in a file (`TICKETS_PATH`) or in PostgreSQL, + optional `TICKET_WEBHOOK_URL` external dispatch |
 | Validation | `internal/validation` | red-team/BAS verdicts per path (confirmed/refuted/partial/missed) + precision/recall over the tested subset; **probability calibration** (Brier/log-loss/ECE + reliability diagram) pairing each verdict with the path's predicted score; in a file (`VALIDATIONS_PATH`) or in PostgreSQL |

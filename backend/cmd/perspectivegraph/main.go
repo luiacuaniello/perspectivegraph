@@ -42,7 +42,6 @@ import (
 	"github.com/luiacuaniello/perspectivegraph/internal/normalization"
 	"github.com/luiacuaniello/perspectivegraph/internal/notify"
 	"github.com/luiacuaniello/perspectivegraph/internal/reqid"
-	"github.com/luiacuaniello/perspectivegraph/internal/search"
 	"github.com/luiacuaniello/perspectivegraph/internal/threatintel"
 	"github.com/luiacuaniello/perspectivegraph/internal/tracing"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
@@ -420,10 +419,7 @@ func run(parent context.Context, cfg config.Config) error {
 	cl.add(bus.Close)
 
 	// ── Layers ──────────────────────────────────────────────────────
-	indexer := search.New(cfg.OpenSearchURL)
-	if indexer.Enabled() {
-		slog.Info("full-text index: OpenSearch", "url", cfg.OpenSearchURL)
-	}
+	indexer := newIndexer(cfg.OpenSearchURL)
 	intel := threatintel.New(cfg.ThreatIntelEnabled, cfg.KEVFeedURL, cfg.EPSSAPIURL)
 	if intel.Enabled() {
 		slog.Info("threat intel: KEV + EPSS enrichment enabled")
@@ -465,7 +461,11 @@ func run(parent context.Context, cfg config.Config) error {
 		return err
 	}
 	restoreLedger(ctx, attribution, govDB)
-	analyzerSvc := newAnalyzer(cfg, manager, sinks, notifier, elector, historyStore, attribution)
+	suppressStore, ticketStore, validationStore, err := openGovernanceStores(cfg, govDB, sealer)
+	if err != nil {
+		return err
+	}
+	analyzerSvc := newAnalyzer(ctx, cfg, manager, sinks, notifier, elector, historyStore, attribution, suppressStore, validationStore)
 	shareAnalysis(cfg, backend, govDB, analyzerSvc, &cl)
 
 	// ── Agentless connectors (optional; PULL from external systems) ──
@@ -497,27 +497,12 @@ func run(parent context.Context, cfg config.Config) error {
 		return err
 	}
 	ingestLimiter, apiLimiter, aiLimiter := newLimiters(cfg, ips)
-	suppressStore, ticketStore, validationStore, err := openGovernanceStores(cfg, govDB, sealer)
-	if err != nil {
-		return err
-	}
 	if err := startKEVHoldout(ctx, cfg, intel, govDB, validationStore, manager, analyzerSvc.Holds); err != nil {
 		return err
 	}
 	if intel.Enabled() {
 		go refreshIntel(ctx, normalizer, manager, analyzerSvc.Holds)
 	}
-	// Sample the calibration trend each analyzer pass, so the dashboard can show the
-	// evidence accumulating over a calibration program (Brier/ECE/samples over time).
-	analyzerSvc.WithCalibrator(func(tenant string) (float64, float64, int) {
-		c, cerr := validationStore.Calibration(ctx, tenant)
-		if cerr != nil {
-			slog.Warn("calibration sample skipped", "tenant", tenant, "err", cerr)
-			return 0, 0, 0
-		}
-		return c.Brier, c.ECE, c.Samples
-	})
-	analyzerSvc.WithDecisions(decidedRoutes(suppressStore, validationStore))
 
 	// The bus is a GatePublisher: a report naming a commit takes the gate lane.
 	var _ ingestion.GatePublisher = bus

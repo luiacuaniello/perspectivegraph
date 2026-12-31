@@ -2,10 +2,13 @@ package api
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/analyzer"
 	"github.com/luiacuaniello/perspectivegraph/internal/auth"
+	"github.com/luiacuaniello/perspectivegraph/internal/search"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
 
@@ -59,6 +62,42 @@ func TestAppScopingFiltersSnapshot(t *testing.T) {
 	for _, n := range scoped.Nodes {
 		if n.ID == "lb-web" || n.ID == "web-db" {
 			t.Errorf("scoped snapshot leaked a web-app node: %s", n.ID)
+		}
+	}
+}
+
+// The index is only added to: a pod that was replaced stays in it, and it has the assets of
+// every application. A search answers with what is in the caller's graph, and it looks behind
+// the others for it: a reader whose own asset is the fifty-first match has a match.
+func TestASearchFindsWhatIsInTheGraph(t *testing.T) {
+	a := seededAPI(t)
+	index := enabledSearch{}
+	for i := range 50 {
+		index.hits = append(index.hits, search.Hit{ID: fmt.Sprintf("payments-gone-%d", i)}, search.Hit{ID: "billing"})
+	}
+	index.hits = append(index.hits, search.Hit{ID: "svc"}, search.Hit{ID: "role"}, search.Hit{ID: "gone"})
+	a.search = index
+
+	for _, tc := range []struct {
+		who  context.Context
+		size int
+		want string
+	}{
+		{scopedViewer("payments-api"), 25, "[svc role]"},
+		{scopedViewer("payments-api"), 1, "[svc]"},
+		{unscopedAdmin(), 3, "[billing billing billing]"},
+		{unscopedAdmin(), 60, "[" + strings.Repeat("billing ", 50) + "svc role]"},
+	} {
+		hits, err := a.view(tc.who).find("payments", tc.size)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, h := range hits {
+			ids = append(ids, h.ID)
+		}
+		if got := fmt.Sprint(ids); got != tc.want {
+			t.Errorf("%d hits asked: %s, want %s", tc.size, got, tc.want)
 		}
 	}
 }

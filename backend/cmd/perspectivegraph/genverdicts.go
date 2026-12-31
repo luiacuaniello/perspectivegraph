@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/auth"
+	"github.com/luiacuaniello/perspectivegraph/internal/httpx"
 	"github.com/luiacuaniello/perspectivegraph/internal/validation"
 )
 
@@ -148,9 +149,7 @@ func gradeHere(scenario string, verdicts []validation.SyntheticVerdict) error {
 			Tenant: auth.DefaultTenant, PathID: v.PathID, Outcome: v.Outcome, Source: syntheticSource + scenario,
 			PredictedScore: v.PredictedScore, Hops: v.Hops, CorrelatedHops: v.CorrelatedHops,
 			WeightBasis: v.WeightBasis, Detected: v.Detected, PredictedPriority: v.PredictedPriority,
-			// One after the other, because verdicts of the same instant are read in the order of
-			// their random ids, and the recalibrated figure would differ from run to run.
-			TestedAt: time.Unix(int64(i), 0),
+			PredictedBy: validation.PredictedBySender, // as an engine records them, and says in the report
 		}); err != nil {
 			return fmt.Errorf("verdict %d: %w", i, err)
 		}
@@ -176,12 +175,15 @@ func gradeHere(scenario string, verdicts []validation.SyntheticVerdict) error {
 // verdicts rides through the per-IP rate limiter (it adapts to whatever the limit is,
 // no config change needed).
 func apiRequest(client *http.Client, method, url, token string, body []byte) (int, []byte, error) {
+	if _, err := httpx.Address(url); err != nil {
+		return 0, nil, err
+	}
 	for attempt := 0; ; attempt++ {
 		var rdr io.Reader
 		if body != nil {
 			rdr = bytes.NewReader(body)
 		}
-		req, err := http.NewRequestWithContext(context.Background(), method, url, rdr)
+		req, err := http.NewRequestWithContext(context.Background(), method, url, rdr) // #nosec G704 -- the address that the operator gives to the command
 		if err != nil {
 			return 0, nil, err
 		}
@@ -191,7 +193,7 @@ func apiRequest(client *http.Client, method, url, token string, body []byte) (in
 		if token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
 		}
-		resp, err := client.Do(req)
+		resp, err := client.Do(req) // #nosec G704 -- as above
 		if err != nil {
 			return 0, nil, err
 		}
@@ -236,16 +238,30 @@ func existingVerdicts(client *http.Client, api, token string) (synthetic, others
 	}
 	var list struct {
 		Validations []struct {
-			ID     string `json:"id"`
-			Source string `json:"source"`
+			ID       string           `json:"id"`
+			Source   string           `json:"source"`
+			Scope    validation.Scope `json:"scope"`
+			Replaced bool             `json:"replaced"`
 		} `json:"validations"`
 		Metrics validation.Metrics `json:"metrics"`
 	}
 	if err := json.Unmarshal(rb, &list); err != nil {
 		return nil, nil, fmt.Errorf("GET /validations: %w", err)
 	}
-	// The list goes by the token's applications, the accuracy report by the whole tenant.
-	if seen, held := len(list.Validations), list.Metrics.Tested+list.Metrics.Missed; seen < held {
+	// The list goes by the token's applications, the accuracy report by the whole tenant. The
+	// list also has what the report does not count: replaced verdicts, and those of a CVE. What
+	// it counts apart, on paths the engine does not list, is in the list too.
+	seen := 0
+	for _, v := range list.Validations {
+		if !v.Replaced && v.Scope != validation.ScopeEdge {
+			seen++
+		}
+	}
+	held := list.Metrics.Tested + list.Metrics.Missed
+	if !list.Metrics.UnlistedCounted {
+		held += list.Metrics.Unlisted
+	}
+	if seen < held {
 		return nil, nil, fmt.Errorf("this token sees %d of the %d verdicts %s holds, as one limited to some applications does: use one that is not", seen, held, api)
 	}
 	for _, v := range list.Validations {

@@ -11,8 +11,6 @@ import (
 	"strings"
 	"time"
 
-	_ "github.com/lib/pq"
-
 	"github.com/luiacuaniello/perspectivegraph/internal/audit"
 	"github.com/luiacuaniello/perspectivegraph/internal/config"
 	"github.com/luiacuaniello/perspectivegraph/internal/cryptostore"
@@ -186,7 +184,7 @@ func prunedNote(cp *audit.Checkpoint) string {
 // command must never give. cmd names the command in the errors (verify-audit,
 // seal-stores).
 func openGovernanceDB(cmd string) (*sql.DB, error) {
-	db, err := sql.Open("postgres", config.Load().PostgresDSN)
+	db, err := openPostgres(config.Load().PostgresDSN)
 	if err != nil {
 		return nil, fmt.Errorf("%s: open the governance database: %w", cmd, err)
 	}

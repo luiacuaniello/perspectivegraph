@@ -23,7 +23,7 @@
       "evidence": "log4shell RCE on payments container -> instance role -> AdministratorAccess"
     },
     {
-      "target": "cluster-admin",
+      "target": "cluster-admin (effective)",
       "from": "metrics-lb",
       "outcome": "refuted",
       "evidence": "false positive: metrics-lb security group does not permit egress to the control plane"

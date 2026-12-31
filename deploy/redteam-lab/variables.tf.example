@@ -3,10 +3,10 @@
 # The `.example` extension is deliberate: there is no main.tf for these to parameterize,
 # and this file provisions nothing. It declares the axes a lab would randomize.
 #
-# Most of them no longer need a lab at all. `iam:SimulatePrincipalPolicy` settles
-# subnet placement, permission boundaries, privesc primitives, resource scoping and
-# condition keys for free, as a dry run, with nothing exploitable standing up anywhere -
-# see the status table in README.md for what is already covered and by which target.
+# Most of them no longer need this lab. `iam:SimulatePrincipalPolicy` settles permission
+# boundaries, privesc primitives, resource scoping and one condition key for free, as a dry
+# run, with nothing exploitable standing up anywhere, and `make reachability-lab-aws` settles
+# subnet placement - see the status table in README.md.
 # The one axis that genuinely requires this lab is imds_posture, because no API can
 # settle whether an attacker obtained code execution on the host.
 

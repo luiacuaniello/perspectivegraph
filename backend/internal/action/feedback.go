@@ -26,6 +26,18 @@ func (m MultiSink) OnCriticalPaths(ctx context.Context, tenant string, paths []a
 	}
 }
 
+// WhileHeld lets the sinks that tell a forge ask, before each thing they say, whether this
+// replica still acts for the tenant: what waits for the forge can outlast that.
+func (m MultiSink) WhileHeld(held func(ctx context.Context, tenant string) bool) {
+	for _, s := range m {
+		if d, ok := s.(interface {
+			whileHeld(func(ctx context.Context, tenant string) bool)
+		}); ok {
+			d.whileHeld(held)
+		}
+	}
+}
+
 // ConsoleSink renders critical paths to the log. It satisfies analyzer.Sink.
 type ConsoleSink struct {
 	// Draw prints a drawing of each path under its line, for a person at a terminal. It is

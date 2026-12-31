@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -236,6 +237,146 @@ func TestTheVulnerableTargetIsPublishedOnThisMachineOnly(t *testing.T) {
 	}
 }
 
+// No callback means "not exploitable" only when one could have been heard, and when the app got
+// the request: otherwise the harness records nothing. A refuted verdict takes the priority away
+// from the path, and counts against the engine.
+func TestSilenceIsAVerdictOnlyWhenACallbackCouldBeHeard(t *testing.T) {
+	if _, err := os.Stat("/usr/bin/jq"); err != nil {
+		t.Skip("no /usr/bin/jq")
+	}
+	const calls = `(exec 3<>"/dev/tcp/127.0.0.1/$CALLBACK_PORT") 2>/dev/null`
+	for _, c := range []struct {
+		name            string
+		control, attack string // what the target's network does with the first connection, and the app with the exploit
+		taken           bool   // another program has the callback port
+		exit            int
+		says            []string
+		ends, never     string
+		outcome         string // of the verdict recorded, "" for none
+	}{
+		{name: "exploitable", control: calls, attack: calls + "; echo 200",
+			says: []string{"a connection from the target's network arrives", "CONFIRMED - callback from 127.0.0.1"}, never: "REFUTED", outcome: "confirmed"},
+		{name: "exploitable, and it hangs", control: calls, attack: calls + "; printf 000; exit 28",
+			says: []string{"CONFIRMED"}, never: "nothing measured", outcome: "confirmed"},
+		{name: "patched", control: calls, attack: "echo 400",
+			says: []string{"arrives", "REFUTED - no callback within 1s, and the app answered HTTP 400"}, never: "CONFIRMED", outcome: "refuted"},
+		{name: "the app died", control: calls, attack: "printf 000; exit 7", exit: 1,
+			says: []string{"arrives"}, ends: "nothing measured: no callback within 1s, but the app did not answer the request", never: "REFUTED"},
+		{name: "a firewall here", control: "echo 'nc: Connection timed out' >&2; exit 1", attack: "echo 200", exit: 1,
+			ends: "nothing measured: a connection from the target's network does not arrive on port", never: "firing"},
+		{name: "the port is taken", control: calls, attack: calls + "; echo 200", taken: true, exit: 1,
+			ends: "nothing measured: cannot listen on port", never: "firing"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			_, port, _ := net.SplitHostPort(l.Addr().String())
+			if !c.taken {
+				_ = l.Close()
+			}
+			r := labRun{script: "validate-harness.sh",
+				env: []string{"CALLBACK_PORT=" + port, "ORACLE_TIMEOUT=1", "ANALYZER_WAIT=0"},
+				stubs: map[string]string{
+					"docker": `case "$*" in *"--network container:pg-harness-target "*) ` + c.control + ` ;; esac`,
+					"curl": `case "$*" in
+						*graphql*) echo '{"data":{"attackPaths":[{"id":"ap-1","score":0.69,"priority":61,"nodes":[{"name":"internet-lb (log4shell demo)"},{"name":"secrets-vault (sensitive asset)"}]}]}}' ;;
+						*jndi*) ` + c.attack + ` ;;
+						*validations*) echo '{}' ;;
+						esac`,
+					// Listens on this machine alone: a test does not open a port to the network.
+					"python3": `sed 's/"0\.0\.0\.0"/"127.0.0.1"/' | /usr/bin/python3 "$@"`,
+					"trivy":   "",
+					"go": `out=$(option -o "$@"); printf '%s\n' '#!/bin/bash' '[ "$1" != importverdicts ] || cp "$3" "$LAB/report.json"' >"$out"
+						chmod +x "$out"`,
+				}}.run(t)
+			r.expect(t, c.exit, c.says, c.ends, c.never)
+			var report struct {
+				Findings []struct{ PathID, Outcome string }
+			}
+			sent, err := os.ReadFile(filepath.Join(r.tree, "state", "report.json"))
+			switch {
+			case c.outcome == "":
+				if err == nil {
+					t.Errorf("it recorded a verdict: %s", sent)
+				}
+			case err != nil || json.Unmarshal(sent, &report) != nil || len(report.Findings) != 1 ||
+				report.Findings[0].PathID != "ap-1" || report.Findings[0].Outcome != c.outcome:
+				t.Errorf("recorded %s (%v), want one %s verdict on ap-1", sent, err, c.outcome)
+			}
+		})
+	}
+}
+
+// The harness for Kubernetes tests two paths. A pod, the network or the API server can fail on
+// either: that is no verdict on its path, and what the other one showed is recorded all the same.
+func TestTheKubernetesHarnessRecordsWhatItMeasured(t *testing.T) {
+	if _, err := os.Stat("/usr/bin/jq"); err != nil {
+		t.Skip("no /usr/bin/jq")
+	}
+	const paths = `{"data":{"attackPaths":[
+		{"id":"ap-reader","score":0.5,"priority":60,"nodes":[{"name":"reader"},{"name":"cluster-admin"}]},
+		{"id":"ap-reader-2","score":0.3,"priority":40,"nodes":[{"name":"reader"},{"name":"other"},{"name":"cluster-admin"}]},
+		{"id":"ap-webapp","score":0.4,"priority":50,"nodes":[{"name":"webapp"},{"name":"cluster-admin"}]}]}}`
+	for _, c := range []struct {
+		name           string
+		reader, webapp string // what each pod's attack does
+		exit           int
+		says           []string
+		ends, never    string
+		recorded       []string
+	}{
+		{name: "both answered", reader: "echo 200", webapp: "echo 403", never: "nothing measured", ends: "done.",
+			says: []string{"HTTP 200 -> CONFIRMED", "HTTP 403 -> REFUTED"}, recorded: []string{"ap-reader confirmed", "ap-webapp refuted"}},
+		{name: "a pod that is gone", reader: "echo 200", webapp: "echo 'pod not found' >&2; exit 1", ends: "done.",
+			says: []string{"CONFIRMED", "HTTP none -> nothing measured"}, recorded: []string{"ap-reader confirmed"}},
+		{name: "no way to the API server", reader: "printf 000; exit 7", webapp: "echo 403", ends: "done.",
+			says: []string{"HTTP 000 -> nothing measured", "REFUTED"}, recorded: []string{"ap-webapp refuted"}},
+		{name: "an API server that fails", reader: "echo 500", webapp: "echo 403", ends: "done.",
+			says: []string{"HTTP 500 -> nothing measured", "REFUTED"}, recorded: []string{"ap-webapp refuted"}},
+		{name: "a binding from an earlier run", reader: "echo 200", webapp: "echo 409", never: "nothing measured", ends: "done.",
+			says: []string{"HTTP 409 -> CONFIRMED"}, recorded: []string{"ap-reader confirmed", "ap-webapp confirmed"}},
+		{name: "neither", reader: "exit 1", webapp: "exit 1", exit: 1, ends: "no verdict to record", never: "calibration"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := labRun{script: "validate-harness-k8s.sh", stubs: map[string]string{
+				"docker": "",
+				"kind":   `[ "$1 $2" != "get clusters" ] || echo pg-goat`,
+				"kubectl": `case "$*" in
+					*"get pod -l app="*) echo "pod-$(option -l "$@" | cut -d= -f2)" ;;
+					*"exec pod-reader "*) ` + c.reader + ` ;;
+					*"exec pod-webapp "*) ` + c.webapp + ` ;;
+					*"get ingress"*) echo '{}' ;;
+					esac`,
+				"curl": `case "$*" in
+					*graphql*) echo '` + paths + `' ;;
+					*ingest/k8s*) cat >/dev/null; echo '{"nodes":9,"edges":9}' ;;
+					*validations*) echo '{}' ;;
+					esac`,
+				"go": `out=$(option -o "$@"); printf '%s\n' '#!/bin/bash' '[ "$1" != importverdicts ] || cp "$3" "$LAB/report.json"' >"$out"
+					chmod +x "$out"`,
+			}}.run(t)
+			r.expect(t, c.exit, c.says, c.ends, c.never)
+			var report struct {
+				Findings []struct{ PathID, Scope, Outcome string }
+			}
+			sent, err := os.ReadFile(filepath.Join(r.tree, "state", "report.json"))
+			if err == nil {
+				err = json.Unmarshal(sent, &report)
+			}
+			var got []string
+			for _, f := range report.Findings {
+				got = append(got, f.PathID+" "+f.Outcome)
+			}
+			if !slices.Equal(got, c.recorded) || (err == nil) != (c.recorded != nil) {
+				t.Errorf("recorded %q (%v), want %q\n%s", got, err, c.recorded, sent)
+			}
+		})
+	}
+}
+
 // A lab that builds on a real account says that it is gone when AWS says so, and only then.
 func TestALabAsksAWSWhetherItIsGone(t *testing.T) {
 	const listed = `case "$*" in
@@ -453,6 +594,7 @@ func TestTheBoundaryLabPassesOnAnswersOnly(t *testing.T) {
 		name        string
 		account     awsAccount
 		refused     string
+		git         string
 		exit        int
 		says        []string
 		ends, never string
@@ -462,6 +604,9 @@ func TestTheBoundaryLabPassesOnAnswersOnly(t *testing.T) {
 		{name: "neither side could read", account: unread, exit: 1, says: []string{"not collected", "NOT SETTLED"}, ends: "verified", never: "PASS:"},
 		{name: "a boundary that does not hold", account: unbound, exit: 1, says: []string{"2 agree, 0 disagree", "FAIL:"}, ends: "verified", never: "PASS:", record: true},
 		{name: "a role that cannot be deleted", account: lab, refused: "delete-role", exit: 1, says: []string{"PASS:", "NOT CLEANED UP"}, ends: "--teardown", never: "verified", record: true},
+		// Whoever changes a rule runs the lab before the commit, and gets the answers but no record.
+		{name: "an engine with uncommitted changes", account: lab, git: `case "$*" in *describe*) echo v1.2.3 ;; *) echo " M rule.go" ;; esac`,
+			says: []string{"no record: the engine is v1.2.3 with uncommitted changes", "PASS:"}, ends: "verified"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			c.account.signIn(t)
@@ -470,7 +615,7 @@ func TestTheBoundaryLabPassesOnAnswersOnly(t *testing.T) {
 				t.Fatal(err)
 			}
 			r := labRun{script: "boundary-lab-aws.sh", env: []string{"AWS_PROFILE=mine", "AWS_CONFIG_FILE=" + config, "REFUSED=" + c.refused},
-				stubs: map[string]string{"go": theEngine(t), "aws": `
+				stubs: map[string]string{"go": theEngine(t), "git": cmp.Or(c.git, "exit 1"), "aws": `
 					role="$LAB/$(option --role-name "$@")"
 					case "$*" in
 					*get-caller-identity*) echo 111111111111 ;;
@@ -486,6 +631,70 @@ func TestTheBoundaryLabPassesOnAnswersOnly(t *testing.T) {
 				t.Errorf("a record was written: %t, want %t", err == nil, c.record)
 			}
 		})
+	}
+}
+
+// A record names the version that was checked, and the page prints it: one ended in -dirty, a
+// build that nobody can repeat. A lab writes two files into the tree itself, so those do not count.
+func TestALabRecordNamesAVersionThatCanBeBuilt(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	tree := t.TempDir()
+	write := func(path, body string) {
+		t.Helper()
+		path = filepath.Join(tree, filepath.FromSlash(path))
+		if err := errors.Join(os.MkdirAll(filepath.Dir(path), 0o755), os.WriteFile(path, []byte(body), 0o600)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(name string, args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), name, args...)
+		cmd.Dir = tree
+		// In a git hook the environment names the repository that the hook is for.
+		cmd.Env = append(slices.DeleteFunc(os.Environ(), func(v string) bool { return strings.HasPrefix(v, "GIT_") }),
+			"GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_SYSTEM="+os.DevNull)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s %v: %v\n%s", name, args, err, out)
+		}
+		return string(out)
+	}
+	script, err := os.ReadFile("../../../scripts/lab-record.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const record, cluster, rule = "backend/internal/labrecord/records/lab.json", "backend/testdata/kubehound/cluster.json", "backend/internal/analyzer/rule.go"
+	for path, body := range map[string]string{"scripts/lab-record.py": string(script), record: "{}", cluster: "{}", rule: "package analyzer",
+		"rows.jsonl": `{"case": "a", "question": "b", "referee": "c", "aws": "d", "engine": "e", "verdict": "agree"}`} {
+		write(path, body)
+	}
+	run("git", "init", "-q")
+	run("git", "add", ".")
+	run("git", "-c", "user.name=lab", "-c", "user.email=lab@example.com", "commit", "-q", "-m", "engine")
+	run("git", "tag", "v1.2.3")
+	for _, c := range []struct {
+		name, changed string
+		written       bool
+	}{
+		{"a clean checkout", "", true},
+		{"another lab's record, not committed yet", record, true},
+		{"the cluster that the lab has just read", cluster, true},
+		{"a file git does not know", "notes.txt", true},
+		{"a rule", rule, false},
+	} {
+		write(record, "{}")
+		write(cluster, "{}")
+		if c.changed != "" {
+			write(c.changed, "changed")
+		}
+		before, _ := os.ReadFile(filepath.Join(tree, record))
+		said := run("python3", "scripts/lab-record.py", "--lab", "lab", "--title", "t", "--command", "make lab", "--region", "r", "--cost", "free", "--rows", "rows.jsonl")
+		after, _ := os.ReadFile(filepath.Join(tree, record))
+		if written := !bytes.Equal(before, after); written != c.written || written != strings.Contains(string(after), `"engine": "v1.2.3"`) {
+			t.Errorf("%s: written %t, want %t: %s\n%s", c.name, written, c.written, said, after)
+		}
 	}
 }
 

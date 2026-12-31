@@ -529,9 +529,10 @@ or alone (`@sha256:<digest>`), and the same for `frontend.image.tag` and `postgr
   `perspectivegraph_auth_denied_total{surface,reason}` counts refused credentials where
   they are refused (API and ingest), and three refusals that turn no credential away:
   `write_forbidden` is a change asked for without the admin role, `anonymous_ai` and
-  `anonymous_gate` are visitors who have to sign in for the paid and the heavy endpoints. For a
-  credential the API refuses, the reason is the `code` the caller got and the `reason` of the
-  `auth.deny` record in the audit log: `invalid_credential` is what guessing looks like,
+  `anonymous_gate` are visitors who have to sign in for the paid and the heavy endpoints. Each
+  is an `auth.deny` record in the audit log, with that `reason`. For a credential the API
+  refuses, the reason is also the `code` the caller got: `invalid_credential` is what
+  guessing looks like,
   `expired_credential` is sessions coming to their end, and `unverified_credential` means that
   the identity provider's keys cannot be fetched
   ([all of them](manual/security.md#multi-tenant-isolation--sso-login)). A request from an
@@ -553,6 +554,15 @@ or alone (`@sha256:<digest>`), and the same for `frontend.image.tag` and `postgr
   written as they were: `tombstoned` (a stand-in kept who did what in the chain) or `lost`
   (nothing was written - a full disk, a database down or not keeping up). Any increase is
   an action that went unaudited, and the shipped rules alert on the first one.
+  `perspectivegraph_outbound_failures_total{kind}` counts the attempts to tell another system
+  something that failed: `alert` for the webhook in `ALERT_WEBHOOK_URL`, `comment` and `status`
+  for the ones on pull requests, `ticket` for the tracker in `TICKET_WEBHOOK_URL`. The log has
+  the reason, and when it is tried again: after a minute, then less and less often, at least
+  every ten minutes unless the receiver asks for more time, an hour at most. A comment that the
+  forge refuses for its text is not sent again while the text stays the same, and the log has one
+  line on it: `the forge did not take this comment`. A ticket waits for somebody to press
+  **Send again** on its path's page. A count that goes on growing means that nobody is told of
+  new paths.
   `perspectivegraph_graph_store_info{backend}` names the store each replica keeps the graph
   in: `postgres-tables`, `apache-age` or `memory-degraded`. Apache AGE is deprecated, and the
   shipped rules raise an `info` alert while any replica reports it (§3). They raise a critical
@@ -611,6 +621,24 @@ other ways instead:
   the liveness probe, which only checks that the API port accepts connections, saw
   nothing wrong.
 
+**An analysis that has stopped.** When the analysis fails and the API can still answer, it answers
+from the last one. `status { stale analyzedAt }` says so when the next analysis is overdue: a little
+over an hour after the last at the default `ANALYZER_INTERVAL`, and about ten minutes with the graph
+in memory. With many tenants or large graphs it is later, by three times what it takes to analyse all
+of them once. A graph that nobody writes to is not stale: it is analysed again before that. When it is
+stale, the dashboard shows the age of the data beside an amber dot, and **Today** says of when its
+answer is. The shipped alert `PerspectiveGraphAnalyzerStalled` fires after half an hour, so do not
+wait for the dashboard. The backend's log has the reason, on the lines that begin with `analyzer:`.
+
+**A store that cannot be read.** When the engine cannot read one of its stores, for example the one
+with the test results, the dashboard shows what it could read. A line at the top of the page begins
+with `Missing here:`, names the parts that are missing and gives the engine's reason. The page asks
+again every five seconds, and the line goes when everything is there. A script that queries
+`/graphql` gets the same: the parts under `data` that could not be read are null, and `errors` has
+one entry for each, with its `path`. Read `errors` before you take a null for "nothing".
+`status` has no error then: its `fingerprint` ends in `:unread` while the suppressions, the tickets
+or the test results cannot be read. The backend's log says when that begins and when it is over.
+
 **A full disk under the bus.** After one write that its disk refuses, NATS takes no more
 events until it is started again, also when there is room again. With the embedded bus
 (`NATS_EMBEDDED_DIR`) the backend stays up while the disk is full, because the API needs no
@@ -619,6 +647,12 @@ the log names the directory. When the disk takes writes again, the process ends 
 minute, and Kubernetes or Compose starts it again. Started on a disk with no space at all, it
 ends at once, and the last line of the log names the disk. A NATS server of your own has to be
 restarted by you, once its disk has room. Then send the refused reports again.
+
+**A full disk under the decisions.** A suppression, a ticket or a verdict that cannot be written is
+answered with a 500, and changes nothing: the path stays on the board, and no tracker hears of the
+ticket. The log says why, and names the file. Make room, then do it again. A report of verdicts
+stops at the first one that cannot be written, and the answer says which one that is: send the
+whole report again. Its findings are judged together, and each test counts once.
 
 **A database that is away.** An accepted report outlasts it for an hour: its events are tried
 again, about once a minute. After an hour they go to the dead-letter stream, and
@@ -829,6 +863,22 @@ suppress the trail of whoever did it - so a record that cannot be written is log
 A gap names records that went unaudited; it does not name what they were. Treat the alert as
 an incident: the actions taken while it fired are the ones the trail cannot answer for.
 
+### When the log file stops the start
+
+The engine reads the whole file when it starts, because the next record goes on from the last one.
+It stops on a line that it cannot read, unless that is a last line cut short (above). The error says
+which file, which line, and what to do.
+
+- **`STORE_ENCRYPTION_KEY` was set, removed or changed** since the file was written. Then the file is
+  in order, and the key is not the right one. Do what the error says. No key opens what
+  [another one sealed](#changing-a-credential).
+- **Anything else** is damage: a disk, a copy or a person changed the file.
+  1. Keep the file as it is. It is the record of who did what, and an edited chain does not verify.
+     [`verify-audit`](#verifying-the-chain) says how many records before the damage are in order.
+  2. With the engine stopped, move the file to a safe place, and start. A new log begins, as after a
+     rotation.
+  3. Find out what changed the file. If nothing explains it, treat it as an incident.
+
 ### Verifying the chain
 
 Verify the chain wherever it lives: in a file, in the governance database, or there for one
@@ -846,8 +896,12 @@ one that is in order.
 
 The file is the one `AUDIT_LOG_PATH` names; the chart sets it to `/data/audit.log`. It is on the
 backend's volume, so run the command in the backend's container, where the program is
-`/perspectivegraph`: `docker compose exec backend /perspectivegraph verify-audit ...`, or the
-same through `kubectl exec`.
+`/perspectivegraph`. With Compose, and with a chart release named `perspective`:
+
+```bash
+docker compose exec backend /perspectivegraph verify-audit -postgres
+kubectl exec deploy/perspective-perspectivegraph-backend -- /perspectivegraph verify-audit -postgres
+```
 
 `-postgres` reads `POSTGRES_DSN` (or the discrete `POSTGRES_*` keys, `_FILE` variants
 included) exactly as the server does, so a DSN with a password in it never has to be typed

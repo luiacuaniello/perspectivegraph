@@ -181,13 +181,30 @@ func (w *Watcher) observe(key string, n int, id uint64) bool {
 	if !w.Enabled() {
 		return false
 	}
+	sum, tripped := w.count(key, n, id)
+	if !tripped {
+		return false
+	}
+	// Told without the lock, which every request needs: a database that did not answer the write
+	// held up everybody, and not only whoever was guessing.
+	if w.trips != nil {
+		w.trips.Trip(key, w.now().Add(w.cooldown))
+	}
+	if w.onAlert != nil {
+		w.onAlert(key, sum)
+	}
+	return true
+}
+
+// count adds the event to key's window, and reports what that has now and whether it is the
+// event that crosses the threshold.
+func (w *Watcher) count(key string, n int, id uint64) (sum int, tripped bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	now := w.now()
 	cutoff := now.Add(-w.window)
 
 	kept := w.events[key][:0]
-	sum := 0
 	for _, e := range w.events[key] {
 		if e.at.After(cutoff) && (id == 0 || e.id != id) {
 			kept = append(kept, e)
@@ -211,19 +228,13 @@ func (w *Watcher) observe(key string, n int, id uint64) bool {
 	}
 
 	if sum < w.threshold {
-		return false
+		return sum, false
 	}
 	if last, ok := w.lastAlert[key]; ok && now.Sub(last) < w.cooldown {
-		return false // already alerted recently - stay quiet
+		return sum, false // already alerted recently - stay quiet
 	}
 	w.lastAlert[key] = now
-	if w.trips != nil {
-		w.trips.Trip(key, now.Add(w.cooldown))
-	}
-	if w.onAlert != nil {
-		w.onAlert(key, sum)
-	}
-	return true
+	return sum, true
 }
 
 // Tripped reports whether key is within the cooldown following a trip - i.e.

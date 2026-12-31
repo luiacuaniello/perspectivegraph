@@ -2,7 +2,9 @@ package redteam
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/luiacuaniello/perspectivegraph/internal/analyzer"
 	"github.com/luiacuaniello/perspectivegraph/internal/graph"
+	pgiam "github.com/luiacuaniello/perspectivegraph/internal/ingestion/iam"
 	"github.com/luiacuaniello/perspectivegraph/internal/validation"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
@@ -59,8 +62,10 @@ type fakeIAM struct {
 	// the simulation was not given. AWS returns implicitDeny alongside them, which is
 	// what makes the naive reading dangerous.
 	missing map[string][]string
-	asked   []string
-	err     error
+	// byOrg are the actions that the policies of the AWS organisation refuse.
+	byOrg []string
+	asked []string
+	err   error
 }
 
 func (f *fakeIAM) SimulatePrincipalPolicy(_ context.Context, in *iam.SimulatePrincipalPolicyInput, _ ...func(*iam.Options)) (*iam.SimulatePrincipalPolicyOutput, error) {
@@ -76,7 +81,8 @@ func (f *fakeIAM) SimulatePrincipalPolicy(_ context.Context, in *iam.SimulatePri
 		}
 		out.EvaluationResults = append(out.EvaluationResults, iamtypes.EvaluationResult{
 			EvalActionName: aws.String(act), EvalDecision: d,
-			MissingContextValues: f.missing[act],
+			MissingContextValues:        f.missing[act],
+			OrganizationsDecisionDetail: &iamtypes.OrganizationsDecisionDetail{AllowedByOrganizations: !slices.Contains(f.byOrg, act)},
 		})
 	}
 	return out, nil
@@ -192,6 +198,50 @@ func TestEscalationDeniedByAWSIsARefutation(t *testing.T) {
 	}
 }
 
+// AWS applies the conditions of the organisation's policies and does not report them. So one that
+// only refuses other regions, or a session without MFA, refuses the simulation as well, and the
+// refusal is no evidence that the engine was wrong. A role that lacks a permission of its own for
+// each technique is refused whatever the organisation says.
+func TestARefusalByTheOrganisationRefutesNoClaim(t *testing.T) {
+	ctx := context.Background()
+	deny := func(actions ...string) *fakeIAM {
+		f := allow("iam:PassRole")
+		for _, act := range actions {
+			f.decisions[act] = iamtypes.PolicyEvaluationDecisionTypeExplicitDeny
+		}
+		f.byOrg = actions
+		return f
+	}
+	stopped := deny("lambda:CreateFunction", "lambda:InvokeFunction")
+	res, err := NewAWSOracle(stopped).Check(ctx, assertionsFor(ssrfPath())[1])
+	if err != nil || res.Decision != Denied || !res.ByOrganization || res.Refutes() || !strings.Contains(res.Evidence, "by the policies of the AWS organisation") {
+		t.Errorf("refused by the organisation: %+v (%v), want a denial that says so and refutes nothing", res, err)
+	}
+	if audit, err := AuditEscalations(ctx, NewAWSOracle(stopped), []analyzer.AttackPath{ssrfPath()}); err != nil || audit.Refuted != 0 || audit.Unsettled != 1 {
+		t.Errorf("the audit counts %+v (%v), want one claim unsettled", audit, err)
+	}
+	if rec, err := Attempt(ctx, NewAWSOracle(stopped), ssrfPath(), "default", clock); err != nil || rec.Outcome != validation.Partial || CalibrationGrade(rec) {
+		t.Errorf("the path is %s (%v), want no evidence for the calibration", rec.Outcome, err)
+	}
+
+	// Without iam:PassRole of its own, the role has none of the techniques that these belong to.
+	stopped.decisions["iam:PassRole"] = iamtypes.PolicyEvaluationDecisionTypeImplicitDeny
+	if res, err = NewAWSOracle(stopped).Check(ctx, assertionsFor(ssrfPath())[1]); err != nil || !res.Refutes() {
+		t.Errorf("refused by its own policies: %+v (%v), want a refutation", res, err)
+	}
+
+	// One action by itself.
+	assume := Assertion{Kind: KindIAM, Principal: roleARN, Action: "sts:AssumeRole", Resource: userARN, Testable: true}
+	one := &fakeIAM{byOrg: []string{"sts:AssumeRole"}}
+	if res, err = NewAWSOracle(one).Check(ctx, assume); err != nil || res.Decision != Denied || res.Refutes() {
+		t.Errorf("an action that the organisation refuses: %+v (%v)", res, err)
+	}
+	one.byOrg = nil
+	if res, err = NewAWSOracle(one).Check(ctx, assume); err != nil || !res.Refutes() {
+		t.Errorf("an action that its own policies refuse: %+v (%v)", res, err)
+	}
+}
+
 // conditionGated mirrors what AWS actually returns for a grant carrying a Condition the
 // simulation was not given a value for: implicitDeny, plus the key in
 // MissingContextValues. Verified against the real API - a role granted
@@ -233,6 +283,89 @@ func TestConditionGatedEscalationIsNotARefutation(t *testing.T) {
 	// evidence must not pretend to know.
 	if strings.Contains(res.Evidence, "would hold") {
 		t.Errorf("evidence must not attribute gating to specific primitives, got %q", res.Evidence)
+	}
+}
+
+// passRoleTo stands in for AWS about a principal that holds some actions outright, and
+// iam:PassRole for some services only, as AWS's own policies grant it. AWS reports a key that it
+// was not given on every action that is not simply allowed, the ones no policy grants included.
+type passRoleTo struct {
+	services []string
+	holds    []string
+	needs    string // one more key that the grant of iam:PassRole is under
+	failing  string // the service about which AWS does not answer
+	asked    []string
+}
+
+func (f *passRoleTo) SimulatePrincipalPolicy(_ context.Context, in *iam.SimulatePrincipalPolicyInput, _ ...func(*iam.Options)) (*iam.SimulatePrincipalPolicyOutput, error) {
+	service, missing := "", []string{"iam:PassedToService"}
+	if len(in.ContextEntries) > 0 {
+		service, missing = in.ContextEntries[0].ContextKeyValues[0], nil
+		f.asked = append(f.asked, service)
+		if service == f.failing {
+			return nil, errors.New("Throttling: Rate exceeded")
+		}
+	}
+	if f.needs != "" {
+		missing = append(missing, f.needs)
+	}
+	out := &iam.SimulatePrincipalPolicyOutput{}
+	for _, act := range in.ActionNames {
+		r := iamtypes.EvaluationResult{EvalActionName: aws.String(act), EvalDecision: iamtypes.PolicyEvaluationDecisionTypeImplicitDeny, MissingContextValues: missing}
+		if slices.Contains(f.holds, act) || act == "iam:PassRole" && slices.Contains(f.services, service) && f.needs == "" {
+			r.EvalDecision, r.MissingContextValues = iamtypes.PolicyEvaluationDecisionTypeAllowed, nil
+		}
+		out.EvaluationResults = append(out.EvaluationResults, r)
+	}
+	return out, nil
+}
+
+// A role with AWSLambda_FullAccess can hand an administrator's role to a function of its own.
+// The policy grants iam:PassRole under iam:PassedToService, and without a value for that key the
+// best known way up came back unsettled, as if the attacker had something to satisfy.
+func TestARoleIsPassedToTheServiceOfTheTechnique(t *testing.T) {
+	const lambda, ec2, ecs = "lambda.amazonaws.com", "ec2.amazonaws.com", "ecs-tasks.amazonaws.com"
+	for _, c := range []struct {
+		name      string
+		principal string
+		aws       passRoleTo
+		want      Decision
+		evidence  string
+		asked     []string // the services it was asked about, in order
+	}{
+		{"to Lambda, with a function to make", roleARN, passRoleTo{services: []string{lambda}, holds: []string{"lambda:CreateFunction"}},
+			Allowed, "holds iam:PassRole + lambda:CreateFunction (run code as a passed role) (account-wide)", []string{lambda}},
+		{"to Lambda, with nothing to make there", roleARN, passRoleTo{services: []string{lambda}, holds: []string{"ec2:RunInstances"}},
+			Denied, "no escalation primitive", []string{ec2}},
+		{"to a service of no technique", roleARN, passRoleTo{services: []string{ecs}, holds: []string{"lambda:CreateFunction", "ec2:RunInstances"}},
+			Denied, "no escalation primitive", []string{lambda, ec2}},
+		{"and only from some address", roleARN, passRoleTo{services: []string{lambda}, holds: []string{"lambda:CreateFunction"}, needs: "aws:SourceIp"},
+			Inconclusive, "was not given (aws:SourceIp)", []string{lambda}},
+		{"in China, where the services have other names", "arn:aws-cn:iam::111111111111:role/app", passRoleTo{services: []string{lambda}, holds: []string{"lambda:CreateFunction"}},
+			Inconclusive, "was not given (iam:PassedToService)", nil},
+		{"with one service AWS did not answer for", roleARN, passRoleTo{services: []string{lambda}, holds: []string{"lambda:CreateFunction", "ec2:RunInstances"}, failing: ec2},
+			Allowed, "lambda:CreateFunction", []string{lambda, ec2}},
+		{"and AWS does not answer", roleARN, passRoleTo{services: []string{lambda}, holds: []string{"lambda:CreateFunction"}, failing: lambda},
+			Inconclusive, "Rate exceeded", []string{lambda}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			res, err := NewAWSOracle(&c.aws).Check(context.Background(), EscalationClaim(c.principal))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Decision != c.want || !strings.Contains(res.Evidence, c.evidence) || (res.Err != nil) != (c.aws.failing != "" && c.want == Inconclusive) {
+				t.Errorf("%s (%s; %v), want %s with %q", res.Decision, res.Evidence, res.Err, c.want, c.evidence)
+			}
+			if !slices.Equal(c.aws.asked, c.asked) {
+				t.Errorf("asked about passing the role to %q, want %q", c.aws.asked, c.asked)
+			}
+		})
+	}
+	// One without a service would never be asked about again, and be refused for want of a value.
+	for _, p := range pgiam.PrivescPrimitives() {
+		if needs := slices.Contains(p.Actions, "iam:PassRole"); needs != (p.PassedTo != "") {
+			t.Errorf("%s: passed to %q", p.Name, p.PassedTo)
+		}
 	}
 }
 

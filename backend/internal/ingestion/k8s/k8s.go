@@ -39,6 +39,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -76,12 +77,8 @@ type item struct {
 	Spec     json.RawMessage   `json:"spec"`
 	Status   json.RawMessage   `json:"status"`
 	Data     map[string]string `json:"data"` // a ConfigMap's: aws-auth's mapRoles and mapUsers
-	Subjects []struct {
-		Kind      string `json:"kind"`
-		Name      string `json:"name"`
-		Namespace string `json:"namespace"`
-	} `json:"subjects"`
-	RoleRef struct {
+	Subjects []Subject         `json:"subjects"`
+	RoleRef  struct {
 		Kind string `json:"kind"`
 		Name string `json:"name"`
 	} `json:"roleRef"`
@@ -90,6 +87,24 @@ type item struct {
 		Resources []string `json:"resources"`
 		APIGroups []string `json:"apiGroups"`
 	} `json:"rules"`
+}
+
+// Subject is an account a binding names.
+type Subject struct {
+	Kind      string `json:"kind"`
+	Name      string `json:"name"`
+	Namespace string `json:"namespace,omitempty"`
+}
+
+// Binding is one way an account has a role: what binds it, and which subject of that one stands
+// for the account - the account itself, or a group it is in.
+type Binding struct {
+	Kind      string  `json:"kind"` // ClusterRoleBinding or RoleBinding
+	Namespace string  `json:"namespace,omitempty"`
+	Name      string  `json:"name"`
+	Subject   Subject `json:"subject"`
+	At        int     `json:"at"` // the subject's place in the list, from 0
+	Of        int     `json:"of"` // how many subjects there are
 }
 
 func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event, error) {
@@ -107,7 +122,7 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 
 	// The PR context, when CI sends one. It is carried onto the objects this dump
 	// CONTAINS - see builder.stamp for why not onto the ones it merely mentions.
-	g := &builder{nodes: map[string]ontology.Node{}, stamp: opts.PRProps(), cluster: opts.Cluster}
+	g := &builder{nodes: map[string]ontology.Node{}, stamp: opts.PRProps(), cluster: opts.Cluster, bindings: map[[2]string][]Binding{}}
 	var pods, services, ingresses, sas, bindings []item
 	jobs := map[string]meta{} // namespace/name -> the Job, when the dump holds it
 	var awsAuth *item
@@ -182,7 +197,10 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 		}
 		ns := nsOf(p.Metadata)
 		id := g.id(ontology.LabelContainer, ns+"/"+p.Metadata.Name)
-		props := map[string]any{"k8s_ns": ns, "k8s_pod": p.Metadata.Name}
+		props := map[string]any{"k8s_ns": ns, "k8s_pod": p.Metadata.Name, "k8s_labels": podLabels(p.Metadata.Labels)}
+		if len(p.Spec) > 0 { // either way: a pod that no longer uses the network of its node says so
+			props["k8s_host_network"] = spec.HostNetwork
+		}
 		if w := workloadOf(p.Metadata, jobs); w != "" {
 			props[ontology.PropWorkload] = g.scoped(ns + "/" + w)
 		}
@@ -342,17 +360,23 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 		// weighted by how reliably that specific primitive actually gets there (not all
 		// are equal - see escalationProb).
 		if !isAdmin && escalation != "" {
-			g.edge(ontology.EdgeCanEscalateTo, roleID, clusterAdmin(g), escalationProb(escalation))
+			g.edgeWith(ontology.EdgeCanEscalateTo, roleID, clusterAdmin(g), escalationProb(escalation),
+				map[string]any{ontology.PropK8sEscalation: escalation})
 		}
-		for _, subj := range b.Subjects {
+		by := Binding{Kind: "ClusterRoleBinding", Name: b.Metadata.Name, Of: len(b.Subjects)}
+		if strings.EqualFold(b.Kind, "RoleBinding") {
+			by.Kind, by.Namespace = "RoleBinding", nsOf(b.Metadata)
+		}
+		for i, subj := range b.Subjects {
+			by.Subject, by.At = subj, i
 			switch strings.ToLower(subj.Kind) {
 			case "serviceaccount":
 				saID := g.stub(ontology.LabelServiceAccount, nsOrDefault(subj.Namespace)+"/"+subj.Name)
-				g.edge(ontology.EdgeAssumes, saID, roleID, 0.8)
+				g.bind(saID, roleID, 0.8, by)
 			case "group":
 				// Binding a group to a powerful role is a common, dangerous misconfig
 				// the ServiceAccount-only view used to miss entirely.
-				bindGroup(g, subj.Name, roleID, saByNS, allSAs)
+				bindGroup(g, by, roleID, saByNS, allSAs)
 				groupRoles[subj.Name] = append(groupRoles[subj.Name], roleID)
 			case "user":
 				// A named user (e.g. an OIDC identity) has no cluster-visible workload
@@ -362,7 +386,7 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 				uid := ontology.NewID(ontology.LabelUser, "user/"+subj.Name)
 				g.upsert(ontology.Node{ID: uid, Label: ontology.LabelUser, Name: "user:" + subj.Name,
 					Properties: map[string]any{"k8s_user": subj.Name}})
-				g.edge(ontology.EdgeAssumes, uid, roleID, 0.8)
+				g.bind(uid, roleID, 0.8, by)
 				userRoles[subj.Name] = append(userRoles[subj.Name], roleID)
 			}
 		}
@@ -371,6 +395,16 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 	if awsAuth != nil {
 		if err := mapAWSAuth(g, *awsAuth, groupRoles, userRoles); err != nil {
 			return nil, err
+		}
+	}
+
+	for i, e := range g.edges {
+		if by := g.bindings[[2]string{e.From, e.To}]; by != nil {
+			raw, err := json.Marshal(by)
+			if err != nil {
+				return nil, fmt.Errorf("encode the bindings of %s: %w", e.To, err)
+			}
+			g.edges[i].Properties = map[string]any{ontology.PropK8sBindings: string(raw)}
 		}
 	}
 
@@ -595,6 +629,8 @@ type builder struct {
 	stamp map[string]any
 	// cluster is the cluster the dump describes (?cluster=), "" for an estate of one.
 	cluster string
+	// bindings is what gives an account a role, by the ends of the edge between them.
+	bindings map[[2]string][]Binding
 }
 
 // id is a node id inside this dump's cluster. With no cluster named it is exactly the id
@@ -688,7 +724,21 @@ func (b *builder) stub(label ontology.Label, name string) string {
 }
 
 func (b *builder) edge(t ontology.EdgeType, from, to string, p float64) {
-	b.edges = append(b.edges, ontology.Edge{Type: t, From: from, To: to, ExploitProbability: p})
+	b.edgeWith(t, from, to, p, nil)
+}
+
+func (b *builder) edgeWith(t ontology.EdgeType, from, to string, p float64, props map[string]any) {
+	b.edges = append(b.edges, ontology.Edge{Type: t, From: from, To: to, ExploitProbability: p, Properties: props})
+}
+
+// bind gives an account a role: one edge, however many bindings do so. To take the role away is
+// to undo each of them.
+func (b *builder) bind(account, role string, p float64, by Binding) {
+	key := [2]string{account, role}
+	if b.bindings[key] == nil {
+		b.edge(ontology.EdgeAssumes, account, role, p)
+	}
+	b.bindings[key] = append(b.bindings[key], by)
 }
 
 func (b *builder) nodeSlice() []ontology.Node {
@@ -915,28 +965,28 @@ func anyOf(have []string, want ...string) bool {
 // role becomes reachable straight from the internet. A named (e.g. OIDC) group
 // has no cluster-visible membership, so it is recorded as a standalone principal
 // so the grant is at least visible in the graph.
-func bindGroup(g *builder, group, roleID string, saByNS map[string][]string, allSAs []string) {
-	switch {
+func bindGroup(g *builder, by Binding, roleID string, saByNS map[string][]string, allSAs []string) {
+	switch group := by.Subject.Name; {
 	case group == "system:serviceaccounts", group == "system:authenticated":
 		for _, saID := range allSAs {
-			g.edge(ontology.EdgeAssumes, saID, roleID, 0.8)
+			g.bind(saID, roleID, 0.8, by)
 		}
 	case strings.HasPrefix(group, "system:serviceaccounts:"):
 		ns := strings.TrimPrefix(group, "system:serviceaccounts:")
 		for _, saID := range saByNS[ns] {
-			g.edge(ontology.EdgeAssumes, saID, roleID, 0.8)
+			g.bind(saID, roleID, 0.8, by)
 		}
 	case group == "system:unauthenticated", group == "system:anonymous":
 		// Anonymous access is a setting of one cluster's API server, unlike a named group.
 		anon := g.id(ontology.LabelUser, "group/"+group)
 		g.upsert(ontology.Node{ID: anon, Label: ontology.LabelUser, Name: group,
 			Properties: map[string]any{ontology.PropInternetExposed: true, "k8s_group": group}})
-		g.edge(ontology.EdgeAssumes, anon, roleID, 0.9)
+		g.bind(anon, roleID, 0.9, by)
 	default:
 		grp := ontology.NewID(ontology.LabelUser, "group/"+group)
 		g.upsert(ontology.Node{ID: grp, Label: ontology.LabelUser, Name: "group:" + group,
 			Properties: map[string]any{"k8s_group": group}})
-		g.edge(ontology.EdgeAssumes, grp, roleID, 0.8)
+		g.bind(grp, roleID, 0.8, by)
 	}
 }
 
@@ -950,7 +1000,7 @@ func clusterAdmin(g *builder) string {
 		name = "cluster-admin (effective, " + g.cluster + ")"
 	}
 	g.upsert(ontology.Node{ID: id, Label: ontology.LabelIAMRole, Name: name,
-		Properties: map[string]any{ontology.PropCrownJewel: true, "admin": true, "k8s_synthetic": true}})
+		Properties: map[string]any{ontology.PropCrownJewel: true, "admin": true, "k8s_synthetic": true, "k8s_kind": "ClusterRole"}})
 	return id
 }
 
@@ -1002,6 +1052,26 @@ func workloadOf(pod meta, jobs map[string]meta) string {
 		}
 	}
 	return c.Kind + "/" + c.Name
+}
+
+// podLabels are the labels to select a pod's workload by, as kubectl takes them:
+// "app=api,tier=web". The ones that say which roll-out, release or replica a pod is are left
+// out: the next pod of the workload has others, and a selector with one in it stops matching.
+func podLabels(labels map[string]string) string {
+	var kept []string
+	for key, value := range labels {
+		switch name := key[strings.LastIndex(key, "/")+1:]; name {
+		case "controller-revision-hash", "pod-template-generation", "pod-name", "pod-index", // set by Kubernetes
+			"controller-uid", "job-name", "job-completion-index",
+			"version", "chart", "rev", "canonical-revision": // set by Helm, Istio and by hand
+		default:
+			if !strings.HasSuffix(name, "pod-template-hash") {
+				kept = append(kept, key+"="+value)
+			}
+		}
+	}
+	slices.Sort(kept)
+	return strings.Join(kept, ",")
 }
 
 // cronJobRun is the name a CronJob gives its Jobs: its own, and the time of the run.
@@ -1112,7 +1182,7 @@ func mapAWSAuth(g *builder, cm item, groupRoles, userRoles map[string][]string) 
 		}
 		sort.Strings(ids)
 		for _, id := range ids {
-			g.edge(ontology.EdgeAssumes, principal, id, awsAuthAssumeProb)
+			g.edgeWith(ontology.EdgeAssumes, principal, id, awsAuthAssumeProb, map[string]any{ontology.PropAWSAuth: arn})
 		}
 	}
 	return nil

@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/luiacuaniello/perspectivegraph/internal/action"
 	"github.com/luiacuaniello/perspectivegraph/internal/analyzer"
 	"github.com/luiacuaniello/perspectivegraph/internal/config"
 	"github.com/luiacuaniello/perspectivegraph/internal/graph"
@@ -26,6 +27,21 @@ type theLeader struct{}
 
 func (theLeader) IsLeader(context.Context) bool { return true }
 
+// analyzerOf builds the analyzer the engine starts with cfg, and gives the stores that hold what
+// people decide.
+func analyzerOf(t *testing.T, cfg config.Config, mgr *graph.Manager, sinks action.MultiSink, notifier notify.Notifier, elector analyzer.Leader) (*analyzer.Service, suppress.Suppressions, validation.Verdicts) {
+	t.Helper()
+	suppressions, _, verdicts, err := openGovernanceStores(cfg, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	past, err := history.New("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return newAnalyzer(t.Context(), cfg, mgr, sinks, notifier, elector, past, nil, suppressions, verdicts), suppressions, verdicts
+}
+
 // startAnalyzer runs the analyzer the engine starts with cfg, over a graph in memory. It is
 // for a synctest bubble, where a pass is over after a tick and a Wait.
 func startAnalyzer(t *testing.T, cfg config.Config) (*analyzer.Service, graph.Store) {
@@ -39,12 +55,8 @@ func startAnalyzer(t *testing.T, cfg config.Config) (*analyzer.Service, graph.St
 	if err != nil {
 		t.Fatal(err)
 	}
-	past, err := history.New("")
-	if err != nil {
-		t.Fatal(err)
-	}
 	cfg.AnalyzerInterval = 30 * time.Second
-	svc := newAnalyzer(cfg, mgr, nil, notify.Noop{}, theLeader{}, past, nil)
+	svc, _, _ := analyzerOf(t, cfg, mgr, nil, notify.Noop{}, theLeader{})
 	done := make(chan struct{})
 	go func() { defer close(done); _ = svc.Run(ctx) }()
 	t.Cleanup(func() { stop(); <-done })
@@ -129,11 +141,11 @@ func TestTheDecisionsTheAnalyzerIsGiven(t *testing.T) {
 			{PathID: "refuted", Outcome: validation.Refuted},
 			{PathID: "refuted-then-walked", Outcome: validation.Refuted},
 			{PathID: "refuted-then-walked", Outcome: validation.Confirmed},
-			// The store keeps a verdict on the route beside one on its asset: the later counts.
+			// The store keeps a verdict on the asset beside one on the route. Whether the asset
+			// was reached, by whatever route, decides nothing about this one.
 			{PathID: "refuted-then-reached", Outcome: validation.Refuted},
 			{PathID: "refuted-then-reached", Outcome: validation.Confirmed, Scope: validation.ScopeTarget},
-			{PathID: "reached-then-refuted", Outcome: validation.Confirmed, Scope: validation.ScopeTarget},
-			{PathID: "reached-then-refuted", Outcome: validation.Refuted},
+			{PathID: "asset-not-reached", Outcome: validation.Refuted, Scope: validation.ScopeTarget},
 			{PathID: "partly-walked", Outcome: validation.Partial},
 			{Outcome: validation.Missed, Route: "a route the engine did not list"},
 		} {
@@ -151,8 +163,8 @@ func TestTheDecisionsTheAnalyzerIsGiven(t *testing.T) {
 				t.Errorf("%s: decided %q (%v), want %q", when, ids, err, want)
 			}
 		}
-		check("now", "reached-then-refuted", "refuted", "suppressed", "suppressed-an-hour")
+		check("now", "refuted", "refuted-then-reached", "suppressed", "suppressed-an-hour")
 		time.Sleep(time.Hour)
-		check("an hour later", "reached-then-refuted", "refuted", "suppressed")
+		check("an hour later", "refuted", "refuted-then-reached", "suppressed")
 	})
 }

@@ -2145,7 +2145,7 @@ func exprRefs(exprs map[string]json.RawMessage, path ...any) ([]string, bool) {
 	if len(path) == 0 {
 		return nil, false
 	}
-	name, ok := path[0].(string)
+	name, ok := path[0].(string) // #nosec G602 -- a path of no steps has returned
 	if !ok {
 		return nil, false
 	}
@@ -2156,7 +2156,7 @@ func exprRefs(exprs map[string]json.RawMessage, path ...any) ([]string, bool) {
 	if len(path) == 1 {
 		return refsIn(raw)
 	}
-	return parseBlocks(raw).at(path[1:]...)
+	return parseBlocks(raw).at(path[1:]...) // #nosec G602 -- as above
 }
 
 // refsIn are the references of one expression.
@@ -2195,11 +2195,11 @@ func (l blockList) at(path ...any) ([]string, bool) {
 	if l.asAttr {
 		return l.refs, l.refsSaid
 	}
-	i, ok := path[0].(int)
+	i, ok := path[0].(int) // #nosec G602 -- both callers give one step at least
 	if !ok || i < 0 || i >= len(l.blocks) {
 		return nil, false
 	}
-	return exprRefs(l.blocks[i], path[1:]...)
+	return exprRefs(l.blocks[i], path[1:]...) // #nosec G602 -- as above
 }
 
 // exprKey is an expression of the configuration: what it is written in - a resource's

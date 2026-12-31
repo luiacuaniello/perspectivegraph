@@ -47,6 +47,11 @@ func TestEdgeVerdictsDoNotEnterThePathTrack(t *testing.T) {
 	if cal.Target != nil {
 		t.Errorf("edge verdicts leaked into the target track")
 	}
+	// Precision answers "of the routes tested, how many were real". No route was tested by
+	// waiting to see whether CISA lists a CVE.
+	if m, _ := s.Metrics(context.Background(), "acme"); m.Tested != 2 || m.Confirmed != 1 || m.Refuted != 1 || m.Precision != 0.5 {
+		t.Errorf("metrics = %+v, want the 2 path verdicts only", m)
+	}
 }
 
 // The graded event (CISA catalogues the CVE inside the window) is narrower than the

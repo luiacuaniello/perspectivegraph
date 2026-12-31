@@ -152,6 +152,34 @@ func assertASourceTakesBackOnlyWhatItSaid(t *testing.T, s graph.Store) {
 		want("what runs is closed, the main branch too, and that change is open", true)
 		refers(false)
 		want("its next push is without it", false)
+		// A change that says yes of what is so already adds nothing, whoever reports first: once what
+		// runs is closed, no pull request holds it open.
+		say("claim-a", id, map[string]any{flag: true})
+		change("claim-b", 6, true)
+		say("claim-a", id, map[string]any{flag: false})
+		want("a pull request left it as it was, and what runs is closed", false)
+		change("claim-b", 6, true)
+		want("its next push would open it again", true)
+		change("claim-b", 6, false)
+		push("main5", true)
+		change("claim-b", 6, true)
+		push("main6", false)
+		want("a pull request left it as the main branch had it", false)
+		// Two repositories can render one asset, and number their pull requests alike.
+		of := func(slug string, number int, says bool) {
+			t.Helper()
+			say("claim-b", id, map[string]any{flag: says, ontology.PropRepoSlug: slug, ontology.PropPRNumber: number, ontology.PropCommitSHA: slug})
+		}
+		of("acme/infra", 12, true)
+		of("acme/app", 12, false)
+		want("another repository's pull request 12 is without it", true)
+		of("Acme/Infra", 12, false)
+		want("its own next push is without it", false)
+		// A null is no answer.
+		say("claim-a", id, map[string]any{flag: true})
+		say("claim-b", id, map[string]any{flag: nil})
+		want("another source sends a null", true)
+		say("claim-a", id, map[string]any{flag: false})
 		// Held up on the way, an older push does not go over a later one, or over another change.
 		received := func(minute, number int, says bool) {
 			t.Helper()
@@ -173,7 +201,12 @@ func assertASourceTakesBackOnlyWhatItSaid(t *testing.T, s graph.Store) {
 		received(minute+11, 4, false)
 		want("late, after another change, it does not go over its own later word", true)
 		received(minute+14, 4, false)
-		minute += 14
+		received(minute+15, 4, true)
+		received(minute+16, 4, false)
+		received(minute+17, 5, false)
+		received(minute+15, 4, true)
+		want("delivered twice, and taken back in between", false)
+		minute += 17
 		// Applied after a dump that was received later: its stamp and its word count all the same.
 		minute++
 		o.apply(ontology.Event{Source: "claim-b", Received: o.at(minute), Nodes: []ontology.Node{{ID: id, Label: ontology.LabelBucket,
@@ -287,6 +320,25 @@ func assertASourceTakesBackOnlyWhatItSaid(t *testing.T, s graph.Store) {
 	say("claim-c", "claim-better", jewel(true, "classified:macie:pii"))
 	say("claim-c", "claim-better", jewel(false, "classified:macie:public"))
 	want("claim-better", "the classifier found it, and does not any more", true, "inferred:customer")
+
+	// One claimant gives two reasons, on what runs and on a change: always the same one is shown.
+	// And one stored before claims were kept goes before a change's that is weaker.
+	say("claim-c", "claim-two", jewel(true, "classified:macie:pii"))
+	say("claim-c", "claim-two", jewel(false, "classified:macie:public"))
+	for number, basis := range []string{"classified:macie:secret", "classified:macie:pii", "classified:macie:key"} {
+		say("claim-c", "claim-two", graph.MergeProps(jewel(true, basis), map[string]any{ontology.PropPRNumber: number + 1}))
+	}
+	for range 20 {
+		want("claim-two", "three changes would have the classifier find it", true, "classified:macie:secret")
+	}
+	if err := s.UpsertNode(context.Background(), ontology.Node{ID: "claim-old-strong", Label: ontology.LabelBucket, Name: "claim-old-strong",
+		Properties: graph.MergeProps(jewel(true, "classified:macie:pii"), map[string]any{ontology.PropLastSeen: o.at(0).Unix()})}); err != nil {
+		t.Fatal(err)
+	}
+	say("claim-c", "claim-old-strong", graph.MergeProps(jewel(true, "inferred:customer"), map[string]any{ontology.PropPRNumber: 1}))
+	want("claim-old-strong", "a change guesses it too", true, "classified:macie:pii")
+	say("claim-c", "claim-old-strong", jewel(false, "classified:macie:public"))
+	want("claim-old-strong", "the classifier took it back, and the change added nothing", false, nil)
 
 	pf, ok := s.(graph.PathStore)
 	if !ok {
@@ -478,7 +530,7 @@ func assertAFlagIsWhatTheRulesSay(t *testing.T, s graph.Store, sequences int) {
 		id := fmt.Sprint("rule-", seq)
 		claims := map[string]bool{}                      // by source
 		origins := map[string]map[origin]int{}           // of a claim: who upholds it, and since which minute
-		marks := map[[2]string]int{}                     // by source and pull request: since which minute
+		marks := map[[3]string]int{}                     // by source, repository and pull request: since which minute
 		drop := func(gone func(o origin, at int) bool) { // what nobody upholds any more goes
 			for source, by := range origins {
 				maps.DeleteFunc(by, gone)
@@ -491,7 +543,7 @@ func assertAFlagIsWhatTheRulesSay(t *testing.T, s graph.Store, sequences int) {
 		var said []string
 		for minute := 1; minute <= 24; minute++ {
 			source := []string{"rule-a", "rule-b", "rule-a:b"}[rnd.IntN(3)]
-			number := []string{"", "7", "8"}[rnd.IntN(3)]
+			slug, number := []string{"acme/app", "acme/infra"}[rnd.IntN(2)], []string{"", "7", "8"}[rnd.IntN(3)]
 			scope := fmt.Sprint([]string{"account:", "cluster:"}[rnd.IntN(2)], seq)
 			answer, props := rnd.IntN(3), map[string]any{} // no, yes, nothing
 			if answer < 2 {
@@ -506,7 +558,7 @@ func assertAFlagIsWhatTheRulesSay(t *testing.T, s graph.Store, sequences int) {
 				ev.PartialOf = scope
 				scope += "/part"
 			case "change", "merge":
-				props[ontology.PropCommitSHA] = fmt.Sprint("c0de", minute)
+				props[ontology.PropCommitSHA], props[ontology.PropRepoSlug] = fmt.Sprint("c0de", minute), slug
 				if number != "" {
 					props[ontology.PropPRNumber] = number
 				}
@@ -515,7 +567,7 @@ func assertAFlagIsWhatTheRulesSay(t *testing.T, s graph.Store, sequences int) {
 			default:
 				scope = ""
 			}
-			said = append(said, fmt.Sprintf("%s of %s %s %s: %v", what, source, scope, number, props[flag]))
+			said = append(said, fmt.Sprintf("%s of %s %s %s#%s: %v", what, source, scope, slug, number, props[flag]))
 			ev.Nodes = []ontology.Node{{ID: id, Label: ontology.LabelBucket, Name: id, Properties: props}}
 			// Somebody else always reports the asset, which is there all the time.
 			o.apply(ontology.Event{Source: "rule-keeper", Received: o.at(minute), Nodes: []ontology.Node{{ID: id, Label: ontology.LabelBucket, Name: id}}})
@@ -525,16 +577,20 @@ func assertAFlagIsWhatTheRulesSay(t *testing.T, s graph.Store, sequences int) {
 					t.Fatal(err)
 				}
 				drop(func(_ origin, at int) bool { return at < before })
-				maps.DeleteFunc(marks, func(_ [2]string, at int) bool { return at < before })
+				maps.DeleteFunc(marks, func(_ [3]string, at int) bool { return at < before })
 			} else {
 				o.apply(ev)
-				mark := [2]string{source, number}
+				mark := [3]string{source, slug, number}
+				adds := !slices.Contains(slices.Collect(maps.Values(claims)), true) && // beside what runs, and the main branches
+					(number == "" || !slices.ContainsFunc(slices.Collect(maps.Keys(marks)), func(k [3]string) bool { return k[2] == "" }))
 				switch {
 				case answer == 2:
+				case what == "change" && answer == 1 && !adds:
+					delete(marks, mark)
 				case what == "change" && answer == 1:
 					marks[mark] = minute
 					if number == "" {
-						maps.DeleteFunc(marks, func(k [2]string, _ int) bool { return k[1] != "" })
+						maps.DeleteFunc(marks, func(k [3]string, _ int) bool { return k[2] != "" })
 					}
 				case what == "change":
 					delete(marks, mark)
@@ -566,6 +622,128 @@ func assertAFlagIsWhatTheRulesSay(t *testing.T, s graph.Store, sequences int) {
 	}
 }
 
+// The bus tries again what a store could not take, so the reports of the pull requests come in any
+// order, and some twice. What is left is what each said last, by the time it was received. One case
+// is left out: a no that comes before any yes of its pull request leaves nothing to know an older
+// yes by (graph.ClaimKeys).
+func assertTheOrderOfDeliveryDecidesNothing(t *testing.T, s graph.Store, sequences int) {
+	t.Helper()
+	const flag = ontology.PropInternetExposed
+	played := 0
+	for seq := range sequences {
+		o := newOrderedStore(t, s)
+		o.start = o.start.Add(-time.Hour)
+		rnd := rand.New(rand.NewPCG(2, uint64(seq)))
+		id := fmt.Sprint("order-", seq)
+		type report struct {
+			minute, number int
+			says           bool
+		}
+		var reports []report
+		last := map[int]bool{} // by pull request
+		for minute := range 6 {
+			r := report{minute, 4 + rnd.IntN(3), rnd.IntN(2) == 0}
+			reports, last[r.number] = append(reports, r), r.says
+		}
+		deliveries := append(rnd.Perm(6), rnd.IntN(6), rnd.IntN(6))
+		no, yes := map[int]int{}, map[int]bool{} // by pull request: the minute of its last no, until a yes came
+		if slices.ContainsFunc(deliveries, func(i int) bool {
+			r := reports[i]
+			if !r.says {
+				no[r.number] = max(no[r.number], r.minute)
+				return false
+			}
+			unknown := !yes[r.number] && no[r.number] > r.minute
+			yes[r.number] = true
+			return unknown
+		}) {
+			continue
+		}
+		played++
+		for _, i := range deliveries {
+			r := reports[i]
+			o.apply(ontology.Event{Source: "order", Received: o.at(r.minute), Nodes: []ontology.Node{{ID: id, Label: ontology.LabelBucket, Name: id,
+				Properties: map[string]any{flag: r.says, ontology.PropPRNumber: r.number, ontology.PropCommitSHA: fmt.Sprint("c0de", r.minute)}}}})
+		}
+		nodes, _ := o.read()
+		if got, want := nodes[id].Bool(flag), slices.Contains(slices.Collect(maps.Values(last)), true); got != want {
+			t.Fatalf("sequence %d: the asset is exposed: %v, want %v, after %v delivered as %v", seq, got, want, reports, deliveries)
+		}
+	}
+	if played < sequences/3 {
+		t.Errorf("%d of %d sequences were played", played, sequences)
+	}
+}
+
+// A pull request says no of every asset in its files. That is remembered only of an asset that it
+// had opened, or each pull request would leave as many rows as there are assets, for good.
+func assertANoIsRememberedOnlyAfterAYes(t *testing.T, s graph.Store) {
+	t.Helper()
+	o := newOrderedStore(t, s)
+	say := func(id string, minute int, says bool) {
+		t.Helper()
+		o.apply(ontology.Event{Source: "no-row", Received: o.at(minute), Nodes: []ontology.Node{{ID: id, Label: ontology.LabelBucket, Name: id,
+			Properties: map[string]any{ontology.PropInternetExposed: says, ontology.PropPRNumber: 7, ontology.PropCommitSHA: fmt.Sprint("c0de", minute)}}}})
+	}
+	exposed := func(id string) bool {
+		nodes, _ := o.read()
+		return nodes[id].InternetExposed()
+	}
+	say("no-row-opened", 1, true)
+	say("no-row-opened", 3, false)
+	say("no-row-opened", 2, true)
+	if exposed("no-row-opened") {
+		t.Error("a yes from before the no opened again what the pull request had closed")
+	}
+	say("no-row-never", 3, false)
+	say("no-row-never", 2, true)
+	if !exposed("no-row-never") {
+		t.Error("the no of an asset that the pull request had not opened was remembered")
+	}
+	say("no-row-never", 4, false)
+	if exposed("no-row-never") {
+		t.Error("the next report of the pull request did not take its yes back")
+	}
+}
+
+// What a pull request opens adds nothing once what runs is open too, whichever of the two reports
+// is the late one. Otherwise its yes would be left when what runs is closed, and nobody takes the
+// word of a pull request back that was merged.
+func assertALateYesOfAChangeAddsNothing(t *testing.T, s graph.Store) {
+	t.Helper()
+	const flag = ontology.PropInternetExposed
+	for i, order := range [][3]int{{1, 2, 3}, {2, 1, 3}} {
+		o, id := newOrderedStore(t, s), fmt.Sprint("late-yes-", i)
+		for _, minute := range order {
+			props := map[string]any{flag: minute < 3, ontology.PropRepoSlug: "acme/infra", ontology.PropCommitSHA: fmt.Sprint("c0de", minute)}
+			if minute == 1 {
+				props[ontology.PropPRNumber] = 4
+			}
+			o.apply(ontology.Event{Source: "late-yes", Received: o.at(minute), Nodes: []ontology.Node{{ID: id, Label: ontology.LabelBucket, Name: id, Properties: props}}})
+		}
+		nodes, _ := o.read()
+		if nodes[id].Bool(flag) {
+			t.Errorf("the pull request opened it, then the main branch, which closed it again: delivered as %v, it is still exposed", order)
+		}
+	}
+	// The late one can also be the report of what runs, on an asset that its source has named since
+	// without a word on this.
+	o, id := newOrderedStore(t, s), "late-yes-scan"
+	report := func(source string, minute int, props map[string]any) {
+		t.Helper()
+		o.apply(ontology.Event{Source: source, Received: o.at(minute), Nodes: []ontology.Node{{ID: id, Label: ontology.LabelBucket, Name: id, Properties: props}}})
+	}
+	report("late-yes", 1, map[string]any{flag: true})
+	report("late-yes", 2, map[string]any{flag: false})
+	report("late-yes", 4, map[string]any{flag: true, ontology.PropPRNumber: 4, ontology.PropCommitSHA: "c0de"})
+	report("late-scan", 5, map[string]any{"tier": "gold"})
+	report("late-scan", 3, map[string]any{flag: true})
+	report("late-scan", 6, map[string]any{flag: false})
+	if nodes, _ := o.read(); nodes[id].Bool(flag) {
+		t.Error("a scan found it open before the pull request came, and closed since: it is still exposed")
+	}
+}
+
 var flags = []string{ontology.PropInternetExposed, ontology.PropPublicAccess, ontology.PropCredentialExposed}
 
 // The memory store hands out the maps it keeps, to several readers at once.
@@ -581,12 +759,24 @@ func TestSettlingLeavesTheStoredNodeAlone(t *testing.T) {
 	}
 }
 
+// A write that no store fits in with what it has can leave a guess of a change beside an older
+// reason, whose word was not kept apart then. The reason shown is still the strongest.
+func TestAGuessDoesNotHideAnOlderReason(t *testing.T) {
+	stored := ontology.Node{Properties: map[string]any{
+		ontology.PropCrownJewel: true, ontology.PropCrownJewelBasis: "classified:macie:pii",
+		"proposed_crown_jewel": true, "proposed:crown_jewel:inferred#acme/app#7": "inferred:customer",
+	}}
+	if basis := graph.Settled(stored).Properties[ontology.PropCrownJewelBasis]; basis != "classified:macie:pii" {
+		t.Errorf("the basis is %v, and the classifier has not taken it back", basis)
+	}
+}
+
 // A query inside the database picks its candidates by proposed_<flag>, which goes with the last
 // change that says so and not before.
 func TestTheLastMarkTakesItsFlagAlong(t *testing.T) {
-	const flag, first, second = "proposed_internet_exposed", "proposed:internet_exposed:k8s#7", "proposed:internet_exposed:k8s#8"
+	const flag, first, second = "proposed_internet_exposed", "proposed:internet_exposed:k8s#acme/app#7", "proposed:internet_exposed:k8s#acme/app#8"
 	stored := map[string]any{flag: true, first: true, second: true}
-	changes, taken := graph.Withdraw(stored, []string{first, "proposed:internet_exposed:trivy#7"})
+	changes, taken := graph.Withdraw(stored, []string{first, "proposed:internet_exposed:trivy#acme/app#7"})
 	if _, goes := changes[flag]; goes || taken != 1 {
 		t.Errorf("one of two goes: %v, and %d were taken", changes, taken)
 	}
@@ -601,7 +791,7 @@ func TestTheLastMarkTakesItsFlagAlong(t *testing.T) {
 	if _, add := graph.Fit(stored, written, false, nil); len(add) != 2 {
 		t.Errorf("a report of what runs says so, which takes out %v", add)
 	}
-	found := map[string]any{"proposed_crown_jewel": true, "proposed:crown_jewel:classified:macie#7": "classified:macie:pii"}
+	found := map[string]any{"proposed_crown_jewel": true, "proposed:crown_jewel:classified:macie#acme/app#7": "classified:macie:pii"}
 	guess := map[string]any{ontology.PropCrownJewel: true, "claim:crown_jewel:inferred": "inferred:customer"}
 	if _, add := graph.Fit(found, guess, false, nil); len(add) != 0 {
 		t.Errorf("a guess takes out what a classifier would find: %v", add)

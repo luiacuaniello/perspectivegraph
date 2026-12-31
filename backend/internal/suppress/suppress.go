@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -68,6 +69,10 @@ type Record struct {
 	Note      string     `json:"note,omitempty"` // optional free-text justification
 	CreatedAt time.Time  `json:"created_at"`
 	ExpiresAt *time.Time `json:"expires_at,omitempty"` // nil = no expiry
+	// RouteNames are the names of the path's nodes, entry first, as they were when it was
+	// suppressed: once the path is closed, its id says nothing to whoever reads the decision.
+	// None on a decision about a path that was not listed, or from before the store kept them.
+	RouteNames []string `json:"route_names,omitempty"`
 }
 
 // Active reports whether the suppression is in force at t (not yet expired).
@@ -80,7 +85,7 @@ func (r Record) Expired(t time.Time) bool { return !r.Active(t) }
 
 var (
 	// ErrInvalidReason is returned by Put for a reason outside the allowed set.
-	ErrInvalidReason = errors.New("suppress: invalid reason")
+	ErrInvalidReason = errors.New("suppress: invalid reason (want accept-risk|false-positive|mitigating-control|duplicate)")
 	// ErrMissingPathID / ErrMissingOwner enforce the minimum accountable record.
 	ErrMissingPathID = errors.New("suppress: path id required")
 	ErrMissingOwner  = errors.New("suppress: owner required")
@@ -90,9 +95,10 @@ var (
 // tenant. It is safe for concurrent use. A nil *Store is a valid no-op store, so
 // callers never have to nil-check (every path is simply "not suppressed").
 type Store struct {
-	mu   sync.RWMutex
-	path string // "" = in-memory only
-	// tenant -> pathID -> record
+	writing sync.Mutex // held by one change from start to end
+	mu      sync.RWMutex
+	path    string // "" = in-memory only
+	// tenant -> pathID -> record. A change replaces the maps, it does not write to them.
 	byTenant map[string]map[string]Record
 	now      func() time.Time // injectable clock for tests
 	sealer   cryptostore.Sealer
@@ -183,7 +189,8 @@ func (s *Store) Persistent() bool { return s != nil && s.path != "" }
 
 // Put stores (creating or replacing) a suppression. It validates the reason and
 // the accountable fields, stamps CreatedAt when unset, normalizes the tenant, and
-// persists. A zero *Store is a no-op error so misconfiguration is loud.
+// persists. A record without RouteNames keeps those of the one it replaces. A zero *Store
+// is a no-op error so misconfiguration is loud.
 func (s *Store) Put(_ context.Context, r Record) (Record, error) {
 	if s == nil {
 		return Record{}, errors.New("suppress: store not configured")
@@ -193,17 +200,36 @@ func (s *Store) Put(_ context.Context, r Record) (Record, error) {
 		return Record{}, err
 	}
 
-	s.mu.Lock()
-	if s.byTenant[r.Tenant] == nil {
-		s.byTenant[r.Tenant] = map[string]Record{}
-	}
-	s.byTenant[r.Tenant][r.PathID] = r
-	s.mu.Unlock()
-
-	if err := s.persist(); err != nil {
+	if err := s.change(r.Tenant, func(m map[string]Record) {
+		if r.RouteNames == nil { // decided again on a path that is gone: what it was called is known
+			r.RouteNames = m[r.PathID].RouteNames
+		}
+		m[r.PathID] = r
+	}); err != nil {
 		return Record{}, err
 	}
 	return r, nil
+}
+
+// change edits one tenant's suppressions: on disk first, and in memory once they are there.
+// One that cannot be saved does not take effect. It used to, until the next restart undid it.
+func (s *Store) change(tenant string, edit func(m map[string]Record)) error {
+	s.writing.Lock()
+	defer s.writing.Unlock()
+	next := maps.Clone(s.byTenant)
+	m := maps.Clone(next[tenant])
+	if m == nil {
+		m = map[string]Record{}
+	}
+	edit(m)
+	next[tenant] = m
+	if err := s.persist(next); err != nil {
+		return fmt.Errorf("suppress: %s could not be written: %w", s.path, err)
+	}
+	s.mu.Lock()
+	s.byTenant = next
+	s.mu.Unlock()
+	return nil
 }
 
 // Delete removes a suppression (un-suppresses the path). Removing one that does
@@ -213,13 +239,7 @@ func (s *Store) Delete(_ context.Context, tenant, pathID string) error {
 	if s == nil {
 		return errors.New("suppress: store not configured")
 	}
-	tenant = tenantKey(tenant)
-	s.mu.Lock()
-	if m := s.byTenant[tenant]; m != nil {
-		delete(m, pathID)
-	}
-	s.mu.Unlock()
-	return s.persist()
+	return s.change(tenantKey(tenant), func(m map[string]Record) { delete(m, pathID) })
 }
 
 // Get returns the suppression for a path if one exists and is still in force.
@@ -329,18 +349,16 @@ func (s *Store) load() error {
 // persist writes the whole store atomically (temp file + rename) with owner-only
 // permissions - the suppression board reveals which exposures are knowingly left
 // open, so it is treated as sensitive.
-func (s *Store) persist() error {
+func (s *Store) persist(byTenant map[string]map[string]Record) error {
 	if s.path == "" {
 		return nil
 	}
-	s.mu.RLock()
 	var f fileShape
-	for _, m := range s.byTenant {
+	for _, m := range byTenant {
 		for _, r := range m {
 			f.Records = append(f.Records, r)
 		}
 	}
-	s.mu.RUnlock()
 	sort.Slice(f.Records, func(i, j int) bool {
 		if f.Records[i].Tenant != f.Records[j].Tenant {
 			return f.Records[i].Tenant < f.Records[j].Tenant

@@ -28,6 +28,14 @@ describe("ModelAttribution", () => {
     expect(screen.getByText(/estimate rather than a measurement/)).toBeInTheDocument();
   });
 
+  it("says when the end of the answer is missing, and only then", () => {
+    const whole = { answer: "The most urgent route is", provider: "anthropic", model: "claude-opus-5" };
+    const { rerender } = render(<ModelAttribution answer={{ ...whole, truncated: true }} />);
+    expect(screen.getByText(/The end of this answer is missing/)).toBeInTheDocument();
+    rerender(<ModelAttribution answer={whole} />);
+    expect(screen.queryByText(/is missing/)).toBeNull();
+  });
+
   it("renders nothing when the backend named no model, rather than an empty label", () => {
     const { container } = render(<ModelAttribution answer={{ answer: "…", provider: "none", model: "" }} />);
     expect(container).toBeEmptyDOMElement();

@@ -55,7 +55,7 @@ func TestTheStatusCountsWhatTheChangeOpened(t *testing.T) {
 	img := ontology.Node{ID: "img", Properties: stampOf("acme/web", "c1")}
 	old := route("p-old", "lb", "db", 0.5, img)
 	arrives(ledger, "t", []analyzer.AttackPath{route("p-old", "lb", "db", 0.5)}, img, []analyzer.AttackPath{old})
-	r.OnCriticalPaths(ctx, "t", []analyzer.AttackPath{old})
+	r.pass(ctx, "t", []analyzer.AttackPath{old})
 	if len(fp.calls) != 0 {
 		t.Fatalf("a commit on a route that was already there got %v", fp.calls)
 	}
@@ -65,8 +65,8 @@ func TestTheStatusCountsWhatTheChangeOpened(t *testing.T) {
 	old2 := route("p-old", "lb", "db", 0.5, api)
 	opened := route("p-new", "lb2", "vault", 0.7, api)
 	ledger.ObservePass("t", graph.Snapshot{Nodes: []ontology.Node{img, api}}, []analyzer.AttackPath{old2, opened})
-	r.OnCriticalPaths(ctx, "t", []analyzer.AttackPath{old2, opened})
-	r.OnCriticalPaths(ctx, "t", []analyzer.AttackPath{old2, opened}) // unchanged: not posted again
+	r.pass(ctx, "t", []analyzer.AttackPath{old2, opened})
+	r.pass(ctx, "t", []analyzer.AttackPath{old2, opened}) // unchanged: not posted again
 	if len(fp.calls) != 1 || fp.calls[0] != "acme/api@c2=failure" {
 		t.Fatalf("calls = %v, want one failure, on c2", fp.calls)
 	}
@@ -75,7 +75,7 @@ func TestTheStatusCountsWhatTheChangeOpened(t *testing.T) {
 	}
 
 	ledger.ObservePass("t", graph.Snapshot{Nodes: []ontology.Node{img, api}}, []analyzer.AttackPath{old2})
-	r.OnCriticalPaths(ctx, "t", []analyzer.AttackPath{old2})
+	r.pass(ctx, "t", []analyzer.AttackPath{old2})
 	if len(fp.calls) != 2 || fp.calls[1] != "acme/api@c2=success" {
 		t.Fatalf("calls = %v, want the failure cleared", fp.calls)
 	}
@@ -95,7 +95,7 @@ func TestARouteThatAppearedLaterSaysSo(t *testing.T) {
 	arrives(ledger, "t", nil, img, nil)
 	late := route("p", "lb", "db", 0.5, img)
 	ledger.ObservePass("t", graph.Snapshot{Nodes: []ontology.Node{img}}, []analyzer.AttackPath{late})
-	r.OnCriticalPaths(context.Background(), "t", []analyzer.AttackPath{late})
+	r.pass(context.Background(), "t", []analyzer.AttackPath{late})
 	if len(fp.calls) != 1 || fp.descs[0] != "1 critical attack path(s) opened or made likelier since this change arrived" {
 		t.Fatalf("calls = %v %q", fp.calls, fp.descs)
 	}
@@ -107,8 +107,8 @@ func TestTheCommitRuleKeepsItsWords(t *testing.T) {
 	fp := &statusLog{}
 	r := newStatusReporter(fp, mustAllow(t, "acme/*"), "") // no ledger
 	img := ontology.Node{ID: "img", Properties: stampOf("acme/web", "c1")}
-	r.OnCriticalPaths(context.Background(), "t", []analyzer.AttackPath{route("p", "lb", "db", 0.5, img)})
-	r.OnCriticalPaths(context.Background(), "t", nil)
+	r.pass(context.Background(), "t", []analyzer.AttackPath{route("p", "lb", "db", 0.5, img)})
+	r.pass(context.Background(), "t", nil)
 	want := []string{"1 critical attack path(s) reach a sensitive asset from this change", "No critical attack path from this change"}
 	if strings.Join(fp.descs, "|") != strings.Join(want, "|") {
 		t.Fatalf("descriptions = %q, want %q", fp.descs, want)
@@ -125,7 +125,7 @@ func TestACommitFromBeforeTheEngineWatchedIsJudgedPerCommit(t *testing.T) {
 	img := ontology.Node{ID: "img", Properties: stampOf("acme/web", "c1")}
 	paths := []analyzer.AttackPath{route("p", "lb", "db", 0.5, img)}
 	ledger.ObservePass("t", graph.Snapshot{Nodes: []ontology.Node{img}}, paths) // first pass: already there
-	r.OnCriticalPaths(context.Background(), "t", paths)
+	r.pass(context.Background(), "t", paths)
 	if len(fp.calls) != 1 || !strings.Contains(fp.descs[0], "before the engine was watching") {
 		t.Fatalf("calls = %v %q, want a failure that says why", fp.calls, fp.descs)
 	}
@@ -138,12 +138,12 @@ func TestAPassOfOneTenantDoesNotClearAnother(t *testing.T) {
 	fp := &statusLog{}
 	r := newStatusReporter(fp, mustAllow(t, "acme/*"), "")
 	img := ontology.Node{ID: "img", Properties: stampOf("acme/web", "c1")}
-	r.OnCriticalPaths(context.Background(), "a", []analyzer.AttackPath{route("p", "lb", "db", 0.5, img)})
-	r.OnCriticalPaths(context.Background(), "b", nil)
+	r.pass(context.Background(), "a", []analyzer.AttackPath{route("p", "lb", "db", 0.5, img)})
+	r.pass(context.Background(), "b", nil)
 	if len(fp.calls) != 1 {
 		t.Fatalf("calls = %v, want only tenant a's failure", fp.calls)
 	}
-	r.OnCriticalPaths(context.Background(), "a", nil)
+	r.pass(context.Background(), "a", nil)
 	if len(fp.calls) != 2 || fp.calls[1] != "acme/web@c1=success" {
 		t.Fatalf("calls = %v, want tenant a's own pass to clear it", fp.calls)
 	}
@@ -160,7 +160,7 @@ func TestEveryCommitOnAPathIsJudged(t *testing.T) {
 
 	// Per commit: both.
 	fp := &statusLog{}
-	newStatusReporter(fp, mustAllow(t, "acme/*"), "").OnCriticalPaths(context.Background(), "t", []analyzer.AttackPath{through})
+	newStatusReporter(fp, mustAllow(t, "acme/*"), "").pass(context.Background(), "t", []analyzer.AttackPath{through})
 	slices.Sort(fp.calls)
 	if got := strings.Join(fp.calls, " "); got != "acme/infra@c2=failure acme/web@c1=failure" {
 		t.Fatalf("per commit: calls = %q, want both red", got)
@@ -174,7 +174,7 @@ func TestEveryCommitOnAPathIsJudged(t *testing.T) {
 	r.judge = ledger
 	arrives(ledger, "t", nil, img, nil)
 	ledger.ObservePass("t", graph.Snapshot{Nodes: []ontology.Node{img, deploy}}, []analyzer.AttackPath{through})
-	r.OnCriticalPaths(context.Background(), "t", []analyzer.AttackPath{through})
+	r.pass(context.Background(), "t", []analyzer.AttackPath{through})
 	if got := strings.Join(fp.calls, " "); got != "acme/infra@c2=failure" {
 		t.Fatalf("diff: calls = %q, want only the change that opened it", got)
 	}
@@ -192,7 +192,7 @@ func TestTheCommentsFollowTheGate(t *testing.T) {
 	img := ontology.Node{ID: "img", Name: "app:1.0", Properties: stampOf("acme/web", "c1")}
 	old := route("p-old", "lb", "db", 0.5, img)
 	arrives(ledger, "t", []analyzer.AttackPath{route("p-old", "lb", "db", 0.5)}, img, []analyzer.AttackPath{old})
-	c.OnCriticalPaths(context.Background(), "t", []analyzer.AttackPath{old})
+	c.pass(context.Background(), "t", []analyzer.AttackPath{old})
 	if mock.posts != 0 || mock.gets != 0 {
 		t.Fatalf("commented on a route the change found there: posts=%d gets=%d", mock.posts, mock.gets)
 	}
@@ -200,7 +200,7 @@ func TestTheCommentsFollowTheGate(t *testing.T) {
 	lib := ontology.Node{ID: "lib", Name: "lib", Properties: stampOf("acme/api", "c2")}
 	worse := route("p-old", "lb", "db", 0.8, img, lib)
 	ledger.ObservePass("t", graph.Snapshot{Nodes: []ontology.Node{img, lib}}, []analyzer.AttackPath{worse})
-	c.OnCriticalPaths(context.Background(), "t", []analyzer.AttackPath{worse})
+	c.pass(context.Background(), "t", []analyzer.AttackPath{worse})
 	if mock.posts != 1 || !strings.Contains(mock.comments[0].Body, "This change makes it likelier:** 50% before it, 80% now") {
 		t.Fatalf("posts=%d comments=%+v, want one comment saying the route got likelier", mock.posts, mock.comments)
 	}

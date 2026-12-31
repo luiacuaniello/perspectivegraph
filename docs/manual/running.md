@@ -63,13 +63,19 @@ forever. Three things keep the graph honest over time.
   stays when the tag is removed, so nobody takes an asset off the board that way
   ([threat model](../THREAT-MODEL.md#threats-and-mitigations)).
 
-  What a pull request's report says of an asset is kept beside that, by the number of the pull
-  request. So send the number with the commit: `&pr=` on a report, `pr_number` on an event of
-  your own. It holds until the next push says otherwise. Once a report of what runs says the
-  same, that one decides, and so does a report of the main branch, which has a commit and no
-  number. Pull requests that send no number share one answer: the last one counts. One that is
-  closed without a merge has nobody to take its word back. Send an event with the same `source`
-  and `pr_number`, and the flag `false`.
+  What a pull request's report says of an asset is kept beside that, by the repository and the
+  number of the pull request. So send both with the commit: `&slug=` and `&pr=` on a report,
+  `repo_slug` and `pr_number` on an event of your own. It holds until the next push says
+  otherwise. It is not kept where it adds nothing: when a report of what runs says the same, that
+  one decides, and so does a report of the main branch, which has a commit and no number. The
+  pull requests of one repository that send no number share one answer: the last one counts.
+
+  Nobody takes the word of a pull request back when it is closed without a merge, when its next
+  push takes the asset out of the files altogether, or when another pull request undid it and
+  both were merged before the main branch or the cluster was read in between. The asset then
+  stays as the pull request had it. Send an event with the same `source`, `repo_slug` and
+  `pr_number`, and the flag `false`. For `crown_jewel`, send the `crown_jewel_basis` of the asset
+  too (`crownJewelBasis` in the API): it says whose word it is that you take back.
 
   A report that had to wait, for example because the database was away, is not written over
   what the same source said later of the same asset.

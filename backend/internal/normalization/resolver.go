@@ -326,7 +326,7 @@ var crownJewelSignals = []string{
 // before they reach the graph, so the attack map never persists a raw credential
 // a scanner happened to capture (see internal/scrub). Identity fields (id, name)
 // are deliberately left intact - they are how nodes dedup and join - so only
-// string property VALUES are inspected. A node that had a value redacted is
+// property VALUES are inspected. A node that had a value redacted is
 // stamped PropSecretsScrubbed so the masking is auditable.
 func scrubSensitive(ev ontology.Event) ontology.Event {
 	for i := range ev.Nodes {
@@ -343,21 +343,43 @@ func scrubSensitive(ev ontology.Event) ontology.Event {
 	return ev
 }
 
-// scrubProps redacts secret-looking string values in place and reports whether
-// anything was masked.
+// scrubProps redacts secret-looking values in place and reports whether anything was masked.
 func scrubProps(props map[string]any) bool {
 	hit := false
 	for k, v := range props {
-		s, ok := v.(string)
-		if !ok || k == ontology.PropImageRefs { // the digest of an image named …-secret reads like one
-			continue
+		switch k {
+		case ontology.PropImageRef, ontology.PropImageRefs, ontology.PropARN:
+			continue // the tag of an image named …-secret reads like one, and so does a secret's ARN
 		}
-		if red, _, found := scrub.Redact(s); found {
-			props[k] = red
-			hit = true
+		key := k
+		if name, ok := props["name"].(string); ok && k == "value" {
+			key = name // an environment variable, as Kubernetes writes it
+		}
+		if red, found := scrubValue(key, v); found {
+			props[k], hit = red, true
 		}
 	}
 	return hit
+}
+
+// scrubValue redacts a property's value: its text, also where it says what it is only with
+// its key, or the texts in its list or object.
+func scrubValue(key string, v any) (any, bool) {
+	switch v := v.(type) {
+	case string:
+		return scrub.RedactNamed(key, v)
+	case []any:
+		hit := false
+		for i := range v {
+			if red, found := scrubValue(key, v[i]); found {
+				v[i], hit = red, true
+			}
+		}
+		return v, hit
+	case map[string]any:
+		return v, scrubProps(v)
+	}
+	return v, false
 }
 
 // dropInternal takes out what the graph keeps for itself (graph.IsInternal): a source that sent

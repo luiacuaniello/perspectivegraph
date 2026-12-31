@@ -5,7 +5,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -92,6 +94,44 @@ func TestWebhookDispatchAndPersistence(t *testing.T) {
 	got, ok, _ := s2.OpenForPath(context.Background(), "globex", "ap-9")
 	if !ok || got.ID != tk.ID || got.Owner != "secops" {
 		t.Fatalf("ticket should survive reload; got %+v ok=%v", got, ok)
+	}
+}
+
+// A ticket that cannot be written is not opened: not here, and not in the tracker. The tracker
+// used to be told first, so that each new try left one more ticket there.
+func TestATicketThatCannotBeSavedReachesNoTracker(t *testing.T) {
+	ctx := context.Background()
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits.Add(1) }))
+	defer srv.Close()
+	dir := filepath.Join(t.TempDir(), "stores")
+	path := filepath.Join(dir, "tickets.json")
+	s, err := New(path, srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := s.Create(ctx, Ticket{PathID: "ap-1", Owner: "alice"})
+	if err != nil || hits.Load() != 1 {
+		t.Fatalf("%v, and the tracker heard of %d tickets, want 1", err, hits.Load())
+	}
+	// A file where the directory was: nothing can be written there, by root either.
+	if err := errors.Join(os.Rename(dir, dir+".away"), os.WriteFile(dir, nil, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+
+	for range 2 {
+		if _, err := s.Create(ctx, Ticket{PathID: "ap-2", Owner: "bob"}); err == nil || !strings.Contains(err.Error(), path) {
+			t.Errorf("a ticket with nowhere to write it: %v, want an error that names %s", err, path)
+		}
+	}
+	if hits.Load() != 1 {
+		t.Errorf("the tracker heard of %d tickets, want only the one that was saved", hits.Load())
+	}
+	if _, err := s.Close(ctx, "default", first.ID); err == nil {
+		t.Error("closing a ticket with nowhere to write that: no error")
+	}
+	if list, _ := s.List(ctx, "default"); len(list) != 1 || list[0].Status != StatusOpen {
+		t.Errorf("after the refusals the store holds %+v, want the first ticket, open", list)
 	}
 }
 

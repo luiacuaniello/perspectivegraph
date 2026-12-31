@@ -38,8 +38,9 @@ import (
 // also read-only and free.
 //
 // What makes the answer worth having is that the simulation applies what the engine's
-// own policy evaluator deliberately skips: service control policies and condition keys
-// (and, until the connector carried it through, permission boundaries). A principal the
+// own policy evaluator deliberately skips: service control policies
+// (and, until the connector carried it through, permission boundaries), and that it says when
+// a condition decides. A principal the
 // engine reports as able to escalate but that reality stops comes back DENIED here - a
 // genuine false positive, found without exploiting anything.
 //
@@ -144,7 +145,7 @@ func settleClaims(ctx context.Context, out io.Writer, oracle redteam.Oracle, ask
 		case redteam.Allowed:
 			fmt.Fprintf(out, "  ESCALATES  %s\n             %s\n", shortARN(arn), res.Evidence)
 		case redteam.Denied:
-			fmt.Fprintf(out, "  no privesc  %s\n", shortARN(arn))
+			fmt.Fprintf(out, "  no privesc  %s%s\n", shortARN(arn), ofOrganization(res))
 		default:
 			fmt.Fprintf(out, "  unsettled   %s (%s)\n", shortARN(arn), res.Evidence)
 		}
@@ -154,8 +155,8 @@ func settleClaims(ctx context.Context, out io.Writer, oracle redteam.Oracle, ask
 	fmt.Fprintf(out, "\n%d principal(s): %d hold an escalation primitive, %d hold none %s, %d unsettled\n",
 		len(asked.arns), got.allowed, got.denied, over, len(asked.arns)-settled)
 	if settled > 0 {
-		fmt.Fprintf(out, "AWS's own evaluator settled %d of them, applying the SCPs and condition keys the\n", settled)
-		fmt.Fprint(out, "engine's policy reader skips. ")
+		fmt.Fprintf(out, "AWS's own evaluator settled %d of them, service control policies applied. A permission that\n", settled)
+		fmt.Fprint(out, "depends on who asks and from where, such as MFA or an address, comes back unsettled, if a policy\nof the principal's own says so. ")
 	}
 	fmt.Fprintln(out, "Nothing was created or changed.")
 	printLeftOut(out, asked, got, resource)
@@ -172,9 +173,18 @@ type roleList struct {
 // leftOut is how many roles -limit kept out of the run.
 func (l roleList) leftOut() int { return max(0, l.total-len(l.arns)) }
 
+// ofOrganization marks a refusal that the AWS organisation's policies decided.
+func ofOrganization(res redteam.Result) string {
+	if !res.ByOrganization {
+		return ""
+	}
+	return " (refused by the organisation)"
+}
+
 // answers counts what AWS said to a run's questions.
 type answers struct {
 	allowed, denied int
+	byOrganization  int // of the denied ones, by the AWS organisation's policies
 	failed          int // no answer at all: refused, throttled, or AWS was not reached
 	firstFailure    error
 }
@@ -185,6 +195,9 @@ func (a *answers) add(res redteam.Result) {
 		a.allowed++
 	case res.Decision == redteam.Denied:
 		a.denied++
+		if res.ByOrganization {
+			a.byOrganization++
+		}
 	case res.Err != nil:
 		if a.failed++; a.firstFailure == nil {
 			a.firstFailure = res.Err
@@ -217,6 +230,10 @@ func printLeftOut(out io.Writer, asked roleList, got answers, resource string) {
 		notes = append(notes, `AWS's "no privesc" is about permissions held account-wide. One granted on named
     resources only, such as iam:PassRole on a single role, does not show. To settle one:
     perspectivegraph redteam -principal <ARN> -resource <the ARN it is granted on>`)
+	}
+	if got.byOrganization > 0 {
+		notes = append(notes, fmt.Sprintf(`%d "no privesc" come from the policies of the AWS organisation. AWS does not report their
+    conditions: one that only refuses other regions, or a session without MFA, refuses here too.`, got.byOrganization))
 	}
 	if asked.serviceLinked > 0 {
 		notes = append(notes, fmt.Sprintf("%d service-linked role(s), which AWS manages, were not asked about.", asked.serviceLinked))
@@ -283,7 +300,7 @@ func compareClaims(ctx context.Context, out io.Writer, oracle redteam.Oracle, cl
 		case redteam.Denied:
 			awsSays = "no privesc"
 		}
-		engineSays, mark, outcome := grade(claims[arn], res.Decision)
+		engineSays, mark, outcome := grade(claims[arn], res)
 		verdict := "unsettled"
 		switch outcome {
 		case outcomeAgree:
@@ -389,9 +406,9 @@ const (
 )
 
 // grade puts the engine's claim about one principal next to AWS's answer.
-func grade(c claim, d redteam.Decision) (engineSays, mark string, outcome int) {
+func grade(c claim, res redteam.Result) (engineSays, mark string, outcome int) {
 	engineSays = verdict(c.escalates)
-	switch {
+	switch d := res.Decision; {
 	case !c.collected:
 		// The engine never saw this principal, so it made no claim to grade. Saying
 		// "agree" here would credit the engine for a question it was not asked.
@@ -409,6 +426,10 @@ func grade(c claim, d redteam.Decision) (engineSays, mark string, outcome int) {
 		// oracle evaluated the one request context it was given. Its "no" is the case
 		// the engine already named, not a refutation.
 		return "conditional", "unsettled (conditional)", outcomeUnsettled
+	case c.escalates && d == redteam.Denied && !res.Refutes():
+		// The principal's own policies allow it, as far as the engine reads them. What
+		// refuses is a policy of the organisation, and nobody says under which condition.
+		return engineSays, "unsettled (organisation)", outcomeUnsettled
 	case c.escalates == (d == redteam.Allowed):
 		return engineSays, "agree", outcomeAgree
 	default:

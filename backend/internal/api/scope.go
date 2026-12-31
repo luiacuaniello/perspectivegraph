@@ -2,7 +2,13 @@ package api
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"hash/fnv"
 	"log/slog"
+	"slices"
+	"strconv"
+	"time"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/analyzer"
 	"github.com/luiacuaniello/perspectivegraph/internal/auth"
@@ -136,18 +142,20 @@ func (v view) commitPass(slug, sha string) (analyzer.Pass, bool, error) {
 	return pass, false, nil
 }
 
-// shownPaths is latest re-banded by the red-team and BAS verdicts recorded on the paths
-// (analyzer.ApplyVerdicts): the order and bands the dashboard shows. What GRADES the
-// ranking - the Priority captured with a verdict - reads latest instead, which carries
-// none, so a verdict can never be graded against a ranking it already moved.
-func (v view) shownPaths() []analyzer.AttackPath {
-	paths := v.latest()
+// shownPaths is latest as the tests leave it (tested). What GRADES the ranking - the Priority
+// captured with a verdict - reads latest instead, which carries none, so a verdict can never
+// be graded against a ranking it already moved.
+func (v view) shownPaths() []analyzer.AttackPath { return v.tested(v.latest()) }
+
+// tested is paths re-banded by the red-team and BAS verdicts recorded on them
+// (analyzer.ApplyVerdicts): the order and bands of every list a person reads.
+func (v view) tested(paths []analyzer.AttackPath) []analyzer.AttackPath {
 	if v.a.validation == nil || len(paths) == 0 {
 		return paths
 	}
 	records, err := v.a.validation.List(v.ctx, v.tenant)
+	v.logUnread("the test results of the attack paths", err)
 	if err != nil {
-		slog.Warn("attack paths shown without their test verdicts", "err", err)
 		return paths
 	}
 	current := validation.Current(records)
@@ -190,6 +198,19 @@ func (v view) mayActOnPath(pathID string) bool {
 	return ids == nil || ids[pathID]
 }
 
+// ownTickets keeps the tickets that the caller may see and close: those on its paths, and
+// those on a path that was one of them when the ticket was opened. A path that is closed is in
+// no application any more, and a ticket is there to be closed after it.
+func (v view) ownTickets(list []ticket.Ticket) []ticket.Ticket {
+	ids := v.pathIDs()
+	if ids == nil {
+		return list
+	}
+	return slices.DeleteFunc(slices.Clone(list), func(t ticket.Ticket) bool {
+		return !ids[t.PathID] && !slices.ContainsFunc(t.Apps, func(app string) bool { return slices.Contains(v.apps, app) })
+	})
+}
+
 // violations is the policy invariants currently violated, those touching the caller's
 // applications when it is limited to some.
 func (v view) violations() []policy.Violation {
@@ -209,60 +230,88 @@ func (v view) violations() []policy.Violation {
 	return out
 }
 
-// latestRisk is the analyzer's cached risk simulation. Its probabilities are aggregates of
-// the tenant and name nothing, so every caller gets them as they are. Its crown jewels are
-// named, so a caller limited to some applications gets the ones its part of the graph
-// holds - the same ones the query simulates when it is given arguments of its own. The
-// cached simulation used to list every jewel of the tenant to any caller.
+// violationRow is a violation as the API lists it, with how many its invariant has.
+type violationRow struct {
+	policy.Violation
+	total int
+}
+
+// firstOfEach is the first violations of each invariant, at most limit; all when it is 0.
+func firstOfEach(all []policy.Violation, limit int) []violationRow {
+	total, listed := map[string]int{}, map[string]int{}
+	for _, v := range all {
+		total[v.InvariantID]++
+	}
+	rows := []violationRow{}
+	for _, v := range all {
+		if listed[v.InvariantID]++; limit <= 0 || listed[v.InvariantID] <= limit {
+			rows = append(rows, violationRow{v, total[v.InvariantID]})
+		}
+	}
+	return rows
+}
+
+// latestRisk is the risk simulation as of the latest pass: the analyzer's own, and for a caller
+// limited to some applications one of its part of the graph, which the query also simulates when
+// it has arguments. That caller used to get the tenant's probabilities over its own few crown
+// jewels: 5.8 of them expected to fall, where it was shown 4.
 func (v view) latestRisk() (analyzer.RiskSimulation, error) {
 	risk := v.a.analyzer.LatestRisk(v.tenant)
 	if !v.restricted() || len(risk.CrownJewels) == 0 {
 		return risk, nil
 	}
-	snap, err := v.snapshot()
-	if err != nil {
-		return analyzer.RiskSimulation{}, err
-	}
-	visible := make(map[string]bool, len(snap.Nodes))
-	for _, n := range snap.Nodes {
-		visible[n.ID] = true
-	}
-	jewels := make([]analyzer.CrownJewelRisk, 0, len(risk.CrownJewels))
-	for _, j := range risk.CrownJewels {
-		if visible[j.ID] {
-			jewels = append(jewels, j)
-		}
-	}
-	risk.CrownJewels = jewels // a new slice: the cached simulation is shared
-	return risk, nil
+	return v.partRisk()
 }
 
-// find runs a full-text search, keeping for a caller limited to some applications only
-// the hits for assets in its part of the graph, so search cannot reveal other
-// applications' assets.
-func (v view) find(query string, size int) ([]search.Hit, error) {
-	hits, err := v.a.search.Search(v.ctx, v.tenant, query, size)
-	if err != nil {
-		return nil, err
+// notAllClear says why it is not an all-clear that none of the caller's paths is open
+// (analyzer.NotAllClear). It is empty while one is.
+func (v view) notAllClear(paths []analyzer.AttackPath, suppressed map[string]suppress.Record) (string, error) {
+	open := func(p analyzer.AttackPath) bool { _, off := suppressed[p.ID]; return !off }
+	if slices.ContainsFunc(paths, open) {
+		return "", nil
 	}
-	if !v.restricted() {
-		return hits, nil
+	snap, err := v.snapshot()
+	if err != nil {
+		return "", err
+	}
+	var others []analyzer.AttackPath
+	if v.restricted() { // none of its own is open, so what is open is not listed for this caller
+		others = slices.DeleteFunc(v.a.analyzer.Latest(v.tenant), func(p analyzer.AttackPath) bool { return !open(p) })
+	}
+	return analyzer.NotAllClear(snap.Nodes, others, v.a.analyzer.LatestRisk(v.tenant), v.restricted()), nil
+}
+
+// maxHits is the most hits that one search of the index may ask for (OpenSearch's
+// index.max_result_window).
+const maxHits = 10_000
+
+// find runs a full-text search and keeps the hits for assets of the caller's part of the graph.
+// The index is only added to, so it has assets that are gone, and it has those of applications
+// the caller may not see. Both take up places in an answer, so find asks for more until size
+// hits are left or the index has no more.
+func (v view) find(query string, size int) ([]search.Hit, error) {
+	if size < 1 {
+		size = 25
 	}
 	snap, err := v.snapshot()
 	if err != nil {
 		return nil, err
 	}
-	allowed := make(map[string]bool, len(snap.Nodes))
+	seen := make(map[string]bool, len(snap.Nodes))
 	for _, n := range snap.Nodes {
-		allowed[n.ID] = true
+		seen[n.ID] = true
 	}
-	out := hits[:0]
-	for _, h := range hits {
-		if allowed[h.ID] {
-			out = append(out, h)
+	for ask := size; ; ask = min(4*ask, maxHits) {
+		hits, err := v.a.search.Search(v.ctx, v.tenant, query, ask)
+		if err != nil {
+			return nil, err
+		}
+		last := len(hits) < ask || ask >= maxHits
+		hits = slices.DeleteFunc(hits, func(h search.Hit) bool { return !seen[h.ID] })
+		if last || len(hits) >= size {
+			return hits[:min(size, len(hits))], nil
 		}
 	}
-	return out, nil
 }
 
 // searchEnabled reports whether a full-text index is configured.
@@ -280,6 +329,121 @@ func (v view) suppressions() (map[string]suppress.Record, error) {
 
 func (v view) openTicket(pathID string) (ticket.Ticket, bool, error) {
 	return v.a.ticket.OpenForPath(v.ctx, v.tenant, pathID)
+}
+
+// pastDecisions is what was decided on the paths and holds no longer, by path id.
+type pastDecisions struct {
+	lapsed map[string]suppress.Record // the suppression whose time has run out
+	closed map[string]ticket.Ticket   // the last ticket, where none is open
+}
+
+// past reads both boards once for a request: asked path by path, one page of the list would
+// be hundreds of queries.
+func (v view) past() (pastDecisions, error) {
+	l, ok := v.ctx.Value(snapCtxKey{}).(*snapshotLoader)
+	if !ok {
+		return v.readPast() // tests, embedded use
+	}
+	l.pastOnce.Do(func() { l.past, l.pastErr = v.readPast() })
+	return l.past, l.pastErr
+}
+
+func (v view) readPast() (pastDecisions, error) {
+	out := pastDecisions{lapsed: map[string]suppress.Record{}, closed: map[string]ticket.Ticket{}}
+	decisions, err := v.a.suppress.List(v.ctx, v.tenant)
+	if err != nil {
+		return out, err
+	}
+	now := time.Now()
+	for _, r := range decisions {
+		if r.Expired(now) {
+			out.lapsed[r.PathID] = r
+		}
+	}
+	tickets, err := v.a.ticket.List(v.ctx, v.tenant)
+	if err != nil {
+		return out, err
+	}
+	closed := func(t ticket.Ticket) time.Time {
+		if t.ClosedAt == nil {
+			return time.Time{}
+		}
+		return *t.ClosedAt
+	}
+	open := map[string]bool{}
+	for _, t := range tickets {
+		if t.Status == ticket.StatusOpen {
+			open[t.PathID] = true
+		} else if last, ok := out.closed[t.PathID]; !ok || closed(t).After(closed(last)) {
+			out.closed[t.PathID] = t
+		}
+	}
+	for id := range open {
+		delete(out.closed, id)
+	}
+	return out, nil
+}
+
+// fingerprint is the pass's and, behind it, a mark of the decisions, the tickets and the test
+// results. They are not in the graph, so a page that polls the pass alone goes on showing what a
+// colleague has changed. The mark is a sum: not every store lists its records in one order.
+//
+// Where one of the three cannot be read, a fixed word stands in place of the mark. An error would
+// take the whole status from the page, which could then not show what can be read.
+func (v view) fingerprint(pass string) string {
+	if pass == "" {
+		return ""
+	}
+	var mark uint64
+	add := func(record ...any) {
+		h := fnv.New64a()
+		_, _ = fmt.Fprintf(h, "%#v", record)
+		mark += h.Sum64()
+	}
+	at := func(t *time.Time) int64 {
+		if t == nil {
+			return 0
+		}
+		return t.UnixMicro()
+	}
+	now := time.Now()
+	decisions, errDecisions := v.a.suppress.List(v.ctx, v.tenant)
+	for _, r := range decisions {
+		add(r.PathID, r.Reason, r.Owner, r.Note, at(&r.CreatedAt), at(r.ExpiresAt), r.Expired(now))
+	}
+	tickets, errTickets := v.a.ticket.List(v.ctx, v.tenant)
+	for _, t := range tickets {
+		add(t.ID, t.PathID, t.Owner, t.Status, t.ExternalURL, at(t.ClosedAt), at(t.SentAt), t.SendError)
+	}
+	tests, errTests := v.a.validation.Mark(v.ctx, v.tenant)
+	if tests != "" {
+		add(tests)
+	}
+	err := errors.Join(errDecisions, errTickets, errTests)
+	v.logUnread("the suppressions, tickets or test results", err)
+	switch {
+	case err != nil:
+		return pass + ":unread"
+	case mark == 0:
+		return pass
+	}
+	return pass + ":" + strconv.FormatUint(mark, 16)
+}
+
+// logUnread says once that something kept about a tenant cannot be read, and once that it can be
+// again: every open page asks every few seconds. A request whose page has gone says nothing of it.
+func (v view) logUnread(what string, err error) {
+	if errors.Is(v.ctx.Err(), context.Canceled) {
+		return
+	}
+	key := [2]string{v.tenant, what}
+	if err == nil {
+		if _, was := v.a.unread.LoadAndDelete(key); was {
+			slog.Info(what+" can be read again", "tenant", v.tenant)
+		}
+	} else if _, said := v.a.unread.LoadOrStore(key, true); !said {
+		slog.Warn(what+" cannot be read: the dashboard shows the rest", "tenant", v.tenant, "err", err)
+	}
 }
 
 func (v view) verdict(pathID string) (validation.Record, bool, error) {
@@ -316,9 +480,8 @@ func (v view) attribution() string {
 	return "commit"
 }
 
-// violationCount is how many policy invariants the tenant violates: a count, which names
-// nothing, so it is the tenant's whatever the caller's applications.
-func (v view) violationCount() int { return len(v.a.analyzer.Violations(v.tenant)) }
+// violationCount is how many violations the caller can list.
+func (v view) violationCount() int { return len(v.violations()) }
 
 // feeds is what the tenant's graph was built from. Why a connector fails can name accounts
 // and roles, so a caller limited to some applications learns only that it does.
@@ -350,7 +513,7 @@ func (v view) batch(id string) (broker.BatchStatus, bool, error) {
 
 // ── the history ──
 
-func (v view) pathHistory(pathID string) (history.PathRecord, bool) {
+func (v view) pathHistory(pathID string) (history.PathRecord, bool, error) {
 	return v.a.history.Get(v.tenant, pathID)
 }
 
@@ -360,6 +523,18 @@ func (v view) postureHistory(points int) historyView {
 		Stats:      v.a.history.Stats(v.tenant),
 		Persistent: v.a.history.Persistent(),
 	}
+}
+
+// suppressedListed counts the tenant's listed paths that are suppressed now.
+func (v view) suppressedListed() (int, error) {
+	suppressed, err := v.suppressions()
+	n := 0
+	for _, p := range v.a.analyzer.Latest(v.tenant) {
+		if _, off := suppressed[p.ID]; off {
+			n++
+		}
+	}
+	return n, err
 }
 
 func (v view) calibrationTrend(limit int) []history.CalibrationSample {

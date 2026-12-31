@@ -475,7 +475,7 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 		// them would invent a machine that spans both - and the paths through it.
 		id := ontology.ScopedID(ontology.LabelVirtualMachine, opts.Account, inst.InstanceID)
 		hosts.Instance(id, inst.VpcID, inst.PrivateIPAddress)
-		props := map[string]any{}
+		props := map[string]any{"instance_id": inst.InstanceID}
 		if opts.Account != "" {
 			props[ontology.PropAccount] = opts.Account
 		}
@@ -510,6 +510,7 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 			addr.v6 = addr.v6 || len(ni.IPv6Addresses) > 0
 		}
 		exposed, note := internetExposure(open, inst.SubnetID, addr, net)
+		address, subnets := addr.known, []string{inst.SubnetID}
 		notes := []string{}
 		if note != "" {
 			notes = append(notes, note)
@@ -531,6 +532,7 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 			at := addresses{known: ni.PrivateIPAddress != "", v4: ni.Association != nil && ni.Association.PublicIP != "", v6: len(ni.IPv6Addresses) > 0}
 			reached, why := internetExposure(through, ni.SubnetID, at, net)
 			exposed = exposed.Union(reached)
+			address, subnets = address && at.known, append(subnets, ni.SubnetID)
 			if why != "" && !slices.Contains(notes, why) {
 				notes = append(notes, why)
 			}
@@ -541,6 +543,7 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 		// reached: properties accumulate across ingests, and one written only when true is
 		// never retracted - closing a security group used to leave the instance exposed.
 		props[ontology.PropNetworkExposed] = exposed.Transport()
+		props[ontology.PropExposureBasis] = net.basis("security groups", address, subnets)
 		props[propExposedPorts], props[propExposedManagement] = "", ""
 		if exposed.Transport() {
 			props[ontology.PropInternetExposed] = true
@@ -622,6 +625,7 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 			props[propExposedPorts] = exposed.String()
 			props[propExposedManagement] = exposed.Management().String()
 		}
+		props[ontology.PropExposureBasis] = net.basis("security groups", addr.known, subnets)
 		if len(notes) > 0 {
 			ns := make([]string, 0, len(notes))
 			for n := range notes {
@@ -681,6 +685,11 @@ func (c *Collector) Parse(r io.Reader, opts ingestion.Options) ([]ontology.Event
 			listened = listened.Union(listenerPorts(l.Protocol, l.Port))
 		}
 		exposed, note := lbExposure(lb.Scheme, lb.Type, lb.IPAddressType, lb.SecurityGroups, subnets, listened, sgInternet, net)
+		opens := "listeners"
+		if len(lb.SecurityGroups) > 0 {
+			opens += ", security groups"
+		}
+		props[ontology.PropExposureBasis] = net.basis(opens, true, subnets)
 		c.reached(id, exposed)
 		props[ontology.PropNetworkExposed] = exposed.Transport()
 		props[propExposedPorts], props[propExposedManagement] = "", ""
@@ -933,6 +942,24 @@ type netLayer struct {
 // addresses is what an instance can be reached on. known is false for a bundle that does
 // not carry instance addressing, which then cannot rule an instance out on it.
 type addresses struct{ known, v4, v6 bool }
+
+// basis is what internetExposure had to go by (ontology.PropExposureBasis): what opens the
+// ports, and each layer that the bundle carries for every one of the subnets.
+func (n netLayer) basis(opens string, address bool, subnets []string) string {
+	carried := func(has func(subnet string) bool) bool {
+		return len(subnets) > 0 && !slices.ContainsFunc(subnets, func(s string) bool { return !has(s) })
+	}
+	if address {
+		opens += ", address"
+	}
+	if carried(func(s string) bool { _, ok := n.subnetRT[s]; return ok }) {
+		opens += ", route"
+	}
+	if carried(func(s string) bool { _, ok := n.nacls[n.subnetNacl[s]]; return ok }) {
+		opens += ", network ACL"
+	}
+	return opens
+}
 
 // internetExposure is what the internet reaches of an instance: the ports its security
 // groups open, per family, that also have an address to arrive at, a route through an
