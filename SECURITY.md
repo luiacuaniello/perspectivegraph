@@ -170,7 +170,7 @@ SLSA build provenance:
 
 <!-- x-release-please-start-version -->
 ```bash
-IMG=ghcr.io/luiacuaniello/perspectivegraph:v1.44.1
+IMG=ghcr.io/luiacuaniello/perspectivegraph:v1.45.0
 ID_RE="^https://github.com/luiacuaniello/perspectivegraph/.github/workflows/"
 ISSUER=https://token.actions.githubusercontent.com
 

@@ -123,7 +123,7 @@ On Kubernetes, the chart is an
 <!-- x-release-please-start-version -->
 ```bash
 helm install perspectivegraph oci://ghcr.io/luiacuaniello/charts/perspectivegraph \
-  --version 1.44.1 \
+  --version 1.45.0 \
   --set secrets.generate=true
 ```
 <!-- x-release-please-end -->
