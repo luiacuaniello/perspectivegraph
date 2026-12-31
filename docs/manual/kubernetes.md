@@ -9,7 +9,7 @@ version you can pin, verify and name in a change record:
 <!-- x-release-please-start-version -->
 ```bash
 helm install perspective oci://ghcr.io/luiacuaniello/charts/perspectivegraph \
-  --version 1.44.1 \
+  --version 1.45.0 \
   --set secrets.generate=true
 ```
 <!-- x-release-please-end -->
@@ -31,7 +31,7 @@ unverified one is a larger hole than an unverified image:
 cosign verify \
   --certificate-identity-regexp 'https://github.com/luiacuaniello/perspectivegraph/.*' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  ghcr.io/luiacuaniello/charts/perspectivegraph:1.44.1
+  ghcr.io/luiacuaniello/charts/perspectivegraph:1.45.0
 ```
 <!-- x-release-please-end -->
 
@@ -169,7 +169,7 @@ metadata:
 spec:
   images:
     - major: 17
-      image: ghcr.io/luiacuaniello/perspectivegraph-postgres:v1.44.1 # x-release-please-version
+      image: ghcr.io/luiacuaniello/perspectivegraph-postgres:v1.45.0 # x-release-please-version
 ---
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster

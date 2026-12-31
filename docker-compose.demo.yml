@@ -29,17 +29,17 @@
 #   cosign verify \
 #     --certificate-identity-regexp 'https://github.com/luiacuaniello/perspectivegraph/.*' \
 #     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-#     ghcr.io/luiacuaniello/perspectivegraph:v1.44.1
+#     ghcr.io/luiacuaniello/perspectivegraph:v1.45.0
 # x-release-please-end
 services:
   backend:
-    image: ghcr.io/luiacuaniello/perspectivegraph:v1.44.1 # x-release-please-version
+    image: ghcr.io/luiacuaniello/perspectivegraph:v1.45.0 # x-release-please-version
     pull_policy: always
 
   frontend:
-    image: ghcr.io/luiacuaniello/perspectivegraph-dashboard:v1.44.1 # x-release-please-version
+    image: ghcr.io/luiacuaniello/perspectivegraph-dashboard:v1.45.0 # x-release-please-version
     pull_policy: always
 
   postgres:
-    image: ghcr.io/luiacuaniello/perspectivegraph-postgres:v1.44.1 # x-release-please-version
+    image: ghcr.io/luiacuaniello/perspectivegraph-postgres:v1.45.0 # x-release-please-version
     pull_policy: always

@@ -929,7 +929,7 @@ and `helm`. `V` is the release you are approving, `DST` a path in your registry:
 
 <!-- x-release-please-start-version -->
 ```bash
-V=1.44.1
+V=1.45.0
 SRC=ghcr.io/luiacuaniello
 DST=registry.internal/perspectivegraph
 ID_RE='https://github.com/luiacuaniello/perspectivegraph/.*'
@@ -1031,7 +1031,7 @@ spec:
     repoURL: ghcr.io/luiacuaniello/charts
     chart: perspectivegraph
     # Pinned: let a bump be a reviewed commit, not a surprise resync.
-    targetRevision: 1.44.1 # x-release-please-version
+    targetRevision: 1.45.0 # x-release-please-version
     helm:
       valueFiles: [values-production.yaml] # ships inside the chart; override with your own
       valuesObject:

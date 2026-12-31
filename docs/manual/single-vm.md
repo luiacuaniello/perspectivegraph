@@ -30,7 +30,7 @@ replicated database with continuous backups.
 
 <!-- x-release-please-start-version -->
 ```bash
-git clone --branch v1.44.1 https://github.com/luiacuaniello/perspectivegraph.git
+git clone --branch v1.45.0 https://github.com/luiacuaniello/perspectivegraph.git
 cd perspectivegraph
 make prod-init DOMAIN=perspectivegraph.example.com
 ```

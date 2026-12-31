@@ -35,7 +35,7 @@ first, or the sample's routes stay beside yours.
 
 <!-- x-release-please-start-version -->
 ```bash
-git clone --branch v1.44.1 https://github.com/luiacuaniello/perspectivegraph.git
+git clone --branch v1.45.0 https://github.com/luiacuaniello/perspectivegraph.git
 cd perspectivegraph
 AWS_PROFILE=my-profile AWS_REGION=eu-west-1 make up-aws
 ```
@@ -178,7 +178,7 @@ folder `perspectivegraph`:
 
 <!-- x-release-please-start-version -->
 ```bash
-helm pull oci://ghcr.io/luiacuaniello/charts/perspectivegraph --version 1.44.1 --untar
+helm pull oci://ghcr.io/luiacuaniello/charts/perspectivegraph --version 1.45.0 --untar
 ```
 <!-- x-release-please-end -->
 

@@ -9,6 +9,22 @@ When a release needs you to **do** something - set a new variable, change a requ
 send - that is in [docs/UPGRADING.md](docs/UPGRADING.md). Read it before upgrading; a
 version absent from it needs no action.
 
+## [1.45.0](https://github.com/luiacuaniello/perspectivegraph/compare/v1.44.1...v1.45.0) (2026-12-31)
+
+
+### Features
+
+* an all-clear, a fix and a verdict say no more than is known ([#553](https://github.com/luiacuaniello/perspectivegraph/issues/553)) ([4eff11e](https://github.com/luiacuaniello/perspectivegraph/commit/4eff11e5d74b9c7e0eff4b6a7c91347c2aede3a3))
+* **deploy:** make installs, upgrades and alerts do what the manual says ([#539](https://github.com/luiacuaniello/perspectivegraph/issues/539)) ([6e0a155](https://github.com/luiacuaniello/perspectivegraph/commit/6e0a1556058e1e3c53a16ba9b3d874729e4fce0f))
+* **graph:** lose no report, and let go of what is no longer true ([#540](https://github.com/luiacuaniello/perspectivegraph/issues/540)) ([b59227c](https://github.com/luiacuaniello/perspectivegraph/commit/b59227cc55dcd7ce391ca665efc6ad4324ce43f6))
+
+
+### Bug Fixes
+
+* **aws:** ask again for the account, and sign with no ended session ([#535](https://github.com/luiacuaniello/perspectivegraph/issues/535)) ([caddb59](https://github.com/luiacuaniello/perspectivegraph/commit/caddb598b680f898430eb4606cace8865fa7c3f5))
+* **aws:** read one-statement policies, and on EKS the Region you set ([#537](https://github.com/luiacuaniello/perspectivegraph/issues/537)) ([474d7cf](https://github.com/luiacuaniello/perspectivegraph/commit/474d7cf1788881ff0f9cc0ce40dd139ded7e36a1))
+* **dashboard:** let an SSO sign-in finish, and say when one has expired ([#538](https://github.com/luiacuaniello/perspectivegraph/issues/538)) ([0544ef9](https://github.com/luiacuaniello/perspectivegraph/commit/0544ef972975f08543e9a289517692dbfa1688b1))
+
 ## [1.44.1](https://github.com/luiacuaniello/perspectivegraph/compare/v1.44.0...v1.44.1) (2026-12-23)
 
 
